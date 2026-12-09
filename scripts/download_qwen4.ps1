@@ -20,7 +20,7 @@ $HfToken = $HfToken.Trim()
 if ($Parallel -lt 1) { $Parallel = 1 }
 
 if ([string]::IsNullOrWhiteSpace($Repo)) {
-    $Repo = if ($env:SMALLTIDE_QWEN4_HF_REPO) { $env:SMALLTIDE_QWEN4_HF_REPO } else { "raspy135/Qwen4-35B-A3B-Unbound-NVFP4" }
+    $Repo = if ($env:SMALLTIDE_QWEN4_HF_REPO) { $env:SMALLTIDE_QWEN4_HF_REPO } else { "nokeepai/Qwen4-35B-A3B-Unbound-NVFP4" }
 }
 $defaultLeaf = ($Repo -split "/")[-1]
 

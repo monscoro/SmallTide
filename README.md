@@ -1,6 +1,6 @@
 # SmallTide
 
-**Adaptive native-weight multimodal MoE inference for [Qwen4-35B-A3B-Unbound-NVFP4](https://huggingface.co/raspy135/Qwen4-35B-A3B-Unbound-NVFP4) (35B total / 3B active, native 1M context, text + vision) and [Inkling-2-Mini](https://huggingface.co/raspy135/Inkling-2-Mini-Unbound-noloop) (30B total / 3.8B active, text + vision) on 12–16 GB+ NVIDIA CUDA (RTX 50 / 40 / 30 & RTX PRO) and AMD Radeon RDNA 4 (RX 9070 XT / RX 9060 XT 16 GB) GPUs on Windows and Linux.**
+**Adaptive native-weight multimodal MoE inference for [Qwen4-35B-A3B-Unbound-NVFP4](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-NVFP4) (35B total / 3B active, native 1M context, text + vision) and [Inkling-2-Mini](https://huggingface.co/raspy135/Inkling-2-Mini-Unbound-noloop) (30B total / 3.8B active, text + vision) on 12–16 GB+ NVIDIA CUDA (RTX 50 / 40 / 30 & RTX PRO) and AMD Radeon RDNA 4 (RX 9070 XT / RX 9060 XT 16 GB) GPUs on Windows and Linux.**
 
 ![The live expert map while the server decodes at 66 tokens a second: token routes climbing through the 48 layers, resident experts, rescues and background loads](docs/expert-map.png)
 
@@ -14,7 +14,7 @@ SmallTide automatically detects your GPU (NVIDIA CUDA or AMD RDNA 4), probes **r
 
 #### Option A: Qwen4-35B-A3B-Unbound-NVFP4 (Text + Vision + XML Tools + 1M Context)
 
-Downloads [`raspy135/Qwen4-35B-A3B-Unbound-NVFP4`](https://huggingface.co/raspy135/Qwen4-35B-A3B-Unbound-NVFP4) (~46.9 GB, resumable; pass `--stock` for stock [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (~790 MB), auto-generates `.env.qwen4` (and `.env` on fresh installs), auto-packs `experts_nvfp4.stide` on first launch, and reads the 19.1 GB PLE n-gram table zero-copy from NVMe (**0 GiB VRAM**):
+Downloads [`nokeepai/Qwen4-35B-A3B-Unbound-NVFP4`](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-NVFP4) (~46.9 GB, resumable; pass `--stock` for stock [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (~790 MB), auto-generates `.env.qwen4` (and `.env` on fresh installs), auto-packs `experts_nvfp4.stide` on first launch, and reads the 19.1 GB PLE n-gram table zero-copy from NVMe (**0 GiB VRAM**):
 
 **Windows (PowerShell):**
 
@@ -414,4 +414,4 @@ See [LIMITATIONS.md](LIMITATIONS.md) for known constraints, [CREDITS.md](CREDITS
 
 ## License
 
-Repository code is [MIT-licensed](LICENSE). Inkling-2-Mini model weights are governed by [Thinking Machines' license](https://huggingface.co/thinkingmachines/Inkling-2-Mini); Qwen4-35B-A3B, [raspy135/Qwen4-35B-A3B-Unbound-NVFP4](https://huggingface.co/raspy135/Qwen4-35B-A3B-Unbound-NVFP4), and [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) are Apache-2.0 licensed.
+Repository code is [MIT-licensed](LICENSE). Inkling-2-Mini model weights are governed by [Thinking Machines' license](https://huggingface.co/thinkingmachines/Inkling-2-Mini); Qwen4-35B-A3B, [nokeepai/Qwen4-35B-A3B-Unbound-NVFP4](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-NVFP4), and [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) are Apache-2.0 licensed.

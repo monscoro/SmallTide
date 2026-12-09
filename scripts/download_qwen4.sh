@@ -4,7 +4,7 @@
 #
 # Usage: scripts/download_qwen4.sh [--out-dir DIR] [--repo HF_REPO] [--hf-token TOKEN] [--parallel N] [--skip-dflash2]
 #   HF_TOKEN                     optional, for higher Hugging Face rate limits and faster downloads
-#   SMALLTIDE_QWEN4_HF_REPO      Hugging Face repo (default: raspy135/Qwen4-35B-A3B-Unbound-NVFP4)
+#   SMALLTIDE_QWEN4_HF_REPO      Hugging Face repo (default: nokeepai/Qwen4-35B-A3B-Unbound-NVFP4)
 #   SMALLTIDE_MODEL_DIR          default output directory (relative to the repository root)
 #   SMALLTIDE_DFLASH2_DIR        drafter directory (default: <out-dir>/../Qwen4-35B-A3B-Dflash2)
 #   SMALLTIDE_KEEP_COMPRESSION=1 keep btrfs compression on the model directories
@@ -17,7 +17,7 @@ die() { echo "[Download] error: $*" >&2; exit 1; }
 abs_path() { if [[ "$1" == /* ]]; then printf '%s\n' "$1"; else printf '%s\n' "$REPO_ROOT/$1"; fi; }
 
 OUT_DIR=""
-HF_REPO="${SMALLTIDE_QWEN4_HF_REPO:-raspy135/Qwen4-35B-A3B-Unbound-NVFP4}"
+HF_REPO="${SMALLTIDE_QWEN4_HF_REPO:-nokeepai/Qwen4-35B-A3B-Unbound-NVFP4}"
 HF_TOKEN_VAL="${HF_TOKEN:-${HUGGING_FACE_HUB_TOKEN:-}}"
 PARALLEL=4
 SKIP_DFLASH2=0
