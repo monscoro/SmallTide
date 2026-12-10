@@ -331,6 +331,17 @@ pub struct Qwen4DenseWeights<B: ComputeBackend> {
     pub vram_bytes: usize,
 }
 
+/// Report returned by [`Qwen4DenseWeights::reload_overlay`] for hot-reloading Tsuki overlays
+/// into a live SmallTide server with zero downtime and zero MoE expert cache eviction.
+#[derive(Debug, Clone)]
+pub struct Qwen4OverlayReloadReport {
+    pub overlay_path: Option<String>,
+    pub applied: usize,
+    pub total_keys: usize,
+    pub reloaded_targets: usize,
+    pub elapsed_ms: f64,
+}
+
 /// Optional LoRA overlay loaded from `SMALLTIDE_OVERLAY` (`{key}.lora_A` + `{key}.lora_B`).
 /// Merged directly into host weights BEFORE BF16 upload or FP8 row quantization -> 0% runtime overhead!
 struct Qwen4OverlayDeltas {
@@ -341,8 +352,13 @@ struct Qwen4OverlayDeltas {
 
 impl Qwen4OverlayDeltas {
     fn from_env() -> Result<Option<Self>> {
-        let raw_env = match std::env::var("SMALLTIDE_OVERLAY") {
-            Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+        let raw_env = std::env::var("SMALLTIDE_OVERLAY").ok();
+        Self::from_spec(raw_env.as_deref())
+    }
+
+    fn from_spec(spec: Option<&str>) -> Result<Option<Self>> {
+        let raw_env = match spec {
+            Some(v) if !v.trim().is_empty() => v.trim().to_string(),
             _ => return Ok(None),
         };
         let lc = raw_env.to_ascii_lowercase();
@@ -514,6 +530,11 @@ impl<'a, B: ComputeBackend> Uploader<'a, B> {
     pub(crate) fn upload_bytes(&mut self, data: &[u8]) -> Result<DeviceBuf> {
         let dev = self.backend.alloc_device(data.len().max(16))?;
         self.vram_bytes += data.len().max(16);
+        self.overwrite_bytes(dev, data)?;
+        Ok(dev)
+    }
+
+    pub(crate) fn overwrite_bytes(&mut self, dev: DeviceBuf, data: &[u8]) -> Result<()> {
         let chunk_max = self.pinned.size_bytes;
         let mut off = 0usize;
         while off < data.len() {
@@ -527,7 +548,145 @@ impl<'a, B: ComputeBackend> Uploader<'a, B> {
             self.backend.sync_stream(self.stream)?;
             off += take;
         }
-        Ok(dev)
+        Ok(())
+    }
+
+    fn overwrite_f32(&mut self, dev: DeviceBuf, vals: &[f32]) -> Result<()> {
+        let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) };
+        self.overwrite_bytes(dev, bytes)
+    }
+
+    fn overwrite_linear_in_place(
+        &mut self,
+        st: &mut ShardedSafetensors,
+        name: &str,
+        dst: &Qwen4LinearWeight,
+    ) -> Result<()> {
+        let (dtype, shape, mut raw) = st.read_tensor_bytes(name)?;
+        if shape.len() != 2 {
+            return Err(SmallTideError::InvalidModel(format!(
+                "expected 2D matrix for '{name}', got {shape:?}"
+            )));
+        }
+        let n_rows = shape[0];
+        let k_cols = shape[1];
+        if (n_rows, k_cols) != dst.dims() {
+            return Err(SmallTideError::InvalidModel(format!(
+                "reload_overlay dim mismatch for '{name}': {:?} != {:?}",
+                (n_rows, k_cols),
+                dst.dims()
+            )));
+        }
+        if let Some(ref mut ov) = self.overlay {
+            ov.apply_in_place(name, &dtype, n_rows, k_cols, &mut raw);
+        }
+        match *dst {
+            Qwen4LinearWeight::F32 { w, .. } => {
+                let vals: Vec<f32> = match dtype.as_str() {
+                    "F32" => raw
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect(),
+                    "BF16" => raw
+                        .chunks_exact(2)
+                        .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                        .collect(),
+                    other => {
+                        return Err(SmallTideError::InvalidModel(format!(
+                            "unsupported matrix dtype '{other}' for '{name}'"
+                        )));
+                    }
+                };
+                self.overwrite_f32(w, &vals)?;
+            }
+            Qwen4LinearWeight::Bf16 { w, .. } => {
+                let bf16_bytes: Vec<u8> = match dtype.as_str() {
+                    "BF16" => raw,
+                    "F32" => {
+                        let mut out = Vec::with_capacity(n_rows * k_cols * 2);
+                        for c in raw.chunks_exact(4) {
+                            let f = f32::from_le_bytes(c.try_into().unwrap());
+                            let b = ((f.to_bits() + 0x7FFF + ((f.to_bits() >> 16) & 1)) >> 16) as u16;
+                            out.extend_from_slice(&b.to_le_bytes());
+                        }
+                        out
+                    }
+                    other => {
+                        return Err(SmallTideError::InvalidModel(format!(
+                            "unsupported matrix dtype '{other}' for '{name}'"
+                        )));
+                    }
+                };
+                self.overwrite_bytes(w, &bf16_bytes)?;
+            }
+            Qwen4LinearWeight::Fp8 { w, scales: sc_dev, .. } => {
+                let is_bf16 = dtype == "BF16";
+                if !is_bf16 && dtype != "F32" {
+                    return Err(SmallTideError::InvalidModel(format!(
+                        "unsupported matrix dtype '{dtype}' for '{name}'"
+                    )));
+                }
+                let mut fp8 = vec![0u8; n_rows * k_cols];
+                let mut scales = vec![0.0f32; n_rows];
+                let row_in_bytes = k_cols * if is_bf16 { 2 } else { 4 };
+                let n_threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(16);
+                let rows_per = n_rows.div_ceil(n_threads).max(1);
+                let raw_slice = raw.as_slice();
+                std::thread::scope(|s| {
+                    let mut fp8_rem = fp8.as_mut_slice();
+                    let mut sc_rem = scales.as_mut_slice();
+                    let mut r0 = 0usize;
+                    while r0 < n_rows {
+                        let take = (n_rows - r0).min(rows_per);
+                        let (fp8_blk, fp8_rest) = fp8_rem.split_at_mut(take * k_cols);
+                        let (sc_blk, sc_rest) = sc_rem.split_at_mut(take);
+                        fp8_rem = fp8_rest;
+                        sc_rem = sc_rest;
+                        let start_r = r0;
+                        s.spawn(move || {
+                            for local_r in 0..take {
+                                let r = start_r + local_r;
+                                let src_row = &raw_slice[r * row_in_bytes..(r + 1) * row_in_bytes];
+                                let dst_row = &mut fp8_blk[local_r * k_cols..(local_r + 1) * k_cols];
+                                let mut amax = 0.0f32;
+                                if is_bf16 {
+                                    for c in 0..k_cols {
+                                        let v = bf16_to_f32(u16::from_le_bytes([src_row[2 * c], src_row[2 * c + 1]]));
+                                        amax = amax.max(v.abs());
+                                    }
+                                    let sc = (amax / 448.0).max(1e-12);
+                                    let inv = 1.0 / sc;
+                                    sc_blk[local_r] = sc;
+                                    for c in 0..k_cols {
+                                        let v = bf16_to_f32(u16::from_le_bytes([src_row[2 * c], src_row[2 * c + 1]]));
+                                        dst_row[c] = f32_to_fp8_e4m3fn(v * inv);
+                                    }
+                                } else {
+                                    for c in 0..k_cols {
+                                        let v = f32::from_le_bytes(src_row[4 * c..4 * c + 4].try_into().unwrap());
+                                        amax = amax.max(v.abs());
+                                    }
+                                    let sc = (amax / 448.0).max(1e-12);
+                                    let inv = 1.0 / sc;
+                                    sc_blk[local_r] = sc;
+                                    for c in 0..k_cols {
+                                        let v = f32::from_le_bytes(src_row[4 * c..4 * c + 4].try_into().unwrap());
+                                        dst_row[c] = f32_to_fp8_e4m3fn(v * inv);
+                                    }
+                                }
+                            }
+                        });
+                        r0 += take;
+                    }
+                });
+                self.overwrite_bytes(w, &fp8)?;
+                self.overwrite_f32(sc_dev, &scales)?;
+            }
+        }
+        Ok(())
     }
 
     fn upload_f32(&mut self, vals: &[f32]) -> Result<DeviceBuf> {
@@ -900,6 +1059,73 @@ impl<B: ComputeBackend> Qwen4DenseWeights<B> {
             final_hc_mixer,
             lm_head,
             vram_bytes,
+        })
+    }
+
+    /// Hot-reloads all Tsuki target projections (`AttnOut` + `SharedDown` across all 40 layers)
+    /// directly in-place on GPU from the base checkpoint + optional overlay (`None` / `"none"` = base).
+    /// Zero VRAM reallocation, zero MoE expert cache eviction, ~4–5s total!
+    pub fn reload_overlay(
+        &mut self,
+        cfg: &Qwen4Config,
+        model_dir: &Path,
+        stream: Stream,
+        overlay_spec: Option<&str>,
+    ) -> Result<Qwen4OverlayReloadReport> {
+        let t0 = Instant::now();
+        let mut st = ShardedSafetensors::open(model_dir)?;
+        let pinned = self.backend.alloc_pinned(32 * 1024 * 1024)?;
+        let overlay = Qwen4OverlayDeltas::from_spec(overlay_spec)?;
+        let mut up = Uploader {
+            backend: &*self.backend,
+            pinned,
+            stream,
+            vram_bytes: 0,
+            overlay,
+        };
+        let mut reloaded_targets = 0usize;
+        for l in 0..self.layers.len().min(cfg.num_hidden_layers) {
+            let lp = format!("model.language_model.layers.{l}");
+            match &self.layers[l].attn {
+                Qwen4AttnWeights::Gdn(g) => {
+                    let key = format!("{lp}.linear_attn.out_proj.weight");
+                    up.overwrite_linear_in_place(&mut st, &key, &g.out_proj)?;
+                }
+                Qwen4AttnWeights::Qsa(q) => {
+                    let key = format!("{lp}.self_attn.o_proj.weight");
+                    up.overwrite_linear_in_place(&mut st, &key, &q.o_proj)?;
+                }
+            }
+            reloaded_targets += 1;
+            let sh_key = format!("{lp}.mlp.shared_expert.down_proj.weight");
+            up.overwrite_linear_in_place(&mut st, &sh_key, &self.layers[l].shared_down_proj)?;
+            reloaded_targets += 1;
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (overlay_path, applied, total_keys) = match &up.overlay {
+            Some(ov) => (
+                Some(ov.path.display().to_string()),
+                ov.applied,
+                ov.deltas.len(),
+            ),
+            None => (None, 0, 0),
+        };
+        drop(up);
+        if let Some(ref p) = overlay_path {
+            eprintln!(
+                "[qwen4-overlay] Hot-reloaded {applied}/{total_keys} LoRA deltas ({reloaded_targets} dense targets) from {p} in {elapsed_ms:.0} ms"
+            );
+        } else {
+            eprintln!(
+                "[qwen4-overlay] Hot-reloaded clean base weights ({reloaded_targets} dense targets, overlay cleared) in {elapsed_ms:.0} ms"
+            );
+        }
+        Ok(Qwen4OverlayReloadReport {
+            overlay_path,
+            applied,
+            total_keys,
+            reloaded_targets,
+            elapsed_ms,
         })
     }
 

@@ -16,7 +16,7 @@ use crate::pager::{Qwen4BulkRebalanceReport, Qwen4TidePager, Qwen4TidePagerConfi
 use crate::ple::PleNgramStore;
 use crate::state::{Qwen4KvSnapshot, Qwen4PrefixCheckpoint, Qwen4Scratch, Qwen4SeqState};
 use crate::vision::{Qwen4ImageSpan, Qwen4VisionEncodeStats, Qwen4VisionTower};
-use crate::weights::{DensePrecision, Qwen4DenseWeights};
+use crate::weights::{DensePrecision, Qwen4DenseWeights, Qwen4OverlayReloadReport};
 use smalltide_core::{ComputeBackend, QueueKind, Result, Stream};
 use smalltide_tide::expert_map::ExpertMap;
 use std::path::{Path, PathBuf};
@@ -214,6 +214,7 @@ impl VramPressureState {
 
 pub struct Qwen4Engine<B: ComputeBackend> {
     pub backend: Arc<B>,
+    pub model_dir: PathBuf,
     pub cfg: Qwen4Config,
     pub weights: Qwen4DenseWeights<B>,
     pub ple: Option<PleNgramStore>,
@@ -432,6 +433,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
 
         let mut engine = Self {
             backend,
+            model_dir: ecfg.model_dir.clone(),
             cfg,
             weights,
             ple,
@@ -465,6 +467,18 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
 
     pub fn num_lanes(&self) -> usize {
         self.lanes.len()
+    }
+
+    /// Hot-reloads a Tsuki BF16 LoRA overlay in-place on GPU (`Some("auto")` / `Some(path)` / `None` for clean base)
+    /// without evicting MoE experts, KV pool, or DFlash2 drafter. Resets all lane KV states for weight consistency.
+    pub fn reload_overlay(&mut self, overlay_spec: Option<&str>) -> Result<Qwen4OverlayReloadReport> {
+        let rep = self
+            .weights
+            .reload_overlay(&self.cfg, &self.model_dir, self.compute_stream, overlay_spec)?;
+        for l in 0..self.lanes.len() {
+            self.reset_lane(l)?;
+        }
+        Ok(rep)
     }
 
     pub fn max_seq(&self) -> usize {

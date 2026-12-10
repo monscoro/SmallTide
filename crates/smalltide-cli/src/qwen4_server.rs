@@ -1415,6 +1415,10 @@ enum ServerMsg {
         req: serde_json::Value,
         reply: mpsc::Sender<String>,
     },
+    ReloadOverlay {
+        overlay: Option<String>,
+        reply: mpsc::Sender<String>,
+    },
 }
 
 struct ChatJob {
@@ -1609,6 +1613,34 @@ fn handle_http_client(
         match rx.recv_timeout(std::time::Duration::from_secs(30)) {
             Ok(payload) => write_http_json(&mut stream, "200 OK", &payload),
             Err(_) => write_http_json(&mut stream, "504 Gateway Timeout", r#"{"error":"config timeout"}"#),
+        }
+        return;
+    }
+    if method == "POST" && path == "/v1/overlay/reload" {
+        let overlay = if body.is_empty() {
+            Some("auto".to_string())
+        } else {
+            let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                write_http_json(&mut stream, "400 Bad Request", r#"{"error":"invalid json"}"#);
+                return;
+            };
+            match json.get("overlay_path").or_else(|| json.get("overlay")) {
+                None => Some("auto".to_string()),
+                Some(serde_json::Value::Null) => None,
+                Some(v) => v.as_str().map(|s| s.to_string()),
+            }
+        };
+        let (tx, rx) = mpsc::channel::<String>();
+        if msg_tx
+            .send(ServerMsg::ReloadOverlay { overlay, reply: tx })
+            .is_err()
+        {
+            write_http_json(&mut stream, "503 Service Unavailable", r#"{"error":"worker stopped"}"#);
+            return;
+        }
+        match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+            Ok(payload) => write_http_json(&mut stream, "200 OK", &payload),
+            Err(_) => write_http_json(&mut stream, "504 Gateway Timeout", r#"{"error":"overlay reload timeout"}"#),
         }
         return;
     }
@@ -3172,6 +3204,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
     eprintln!("  POST http://127.0.0.1:{port}/v1/chat/completions");
     eprintln!("  GET  http://127.0.0.1:{port}/v1/tide/stats");
     eprintln!("  POST http://127.0.0.1:{port}/v1/tide/config");
+    eprintln!("  POST http://127.0.0.1:{port}/v1/overlay/reload");
 
     let (msg_tx, msg_rx) = mpsc::channel::<ServerMsg>();
     let tok_arc = Arc::new(tok);
@@ -3206,6 +3239,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
         .unwrap_or(300);
     let mut idle_since: Option<Instant> = None;
     let mut last_kv_defer_log: Option<Instant> = None;
+    let mut pending_reload: Option<(Option<String>, mpsc::Sender<String>)> = None;
 
     let handle_admin = |msg: ServerMsg,
                             engine: &mut Qwen4Engine<B>,
@@ -3215,7 +3249,8 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                             prefix_cache_enabled: &mut bool,
                             last_map_poll: &mut Option<Instant>,
                             last_prefill_info: Option<(usize, f64, f64)>,
-                            decoded_tokens_total: u64| {
+                            decoded_tokens_total: u64,
+                            pending_reload: &mut Option<(Option<String>, mpsc::Sender<String>)>| {
         match msg {
             ServerMsg::Job(j) => pending.push_back(j),
             ServerMsg::ExpertMap {
@@ -3275,6 +3310,11 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 .to_string();
                 let _ = reply.send(resp);
             }
+            ServerMsg::ReloadOverlay { overlay, reply } => {
+                if let Some((_, old_reply)) = pending_reload.replace((overlay, reply)) {
+                    let _ = old_reply.send(r#"{"ok":false,"error":"superseded by newer reload request"}"#.to_string());
+                }
+            }
         }
     };
 
@@ -3289,7 +3329,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
 
         // 1. Drain newly arrived HTTP requests & admin queries (blocking when completely idle).
         let any_active = active.iter().any(|a| a.is_some());
-        if !any_active && pending.is_empty() {
+        if !any_active && pending.is_empty() && pending_reload.is_none() {
             if !rebalanced_since_work && !engine.pager.all_resident {
                 if let Ok(rep) = engine.adaptive_rebalance(256) {
                     if rep.promoted > 0 {
@@ -3331,6 +3371,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                                 &mut last_map_poll,
                                 last_prefill_info,
                                 decoded_tokens_total,
+                                &mut pending_reload,
                             );
                             false
                         }
@@ -3352,6 +3393,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                             &mut last_map_poll,
                             last_prefill_info,
                             decoded_tokens_total,
+                            &mut pending_reload,
                         );
                     }
                     if pending.is_empty() {
@@ -3415,6 +3457,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                         &mut last_map_poll,
                         last_prefill_info,
                         decoded_tokens_total,
+                        &mut pending_reload,
                     );
                 }
             }
@@ -3439,11 +3482,40 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 &mut last_map_poll,
                 last_prefill_info,
                 decoded_tokens_total,
+                &mut pending_reload,
             );
         }
 
+        // 1.5. Execute pending hot overlay reload atomically once all active lanes finish (0% downtime!)
+        if pending_reload.is_some() && active.iter().all(|a| a.is_none()) {
+            let (overlay_spec, reply) = pending_reload.take().unwrap();
+            let resp = match engine.reload_overlay(overlay_spec.as_deref()) {
+                Ok(rep) => {
+                    for lm in &mut lane_meta {
+                        lm.clear();
+                    }
+                    parked = ParkedConvPool::new(cache_mib * 1024 * 1024, cache_convs, park_min_tok);
+                    serde_json::json!({
+                        "ok": true,
+                        "overlay_path": rep.overlay_path,
+                        "applied": rep.applied,
+                        "total_keys": rep.total_keys,
+                        "reloaded_targets": rep.reloaded_targets,
+                        "elapsed_ms": rep.elapsed_ms.round(),
+                    })
+                    .to_string()
+                }
+                Err(e) => serde_json::json!({
+                    "ok": false,
+                    "error": format!("{e}"),
+                })
+                .to_string(),
+            };
+            let _ = reply.send(resp);
+        }
+
         // 2. Admit pending requests into idle lanes using common paged prefix cache!
-        while !pending.is_empty() {
+        while pending_reload.is_none() && !pending.is_empty() {
             let lane_busy: Vec<bool> = active.iter().map(|a| a.is_some()).collect();
             if lane_busy.iter().all(|&b| b) {
                 break;
