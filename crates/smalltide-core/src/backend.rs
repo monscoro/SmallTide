@@ -1683,4 +1683,194 @@ pub trait ComputeBackend: Send + Sync {
         self.qwen4_gdn_conv1d_silu(out, state, x, weight, hist, dim, rows, stream)?;
         self.qwen4_gdn_gate(beta_out, g_out, a_raw, b_raw, a_log, dt_bias, num_v_heads, rows, stream)
     }
+
+    // --- Tsuki Pure-GPU Dreaming RL Kernels (optional; default Unsupported) ---
+
+    #[allow(clippy::too_many_arguments)]
+    fn tsuki_logits_logp_ent_top64(
+        &self,
+        _logits: DeviceBuf,
+        _targets: DeviceBuf,
+        _out_logp: DeviceBuf,
+        _out_ent: Option<DeviceBuf>,
+        _out_top_ids: Option<DeviceBuf>,
+        _out_top_probs: Option<DeviceBuf>,
+        _out_top_logits: Option<DeviceBuf>,
+        _rows: usize,
+        _vocab: usize,
+        _need_top64: bool,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_logits_logp_ent_top64".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tsuki_gemm_ab(
+        &self,
+        _c: DeviceBuf,
+        _a: DeviceBuf,
+        _b: DeviceBuf,
+        _m: usize,
+        _k: usize,
+        _n: usize,
+        _beta: f32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_gemm_ab".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tsuki_gemm_atb_add(
+        &self,
+        _c: DeviceBuf,
+        _a: DeviceBuf,
+        _b: DeviceBuf,
+        _m: usize,
+        _k: usize,
+        _n: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_gemm_atb_add".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tsuki_gemm_abt_scale_add(
+        &self,
+        _c: DeviceBuf,
+        _a: DeviceBuf,
+        _b: DeviceBuf,
+        _m: usize,
+        _k: usize,
+        _n: usize,
+        _alpha: f32,
+        _beta: f32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_gemm_abt_scale_add".into()))
+    }
+
+    fn tsuki_bf16_to_f32(
+        &self,
+        _out: DeviceBuf,
+        _inp: DeviceBuf,
+        _n: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_bf16_to_f32".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tsuki_elem_prep(
+        &self,
+        _out: DeviceBuf,
+        _a: DeviceBuf,
+        _b: Option<DeviceBuf>,
+        _c: Option<DeviceBuf>,
+        _row_scale: Option<DeviceBuf>,
+        _rows: usize,
+        _dim: usize,
+        _scalar: f32,
+        _mode: u32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_elem_prep".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tsuki_moe_router_dy(
+        &self,
+        _dy_rt: DeviceBuf,
+        _moe_tmp: DeviceBuf,
+        _route: DeviceBuf,
+        _dh_coda: DeviceBuf,
+        _mlp_sconv: DeviceBuf,
+        _row_sw: Option<DeviceBuf>,
+        _rows: usize,
+        _h: usize,
+        _n_exp: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_moe_router_dy".into()))
+    }
+
+    /// Frozen-selection router: recomputes the 8 routing weights of each row for the expert ids
+    /// in `fixed_ids [rows, 8]` (a recorded reference pass) instead of re-picking the Top-8.
+    #[allow(clippy::too_many_arguments)]
+    fn tsuki_router_fixed8_rows(
+        &self,
+        _route: DeviceBuf,
+        _logits: DeviceBuf,
+        _fixed_ids: DeviceBuf,
+        _route_scale: f32,
+        _rows: usize,
+        _n_exp: usize,
+        _row_stride_words: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_router_fixed8_rows".into()))
+    }
+
+    // --- Method-B relay (token-local VJP of one layer; kernels/tsuki_ops.cuh section 9) ---
+
+    /// Raw (gate, up) pre-activations `gu[P, 2*inter]` of the routed experts for `x[rows, hidden]`.
+    fn tsuki_moe_vjp_w13_fwd(&self, _gu: DeviceBuf, _x: DeviceBuf, _pool: DeviceBuf, _desc: DeviceBuf, _gp: GroupedMoeParams, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_moe_vjp_w13_fwd".into()))
+    }
+
+    /// `W2^T gy` per routed pair; writes the pair alignments and turns `gu` into the gradient of
+    /// the W13 products.
+    #[allow(clippy::too_many_arguments)]
+    fn tsuki_moe_vjp_w2t(&self, _gu: DeviceBuf, _align: DeviceBuf, _gy: DeviceBuf, _route: DeviceBuf, _pool: DeviceBuf, _desc: DeviceBuf, _gp: GroupedMoeParams, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_moe_vjp_w2t".into()))
+    }
+
+    /// `gx_pair[P, hidden] = W13^T gu`.
+    fn tsuki_moe_vjp_w13t(&self, _gx_pair: DeviceBuf, _gu: DeviceBuf, _pool: DeviceBuf, _desc: DeviceBuf, _gp: GroupedMoeParams, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_moe_vjp_w13t".into()))
+    }
+
+    /// Sums the 8 pair gradients of each row and adds the routing-weight term; optionally writes
+    /// the router target `dy_rt[rows, n_exp]`.
+    #[allow(clippy::too_many_arguments)]
+    fn tsuki_moe_vjp_finish(
+        &self,
+        _out: Option<DeviceBuf>,
+        _dy_rt: Option<DeviceBuf>,
+        _gx_pair: DeviceBuf,
+        _align: DeviceBuf,
+        _route: DeviceBuf,
+        _logits: DeviceBuf,
+        _router_w: DeviceBuf,
+        _row_sw: Option<DeviceBuf>,
+        _rows: usize,
+        _hidden: usize,
+        _n_exp: usize,
+        _n_strips: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_moe_vjp_finish".into()))
+    }
+
+    /// Transpose of `rms_norm` at input `x` with weight `w`.
+    #[allow(clippy::too_many_arguments)]
+    fn tsuki_rmsnorm_vjp(&self, _out: DeviceBuf, _g: DeviceBuf, _x: DeviceBuf, _w: DeviceBuf, _rows: usize, _hidden: usize, _eps: f32, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_rmsnorm_vjp".into()))
+    }
+
+    /// Residual mix over up to 5 separately addressed `[rows, hidden]` states (last = `cur`).
+    #[allow(clippy::too_many_arguments)]
+    fn tsuki_mix_ptrs_fwd(&self, _out: DeviceBuf, _states: &[DeviceBuf], _query: DeviceBuf, _rows: usize, _hidden: usize, _eps: f32, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_mix_ptrs_fwd".into()))
+    }
+
+    /// Transpose of `tsuki_mix_ptrs_fwd`: `grads[s] += d out / d states[s]^T g` (`None` skips).
+    #[allow(clippy::too_many_arguments)]
+    fn tsuki_mix_ptrs_vjp(&self, _g: DeviceBuf, _states: &[DeviceBuf], _grads: &[Option<DeviceBuf>], _query: DeviceBuf, _rows: usize, _hidden: usize, _eps: f32, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_mix_ptrs_vjp".into()))
+    }
+
+    /// `y[i] += a * x[i]`.
+    fn tsuki_axpy(&self, _y: DeviceBuf, _x: DeviceBuf, _a: f32, _n: usize, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_axpy".into()))
+    }
 }

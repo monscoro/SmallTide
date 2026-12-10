@@ -370,6 +370,16 @@ pub struct Inkling2Engine<B: ComputeBackend> {
     batch_rows_run: usize,
     pub dev_rounds: u64,
     pub dev_unique_resident: u64,
+    pub(crate) dream_tap: Option<crate::dream_tap::DreamTapState>,
+    pub(crate) dream_lora: Option<crate::dream_tap::GpuLoraSideBranch>,
+    pub(crate) dream_pinned_stage: Option<PinnedBuf>,
+    /// Recorded Top-8 expert ids to replay (frozen-selection forward); see `dream_tap::RouteTrace`.
+    pub(crate) dream_route_replay: Option<std::sync::Arc<crate::dream_tap::RouteTrace>>,
+    pub(crate) dream_route_rec_on: bool,
+    pub(crate) dream_route_rec: Option<crate::dream_tap::RouteTrace>,
+    pub(crate) dream_route_dev: Option<DeviceBuf>,
+    /// Finite-difference probe for the relay check (`dream_tap::DreamInject`).
+    pub(crate) dream_inject: Option<crate::dream_tap::DreamInject>,
 }
 
 /// Most rows (concurrent sequences / verify tokens) one batched decode or verify round can carry.
@@ -644,6 +654,14 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             periodic_rebalance_swaps: 0,
             anticipate_wait: true,
             profile: StepProfile::default(),
+            dream_tap: None,
+            dream_lora: None,
+            dream_pinned_stage: None,
+            dream_route_replay: None,
+            dream_route_rec_on: false,
+            dream_route_rec: None,
+            dream_route_dev: None,
+            dream_inject: None,
         })
     }
 
@@ -4831,6 +4849,12 @@ impl<B: ComputeBackend> Drop for Inkling2Engine<B> {
             pf.free(&*self.backend);
         }
         let _ = self.backend.free_pinned(self.embed_pinned);
+        if let Some(p) = self.dream_pinned_stage.take() {
+            let _ = self.backend.free_pinned(p);
+        }
+        if let Some(d) = self.dream_route_dev.take() {
+            let _ = self.backend.free_device(d);
+        }
         if let Some((v, h, ev)) = self.route_pinned.take() {
             let _ = self.backend.destroy_event(ev);
             let _ = self.backend.free_device(v);

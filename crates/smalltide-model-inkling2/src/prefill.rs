@@ -370,6 +370,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         let h = self.cfg.hidden_size;
         let eps = self.cfg.rms_norm_eps;
         let m = tokens.len();
+        if let Some(tap) = self.dream_tap.as_mut() {
+            tap.chunk_pos0 = pos0;
+            tap.chunk_m = m;
+        }
         let (cur, embed, embed_host, embed_done, embed_used) = {
             let pf = self.pf.as_ref().unwrap();
             (pf.cur, pf.embed, pf.embed_host, pf.embed_done, pf.embed_used)
@@ -460,40 +464,63 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             Ok(())
         };
 
-        for ip in 0..start {
-            run(self, ip, ip, &mut nb, None)?;
-        }
-        let pf = self.pf.as_ref().unwrap();
-        let (prelude_cur, blocks, bank, bank_out, messages) = (pf.prelude_cur, pf.blocks, pf.bank, pf.bank_out, pf.messages);
-        self.backend.vec_copy(prelude_cur, cur, m * h, s)?;
-        let prelude_nb = nb;
-        for pass in 0..self.cfg.loop_passes {
-            let mut bank_count = 0usize;
-            if pass > 0 {
-                let bank_start = prelude_nb + 1;
-                bank_count = nb.saturating_sub(bank_start);
-                if bank_count > 0 {
-                    self.backend.vec_copy(
-                        bank.slice(0, bank_count * m * h * 4),
-                        blocks.slice(bank_start * m * h * 4, bank_count * m * h * 4),
-                        bank_count * m * h,
-                        s,
-                    )?;
-                }
-                self.backend.vec_copy(bank_out, cur, m * h, s)?;
-                self.backend.vec_copy(cur, prelude_cur, m * h, s)?;
-                nb = prelude_nb;
+        let blocks = self.pf.as_ref().unwrap().blocks;
+        let resumed_coda = if self.dream_tap.is_some() {
+            if let Some(nb_res) = self.dream_tap_try_resume_coda(cur, blocks, m, h)? {
+                nb = nb_res;
+                true
+            } else {
+                false
             }
-            for ip in start..end {
-                let il = start + pass * core_len + (ip - start);
-                if pass == 0 {
-                    run(self, il, ip, &mut nb, None)?;
-                } else {
-                    let msg_q = self.dense.layers[ip].loop_msg_queries.expect("loop msg queries");
-                    let bv = (bank_count > 0).then(|| bank.slice(0, bank_count * m * h * 4));
-                    self.backend.attn_res_mix_rows(messages, bv, bank_out, msg_q, bank_count, 4, h, eps, m, s)?;
-                    run(self, il, ip, &mut nb, Some(messages))?;
+        } else {
+            false
+        };
+        if !resumed_coda {
+            for ip in 0..start {
+                run(self, ip, ip, &mut nb, None)?;
+            }
+            let pf = self.pf.as_ref().unwrap();
+            let (prelude_cur, blocks, bank, bank_out, messages) = (pf.prelude_cur, pf.blocks, pf.bank, pf.bank_out, pf.messages);
+            self.backend.vec_copy(prelude_cur, cur, m * h, s)?;
+            let prelude_nb = nb;
+            for pass in 0..self.cfg.loop_passes {
+                if self.dream_tap.is_some() {
+                    self.dream_tap_enter_loop_pass(pass)?;
                 }
+                let mut bank_count = 0usize;
+                if pass > 0 {
+                    let bank_start = prelude_nb + 1;
+                    bank_count = nb.saturating_sub(bank_start);
+                    if bank_count > 0 {
+                        self.backend.vec_copy(
+                            bank.slice(0, bank_count * m * h * 4),
+                            blocks.slice(bank_start * m * h * 4, bank_count * m * h * 4),
+                            bank_count * m * h,
+                            s,
+                        )?;
+                    }
+                    self.backend.vec_copy(bank_out, cur, m * h, s)?;
+                    if self.dream_tap.is_some() {
+                        self.dream_relay_stash_state(3 + 2 * (pass - 1), bank_out)?;
+                    }
+                    self.backend.vec_copy(cur, prelude_cur, m * h, s)?;
+                    nb = prelude_nb;
+                }
+                for ip in start..end {
+                    let il = start + pass * core_len + (ip - start);
+                    if pass == 0 {
+                        run(self, il, ip, &mut nb, None)?;
+                    } else {
+                        let msg_q = self.dense.layers[ip].loop_msg_queries.expect("loop msg queries");
+                        let bv = (bank_count > 0).then(|| bank.slice(0, bank_count * m * h * 4));
+                        self.backend.attn_res_mix_rows(messages, bv, bank_out, msg_q, bank_count, 4, h, eps, m, s)?;
+                        run(self, il, ip, &mut nb, Some(messages))?;
+                    }
+                }
+            }
+            if self.dream_tap.is_some() {
+                self.dream_tap_exit_loop()?;
+                self.dream_tap_maybe_save_coda_boundary(cur, blocks, nb, m, h)?;
             }
         }
         let coda_base = start + self.cfg.loop_passes * core_len;
@@ -543,7 +570,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             }
             return Ok(());
         }
-        let logits_needed = need_logits || self.dump.is_some() || capture;
+        let logits_needed = need_logits || self.dump.is_some() || capture || self.dream_tap.is_some();
         if logits_needed {
             // Final mix + norm for all rows (cheap), lm_head for the last row only.
             let pf = self.pf.as_ref().unwrap();
@@ -551,6 +578,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             let bv = Some(blocks.slice(0, nb * m * h * 4));
             self.backend.attn_res_mix_rows(moe_in, bv, cur, self.dense.output_res_query, nb, 1, h, eps, m, s)?;
             self.backend.rms_norm(moe_norm, moe_in, self.dense.final_norm, m, h, eps, s)?;
+            if self.dream_tap.is_some() {
+                self.dream_tap_capture_final(blocks, cur, moe_in, moe_norm, nb, m, h)?;
+            }
             if capture {
                 let taps = self.taps_buf.expect("taps buffer");
                 self.backend.vec_copy(taps.slice(3 * prefill_chunk() * h * 4, m * h * 4), moe_norm.slice(0, m * h * 4), m * h, s)?;
@@ -575,6 +605,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                     self.cfg.final_logit_softcapping,
                     s,
                 )?;
+            }
+            if self.dream_tap.is_some() {
+                self.dream_relay_run()?;
             }
         }
         if let (Some(dh), Some(dr)) = (dump_hidden, dump_routes) {
@@ -1226,15 +1259,37 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         }
         let pf = self.pf.as_ref().unwrap();
         let layer = &self.dense.layers[ip];
-        let cfg = &self.cfg;
-        let st = &self.layer_states[il];
         // 7. output gate, wo, post-attention conv
         b.seg_mark("pf: gate,wo,conv,mix,router", s);
         if !fused_proj {
             self.mm_rows(pf.gate_out, nq, &layer.gate_attn, m, s)?;
         }
+        if self.dream_lora.is_some() {
+            let gate_b = self.pf.as_ref().unwrap().gate_out;
+            self.dream_lora_apply_gate(il, ip, nq, gate_b, m, h, q_dim)?;
+        }
+        if self.dream_tap.is_some() {
+            let (att_b, gate_b) = {
+                let pf = self.pf.as_ref().unwrap();
+                (pf.attn_out, pf.gate_out)
+            };
+            self.dream_tap_capture_attn(il, ip, nq, att_b, gate_b, h, q_dim)?;
+        }
+        let pf = self.pf.as_ref().unwrap();
+        let layer = &self.dense.layers[ip];
         b.gate_attn_sigmoid_mul(pf.attn_out, pf.attn_out, pf.gate_out, m * q_dim, s)?;
         self.mm_rows(pf.o_raw, pf.attn_out, &layer.wo, m, s)?;
+        if self.dream_lora.is_some() {
+            let (att_b, o_b) = {
+                let pf = self.pf.as_ref().unwrap();
+                (pf.attn_out, pf.o_raw)
+            };
+            self.dream_lora_apply_wo(il, ip, att_b, o_b, m, q_dim, h)?;
+        }
+        let pf = self.pf.as_ref().unwrap();
+        let layer = &self.dense.layers[ip];
+        let cfg = &self.cfg;
+        let st = &self.layer_states[il];
         match (lanes, vbatch) {
             (None, Some(slices)) => {
                 let mut sc_items = Vec::with_capacity(slices.len());
@@ -1258,6 +1313,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                     b.sconv_k4_rows(row(pf.sconv_tmp, r, h), ls.sconv_attn, row(pf.o_raw, r, h), layer.attn_sconv, None, h, 0, 1, 0, s)?;
                 }
             }
+        }
+        if self.dream_inject.is_some() {
+            self.dream_inject_hook(il)?;
         }
         // 8. block boundary, 9. MLP input mix -> controller -> norm -> router
         let boundary = ip % cfg.n_layers_per_attn_res_block == 0;
@@ -1299,6 +1357,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             let bv = Some(pf.blocks.slice(0, *nb * hb));
             b.attn_res_mix_rows(pf.moe_in, bv, pf.cur, layer.mlp_res_query, *nb, 1, h, eps, m, s)?;
         }
+        if self.dream_tap.is_some() {
+            self.dream_relay_stash_layer(il, ip, boundary)?;
+        }
         let moe_x = if let Some(msgs) = messages {
             let ctrls = layer.controllers.as_ref().unwrap();
             if self.rows_decode {
@@ -1318,6 +1379,17 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             b.rms_norm(pf.moe_norm, moe_x, layer.mlp_norm, m, h, eps, s)?;
         }
         b.gemm_f32_rows(pf.router_logits, pf.moe_norm, layer.router_weight, m, cfg.n_routed_experts, h, s)?;
+        if self.dream_lora.is_some() {
+            let (mn_b, rl_b) = {
+                let pf = self.pf.as_ref().unwrap();
+                (pf.moe_norm, pf.router_logits)
+            };
+            let n_exp = self.cfg.n_routed_experts;
+            self.dream_lora_apply_router(il, ip, mn_b, rl_b, m, h, n_exp)?;
+        }
+        let pf = self.pf.as_ref().unwrap();
+        let layer = &self.dense.layers[ip];
+        let cfg = &self.cfg;
         // Batched decode / verify: the router writes straight into this layer's routing-log rows.
         let route = if self.rows_decode {
             self.batch_route_log.expect("batch route log").slice(il * crate::engine::MAX_BATCH_ROWS * 64, m * 64)
@@ -1330,6 +1402,12 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         let fuse_router_moe = (verify || batched_grouped) && no_rescue_check && m <= 64;
         if !fuse_router_moe {
             b.router_topk8_rows(route, pf.router_logits, Some(layer.router_bias), cfg.route_scale, m, 16, s)?;
+            if self.dream_route_replay.is_some() && self.dream_tap.is_some() {
+                // Frozen-selection forward: overwrite the freshly picked Top-8 with the recorded
+                // reference ids (weights recomputed from the current logits).
+                let rl_b = self.pf.as_ref().unwrap().router_logits;
+                self.dream_route_replay_hook(il, route, rl_b, m)?;
+            }
         }
 
         // 10. expert-grouped MoE (host plan from the routed ids)
@@ -1453,7 +1531,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             b.moe_post_rows(pf.moe_out, pf.moe_tmp, slot_table, route, m, h, s)?;
             Vec::new()
         } else {
-            self.prefill_moe(ip, m)?
+            self.prefill_moe(ip, il, m)?
         };
         b.seg_mark("pf: moe post", s);
 
@@ -1499,7 +1577,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
     }
 
     /// Plans and runs the expert-grouped MoE for one physical layer over `m` rows.
-    fn prefill_moe(&mut self, ip: usize, m: usize) -> Result<Vec<u32>> {
+    fn prefill_moe(&mut self, ip: usize, il: usize, m: usize) -> Result<Vec<u32>> {
         let s = self.tide.compute_stream;
         let h = self.cfg.hidden_size;
         let n_exp = self.cfg.n_routed_experts;
@@ -1701,6 +1779,387 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             )?;
         }
         self.backend.moe_reduce_rows(out, tmp, h, m, s)?;
+        if self.dream_tap.is_some() {
+            self.dream_tap_capture_moe(il, ip, x, route, tmp, h)?;
+            self.dream_relay_stash_route(il, route, &ids)?;
+            if self.dream_route_rec_on {
+                self.dream_route_record_hook(il, &ids, m);
+            }
+        }
         Ok(ids)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Method-B relay for `tsuki` (attention-free, token-local relay of the head pullback).
+//
+// During a relay pass the forward stashes, for the tapped rows of ONE prefill chunk, each logical
+// layer's post-attention hidden state, its routed expert ids/weights and the block states the
+// residual mixes read. At the end of the chunk `dream_relay_run` walks the 48 logical layers
+// backwards through the token-local operators only (short-conv lag-0 tap, Top-8 MoE with the
+// selection held fixed, RMSNorm, loop-controller keep/message gates, residual mixes incl. their
+// softmax scores) and hands every layer its own `dh`. The attention branch is not differentiated.
+// ---------------------------------------------------------------------------
+impl<B: ComputeBackend> Inkling2Engine<B> {
+    /// `(stream ctx, first tapped row of the chunk, tapped rows, row offset in the sequence
+    /// buffers)` while a relay op is active and this chunk overlaps the tapped positions.
+    fn dream_relay_rows(&self) -> Option<(*const crate::dream_tap::GpuStreamContext, usize, usize, usize)> {
+        let tap = self.dream_tap.as_ref()?;
+        let ptr = tap.gpu_stream?;
+        let ctx = unsafe { &*ptr };
+        if !ctx.is_relay() {
+            return None;
+        }
+        let (lo, hi) = tap.chunk_overlap()?;
+        Some((ptr, lo, hi - lo, tap.chunk_pos0 + lo - tap.cfg.pos_start))
+    }
+
+    /// Finite-difference probe: `sconv_tmp[tapped rows] += eps * delta` at logical layer `il`.
+    pub(crate) fn dream_inject_hook(&self, il: usize) -> Result<()> {
+        let Some(inj) = self.dream_inject else { return Ok(()) };
+        if inj.il != il {
+            return Ok(());
+        }
+        let Some(tap) = self.dream_tap.as_ref() else { return Ok(()) };
+        let Some((lo, hi)) = tap.chunk_overlap() else { return Ok(()) };
+        let (n, off) = (hi - lo, tap.chunk_pos0 + lo - tap.cfg.pos_start);
+        let h = self.cfg.hidden_size;
+        let pf = self.pf.as_ref().unwrap();
+        self.backend.tsuki_axpy(
+            pf.sconv_tmp.slice(lo * h * 4, n * h * 4),
+            inj.delta.slice(off * h * 4, n * h * 4),
+            inj.eps,
+            n * h,
+            self.tide.compute_stream,
+        )
+    }
+
+    pub(crate) fn dream_relay_stash_layer(&self, il: usize, ip: usize, boundary: bool) -> Result<()> {
+        let Some((ptr, lo, n, _)) = self.dream_relay_rows() else { return Ok(()) };
+        let ctx = unsafe { &*ptr };
+        let rl = ctx.relay.as_ref().unwrap();
+        if n > rl.rows_cap {
+            return Err(smalltide_core::SmallTideError::Unsupported(format!(
+                "dream relay: {n} tapped rows in one chunk exceed the relay capacity {} (lower the prefill chunk)",
+                rl.rows_cap
+            )));
+        }
+        let h = self.cfg.hidden_size;
+        let s = self.tide.compute_stream;
+        let pf = self.pf.as_ref().unwrap();
+        self.backend.vec_copy(rl.ffn(il, n), pf.ffn_inp.slice(lo * h * 4, n * h * 4), n * h, s)?;
+        if boundary {
+            let (start, end) = (self.cfg.loop_start_layer, self.cfg.loop_end_exclusive);
+            let slot = if ip == 0 {
+                0
+            } else if ip == start {
+                1
+            } else if ip == end {
+                3 + 2 * (self.cfg.loop_passes - 1)
+            } else {
+                2 + 2 * ((il - start) / (end - start))
+            };
+            self.backend.vec_copy(rl.state(slot, n), pf.inp_sa.slice(lo * h * 4, n * h * 4), n * h, s)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn dream_relay_stash_state(&self, slot: usize, buf: DeviceBuf) -> Result<()> {
+        let Some((ptr, lo, n, _)) = self.dream_relay_rows() else { return Ok(()) };
+        let ctx = unsafe { &*ptr };
+        let rl = ctx.relay.as_ref().unwrap();
+        let h = self.cfg.hidden_size;
+        if n > rl.rows_cap {
+            return Ok(()); // reported by `dream_relay_stash_layer`
+        }
+        self.backend.vec_copy(rl.state(slot, n), buf.slice(lo * h * 4, n * h * 4), n * h, self.tide.compute_stream)
+    }
+
+    pub(crate) fn dream_relay_stash_route(&mut self, il: usize, route: DeviceBuf, ids: &[u32]) -> Result<()> {
+        let Some((ptr, lo, n, _)) = self.dream_relay_rows() else { return Ok(()) };
+        let ctx = unsafe { &*ptr };
+        let rl = ctx.relay.as_ref().unwrap();
+        if n > rl.rows_cap {
+            return Ok(());
+        }
+        self.backend.vec_copy(rl.route(il, n), route.slice(lo * 64, n * 64), n * 16, self.tide.compute_stream)?;
+        let tap = self.dream_tap.as_mut().unwrap();
+        if tap.relay_ids.len() <= il {
+            tap.relay_ids.resize(il + 1, Vec::new());
+        }
+        tap.relay_ids[il] = ids[lo * 8..(lo + n) * 8].to_vec();
+        Ok(())
+    }
+
+    /// Chunk-end backward relay (see the section comment). No-op unless a relay op is active.
+    pub(crate) fn dream_relay_run(&mut self) -> Result<()> {
+        use crate::dream_tap::GpuStreamOp;
+        let Some((ptr, lo, n, seq_off)) = self.dream_relay_rows() else { return Ok(()) };
+        let ctx = unsafe { &*ptr };
+        let rl = ctx.relay.as_ref().unwrap();
+        let accumulate = ctx.op == GpuStreamOp::Stage2BRelay;
+        let s = self.tide.compute_stream;
+        let backend = self.backend.clone();
+        let b = &*backend;
+        b.sync_stream(s)?;
+        let t0 = std::time::Instant::now();
+
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let n_exp = self.cfg.n_routed_experts;
+        let inter = self.cfg.intermediate_size;
+        let q_dim = self.cfg.num_attention_heads * self.cfg.head_dim;
+        let (start, end, passes) = (self.cfg.loop_start_layer, self.cfg.loop_end_exclusive, self.cfg.loop_passes);
+        let core = end - start;
+        let blk = self.cfg.n_layers_per_attn_res_block;
+        let n_log = self.layer_states.len();
+        let (last_a, last_b) = (2 + 2 * (passes - 1), 3 + 2 * (passes - 1));
+        let hb = n * h * 4;
+        let (cur, moe_in, moe_ctrl, moe_norm, router_logits, moe_tmp, ctrl_gain, ctrl_forget) = {
+            let pf = self.pf.as_ref().unwrap();
+            (pf.cur, pf.moe_in, pf.moe_ctrl, pf.moe_norm, pf.router_logits, pf.moe_tmp, pf.ctrl_gain, pf.ctrl_forget)
+        };
+        let sw_sl = ctx.d_row_sw.slice(seq_off * 4, n * 4);
+        let dh_fin = rl.d_dh_fin.slice(seq_off * h * 4, hb);
+
+        // Final mix: blocks [embed, prelude, A_last, B_last] + the final hidden state.
+        b.zero_f32(rl.g_slot, crate::dream_tap::RELAY_SLOTS * rl.rows_cap * h, s)?;
+        b.zero_f32(rl.carry, n * h, s)?;
+        b.tsuki_mix_ptrs_vjp(
+            dh_fin,
+            &[rl.state(0, n), rl.state(1, n), rl.state(last_a, n), rl.state(last_b, n), cur.slice(lo * h * 4, hb)],
+            &[None, Some(rl.grad(1, n)), Some(rl.grad(last_a, n)), Some(rl.grad(last_b, n)), Some(rl.carry)],
+            self.dense.output_res_query,
+            n,
+            h,
+            eps,
+            s,
+        )?;
+
+        let (mut pairs_total, mut pairs_skipped) = (0u64, 0u64);
+        for il in (0..n_log).rev() {
+            let ip = self.physical_layer(il).expect("logical layer");
+            let in_core = (start..end).contains(&ip);
+            let pass = if in_core { (il - start) / core } else { 0 };
+            let boundary = ip % blk == 0;
+            let (mlp_q, mlp_norm, router_w) = {
+                let l = &self.dense.layers[ip];
+                (l.mlp_res_query, l.mlp_norm, l.router_weight)
+            };
+            // dL/d(moe_out): lag-0 tap of the MLP short conv.
+            b.tsuki_elem_prep(rl.gy, rl.carry, Some(ctx.d_sconv_m[ip]), None, None, n, h, 1.0, 3, s)?;
+
+            // Recompute the MoE input from the stash: residual mix -> controller -> RMSNorm -> router.
+            let mut slots: Vec<usize> = vec![0];
+            if ip >= start {
+                slots.push(1);
+            }
+            if in_core && ip >= start + blk {
+                slots.push(2 + 2 * pass);
+            }
+            if ip >= end {
+                slots.push(last_a);
+                slots.push(last_b);
+            }
+            let mut states: Vec<DeviceBuf> = slots.iter().map(|&sl| rl.state(sl, n)).collect();
+            states.push(rl.ffn(il, n));
+            b.tsuki_mix_ptrs_fwd(moe_in, &states, mlp_q, n, h, eps, s)?;
+            let has_msg = in_core && pass > 0;
+            let (bank_a, bank_b) = (2 + 2 * pass.saturating_sub(1), 3 + 2 * pass.saturating_sub(1));
+            let mut q3 = None;
+            let moe_x = if has_msg {
+                let l = &self.dense.layers[ip];
+                let q = l.loop_msg_queries.expect("loop msg queries").slice(3 * h * 4, h * 4);
+                q3 = Some(q);
+                b.tsuki_mix_ptrs_fwd(rl.t2, &[rl.state(bank_a, n), rl.state(bank_b, n)], q, n, h, eps, s)?;
+                let ctrls = l.controllers.as_ref().expect("loop controllers");
+                self.control_rows(moe_ctrl, moe_in, rl.t2, &ctrls[3], n, s)?;
+                moe_ctrl
+            } else {
+                moe_in
+            };
+            b.rms_norm(moe_norm, moe_x, mlp_norm, n, h, eps, s)?;
+            b.gemm_f32_rows(router_logits, moe_norm, router_w, n, n_exp, h, s)?;
+
+            // Expert-grouped plan from the stashed routed ids (resident experts only).
+            let ids = {
+                let tap = self.dream_tap.as_ref().unwrap();
+                tap.relay_ids.get(il).cloned().unwrap_or_default()
+            };
+            if ids.len() != n * 8 {
+                return Err(smalltide_core::SmallTideError::Unsupported(format!(
+                    "dream relay: logical layer {il} has no stashed routes for this chunk"
+                )));
+            }
+            let phys = PhysicalLayerId(ip as u16);
+            let mut by_expert: Vec<Vec<u32>> = vec![Vec::new(); n_exp];
+            for (pr, &e) in ids.iter().enumerate() {
+                by_expert[(e as usize).min(n_exp - 1)].push(pr as u32);
+            }
+            let mut work: Vec<u32> = Vec::new();
+            let mut pairs: Vec<u32> = Vec::new();
+            let mut skipped = 0usize;
+            for (e, prs) in by_expert.iter().enumerate() {
+                if prs.is_empty() {
+                    continue;
+                }
+                let id = ExpertId { layer: phys, expert: e as u16 };
+                let entry = self.tide.scheduler.cache.entry(id);
+                let slot = self.tide.scheduler.cache.gpu_slot_table()[self.tide.scheduler.cache.flat_index(id)];
+                if slot != SlotIndex::MISSING.0 && !entry.vram_pending {
+                    for ch in prs.chunks(MOE_PAIRS_PER_ITEM) {
+                        work.extend_from_slice(&[slot, pairs.len() as u32, ch.len() as u32, 0]);
+                        pairs.extend_from_slice(ch);
+                    }
+                } else {
+                    skipped += prs.len();
+                }
+            }
+            pairs_total += (n * 8) as u64;
+            pairs_skipped += skipped as u64;
+            let n_work = work.len() / 4;
+            let pairs_off = work.len() * 4;
+            let mut words = work;
+            words.extend_from_slice(&pairs);
+            let route_il = rl.route(il, n);
+            b.zero_f32(rl.align, n * 8 * crate::dream_tap::RELAY_ALIGN_STRIDE, s)?;
+            if skipped > 0 || n_work == 0 {
+                b.zero_f32(moe_tmp, n * 8 * h, s)?;
+            }
+            if n_work > 0 {
+                self.upload_desc(&words)?;
+                let desc = self.pf.as_ref().unwrap().desc.slice(0, words.len() * 4);
+                let is_mx = self.cfg.is_mxfp8_layer(ip);
+                let (pool, stride, weight_dtype) = if is_mx {
+                    (self.tide.vram_pool_mxfp8, self.tide.mxfp8_layout.aligned_slab_bytes, smalltide_core::DType::MXFP8)
+                } else {
+                    (self.tide.vram_pool_nvfp4, self.tide.nvfp4_layout.aligned_slab_bytes, smalltide_core::DType::NVFP4)
+                };
+                let gp = || GroupedMoeParams {
+                    rows: n,
+                    n_work,
+                    hidden_size: h,
+                    intermediate_size: inter,
+                    expert_stride_bytes: stride,
+                    pairs_offset_bytes: pairs_off,
+                    weight_dtype,
+                };
+                b.tsuki_moe_vjp_w13_fwd(rl.gu, moe_norm, pool, desc, gp(), s)?;
+                b.tsuki_moe_vjp_w2t(rl.gu, rl.align, rl.gy, route_il, pool, desc, gp(), s)?;
+                b.tsuki_moe_vjp_w13t(moe_tmp, rl.gu, pool, desc, gp(), s)?;
+            }
+
+            let z_valid = {
+                let tap = self.dream_tap.as_ref().unwrap();
+                tap.relay_z.get(il).copied().unwrap_or([false; 3])
+            };
+            let targets = &ctx.phys_targets[ip];
+            let do_acc = accumulate && !(rl.coda_raw && ip >= end);
+            let rt_ts = if do_acc && z_valid[2] { targets.iter().find(|t| t.role == 2) } else { None };
+            b.tsuki_moe_vjp_finish(
+                Some(rl.t1),
+                rt_ts.map(|_| ctx.d_y_buf),
+                moe_tmp,
+                rl.align,
+                route_il,
+                router_logits,
+                router_w,
+                Some(sw_sl),
+                n,
+                h,
+                n_exp,
+                inter.div_ceil(128),
+                s,
+            )?;
+            if let Some(ts) = rt_ts {
+                b.tsuki_gemm_atb_add(ts.d_r.unwrap(), rl.z(il, 2, n, ts.rank), ctx.d_y_buf, n, ts.rank, n_exp, s)?;
+            }
+            // RMSNorm -> controller gates -> residual mix.
+            b.tsuki_rmsnorm_vjp(rl.gy, rl.t1, moe_x, mlp_norm, n, h, eps, s)?;
+            if has_msg {
+                b.tsuki_elem_prep(rl.t1, rl.gy, Some(ctrl_gain), None, None, n, h, 1.0, 5, s)?;
+                b.tsuki_mix_ptrs_vjp(
+                    rl.t1,
+                    &[rl.state(bank_a, n), rl.state(bank_b, n)],
+                    &[Some(rl.grad(bank_a, n)), Some(rl.grad(bank_b, n))],
+                    q3.unwrap(),
+                    n,
+                    h,
+                    eps,
+                    s,
+                )?;
+                b.tsuki_elem_prep(rl.t2, rl.gy, Some(ctrl_forget), None, None, n, h, 1.0, 4, s)?;
+                b.vec_copy(rl.gy, rl.t2, n * h, s)?;
+            }
+            b.vec_copy(rl.g_mid, rl.carry, n * h, s)?;
+            let mut grads: Vec<Option<DeviceBuf>> = slots.iter().map(|&sl| (sl != 0).then(|| rl.grad(sl, n))).collect();
+            grads.push(Some(rl.g_mid));
+            b.tsuki_mix_ptrs_vjp(rl.gy, &states, &grads, mlp_q, n, h, eps, s)?;
+
+            // `g_mid` = dL/d(post-attention hidden state) of this layer: its own target gradient.
+            if do_acc {
+                for ts in targets {
+                    if ts.role == 0 && z_valid[0] {
+                        b.tsuki_elem_prep(ctx.d_dy_wo, rl.g_mid, Some(ctx.d_sconv_a[ip]), None, Some(sw_sl), n, h, ctx.writer_scale, 3, s)?;
+                        b.tsuki_gemm_atb_add(ts.d_r.unwrap(), rl.z(il, 0, n, ts.rank), ctx.d_dy_wo, n, ts.rank, h, s)?;
+                    } else if ts.role == 1 && z_valid[1] {
+                        b.tsuki_elem_prep(ctx.d_dh_att, rl.g_mid, Some(ctx.d_sconv_a[ip]), None, None, n, h, ctx.writer_scale, 3, s)?;
+                        let wo_buf = self.dense.layers[ip].wo.data;
+                        b.tsuki_bf16_to_f32(ctx.d_wo_f32, wo_buf, h * q_dim, s)?;
+                        b.tsuki_gemm_ab(ctx.d_y_buf, ctx.d_dh_att, ctx.d_wo_f32, n, h, q_dim, 0.0, s)?;
+                        b.tsuki_elem_prep(ctx.d_x_buf, ctx.d_y_buf, Some(rl.cg(il, n)), None, None, n, q_dim, 1.0, 7, s)?;
+                        b.tsuki_gemm_atb_add(ts.d_r.unwrap(), rl.z(il, 1, n, ts.rank), ctx.d_x_buf, n, ts.rank, q_dim, s)?;
+                    }
+                }
+            }
+            if rl.capture_layers.contains(&il) {
+                let mut bytes = vec![0u8; hb];
+                b.memcpy_d2h_sync(&mut bytes, rl.g_mid.slice(0, hb), 0, s)?;
+                let tap = self.dream_tap.as_mut().unwrap();
+                let pos = match tap.out.relay_dh.iter().position(|(l, _)| *l == il) {
+                    Some(p) => p,
+                    None => {
+                        tap.out.relay_dh.push((il, Vec::new()));
+                        tap.out.relay_dh.len() - 1
+                    }
+                };
+                tap.out.relay_dh[pos].1.extend(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+                let mut fb = vec![0u8; hb];
+                b.memcpy_d2h_sync(&mut fb, rl.ffn(il, n), 0, s)?;
+                let sq: f64 = fb.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64).map(|v| v * v).sum();
+                let tap = self.dream_tap.as_mut().unwrap();
+                match tap.out.relay_ffn_sq.iter_mut().find(|(l, _)| *l == il) {
+                    Some(e) => e.1 += sq,
+                    None => tap.out.relay_ffn_sq.push((il, sq)),
+                }
+            }
+
+            // Gradient of the previous logical layer's output: the residual stream, except at a
+            // block boundary, where this layer's input only lives on as a block state.
+            if boundary {
+                if ip == 0 {
+                    break;
+                }
+                let slot = if ip == start {
+                    if pass == 0 { 1 } else { 3 + 2 * (pass - 1) }
+                } else if ip == end {
+                    last_b
+                } else {
+                    2 + 2 * pass
+                };
+                b.vec_copy(rl.carry, rl.grad(slot, n), n * h, s)?;
+            } else {
+                b.vec_copy(rl.carry, rl.g_mid, n * h, s)?;
+            }
+        }
+        b.sync_stream(s)?;
+        let tap = self.dream_tap.as_mut().unwrap();
+        tap.out.relay_pairs += pairs_total;
+        tap.out.relay_skipped_pairs += pairs_skipped;
+        tap.out.relay_secs += t0.elapsed().as_secs_f64();
+        // The stash is per chunk.
+        tap.relay_ids.clear();
+        tap.relay_z.clear();
+        Ok(())
     }
 }

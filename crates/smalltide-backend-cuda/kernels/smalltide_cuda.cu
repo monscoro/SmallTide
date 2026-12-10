@@ -237,6 +237,7 @@ extern "C" __global__ void smalltide_gemv_mxfp8_f32(
 #include "exl3_ops.cuh"
 #include "glm5_ops.cuh"
 #include "qwen4_ops.cuh"
+#include "tsuki_ops.cuh"
 
 // ---------------------------------------------------------------------------
 // 3. Multi-Segment GEMV & Tensor Core Multi-Segment GEMM

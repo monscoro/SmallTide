@@ -10,6 +10,7 @@
 
 pub mod config;
 pub mod dflash2;
+pub mod dream_tap;
 pub mod engine;
 pub mod forward;
 pub mod kv_pager;

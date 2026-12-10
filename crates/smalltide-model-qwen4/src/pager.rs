@@ -1465,6 +1465,39 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         desc_gpu: DeviceBuf,
         desc_pinned: PinnedBuf,
         stream: Stream,
+        dispatch_fn: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, usize) -> Result<()>,
+    {
+        let item_pairs = self
+            .backend
+            .moe_grouped_item_pairs(self.expert_dtype)
+            .unwrap_or(64);
+        self.run_prefill_moe_grouped_with_item_pairs(
+            layer,
+            route_host,
+            route_gpu,
+            rows,
+            desc_gpu,
+            desc_pinned,
+            item_pairs,
+            stream,
+            dispatch_fn,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_prefill_moe_grouped_with_item_pairs<F>(
+        &mut self,
+        layer: usize,
+        route_host: &[u32], // [rows * 16]
+        route_gpu: DeviceBuf,
+        rows: usize,
+        desc_gpu: DeviceBuf,
+        desc_pinned: PinnedBuf,
+        item_pairs: usize,
+        stream: Stream,
         mut dispatch_fn: F,
     ) -> Result<()>
     where
@@ -1626,10 +1659,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             )?;
         }
 
-        let item_pairs = self
-            .backend
-            .moe_grouped_item_pairs(self.expert_dtype)
-            .unwrap_or(64);
+        let item_pairs = item_pairs.max(1);
         let pairs_off = 16384usize;
 
         let launch_batch = |backend: &B, items: &[(u32, &[u32])], dispatch: &mut F| -> Result<()> {

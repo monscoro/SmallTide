@@ -9,6 +9,7 @@
 
 pub mod dflash2;
 pub mod drafter;
+pub mod dream_tap;
 pub mod engine;
 pub mod kv_pager;
 pub mod prefill;

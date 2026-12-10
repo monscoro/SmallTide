@@ -13,8 +13,12 @@ use crate::config::{Qwen4Config, Qwen4LayerKind};
 use crate::packer::ShardedSafetensors;
 use smalltide_core::backend::GemvSegment;
 use smalltide_core::{ComputeBackend, DeviceBuf, PinnedBuf, Result, SmallTideError, Stream};
-use smalltide_io::quant::{bf16_to_f32, f32_to_fp8_e4m3fn};
-use std::path::Path;
+use smalltide_io::quant::{bf16_to_f32, f32_to_bf16, f32_to_fp8_e4m3fn};
+use smalltide_io::safetensors::inspect_safetensors_header;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -86,6 +90,18 @@ impl Qwen4LinearWeight {
                 k_cols,
                 is_bf16: false,
             },
+        }
+    }
+
+    pub fn n_rows(&self) -> usize {
+        match *self {
+            Self::Fp8 { n_rows, .. } | Self::Bf16 { n_rows, .. } | Self::F32 { n_rows, .. } => n_rows,
+        }
+    }
+
+    pub fn k_cols(&self) -> usize {
+        match *self {
+            Self::Fp8 { k_cols, .. } | Self::Bf16 { k_cols, .. } | Self::F32 { k_cols, .. } => k_cols,
         }
     }
 
@@ -315,21 +331,183 @@ pub struct Qwen4DenseWeights<B: ComputeBackend> {
     pub vram_bytes: usize,
 }
 
+/// Optional LoRA overlay loaded from `SMALLTIDE_OVERLAY` (`{key}.lora_A` + `{key}.lora_B`).
+/// Merged directly into host weights BEFORE BF16 upload or FP8 row quantization -> 0% runtime overhead!
+struct Qwen4OverlayDeltas {
+    path: PathBuf,
+    deltas: HashMap<String, (usize, usize, usize, Vec<f32>, Vec<f32>)>, // key -> (rank, n_rows, k_cols, A, B)
+    applied: usize,
+}
+
+impl Qwen4OverlayDeltas {
+    fn from_env() -> Result<Option<Self>> {
+        let raw_env = match std::env::var("SMALLTIDE_OVERLAY") {
+            Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+            _ => return Ok(None),
+        };
+        let lc = raw_env.to_ascii_lowercase();
+        if matches!(lc.as_str(), "0" | "false" | "off" | "none") {
+            return Ok(None);
+        }
+        let mut path = if matches!(lc.as_str(), "auto" | "tsuki") {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+                let h = PathBuf::from(home);
+                candidates.push(h.join(".tsuki").join("overlays").join("current").join("overlay.safetensors"));
+                candidates.push(h.join("git").join("tsuki").join("overlays").join("current").join("overlay.safetensors"));
+            }
+            candidates.push(PathBuf::from("tsuki/overlays/current/overlay.safetensors"));
+            candidates.push(PathBuf::from("../tsuki/overlays/current/overlay.safetensors"));
+            match candidates.into_iter().find(|p| p.exists()) {
+                Some(found) => found,
+                None => {
+                    eprintln!("[qwen4-overlay] SMALLTIDE_OVERLAY=auto: no active Tsuki overlay found yet; running base weights.");
+                    return Ok(None);
+                }
+            }
+        } else {
+            PathBuf::from(&raw_env)
+        };
+        if path.is_dir() {
+            path = path.join("overlay.safetensors");
+        }
+        if !path.exists() {
+            eprintln!(
+                "[qwen4-overlay] SMALLTIDE_OVERLAY file not found yet ({}); running base weights until first dream completes.",
+                path.display()
+            );
+            return Ok(None);
+        }
+        let hdr = inspect_safetensors_header(&path)?;
+        let data_base = 8u64 + hdr.header_len;
+        let mut f = File::open(&path)
+            .map_err(|e| SmallTideError::InvalidModel(format!("open overlay {}: {e}", path.display())))?;
+        let read_f32 = |f: &mut File, offsets: [usize; 2], dtype: &str| -> Result<Vec<f32>> {
+            let len = offsets[1].saturating_sub(offsets[0]);
+            f.seek(SeekFrom::Start(data_base + offsets[0] as u64))
+                .map_err(|e| SmallTideError::InvalidModel(format!("seek overlay: {e}")))?;
+            let mut buf = vec![0u8; len];
+            f.read_exact(&mut buf)
+                .map_err(|e| SmallTideError::InvalidModel(format!("read overlay: {e}")))?;
+            if dtype == "F32" {
+                Ok(buf
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect())
+            } else {
+                Ok(buf
+                    .chunks_exact(2)
+                    .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect())
+            }
+        };
+        let mut deltas = HashMap::new();
+        for (k, ea) in &hdr.tensors {
+            let Some(base_k) = k.strip_suffix(".lora_A") else { continue };
+            let b_k = format!("{base_k}.lora_B");
+            let Some(eb) = hdr.tensors.get(&b_k) else { continue };
+            if ea.shape.len() != 2 || eb.shape.len() != 2 {
+                continue;
+            }
+            let rank = ea.shape[0];
+            let k_cols = ea.shape[1];
+            let n_rows = eb.shape[0];
+            if eb.shape[1] != rank {
+                continue;
+            }
+            let a = read_f32(&mut f, ea.data_offsets, &ea.dtype)?;
+            let b = read_f32(&mut f, eb.data_offsets, &eb.dtype)?;
+            deltas.insert(base_k.to_string(), (rank, n_rows, k_cols, a, b));
+        }
+        Ok(Some(Self {
+            path,
+            deltas,
+            applied: 0,
+        }))
+    }
+
+    fn apply_in_place(&mut self, name: &str, dtype: &str, orig_rows: usize, k_cols: usize, raw: &mut [u8]) {
+        let Some((rank, nr, kc, a, b)) = self.deltas.get(name) else { return };
+        if *nr != orig_rows || *kc != k_cols || *rank == 0 {
+            return;
+        }
+        let rk = *rank;
+        let is_bf16 = dtype == "BF16";
+        let is_f32 = dtype == "F32";
+        if !is_bf16 && !is_f32 {
+            return;
+        }
+        let elem_bytes = if is_bf16 { 2 } else { 4 };
+        let row_bytes = k_cols * elem_bytes;
+        let n_threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+        let rows_per = orig_rows.div_ceil(n_threads).max(1);
+        let a_sl = a.as_slice();
+        let b_sl = b.as_slice();
+        std::thread::scope(|s| {
+            let mut rem = &mut raw[..orig_rows * row_bytes];
+            let mut r0 = 0usize;
+            while r0 < orig_rows {
+                let take = (orig_rows - r0).min(rows_per);
+                let (blk, rest) = rem.split_at_mut(take * row_bytes);
+                rem = rest;
+                let start_r = r0;
+                s.spawn(move || {
+                    let mut delta = vec![0.0f32; k_cols];
+                    for lr in 0..take {
+                        let r = start_r + lr;
+                        delta.fill(0.0);
+                        let b_row = &b_sl[r * rk..(r + 1) * rk];
+                        for j in 0..rk {
+                            let bv = b_row[j];
+                            if bv == 0.0 {
+                                continue;
+                            }
+                            let a_row = &a_sl[j * k_cols..(j + 1) * k_cols];
+                            for c in 0..k_cols {
+                                delta[c] += bv * a_row[c];
+                            }
+                        }
+                        let dst = &mut blk[lr * row_bytes..(lr + 1) * row_bytes];
+                        if is_bf16 {
+                            for c in 0..k_cols {
+                                let w = bf16_to_f32(u16::from_le_bytes([dst[2 * c], dst[2 * c + 1]])) + delta[c];
+                                let bits = f32_to_bf16(w).to_le_bytes();
+                                dst[2 * c] = bits[0];
+                                dst[2 * c + 1] = bits[1];
+                            }
+                        } else {
+                            for c in 0..k_cols {
+                                let w = f32::from_le_bytes(dst[4 * c..4 * c + 4].try_into().unwrap()) + delta[c];
+                                dst[4 * c..4 * c + 4].copy_from_slice(&w.to_le_bytes());
+                            }
+                        }
+                    }
+                });
+                r0 += take;
+            }
+        });
+        self.applied += 1;
+    }
+}
+
 pub(crate) struct Uploader<'a, B: ComputeBackend> {
     backend: &'a B,
     pinned: PinnedBuf,
     stream: Stream,
     pub(crate) vram_bytes: usize,
+    overlay: Option<Qwen4OverlayDeltas>,
 }
 
 impl<'a, B: ComputeBackend> Uploader<'a, B> {
     pub(crate) fn new(backend: &'a B, stream: Stream) -> Result<Self> {
         let pinned = backend.alloc_pinned(64 * 1024 * 1024)?;
+        let overlay = Qwen4OverlayDeltas::from_env()?;
         Ok(Self {
             backend,
             pinned,
             stream,
             vram_bytes: 0,
+            overlay,
         })
     }
 
@@ -417,6 +595,9 @@ impl<'a, B: ComputeBackend> Uploader<'a, B> {
         }
         let orig_rows = shape[0];
         let k_cols = shape[1];
+        if let Some(ref mut ov) = self.overlay {
+            ov.apply_in_place(name, &dtype, orig_rows, k_cols, &mut raw);
+        }
         let n_rows = if pad_rows_to_16 && orig_rows % 16 != 0 {
             let padded = orig_rows.div_ceil(16) * 16;
             let elem_bytes = if dtype == "F32" { 4 } else { 2 };
@@ -690,6 +871,15 @@ impl<B: ComputeBackend> Qwen4DenseWeights<B> {
         let final_hc_mixer = load_hc(&mut up, &mut st, "model.language_model.hyper_connection_mixer", false)?;
         let lm_head = up.upload_linear(&mut st, "lm_head.weight", lm_head_prec, false)?;
         let vram_bytes = up.vram_bytes;
+        if let Some(ref ov) = up.overlay {
+            eprintln!(
+                "[qwen4-overlay] Applied {}/{} LoRA deltas from {} in {:.0} ms",
+                ov.applied,
+                ov.deltas.len(),
+                ov.path.display(),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         drop(up);
 
         eprintln!(

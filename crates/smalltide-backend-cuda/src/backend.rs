@@ -410,6 +410,22 @@ struct KernelTable {
     gemv_multi_wmma_n8_nw4: Option<CuFunction>,
     gemv_fp8_swiglu_xstream_kw: Option<CuFunction>,
     qwen4_gdn_conv1d_silu_gate_f32: Option<CuFunction>,
+    tsuki_logits_logp_ent_top64_f32: Option<CuFunction>,
+    tsuki_gemm_ab_f32: Option<CuFunction>,
+    tsuki_gemm_atb_add_f32: Option<CuFunction>,
+    tsuki_gemm_abt_scale_add_f32: Option<CuFunction>,
+    tsuki_bf16_to_f32: Option<CuFunction>,
+    tsuki_elem_prep_f32: Option<CuFunction>,
+    tsuki_moe_router_dy_f32: Option<CuFunction>,
+    tsuki_router_fixed8_rows: Option<CuFunction>,
+    tsuki_moe_vjp_w13_fwd: Option<CuFunction>,
+    tsuki_moe_vjp_w2t: Option<CuFunction>,
+    tsuki_moe_vjp_w13t: Option<CuFunction>,
+    tsuki_moe_vjp_finish: Option<CuFunction>,
+    tsuki_rmsnorm_vjp_f32: Option<CuFunction>,
+    tsuki_mix_ptrs_fwd_f32: Option<CuFunction>,
+    tsuki_mix_ptrs_vjp_f32: Option<CuFunction>,
+    tsuki_axpy_f32: Option<CuFunction>,
 }
 unsafe impl Send for KernelTable {}
 unsafe impl Sync for KernelTable {}
@@ -675,6 +691,22 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_gemv_multi_wmma_n8_nw4",
     "smalltide_gemv_fp8_swiglu_xstream_kw",
     "smalltide_qwen4_gdn_conv1d_silu_gate_f32",
+    "smalltide_tsuki_logits_logp_ent_top64_f32",
+    "smalltide_tsuki_gemm_ab_f32",
+    "smalltide_tsuki_gemm_atb_add_f32",
+    "smalltide_tsuki_gemm_abt_scale_add_f32",
+    "smalltide_tsuki_bf16_to_f32",
+    "smalltide_tsuki_elem_prep_f32",
+    "smalltide_tsuki_moe_router_dy_f32",
+    "smalltide_tsuki_router_fixed8_rows",
+    "smalltide_tsuki_moe_vjp_w13_fwd",
+    "smalltide_tsuki_moe_vjp_w2t",
+    "smalltide_tsuki_moe_vjp_w13t",
+    "smalltide_tsuki_moe_vjp_finish",
+    "smalltide_tsuki_rmsnorm_vjp_f32",
+    "smalltide_tsuki_mix_ptrs_fwd_f32",
+    "smalltide_tsuki_mix_ptrs_vjp_f32",
+    "smalltide_tsuki_axpy_f32",
 ];
 
 struct SegTimer {
@@ -1279,6 +1311,22 @@ impl CudaBackend {
             gemv_multi_wmma_n8_nw4: load_fn("smalltide_gemv_multi_wmma_n8_nw4"),
             gemv_fp8_swiglu_xstream_kw: load_fn("smalltide_gemv_fp8_swiglu_xstream_kw"),
             qwen4_gdn_conv1d_silu_gate_f32: load_fn("smalltide_qwen4_gdn_conv1d_silu_gate_f32"),
+            tsuki_logits_logp_ent_top64_f32: load_fn("smalltide_tsuki_logits_logp_ent_top64_f32"),
+            tsuki_gemm_ab_f32: load_fn("smalltide_tsuki_gemm_ab_f32"),
+            tsuki_gemm_atb_add_f32: load_fn("smalltide_tsuki_gemm_atb_add_f32"),
+            tsuki_gemm_abt_scale_add_f32: load_fn("smalltide_tsuki_gemm_abt_scale_add_f32"),
+            tsuki_bf16_to_f32: load_fn("smalltide_tsuki_bf16_to_f32"),
+            tsuki_elem_prep_f32: load_fn("smalltide_tsuki_elem_prep_f32"),
+            tsuki_moe_router_dy_f32: load_fn("smalltide_tsuki_moe_router_dy_f32"),
+            tsuki_router_fixed8_rows: load_fn("smalltide_tsuki_router_fixed8_rows"),
+            tsuki_moe_vjp_w13_fwd: load_fn("smalltide_tsuki_moe_vjp_w13_fwd"),
+            tsuki_moe_vjp_w2t: load_fn("smalltide_tsuki_moe_vjp_w2t"),
+            tsuki_moe_vjp_w13t: load_fn("smalltide_tsuki_moe_vjp_w13t"),
+            tsuki_moe_vjp_finish: load_fn("smalltide_tsuki_moe_vjp_finish"),
+            tsuki_rmsnorm_vjp_f32: load_fn("smalltide_tsuki_rmsnorm_vjp_f32"),
+            tsuki_mix_ptrs_fwd_f32: load_fn("smalltide_tsuki_mix_ptrs_fwd_f32"),
+            tsuki_mix_ptrs_vjp_f32: load_fn("smalltide_tsuki_mix_ptrs_vjp_f32"),
+            tsuki_axpy_f32: load_fn("smalltide_tsuki_axpy_f32"),
         };
 
         // The streaming GEMV sizes its shared memory to the rows it serves (up to 96 KB; the
@@ -5513,6 +5561,371 @@ impl ComputeBackend for CudaBackend {
             stream,
             "qwen4_gdn_conv1d_silu_gate_f32",
         )
+    }
+
+    fn tsuki_logits_logp_ent_top64(
+        &self,
+        logits: DeviceBuf,
+        targets: DeviceBuf,
+        out_logp: DeviceBuf,
+        out_ent: Option<DeviceBuf>,
+        out_top_ids: Option<DeviceBuf>,
+        out_top_probs: Option<DeviceBuf>,
+        out_top_logits: Option<DeviceBuf>,
+        rows: usize,
+        vocab: usize,
+        need_top64: bool,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pl, mut pt, mut po) = (self.dev_ptr(logits)?, self.dev_ptr(targets)?, self.dev_ptr(out_logp)?);
+        let (mut pe, mut pi, mut pp, mut ptl) = (
+            self.opt_dev_ptr(out_ent)?,
+            self.opt_dev_ptr(out_top_ids)?,
+            self.opt_dev_ptr(out_top_probs)?,
+            self.opt_dev_ptr(out_top_logits)?,
+        );
+        let (mut r, mut v, mut nt) = (rows as u32, vocab as u32, need_top64 as u32);
+        let mut args = [
+            arg(&mut pl), arg(&mut pt), arg(&mut po), arg(&mut pe),
+            arg(&mut pi), arg(&mut pp), arg(&mut ptl),
+            arg(&mut r), arg(&mut v), arg(&mut nt),
+        ];
+        self.launch(
+            self.kernels.tsuki_logits_logp_ent_top64_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "tsuki_logits_logp_ent_top64_f32",
+        )
+    }
+
+    fn tsuki_gemm_ab(
+        &self,
+        c: DeviceBuf,
+        a: DeviceBuf,
+        b: DeviceBuf,
+        m: usize,
+        k: usize,
+        n: usize,
+        beta: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        let (mut pc, mut pa, mut pb) = (self.dev_ptr(c)?, self.dev_ptr(a)?, self.dev_ptr(b)?);
+        let (mut mu, mut ku, mut nu, mut bf) = (m as u32, k as u32, n as u32, beta);
+        let mut args = [arg(&mut pc), arg(&mut pa), arg(&mut pb), arg(&mut mu), arg(&mut ku), arg(&mut nu), arg(&mut bf)];
+        self.launch(
+            self.kernels.tsuki_gemm_ab_f32,
+            (nu.div_ceil(16), mu.div_ceil(16), 1),
+            256,
+            &mut args,
+            stream,
+            "tsuki_gemm_ab_f32",
+        )
+    }
+
+    fn tsuki_gemm_atb_add(
+        &self,
+        c: DeviceBuf,
+        a: DeviceBuf,
+        b: DeviceBuf,
+        m: usize,
+        k: usize,
+        n: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(());
+        }
+        let (mut pc, mut pa, mut pb) = (self.dev_ptr(c)?, self.dev_ptr(a)?, self.dev_ptr(b)?);
+        let (mut mu, mut ku, mut nu) = (m as u32, k as u32, n as u32);
+        let mut args = [arg(&mut pc), arg(&mut pa), arg(&mut pb), arg(&mut mu), arg(&mut ku), arg(&mut nu)];
+        self.launch(
+            self.kernels.tsuki_gemm_atb_add_f32,
+            (nu.div_ceil(16), ku.div_ceil(16), 1),
+            256,
+            &mut args,
+            stream,
+            "tsuki_gemm_atb_add_f32",
+        )
+    }
+
+    fn tsuki_gemm_abt_scale_add(
+        &self,
+        c: DeviceBuf,
+        a: DeviceBuf,
+        b: DeviceBuf,
+        m: usize,
+        k: usize,
+        n: usize,
+        alpha: f32,
+        beta: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        let (mut pc, mut pa, mut pb) = (self.dev_ptr(c)?, self.dev_ptr(a)?, self.dev_ptr(b)?);
+        let (mut mu, mut ku, mut nu, mut af, mut bf) = (m as u32, k as u32, n as u32, alpha, beta);
+        let mut args = [arg(&mut pc), arg(&mut pa), arg(&mut pb), arg(&mut mu), arg(&mut ku), arg(&mut nu), arg(&mut af), arg(&mut bf)];
+        self.launch(
+            self.kernels.tsuki_gemm_abt_scale_add_f32,
+            (nu.div_ceil(16), mu.div_ceil(16), 1),
+            256,
+            &mut args,
+            stream,
+            "tsuki_gemm_abt_scale_add_f32",
+        )
+    }
+
+    fn tsuki_bf16_to_f32(
+        &self,
+        out: DeviceBuf,
+        inp: DeviceBuf,
+        n: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pi) = (self.dev_ptr(out)?, self.dev_ptr(inp)?);
+        let mut nu = n as u32;
+        let mut args = [arg(&mut po), arg(&mut pi), arg(&mut nu)];
+        self.launch(
+            self.kernels.tsuki_bf16_to_f32,
+            (nu.div_ceil(256), 1, 1),
+            256,
+            &mut args,
+            stream,
+            "tsuki_bf16_to_f32",
+        )
+    }
+
+    fn tsuki_elem_prep(
+        &self,
+        out: DeviceBuf,
+        a: DeviceBuf,
+        b: Option<DeviceBuf>,
+        c: Option<DeviceBuf>,
+        row_scale: Option<DeviceBuf>,
+        rows: usize,
+        dim: usize,
+        scalar: f32,
+        mode: u32,
+        stream: Stream,
+    ) -> Result<()> {
+        let total = rows * dim;
+        if total == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pa) = (self.dev_ptr(out)?, self.dev_ptr(a)?);
+        let (mut pb, mut pc, mut ps) = (self.opt_dev_ptr(b)?, self.opt_dev_ptr(c)?, self.opt_dev_ptr(row_scale)?);
+        let (mut r, mut d, mut sc, mut md) = (rows as u32, dim as u32, scalar, mode);
+        let mut args = [arg(&mut po), arg(&mut pa), arg(&mut pb), arg(&mut pc), arg(&mut ps), arg(&mut r), arg(&mut d), arg(&mut sc), arg(&mut md)];
+        self.launch(
+            self.kernels.tsuki_elem_prep_f32,
+            ((total as u32).div_ceil(256), 1, 1),
+            256,
+            &mut args,
+            stream,
+            "tsuki_elem_prep_f32",
+        )
+    }
+
+    fn tsuki_moe_router_dy(
+        &self,
+        dy_rt: DeviceBuf,
+        moe_tmp: DeviceBuf,
+        route: DeviceBuf,
+        dh_coda: DeviceBuf,
+        mlp_sconv: DeviceBuf,
+        row_sw: Option<DeviceBuf>,
+        rows: usize,
+        h: usize,
+        n_exp: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pd, mut pm, mut pr, mut pdh, mut psc, mut psw) = (
+            self.dev_ptr(dy_rt)?,
+            self.dev_ptr(moe_tmp)?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(dh_coda)?,
+            self.dev_ptr(mlp_sconv)?,
+            self.opt_dev_ptr(row_sw)?,
+        );
+        let (mut ru, mut hu, mut eu) = (rows as u32, h as u32, n_exp as u32);
+        let mut args = [arg(&mut pd), arg(&mut pm), arg(&mut pr), arg(&mut pdh), arg(&mut psc), arg(&mut psw), arg(&mut ru), arg(&mut hu), arg(&mut eu)];
+        self.launch(
+            self.kernels.tsuki_moe_router_dy_f32,
+            (ru, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "tsuki_moe_router_dy_f32",
+        )
+    }
+
+    fn tsuki_router_fixed8_rows(
+        &self,
+        route: DeviceBuf,
+        logits: DeviceBuf,
+        fixed_ids: DeviceBuf,
+        route_scale: f32,
+        rows: usize,
+        n_exp: usize,
+        row_stride_words: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pr, mut pl, mut pi) = (self.dev_ptr(route)?, self.dev_ptr(logits)?, self.dev_ptr(fixed_ids)?);
+        let mut rs = route_scale;
+        let (mut ru, mut eu, mut su) = (rows as u32, n_exp as u32, row_stride_words as u32);
+        let mut args = [arg(&mut pr), arg(&mut pl), arg(&mut pi), arg(&mut rs), arg(&mut ru), arg(&mut eu), arg(&mut su)];
+        self.launch(
+            self.kernels.tsuki_router_fixed8_rows,
+            (ru.div_ceil(128), 1, 1),
+            128,
+            &mut args,
+            stream,
+            "tsuki_router_fixed8_rows",
+        )
+    }
+
+    fn tsuki_moe_vjp_w13_fwd(&self, gu: DeviceBuf, x: DeviceBuf, pool: DeviceBuf, desc: DeviceBuf, gp: GroupedMoeParams, stream: Stream) -> Result<()> {
+        if gp.n_work == 0 {
+            return Ok(());
+        }
+        let work = desc.slice(0, gp.n_work * 16);
+        let pairs = desc.slice(gp.pairs_offset_bytes, desc.size_bytes - gp.pairs_offset_bytes);
+        let (mut a, mut b, mut c, mut d, mut e) = (self.dev_ptr(gu)?, self.dev_ptr(x)?, self.dev_ptr(pool)?, self.dev_ptr(work)?, self.dev_ptr(pairs)?);
+        let (mut st, mut hh, mut ii) = (gp.expert_stride_bytes as u64, gp.hidden_size as u32, gp.intermediate_size as u32);
+        let mut args = [arg(&mut a), arg(&mut b), arg(&mut c), arg(&mut d), arg(&mut e), arg(&mut st), arg(&mut hh), arg(&mut ii)];
+        self.launch(self.kernels.tsuki_moe_vjp_w13_fwd, (gp.n_work as u32, (2 * ii).div_ceil(128), 1), 256, &mut args, stream, "tsuki_moe_vjp_w13_fwd")
+    }
+
+    fn tsuki_moe_vjp_w2t(&self, gu: DeviceBuf, align: DeviceBuf, gy: DeviceBuf, route: DeviceBuf, pool: DeviceBuf, desc: DeviceBuf, gp: GroupedMoeParams, stream: Stream) -> Result<()> {
+        if gp.n_work == 0 {
+            return Ok(());
+        }
+        let work = desc.slice(0, gp.n_work * 16);
+        let pairs = desc.slice(gp.pairs_offset_bytes, desc.size_bytes - gp.pairs_offset_bytes);
+        let (mut a, mut al, mut b, mut c, mut d, mut e, mut r) = (
+            self.dev_ptr(gu)?, self.dev_ptr(align)?, self.dev_ptr(gy)?, self.dev_ptr(pool)?, self.dev_ptr(work)?, self.dev_ptr(pairs)?, self.dev_ptr(route)?,
+        );
+        let (mut st, mut hh, mut ii, mut gc, mut uc) = (gp.expert_stride_bytes as u64, gp.hidden_size as u32, gp.intermediate_size as u32, 4.0f32, 25.0f32);
+        let mut args = [arg(&mut a), arg(&mut al), arg(&mut b), arg(&mut c), arg(&mut d), arg(&mut e), arg(&mut r), arg(&mut st), arg(&mut hh), arg(&mut ii), arg(&mut gc), arg(&mut uc)];
+        self.launch(self.kernels.tsuki_moe_vjp_w2t, (gp.n_work as u32, ii.div_ceil(128), 1), 256, &mut args, stream, "tsuki_moe_vjp_w2t")
+    }
+
+    fn tsuki_moe_vjp_w13t(&self, gx_pair: DeviceBuf, gu: DeviceBuf, pool: DeviceBuf, desc: DeviceBuf, gp: GroupedMoeParams, stream: Stream) -> Result<()> {
+        if gp.n_work == 0 {
+            return Ok(());
+        }
+        let work = desc.slice(0, gp.n_work * 16);
+        let pairs = desc.slice(gp.pairs_offset_bytes, desc.size_bytes - gp.pairs_offset_bytes);
+        let (mut a, mut b, mut c, mut d, mut e) = (self.dev_ptr(gx_pair)?, self.dev_ptr(gu)?, self.dev_ptr(pool)?, self.dev_ptr(work)?, self.dev_ptr(pairs)?);
+        let (mut st, mut hh, mut ii) = (gp.expert_stride_bytes as u64, gp.hidden_size as u32, gp.intermediate_size as u32);
+        let mut args = [arg(&mut a), arg(&mut b), arg(&mut c), arg(&mut d), arg(&mut e), arg(&mut st), arg(&mut hh), arg(&mut ii)];
+        self.launch(self.kernels.tsuki_moe_vjp_w13t, (gp.n_work as u32, hh.div_ceil(128), 1), 256, &mut args, stream, "tsuki_moe_vjp_w13t")
+    }
+
+    fn tsuki_moe_vjp_finish(
+        &self,
+        out: Option<DeviceBuf>,
+        dy_rt: Option<DeviceBuf>,
+        gx_pair: DeviceBuf,
+        align: DeviceBuf,
+        route: DeviceBuf,
+        logits: DeviceBuf,
+        router_w: DeviceBuf,
+        row_sw: Option<DeviceBuf>,
+        rows: usize,
+        hidden: usize,
+        n_exp: usize,
+        n_strips: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pd, mut pg, mut pa, mut pr, mut pl, mut pw, mut ps) = (
+            self.opt_dev_ptr(out)?, self.opt_dev_ptr(dy_rt)?, self.dev_ptr(gx_pair)?, self.dev_ptr(align)?,
+            self.dev_ptr(route)?, self.dev_ptr(logits)?, self.dev_ptr(router_w)?, self.opt_dev_ptr(row_sw)?,
+        );
+        let (mut ru, mut hu, mut eu, mut nu) = (rows as u32, hidden as u32, n_exp as u32, n_strips as u32);
+        let mut args = [arg(&mut po), arg(&mut pd), arg(&mut pg), arg(&mut pa), arg(&mut pr), arg(&mut pl), arg(&mut pw), arg(&mut ps), arg(&mut ru), arg(&mut hu), arg(&mut eu), arg(&mut nu)];
+        self.launch(self.kernels.tsuki_moe_vjp_finish, (ru, 1, 1), 256, &mut args, stream, "tsuki_moe_vjp_finish")
+    }
+
+    fn tsuki_rmsnorm_vjp(&self, out: DeviceBuf, g: DeviceBuf, x: DeviceBuf, w: DeviceBuf, rows: usize, hidden: usize, eps: f32, stream: Stream) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pg, mut px, mut pw) = (self.dev_ptr(out)?, self.dev_ptr(g)?, self.dev_ptr(x)?, self.dev_ptr(w)?);
+        let (mut ru, mut hu, mut ep) = (rows as u32, hidden as u32, eps);
+        let mut args = [arg(&mut po), arg(&mut pg), arg(&mut px), arg(&mut pw), arg(&mut ru), arg(&mut hu), arg(&mut ep)];
+        self.launch(self.kernels.tsuki_rmsnorm_vjp_f32, (ru, 1, 1), 256, &mut args, stream, "tsuki_rmsnorm_vjp_f32")
+    }
+
+    fn tsuki_mix_ptrs_fwd(&self, out: DeviceBuf, states: &[DeviceBuf], query: DeviceBuf, rows: usize, hidden: usize, eps: f32, stream: Stream) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        assert!(!states.is_empty() && states.len() <= 5, "tsuki_mix_ptrs_fwd: 1..=5 states");
+        let mut po = self.dev_ptr(out)?;
+        let mut st = [self.opt_dev_ptr(None)?; 5];
+        for (i, b) in states.iter().enumerate() {
+            st[i] = self.dev_ptr(*b)?;
+        }
+        let [mut s0, mut s1, mut s2, mut s3, mut s4] = st;
+        let mut pq = self.dev_ptr(query)?;
+        let (mut ns, mut ru, mut hu, mut ep) = (states.len() as u32, rows as u32, hidden as u32, eps);
+        let mut args = [arg(&mut po), arg(&mut s0), arg(&mut s1), arg(&mut s2), arg(&mut s3), arg(&mut s4), arg(&mut pq), arg(&mut ns), arg(&mut ru), arg(&mut hu), arg(&mut ep)];
+        self.launch(self.kernels.tsuki_mix_ptrs_fwd_f32, (ru, 1, 1), 256, &mut args, stream, "tsuki_mix_ptrs_fwd_f32")
+    }
+
+    fn tsuki_mix_ptrs_vjp(&self, g: DeviceBuf, states: &[DeviceBuf], grads: &[Option<DeviceBuf>], query: DeviceBuf, rows: usize, hidden: usize, eps: f32, stream: Stream) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        assert!(!states.is_empty() && states.len() <= 5 && grads.len() == states.len(), "tsuki_mix_ptrs_vjp: 1..=5 states");
+        let mut pg = self.dev_ptr(g)?;
+        let mut st = [self.opt_dev_ptr(None)?; 5];
+        let mut go = [self.opt_dev_ptr(None)?; 5];
+        for (i, b) in states.iter().enumerate() {
+            st[i] = self.dev_ptr(*b)?;
+            go[i] = self.opt_dev_ptr(grads[i])?;
+        }
+        let [mut s0, mut s1, mut s2, mut s3, mut s4] = st;
+        let [mut g0, mut g1, mut g2, mut g3, mut g4] = go;
+        let mut pq = self.dev_ptr(query)?;
+        let (mut ns, mut ru, mut hu, mut ep) = (states.len() as u32, rows as u32, hidden as u32, eps);
+        let mut args = [
+            arg(&mut pg), arg(&mut s0), arg(&mut s1), arg(&mut s2), arg(&mut s3), arg(&mut s4),
+            arg(&mut g0), arg(&mut g1), arg(&mut g2), arg(&mut g3), arg(&mut g4),
+            arg(&mut pq), arg(&mut ns), arg(&mut ru), arg(&mut hu), arg(&mut ep),
+        ];
+        self.launch(self.kernels.tsuki_mix_ptrs_vjp_f32, (ru, 1, 1), 256, &mut args, stream, "tsuki_mix_ptrs_vjp_f32")
+    }
+
+    fn tsuki_axpy(&self, y: DeviceBuf, x: DeviceBuf, a: f32, n: usize, stream: Stream) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let (mut py, mut px, mut aa, mut nn) = (self.dev_ptr(y)?, self.dev_ptr(x)?, a, n as u32);
+        let mut args = [arg(&mut py), arg(&mut px), arg(&mut aa), arg(&mut nn)];
+        self.launch(self.kernels.tsuki_axpy_f32, (nn.div_ceil(256), 1, 1), 256, &mut args, stream, "tsuki_axpy_f32")
     }
 
     fn kv_store_fp8_rows(&self, k_cache: DeviceBuf, k_scales: DeviceBuf, v_cache: DeviceBuf, v_scales: DeviceBuf, k_in: DeviceBuf, v_in: DeviceBuf, n_kv_heads: usize, max_seq: usize, head_dim: usize, pos0: usize, rows: usize, is_local: bool, page_table: Option<DeviceBuf>, v_q4: bool, stream: Stream) -> Result<()> {

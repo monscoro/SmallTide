@@ -2,6 +2,10 @@
 //! `rows <= max_rows` chunked prefill), 100% generic over `B: ComputeBackend` (CUDA & ROCm HIP!).
 
 use crate::config::Qwen4Config;
+use crate::dream_tap::{
+    apply_lora_branch, download_f32, download_u32, stream_target_sketch, upload_u32,
+    Qwen4DreamHooks, Qwen4StreamOp, QWEN4_ROLE_ATTN_OUT, QWEN4_ROLE_SHARED_DOWN,
+};
 use crate::kv_pager::Qwen4KvPool;
 use crate::pager::Qwen4TidePager;
 use crate::ple::PleNgramStore;
@@ -161,6 +165,43 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
     tap_layers: Option<&[usize; 5]>,
     tap_mode: DFlashTapMode,
     record_conv_hist: bool,
+    stream: Stream,
+) -> Result<()> {
+    qwen4_forward_rows_inner(
+        backend,
+        cfg,
+        weights,
+        ple_store,
+        pager,
+        kv_pool,
+        state,
+        sc,
+        tokens,
+        compute_logits_rows,
+        tap_layers,
+        tap_mode,
+        record_conv_hist,
+        None,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
+    backend: &B,
+    cfg: &Qwen4Config,
+    weights: &Qwen4DenseWeights<B>,
+    ple_store: Option<&PleNgramStore>,
+    pager: &mut Qwen4TidePager<B>,
+    kv_pool: &mut Qwen4KvPool<B>,
+    state: &mut Qwen4SeqState<B>,
+    sc: &Qwen4Scratch<B>,
+    tokens: &[u32],
+    compute_logits_rows: usize,
+    tap_layers: Option<&[usize; 5]>,
+    tap_mode: DFlashTapMode,
+    record_conv_hist: bool,
+    mut dream_hooks: Option<&mut Qwen4DreamHooks<'_>>,
     stream: Stream,
 ) -> Result<()> {
     let rows = tokens.len();
@@ -578,6 +619,65 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
             }
         }
 
+        // Optional Dream hook 1: AttnOut F32 LoRA side-branch / Sketch / Stage 2B stash
+        if let Some(ref mut dh) = dream_hooks {
+            let (x_attn_buf, attn_in_f) = match &lw.attn {
+                Qwen4AttnWeights::Gdn(g) => (sc.gdn_out, g.out_proj.k_cols()),
+                Qwen4AttnWeights::Qsa(q) => (sc.qsa_out, q.o_proj.k_cols()),
+            };
+            if let Some(lora) = dh.lora {
+                if let Some(ref mat) = lora.attn_out[layer_idx] {
+                    apply_lora_branch(backend, lora, mat, lora.scales[layer_idx], x_attn_buf, sc.block_out, rows, stream)?;
+                }
+            }
+            let (local_r0, resp_r0, nr) = dh.cur_slice;
+            if let Some(inj) = dh.inject {
+                if nr > 0 && inj.layer_idx == layer_idx && inj.role == QWEN4_ROLE_ATTN_OUT {
+                    backend.tsuki_axpy(
+                        sc.block_out.slice(local_r0 * h * 4, nr * h * 4),
+                        inj.d_delta.slice(resp_r0 * h * 4, nr * h * 4),
+                        inj.eps,
+                        nr * h,
+                        stream,
+                    )?;
+                }
+            }
+            if nr > 0 {
+                if let Some(ref mut ctx) = dh.stream_ctx {
+                    match ctx.op {
+                        Qwen4StreamOp::Phase0U0Sketch | Qwen4StreamOp::Stage1QSketchFused => {
+                            for slot in &ctx.layer_targets[layer_idx] {
+                                if slot.role == QWEN4_ROLE_ATTN_OUT {
+                                    stream_target_sketch(backend, ctx, slot, x_attn_buf, local_r0, resp_r0, nr, stream)?;
+                                }
+                            }
+                        }
+                        Qwen4StreamOp::Stage2BWoodbury => {
+                            let st = &mut ctx.stashes[layer_idx];
+                            st.x_attn = download_f32(
+                                backend,
+                                x_attn_buf.slice(local_r0 * attn_in_f * 4, nr * attn_in_f * 4),
+                                nr * attn_in_f,
+                                stream,
+                            )?;
+                            let inj_pad = download_f32(
+                                backend,
+                                sc.hc_inj.slice(local_r0 * 16 * 4, nr * 16 * 4),
+                                nr * 16,
+                                stream,
+                            )?;
+                            st.inj_a.clear();
+                            st.inj_a.reserve(nr * c);
+                            for r in 0..nr {
+                                st.inj_a.extend_from_slice(&inj_pad[r * 16..r * 16 + c]);
+                            }
+                        }
+                        Qwen4StreamOp::None => {}
+                    }
+                }
+            }
+        }
+
         // Fused inject attention output into 4 hyper-streams + compute `mlp_hc.hc_norm` in 1 pass!
         let tp_i0 = sync_mark(prof);
         backend.qwen4_hc_inject(
@@ -597,6 +697,47 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
         // ---- Sub-block 2: MLP Hyper-Connection + Sparse MoE + Shared Expert ----
         run_hc_pre(backend, cfg, &lw.mlp_hc, sc, rows, true, stream)?;
         if prof { let _ = backend.sync_stream(stream); t_hc += tp_i1.elapsed().as_secs_f64() * 1000.0; }
+
+        // Optional Dream hook 2: Stage 2B MLP hyper-connection stash (`hyper_mid`, `mlp_hc_up`, `x_mixed_m`, `inj_m`)
+        if let Some(ref mut dh) = dream_hooks {
+            let (local_r0, _resp_r0, nr) = dh.cur_slice;
+            if nr > 0 {
+                if let Some(ref mut ctx) = dh.stream_ctx {
+                    if ctx.op == Qwen4StreamOp::Stage2BWoodbury {
+                        let st = &mut ctx.stashes[layer_idx];
+                        st.hyper_mid = download_f32(
+                            backend,
+                            sc.hyper.slice(local_r0 * hc_h * 4, nr * hc_h * 4),
+                            nr * hc_h,
+                            stream,
+                        )?;
+                        st.mlp_hc_up = download_f32(
+                            backend,
+                            sc.hc_up.slice(local_r0 * hc_h * 4, nr * hc_h * 4),
+                            nr * hc_h,
+                            stream,
+                        )?;
+                        st.x_mixed_m = download_f32(
+                            backend,
+                            sc.x_mixed.slice(local_r0 * h * 4, nr * h * 4),
+                            nr * h,
+                            stream,
+                        )?;
+                        let inj_pad = download_f32(
+                            backend,
+                            sc.hc_inj.slice(local_r0 * 16 * 4, nr * 16 * 4),
+                            nr * 16,
+                            stream,
+                        )?;
+                        st.inj_m.clear();
+                        st.inj_m.reserve(nr * c);
+                        for r in 0..nr {
+                            st.inj_m.extend_from_slice(&inj_pad[r * 16..r * 16 + c]);
+                        }
+                    }
+                }
+            }
+        }
 
         if let Some(taps) = tap_layers {
             if tap_mode == DFlashTapMode::MlpMix {
@@ -636,18 +777,115 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                     .map(|v| v.trim().eq_ignore_ascii_case("rows"))
                     .unwrap_or(false)
             });
-        let fuse_router_moe = pager.all_resident && rows >= 2 && rows <= 16 && !use_scalar_rows && !watch_this;
+        let fuse_router_moe = pager.all_resident && rows >= 2 && rows <= 16 && !use_scalar_rows && !watch_this && dream_hooks.is_none();
         if !fuse_router_moe {
-            backend.qwen4_router_softmax_topk8(
-                sc.route,
-                sc.router_logits,
-                cfg.num_experts,
-                rows,
-                16,
-                cfg.norm_topk_prob,
-                stream,
-            )?;
+            let mut replayed_route = false;
+            if let Some(ref dh) = dream_hooks {
+                if let Some(tr) = dh.route_replay {
+                    let s0 = pos0 * 16;
+                    let s1 = (pos0 + rows) * 16;
+                    if s1 <= tr.routes[layer_idx].len() {
+                        upload_u32(backend, sc.route, &tr.routes[layer_idx][s0..s1], stream)?;
+                        replayed_route = true;
+                    }
+                }
+            }
+            if !replayed_route {
+                backend.qwen4_router_softmax_topk8(
+                    sc.route,
+                    sc.router_logits,
+                    cfg.num_experts,
+                    rows,
+                    16,
+                    cfg.norm_topk_prob,
+                    stream,
+                )?;
+            }
+            if let Some(ref mut dh) = dream_hooks {
+                if let Some(ref mut tr) = dh.route_record {
+                    let r_all = download_u32(backend, sc.route, rows * 16, stream)?;
+                    tr.routes[layer_idx].extend_from_slice(&r_all);
+                }
+                let (local_r0, _resp_r0, nr) = dh.cur_slice;
+                if nr > 0 {
+                    if let Some(ref mut ctx) = dh.stream_ctx {
+                        if ctx.op == Qwen4StreamOp::Stage2BWoodbury {
+                            ctx.stashes[layer_idx].route = download_u32(
+                                backend,
+                                sc.route.slice(local_r0 * 16 * 4, nr * 16 * 4),
+                                nr * 16,
+                                stream,
+                            )?;
+                        }
+                    }
+                }
+            }
         }
+        // Helper closure-style block for SharedDown + Dream hook 4 (executed in whichever path below runs shared_down).
+        let run_shared_down_dream = |dh_opt: &mut Option<&mut Qwen4DreamHooks<'_>>| -> Result<()> {
+            if let Some(ref mut dh) = dh_opt {
+                let inter = cfg.moe_intermediate_size;
+                let (local_r0, resp_r0, nr) = dh.cur_slice;
+                if nr > 0 {
+                    if let Some(ref mut ctx) = dh.stream_ctx {
+                        if ctx.op == Qwen4StreamOp::Stage2BWoodbury {
+                            let st = &mut ctx.stashes[layer_idx];
+                            st.sh_g = download_f32(backend, sc.shared_g.slice(local_r0 * inter * 4, nr * inter * 4), nr * inter, stream)?;
+                            st.sh_u = download_f32(backend, sc.shared_u.slice(local_r0 * inter * 4, nr * inter * 4), nr * inter, stream)?;
+                            let sg_pad = download_f32(backend, sc.shared_gate.slice(local_r0 * 16 * 4, nr * 16 * 4), nr * 16, stream)?;
+                            st.sh_gate.clear();
+                            st.sh_gate.reserve(nr);
+                            for r in 0..nr {
+                                st.sh_gate.push(sg_pad[r * 16]);
+                            }
+                        }
+                    }
+                }
+                backend.silu_mul(sc.shared_g, sc.shared_g, sc.shared_u, rows * inter, stream)?;
+                lw.shared_down_proj.matmul_rows(backend, sc.shared_out, sc.shared_g, rows, stream)?;
+                if let Some(lora) = dh.lora {
+                    if let Some(ref mat) = lora.shared_down[layer_idx] {
+                        apply_lora_branch(backend, lora, mat, lora.scales[layer_idx], sc.shared_g, sc.shared_out, rows, stream)?;
+                    }
+                }
+                if let Some(inj) = dh.inject {
+                    if nr > 0 && inj.layer_idx == layer_idx && inj.role == QWEN4_ROLE_SHARED_DOWN {
+                        backend.tsuki_axpy(
+                            sc.shared_out.slice(local_r0 * h * 4, nr * h * 4),
+                            inj.d_delta.slice(resp_r0 * h * 4, nr * h * 4),
+                            inj.eps,
+                            nr * h,
+                            stream,
+                        )?;
+                    }
+                }
+                if nr > 0 {
+                    if let Some(ref mut ctx) = dh.stream_ctx {
+                        match ctx.op {
+                            Qwen4StreamOp::Phase0U0Sketch | Qwen4StreamOp::Stage1QSketchFused => {
+                                for slot in &ctx.layer_targets[layer_idx] {
+                                    if slot.role == QWEN4_ROLE_SHARED_DOWN {
+                                        stream_target_sketch(backend, ctx, slot, sc.shared_g, local_r0, resp_r0, nr, stream)?;
+                                    }
+                                }
+                            }
+                            Qwen4StreamOp::Stage2BWoodbury => {
+                                ctx.stashes[layer_idx].x_sh_act = download_f32(
+                                    backend,
+                                    sc.shared_g.slice(local_r0 * inter * 4, nr * inter * 4),
+                                    nr * inter,
+                                    stream,
+                                )?;
+                            }
+                            Qwen4StreamOp::None => {}
+                        }
+                    }
+                }
+                Ok(())
+            } else {
+                lw.shared_down_proj.matmul_swiglu_rows(backend, sc.shared_out, sc.shared_g, sc.shared_u, rows, stream)
+            }
+        };
         // 2-Pass Hit/Rescue Compute-DMA overlap on paged GPUs (`!all_resident && rows <= 16`):
         // 1. Record `route_ready_event` after router.
         // 2. Immediately queue `shared_mlp` AND (for `rows = 2..=16` grouped WMMA2) Pass-1 VRAM-Hit MoE
@@ -661,7 +899,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
         let mut overlapped_overflow: Option<Vec<u32>> = None;
         if !pager.all_resident && rows <= 16 {
             backend.record_event(pager.route_ready_event, stream)?;
-            lw.shared_down_proj.matmul_swiglu_rows(backend, sc.shared_out, sc.shared_g, sc.shared_u, rows, stream)?;
+            run_shared_down_dream(&mut dream_hooks)?;
             if use_split_overlap {
                 // Pass 1 (VRAM-Hit MoE): runs on `compute_stream` in parallel with `copy_stream` rescue DMAs!
                 let st_gpu = pager.layer_slot_table(layer_idx);
@@ -706,7 +944,7 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
                 }
             }
         } else {
-            lw.shared_down_proj.matmul_swiglu_rows(backend, sc.shared_out, sc.shared_g, sc.shared_u, rows, stream)?;
+            run_shared_down_dream(&mut dream_hooks)?;
             if watch_this {
                 let mut r0 = [0u32; 16];
                 backend.memcpy_d2h_sync(
@@ -1064,7 +1302,47 @@ pub fn qwen4_forward_rows<B: ComputeBackend>(
     }
 
     // ---- Final Hyper-Connection Mixer (`use_combine = false`, `h_norm` already fused!) ----
+    if let Some(ref mut dh) = dream_hooks {
+        let (local_r0, _resp_r0, nr) = dh.cur_slice;
+        if nr > 0 && dh.want_final_vjp {
+            let hyp = download_f32(
+                backend,
+                sc.hyper.slice(local_r0 * hc_h * 4, nr * hc_h * 4),
+                nr * hc_h,
+                stream,
+            )?;
+            dh.cap_final_hyper.extend_from_slice(&hyp);
+        }
+    }
     run_hc_pre(backend, cfg, &weights.final_hc_mixer, sc, rows, h_norm_ready, stream)?;
+    if let Some(ref mut dh) = dream_hooks {
+        let (local_r0, _resp_r0, nr) = dh.cur_slice;
+        if nr > 0 {
+            let xm = download_f32(
+                backend,
+                sc.x_mixed.slice(local_r0 * h * 4, nr * h * 4),
+                nr * h,
+                stream,
+            )?;
+            dh.cap_final_mixed.extend_from_slice(&xm);
+            if dh.want_final_vjp {
+                let hn = download_f32(
+                    backend,
+                    sc.h_norm.slice(local_r0 * hc_h * 4, nr * hc_h * 4),
+                    nr * hc_h,
+                    stream,
+                )?;
+                let up = download_f32(
+                    backend,
+                    sc.hc_up.slice(local_r0 * hc_h * 4, nr * hc_h * 4),
+                    nr * hc_h,
+                    stream,
+                )?;
+                dh.cap_final_h_norm.extend_from_slice(&hn);
+                dh.cap_final_hc_up.extend_from_slice(&up);
+            }
+        }
+    }
 
     // ---- Optional LM Head for the last `compute_logits_rows` tokens ----
     if compute_logits_rows > 0 {

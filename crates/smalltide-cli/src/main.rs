@@ -32,8 +32,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-fn extract_env_flag(raw: Vec<String>) -> (Option<std::path::PathBuf>, Vec<String>) {
+fn extract_env_flag(raw: Vec<String>) -> (Option<std::path::PathBuf>, Option<String>, Vec<String>) {
     let mut env_path: Option<std::path::PathBuf> = None;
+    let mut overlay_override: Option<String> = None;
     let mut out = Vec::with_capacity(raw.len());
     let mut it = raw.into_iter();
     if let Some(prog) = it.next() {
@@ -74,6 +75,22 @@ fn extract_env_flag(raw: Vec<String>) -> (Option<std::path::PathBuf>, Vec<String
             env_path = Some(std::path::PathBuf::from(p));
             continue;
         }
+        if arg == "--overlay" {
+            let Some(p) = it.next() else {
+                eprintln!("error: --overlay requires a file path or 'auto'");
+                std::process::exit(2);
+            };
+            overlay_override = Some(p);
+            continue;
+        }
+        if let Some(p) = arg.strip_prefix("--overlay=") {
+            if p.is_empty() {
+                eprintln!("error: --overlay= requires a file path or 'auto'");
+                std::process::exit(2);
+            }
+            overlay_override = Some(p.to_string());
+            continue;
+        }
         out.push(arg);
     }
     // Convenience positional form for `serve`: `smalltide-cli serve .env.monitor`
@@ -83,7 +100,7 @@ fn extract_env_flag(raw: Vec<String>) -> (Option<std::path::PathBuf>, Vec<String
     {
         env_path = Some(std::path::PathBuf::from(out.remove(2)));
     }
-    (env_path, out)
+    (env_path, overlay_override, out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,8 +152,11 @@ fn resolve_engine(args: &[String]) -> (SelectedEngine, Option<std::path::PathBuf
 }
 
 fn main() {
-    let (env_override, args) = extract_env_flag(env::args().collect());
+    let (env_override, overlay_override, args) = extract_env_flag(env::args().collect());
     let env_file = settings::load_dotenv(env_override.as_deref());
+    if let Some(ov) = overlay_override {
+        env::set_var("SMALLTIDE_OVERLAY", ov);
+    }
     if matches!(
         args.get(1).map(String::as_str),
         Some("run") | Some("serve") | Some("calibrate-glm5")
