@@ -18,9 +18,9 @@ use smalltide_core::ComputeBackend;
 use smalltide_io::tokenizer::Utf8Stream;
 use smalltide_model_qwen4::{
     argmax_logits, pack_qwen4_model, sample_from_logits, sample_from_logits_penalized,
-    BatchDecodeReq, DensePrecision, Qwen4Engine, Qwen4EngineConfig, Qwen4ImageSpan,
-    Qwen4KvSnapshot, Qwen4PrefixCheckpoint, Qwen4RescueMode, Qwen4TidePagerConfig,
-    Qwen4VisionTower,
+    BatchDecodeReq, DensePrecision, PhaseTempConfig, Qwen4Engine, Qwen4EngineConfig,
+    Qwen4ImageSpan, Qwen4KvSnapshot, Qwen4PrefixCheckpoint, Qwen4RescueMode, Qwen4TidePagerConfig,
+    Qwen4VisionTower, QWEN4_DFLASH_BLOCK,
 };
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1188,6 +1188,60 @@ fn default_qwen4_thinking_temperature() -> f32 {
         .unwrap_or(0.93)
 }
 
+fn default_qwen4_reasoning_budget() -> Option<usize> {
+    std::env::var("SMALLTIDE_REASONING_BUDGET")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+}
+
+/// Parses an optional nullable temperature field (`[0.0, 2.0]`).
+/// Missing or `null` returns `Ok(None)`; non-numeric or out-of-range values return `Err`.
+fn parse_optional_temperature(
+    json: &serde_json::Value,
+    key: &str,
+) -> std::result::Result<Option<f32>, String> {
+    match json.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(f) if f.is_finite() && (0.0..=2.0).contains(&f) => Ok(Some(f as f32)),
+            _ => Err(format!(
+                "invalid `{key}`: expected a number in [0.0, 2.0] or null"
+            )),
+        },
+    }
+}
+
+/// Parses optional `reasoning_budget` / `thinking_budget` (top-level or in `chat_template_kwargs`),
+/// falling back to `SMALLTIDE_REASONING_BUDGET`.
+fn parse_reasoning_budget(json: &serde_json::Value) -> Option<usize> {
+    let kwargs = json.get("chat_template_kwargs");
+    let extract = |obj: &serde_json::Value| {
+        obj.get("reasoning_budget")
+            .or_else(|| obj.get("thinking_budget"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+    };
+    extract(json)
+        .or_else(|| kwargs.and_then(extract))
+        .or_else(default_qwen4_reasoning_budget)
+}
+
+/// Infers whether a raw `/v1/completions` prompt ends inside an open `<think>` block.
+fn detect_prompt_in_think(prompt_ids: &[u32]) -> bool {
+    let mut in_think = false;
+    for &id in prompt_ids {
+        if id == crate::qwen4_chat::QWEN4_THINK_START {
+            in_think = true;
+        } else if id == crate::qwen4_chat::QWEN4_THINK_END
+            || id == crate::qwen4_chat::QWEN4_TOOL_CALL_START
+            || id == crate::qwen4_chat::QWEN4_IM_END
+        {
+            in_think = false;
+        }
+    }
+    in_think
+}
+
 fn thermal_kick_enabled() -> bool {
     std::env::var("SMALLTIDE_THERMAL_KICK")
         .map(|v| {
@@ -1374,6 +1428,7 @@ struct ChatJob {
     max_tokens_from_client: bool,
     temperature: f32,
     thinking_temperature: f32,
+    reasoning_budget: Option<usize>,
     started_in_think: bool,
     top_p: f32,
     top_k: usize,
@@ -1400,6 +1455,7 @@ enum LanePhase {
         spec_accepted0: u64,
         recent_tokens: Vec<u32>,
         in_think: bool,
+        think_tokens: usize,
         thermal: ThermalKickState,
     },
 }
@@ -1611,11 +1667,36 @@ fn handle_http_client(
             .filter(|&v| v > 0);
         let max_tokens = client_max_tokens.unwrap_or_else(default_qwen4_max_tokens);
         let max_tokens_from_client = client_max_tokens.is_some();
-        let temperature = json
-            .get("temperature")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32)
-            .unwrap_or_else(default_qwen4_temperature);
+        let client_temp = match parse_optional_temperature(&json, "temperature") {
+            Ok(v) => v,
+            Err(msg) => {
+                let payload = serde_json::json!({
+                    "error": { "message": msg, "type": "invalid_request_error", "param": "temperature" }
+                })
+                .to_string();
+                write_http_json(&mut stream, "400 Bad Request", &payload);
+                return;
+            }
+        };
+        let client_think_temp = match parse_optional_temperature(&json, "thinking_temperature") {
+            Ok(v) => v,
+            Err(msg) => {
+                let payload = serde_json::json!({
+                    "error": { "message": msg, "type": "invalid_request_error", "param": "thinking_temperature" }
+                })
+                .to_string();
+                write_http_json(&mut stream, "400 Bad Request", &payload);
+                return;
+            }
+        };
+        let temperature = client_temp.unwrap_or_else(default_qwen4_temperature);
+        let thinking_temperature = client_think_temp.unwrap_or(temperature);
+        let reasoning_budget = parse_reasoning_budget(&json);
+        let started_in_think = if client_think_temp.is_some() || reasoning_budget.is_some() {
+            detect_prompt_in_think(&prompt_ids)
+        } else {
+            false
+        };
         let top_p = json.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32;
         let top_k = json.get("top_k").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
         let repetition_penalty = json
@@ -1683,8 +1764,9 @@ fn handle_http_client(
             max_tokens: max_tokens.max(1),
             max_tokens_from_client,
             temperature,
-            thinking_temperature: temperature,
-            started_in_think: false,
+            thinking_temperature,
+            reasoning_budget,
+            started_in_think,
             top_p,
             top_k,
             repetition_penalty,
@@ -1957,17 +2039,32 @@ fn handle_http_client(
         .filter(|&v| v > 0);
     let max_tokens = client_max_tokens.unwrap_or_else(default_qwen4_max_tokens);
     let max_tokens_from_client = client_max_tokens.is_some();
-    let client_temp = json
-        .get("temperature")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32);
-    let client_think_temp = json
-        .get("thinking_temperature")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32);
+    let client_temp = match parse_optional_temperature(&json, "temperature") {
+        Ok(v) => v,
+        Err(msg) => {
+            let payload = serde_json::json!({
+                "error": { "message": msg, "type": "invalid_request_error", "param": "temperature" }
+            })
+            .to_string();
+            write_http_json(&mut stream, "400 Bad Request", &payload);
+            return;
+        }
+    };
+    let client_think_temp = match parse_optional_temperature(&json, "thinking_temperature") {
+        Ok(v) => v,
+        Err(msg) => {
+            let payload = serde_json::json!({
+                "error": { "message": msg, "type": "invalid_request_error", "param": "thinking_temperature" }
+            })
+            .to_string();
+            write_http_json(&mut stream, "400 Bad Request", &payload);
+            return;
+        }
+    };
     let temperature = client_temp.unwrap_or_else(default_qwen4_temperature);
     let thinking_temperature = client_think_temp
         .unwrap_or_else(|| client_temp.unwrap_or_else(default_qwen4_thinking_temperature));
+    let reasoning_budget = parse_reasoning_budget(&json);
     let top_p = json.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32;
     let top_k = json.get("top_k").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
     let repetition_penalty = json
@@ -1980,7 +2077,10 @@ fn handle_http_client(
         .unwrap_or(true);
     let stop_strings = parse_stop_strings(&json);
     let is_stream = json.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let (enable_thinking, reasoning_effort, preserve_thinking) = parse_thinking_controls(&json);
+    let (mut enable_thinking, reasoning_effort, preserve_thinking) = parse_thinking_controls(&json);
+    if reasoning_budget == Some(0) && enable_thinking.is_none() {
+        enable_thinking = Some(false);
+    }
     let (tools, forced_tool, require_tool, single_tool_call) = parse_tools_and_choice(&json);
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2060,8 +2160,12 @@ fn handle_http_client(
         );
         let _ = f.flush();
     }
+    let budget_str = match reasoning_budget {
+        Some(b) => format!(" budget={b}"),
+        None => String::new(),
+    };
     eprintln!(
-        "[qwen4-server] req stream={is_stream} prompt_tok={} max_tokens={} ({}) temp={temperature:.2} think_temp={thinking_temperature:.2} top_p={top_p:.2} top_k={top_k} stop={}",
+        "[qwen4-server] req stream={is_stream} prompt_tok={} max_tokens={} ({}) temp={temperature:.2} think_temp={thinking_temperature:.2}{budget_str} top_p={top_p:.2} top_k={top_k} stop={}",
         prompt_ids.len(),
         max_tokens.max(1),
         if max_tokens_from_client { "client" } else { "default" },
@@ -2109,6 +2213,7 @@ fn handle_http_client(
         max_tokens_from_client,
         temperature,
         thinking_temperature,
+        reasoning_budget,
         started_in_think: enc.started_in_think,
         top_p,
         top_k,
@@ -3670,15 +3775,19 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                             cached_tokens,
                             prompt_ms: pf_ms,
                         });
-                        let first_tok = sample_from_logits_penalized(
-                            logits,
-                            first_temp,
-                            job.top_p,
-                            job.top_k,
-                            job.repetition_penalty,
-                            &[],
-                            &mut job.rng,
-                        );
+                        let first_tok = if job.started_in_think && job.reasoning_budget == Some(0) {
+                            crate::qwen4_chat::QWEN4_THINK_END
+                        } else {
+                            sample_from_logits_penalized(
+                                logits,
+                                first_temp,
+                                job.top_p,
+                                job.top_k,
+                                job.repetition_penalty,
+                                &[],
+                                &mut job.rng,
+                            )
+                        };
                         let is_stop = engine.is_stop_token(first_tok);
                         if !is_stop && job.tx.send(TokEvent::Token(first_tok)).is_err() {
                             return None;
@@ -3709,9 +3818,14 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                         let mut in_think = job.started_in_think;
                         if first_tok == crate::qwen4_chat::QWEN4_THINK_START {
                             in_think = true;
-                        } else if first_tok == crate::qwen4_chat::QWEN4_THINK_END {
+                        } else if first_tok == crate::qwen4_chat::QWEN4_THINK_END
+                            || first_tok == crate::qwen4_chat::QWEN4_TOOL_CALL_START
+                        {
                             in_think = false;
                         }
+                        let think_tokens = usize::from(
+                            in_think && first_tok != crate::qwen4_chat::QWEN4_THINK_START,
+                        );
                         let mut thermal = ThermalKickState::default();
                         if in_think && first_tok != crate::qwen4_chat::QWEN4_THINK_START {
                             thermal.think_window.push(first_tok);
@@ -3726,6 +3840,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                             spec_accepted0: engine.spec_stats.accepted,
                             recent_tokens: vec![first_tok],
                             in_think,
+                            think_tokens,
                             thermal,
                         })
                     };
@@ -3851,6 +3966,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 spec_accepted0,
                 mut recent_tokens,
                 mut in_think,
+                mut think_tokens,
                 mut thermal,
             } = act.phase
             else {
@@ -3880,11 +3996,15 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 cur = tid;
                 if tid == crate::qwen4_chat::QWEN4_THINK_START {
                     in_think = true;
+                    think_tokens = 0;
                     thermal.reset_think();
-                } else if tid == crate::qwen4_chat::QWEN4_THINK_END {
+                } else if tid == crate::qwen4_chat::QWEN4_THINK_END
+                    || tid == crate::qwen4_chat::QWEN4_TOOL_CALL_START
+                {
                     in_think = false;
                     thermal.reset_think();
                 } else if in_think {
+                    think_tokens += 1;
                     if let Some((reason, ktemp, kcnt)) = thermal.on_think_token(
                         tid,
                         act.job.thinking_temperature,
@@ -4009,6 +4129,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     spec_accepted0,
                     recent_tokens,
                     in_think,
+                    think_tokens,
                     thermal,
                 };
                 Some(act)
@@ -4038,21 +4159,46 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     cur,
                     ref recent_tokens,
                     in_think,
+                    think_tokens,
                     ref thermal,
                     ..
                 } = act.phase
                 {
+                    let force_close_think = in_think
+                        && act.job.reasoning_budget.is_some_and(|b| think_tokens >= b);
+                    let near_budget = in_think
+                        && act
+                            .job
+                            .reasoning_budget
+                            .is_some_and(|b| think_tokens + QWEN4_DFLASH_BLOCK >= b);
+                    let active_think_temp = thermal.effective_temp(
+                        true,
+                        act.job.thinking_temperature,
+                        act.job.temperature,
+                    );
                     let step_temp = thermal.effective_temp(
                         in_think,
                         act.job.thinking_temperature,
                         act.job.temperature,
                     );
                     let has_rep = (act.job.repetition_penalty - 1.0).abs() > 1e-4;
-                    if use_dflash && !has_rep {
-                        engine.speculative_step_sampled_lane(
+                    if force_close_think {
+                        engine
+                            .decode_step_greedy_lane(lane, cur)
+                            .map(|_| vec![crate::qwen4_chat::QWEN4_THINK_END])
+                    } else if use_dflash && !has_rep && !near_budget {
+                        let phase = PhaseTempConfig {
+                            in_think,
+                            think_temp: active_think_temp,
+                            answer_temp: act.job.temperature,
+                            think_start_id: crate::qwen4_chat::QWEN4_THINK_START,
+                            think_end_id: crate::qwen4_chat::QWEN4_THINK_END,
+                            early_close_id: Some(crate::qwen4_chat::QWEN4_TOOL_CALL_START),
+                        };
+                        engine.speculative_step_phase_lane(
                             lane,
                             cur,
-                            step_temp,
+                            phase,
                             act.job.top_p,
                             act.job.top_k,
                             &mut act.job.rng,
@@ -4238,10 +4384,20 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                             taken.into_iter().zip(next_toks.into_iter().zip(updated_rngs))
                         {
                             act.job.rng = new_rng;
+                            let force_close_think = matches!(
+                                act.phase,
+                                LanePhase::Decode { in_think: true, think_tokens, .. }
+                                    if act.job.reasoning_budget.is_some_and(|b| think_tokens >= b)
+                            );
+                            let out_tok = if force_close_think {
+                                crate::qwen4_chat::QWEN4_THINK_END
+                            } else {
+                                tok_id
+                            };
                             if let Some(next_act) = finalize_emitted_lane(
                                 lane,
                                 act,
-                                &[tok_id],
+                                &[out_tok],
                                 &engine,
                                 &mut lane_meta[lane],
                             ) {
@@ -4281,7 +4437,10 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
 
 #[cfg(test)]
 mod thermal_kick_tests {
-    use super::{kv_admission_fits, ThermalKickState, KV_DECODE_HEADROOM_PAGES};
+    use super::{
+        detect_prompt_in_think, kv_admission_fits, parse_optional_temperature,
+        parse_reasoning_budget, ThermalKickState, KV_DECODE_HEADROOM_PAGES,
+    };
 
     #[test]
     fn normal_varied_tokens_never_kick() {
@@ -4378,5 +4537,65 @@ mod thermal_kick_tests {
             KV_DECODE_HEADROOM_PAGES,
             pool_2m,
         ));
+    }
+
+    #[test]
+    fn parse_optional_temperature_and_reasoning_budget() {
+        let j_null = serde_json::json!({"temperature": null, "thinking_temperature": null});
+        assert_eq!(parse_optional_temperature(&j_null, "temperature").unwrap(), None);
+        assert_eq!(
+            parse_optional_temperature(&j_null, "thinking_temperature").unwrap(),
+            None
+        );
+
+        let j_ok = serde_json::json!({"temperature": 0.6, "thinking_temperature": 0.93});
+        assert!((parse_optional_temperature(&j_ok, "temperature").unwrap().unwrap() - 0.6).abs() < 1e-6);
+        assert!(
+            (parse_optional_temperature(&j_ok, "thinking_temperature").unwrap().unwrap() - 0.93).abs()
+                < 1e-6
+        );
+
+        let j_bad_neg = serde_json::json!({"thinking_temperature": -0.1});
+        assert!(parse_optional_temperature(&j_bad_neg, "thinking_temperature").is_err());
+        let j_bad_hi = serde_json::json!({"thinking_temperature": 2.5});
+        assert!(parse_optional_temperature(&j_bad_hi, "thinking_temperature").is_err());
+        let j_bad_str = serde_json::json!({"thinking_temperature": "warm"});
+        assert!(parse_optional_temperature(&j_bad_str, "thinking_temperature").is_err());
+
+        let j_b1 = serde_json::json!({"reasoning_budget": 1024});
+        assert_eq!(parse_reasoning_budget(&j_b1), Some(1024));
+        let j_b2 = serde_json::json!({"chat_template_kwargs": {"thinking_budget": 256}});
+        assert_eq!(parse_reasoning_budget(&j_b2), Some(256));
+        let j_b0 = serde_json::json!({"reasoning_budget": 0});
+        assert_eq!(parse_reasoning_budget(&j_b0), Some(0));
+    }
+
+    #[test]
+    fn detect_prompt_in_think_tracks_tags_and_early_close() {
+        use crate::qwen4_chat::{
+            QWEN4_IM_END, QWEN4_THINK_END, QWEN4_THINK_START, QWEN4_TOOL_CALL_START,
+        };
+        assert!(!detect_prompt_in_think(&[]));
+        assert!(detect_prompt_in_think(&[100, QWEN4_THINK_START, 200]));
+        assert!(!detect_prompt_in_think(&[
+            100,
+            QWEN4_THINK_START,
+            200,
+            QWEN4_THINK_END,
+            300
+        ]));
+        assert!(!detect_prompt_in_think(&[
+            100,
+            QWEN4_THINK_START,
+            200,
+            QWEN4_TOOL_CALL_START,
+            300
+        ]));
+        assert!(!detect_prompt_in_think(&[
+            100,
+            QWEN4_THINK_START,
+            200,
+            QWEN4_IM_END
+        ]));
     }
 }

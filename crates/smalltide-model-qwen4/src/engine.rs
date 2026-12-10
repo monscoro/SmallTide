@@ -1354,7 +1354,32 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         top_k: usize,
         rng_state: &mut u64,
     ) -> Result<Vec<u32>> {
-        if temperature <= 1e-4 {
+        self.speculative_step_phase_lane(
+            lane,
+            anchor,
+            PhaseTempConfig::constant(temperature),
+            top_p,
+            top_k,
+            rng_state,
+        )
+    }
+
+    /// Lossless phase-aware speculative step on `lane` (native MTP or DFlash2).
+    ///
+    /// Switches temperature immediately on the next verification row when `</think>` (or optional
+    /// `<tool_call>` early-close) is emitted inside the draft window, supporting `warm -> cool`,
+    /// `warm -> greedy`, and `greedy -> warm` transitions with exact target distribution parity.
+    pub fn speculative_step_phase_lane(
+        &mut self,
+        lane: usize,
+        anchor: u32,
+        mut phase: PhaseTempConfig,
+        top_p: f32,
+        top_k: usize,
+        rng_state: &mut u64,
+    ) -> Result<Vec<u32>> {
+        let draft_temp = phase.effective_temp();
+        if phase.max_temp() <= 1e-4 || (!phase.has_phase_split() && draft_temp <= 1e-4) {
             return self.speculative_step_greedy_lane(lane, anchor);
         }
         let pos0 = self.lanes[lane].pos;
@@ -1365,11 +1390,11 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             .map(|m| m.draft_k)
         {
             if self.sc.verify.is_some() {
-                return self.speculative_step_mtp_sampled_lane(
+                return self.speculative_step_mtp_phase_lane(
                     lane,
                     anchor,
                     n_draft,
-                    temperature,
+                    phase,
                     top_p,
                     top_k,
                     rng_state,
@@ -1380,8 +1405,12 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             || self.sc.verify.is_none()
             || self.lanes[lane].pos + QWEN4_DFLASH_BLOCK >= self.lanes[lane].max_seq
         {
+            if draft_temp <= 1e-4 {
+                let next = self.decode_step_greedy_lane(lane, anchor)?;
+                return Ok(vec![next]);
+            }
             let lg = self.decode_step_lane(lane, anchor)?;
-            let next = sample_from_logits(lg, temperature, top_p, top_k, rng_state);
+            let next = sample_from_logits(lg, draft_temp, top_p, top_k, rng_state);
             return Ok(vec![next]);
         }
 
@@ -1390,18 +1419,31 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         let m = n_draft + 1;
         self.ensure_kv_pages_for(lane, pos0 + m)?;
         let t_draft = std::time::Instant::now();
-        let (drafts, q_dists) = self.dflash2.as_mut().unwrap().draft_tokens_sampled_lane(
-            lane,
-            &self.weights,
-            anchor,
-            pos0,
-            n_draft,
-            temperature,
-            top_p,
-            top_k,
-            rng_state,
-            self.compute_stream,
-        )?;
+        let (drafts, q_dists) = if draft_temp <= 1e-4 {
+            let d = self.dflash2.as_mut().unwrap().draft_tokens_lane(
+                lane,
+                &self.weights,
+                anchor,
+                pos0,
+                n_draft,
+                self.compute_stream,
+            )?;
+            let q = d.iter().map(|&tok| vec![(tok, 1.0f32)]).collect();
+            (d, q)
+        } else {
+            self.dflash2.as_mut().unwrap().draft_tokens_sampled_lane(
+                lane,
+                &self.weights,
+                anchor,
+                pos0,
+                n_draft,
+                draft_temp,
+                top_p,
+                top_k,
+                rng_state,
+                self.compute_stream,
+            )?
+        };
         self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
 
         let t_ver = std::time::Instant::now();
@@ -1427,8 +1469,9 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         )?;
         self.pager.commit_watched_route(lane, pos0, anchor);
 
-        // GPU `logits_filter_rows`: extracts only logits within `20 * T` of row_max (~16.5 KiB D2H
+        // GPU `logits_filter_rows`: extracts logits within `20 * filter_temp` of row_max (~16.5 KiB D2H
         // instead of 8 MiB D2H + 2M-float CPU softmax scan -> cuts verify_ms by ~3.5 ms/step!).
+        // Use `max_temp` across phases so a single GPU pass covers both thinking and answer rows.
         const FILTER_CAP: usize = 256;
         let vocab = self.cfg.vocab_size;
         let fbuf = self.sc.logits_filter_buf;
@@ -1438,7 +1481,12 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         let counts = fbuf.slice(d2h_base, m * 4);
         let out_idx = fbuf.slice(d2h_base + m * 4, m * FILTER_CAP * 4);
         let out_val = fbuf.slice(d2h_base + m * 4 + m * FILTER_CAP * 4, m * FILTER_CAP * 4);
-        let margin = 20.0 * temperature;
+        let filter_temp = if phase.has_phase_split() {
+            phase.max_temp()
+        } else {
+            draft_temp
+        };
+        let margin = 20.0 * filter_temp;
         self.backend.logits_filter_rows(
             out_idx,
             out_val,
@@ -1465,11 +1513,24 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         let word = |w: usize| u32::from_le_bytes(raw_filter[w * 4..(w + 1) * 4].try_into().unwrap());
         let idx_base = m;
         let val_base = m + m * FILTER_CAP;
-        let inv_t = 1.0 / temperature;
 
-        let row_probs = |r: usize| -> Result<Vec<(u32, f32)>> {
+        let row_probs_at = |r: usize, row_temp: f32| -> Result<Vec<(u32, f32)>> {
             let cnt = word(r) as usize;
             if cnt > 0 && cnt <= FILTER_CAP {
+                if row_temp <= 1e-4 {
+                    let mut best_id = word(idx_base + r * FILTER_CAP);
+                    let mut best_v = f32::from_bits(word(val_base + r * FILTER_CAP));
+                    for j in 1..cnt {
+                        let id = word(idx_base + r * FILTER_CAP + j);
+                        let v = f32::from_bits(word(val_base + r * FILTER_CAP + j));
+                        if v > best_v {
+                            best_v = v;
+                            best_id = id;
+                        }
+                    }
+                    return Ok(vec![(best_id, 1.0)]);
+                }
+                let inv_t = 1.0 / row_temp;
                 let mut cands = Vec::with_capacity(cnt);
                 for j in 0..cnt {
                     let id = word(idx_base + r * FILTER_CAP + j);
@@ -1489,69 +1550,21 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                     0,
                     self.compute_stream,
                 )?;
-                Ok(truncated_target_probs(&row, temperature, top_p, top_k))
+                if row_temp <= 1e-4 {
+                    Ok(vec![(argmax_logits(&row), 1.0)])
+                } else {
+                    Ok(truncated_target_probs(&row, row_temp, top_p, top_k))
+                }
             }
         };
 
-        // Exact lossless Leviathan speculative rejection sampling: accept `d` with prob `min(1, p(d)/q(d))`,
-        // otherwise sample from normalized residual `(p(x) - q(x))_+`.
-        let mut accepted_drafts = 0usize;
-        let mut emitted = Vec::with_capacity(QWEN4_DFLASH_BLOCK);
-        for i in 0..n_draft {
-            let mut probs = row_probs(i)?;
-            let d_tok = drafts[i];
-            let p_d = probs
-                .iter()
-                .find(|&&(id, _)| id == d_tok)
-                .map(|&(_, p)| p)
-                .unwrap_or(0.0);
-            let q_vec = &q_dists[i];
-            let q_d = q_vec
-                .iter()
-                .find(|&&(id, _)| id == d_tok)
-                .map(|&(_, q)| q)
-                .unwrap_or(1.0);
-            if next_uniform_f32(rng_state) * q_d < p_d {
-                emitted.push(d_tok);
-                accepted_drafts += 1;
-            } else {
-                let mut res_sum = 0.0f32;
-                for (id, p) in &mut probs {
-                    let q_i = q_vec
-                        .iter()
-                        .find(|&&(qid, _)| qid == *id)
-                        .map(|&(_, q)| q)
-                        .unwrap_or(0.0);
-                    *p = (*p - q_i).max(0.0);
-                    res_sum += *p;
-                }
-                let picked = if res_sum > 1e-12 {
-                    let target = next_uniform_f32(rng_state) * res_sum;
-                    let mut acc = 0.0f32;
-                    let mut out_id = probs[0].0;
-                    for &(id, p) in &probs {
-                        if p <= 0.0 {
-                            continue;
-                        }
-                        acc += p;
-                        out_id = id;
-                        if acc >= target {
-                            break;
-                        }
-                    }
-                    out_id
-                } else {
-                    let fb = row_probs(i)?;
-                    sample_from_probs(&fb, rng_state)
-                };
-                emitted.push(picked);
-                break;
-            }
-        }
-        if accepted_drafts == n_draft {
-            let bonus_probs = row_probs(n_draft)?;
-            emitted.push(sample_from_probs(&bonus_probs, rng_state));
-        }
+        let (emitted, accepted_drafts) = verify_speculative_window_with_phase(
+            &drafts,
+            &q_dists,
+            &mut phase,
+            row_probs_at,
+            rng_state,
+        )?;
 
         let keep = 1 + accepted_drafts;
         self.dflash_al_ema = 0.85 * self.dflash_al_ema + 0.15 * (accepted_drafts as f64);
@@ -1887,12 +1900,12 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn speculative_step_mtp_sampled_lane(
+    fn speculative_step_mtp_phase_lane(
         &mut self,
         lane: usize,
         anchor: u32,
         max_draft: usize,
-        temperature: f32,
+        mut phase: PhaseTempConfig,
         top_p: f32,
         top_k: usize,
         rng_state: &mut u64,
@@ -1900,22 +1913,37 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         let pos0 = self.lanes[lane].pos;
         let hc_h = self.cfg.hc_hidden_size();
         let vocab = self.cfg.vocab_size;
+        let draft_temp = phase.effective_temp();
         self.ensure_kv_pages_for(lane, pos0 + max_draft + 1)?;
 
         let t_draft = std::time::Instant::now();
-        let (drafts, q_dists) = self.mtp.as_mut().unwrap().draft_sampled_lane(
-            &self.cfg,
-            &self.weights,
-            &self.sc,
-            lane,
-            anchor,
-            max_draft,
-            temperature,
-            top_p,
-            top_k,
-            rng_state,
-            self.compute_stream,
-        )?;
+        let (drafts, q_dists) = if draft_temp <= 1e-4 {
+            let d = self.mtp.as_mut().unwrap().draft_greedy_lane(
+                &self.cfg,
+                &self.weights,
+                &self.sc,
+                lane,
+                anchor,
+                max_draft,
+                self.compute_stream,
+            )?;
+            let q = d.iter().map(|&tok| vec![(tok, 1.0f32)]).collect();
+            (d, q)
+        } else {
+            self.mtp.as_mut().unwrap().draft_sampled_lane(
+                &self.cfg,
+                &self.weights,
+                &self.sc,
+                lane,
+                anchor,
+                max_draft,
+                draft_temp,
+                top_p,
+                top_k,
+                rng_state,
+                self.compute_stream,
+            )?
+        };
         self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
 
         let n_draft = drafts.len();
@@ -1954,7 +1982,12 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         let counts = fbuf.slice(d2h_base, m * 4);
         let out_idx = fbuf.slice(d2h_base + m * 4, m * FILTER_CAP * 4);
         let out_val = fbuf.slice(d2h_base + m * 4 + m * FILTER_CAP * 4, m * FILTER_CAP * 4);
-        let margin = 20.0 * temperature;
+        let filter_temp = if phase.has_phase_split() {
+            phase.max_temp()
+        } else {
+            draft_temp
+        };
+        let margin = 20.0 * filter_temp;
         self.backend.logits_filter_rows(
             out_idx,
             out_val,
@@ -1981,11 +2014,24 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         let word = |w: usize| u32::from_le_bytes(raw_filter[w * 4..(w + 1) * 4].try_into().unwrap());
         let idx_base = m;
         let val_base = m + m * FILTER_CAP;
-        let inv_t = 1.0 / temperature;
 
-        let row_probs = |r: usize| -> Result<Vec<(u32, f32)>> {
+        let row_probs_at = |r: usize, row_temp: f32| -> Result<Vec<(u32, f32)>> {
             let cnt = word(r) as usize;
             if cnt > 0 && cnt <= FILTER_CAP {
+                if row_temp <= 1e-4 {
+                    let mut best_id = word(idx_base + r * FILTER_CAP);
+                    let mut best_v = f32::from_bits(word(val_base + r * FILTER_CAP));
+                    for j in 1..cnt {
+                        let id = word(idx_base + r * FILTER_CAP + j);
+                        let v = f32::from_bits(word(val_base + r * FILTER_CAP + j));
+                        if v > best_v {
+                            best_v = v;
+                            best_id = id;
+                        }
+                    }
+                    return Ok(vec![(best_id, 1.0)]);
+                }
+                let inv_t = 1.0 / row_temp;
                 let mut cands = Vec::with_capacity(cnt);
                 for j in 0..cnt {
                     let id = word(idx_base + r * FILTER_CAP + j);
@@ -2004,67 +2050,21 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                     0,
                     self.compute_stream,
                 )?;
-                Ok(truncated_target_probs(&row, temperature, top_p, top_k))
+                if row_temp <= 1e-4 {
+                    Ok(vec![(argmax_logits(&row), 1.0)])
+                } else {
+                    Ok(truncated_target_probs(&row, row_temp, top_p, top_k))
+                }
             }
         };
 
-        let mut accepted_drafts = 0usize;
-        let mut emitted = Vec::with_capacity(m);
-        for i in 0..n_draft {
-            let mut probs = row_probs(i)?;
-            let d_tok = drafts[i];
-            let p_d = probs
-                .iter()
-                .find(|&&(id, _)| id == d_tok)
-                .map(|&(_, p)| p)
-                .unwrap_or(0.0);
-            let q_vec = &q_dists[i];
-            let q_d = q_vec
-                .iter()
-                .find(|&&(id, _)| id == d_tok)
-                .map(|&(_, q)| q)
-                .unwrap_or(1.0);
-            if next_uniform_f32(rng_state) * q_d < p_d {
-                emitted.push(d_tok);
-                accepted_drafts += 1;
-            } else {
-                let mut res_sum = 0.0f32;
-                for (id, p) in &mut probs {
-                    let q_i = q_vec
-                        .iter()
-                        .find(|&&(qid, _)| qid == *id)
-                        .map(|&(_, q)| q)
-                        .unwrap_or(0.0);
-                    *p = (*p - q_i).max(0.0);
-                    res_sum += *p;
-                }
-                let picked = if res_sum > 1e-12 {
-                    let target = next_uniform_f32(rng_state) * res_sum;
-                    let mut acc = 0.0f32;
-                    let mut out_id = probs[0].0;
-                    for &(id, p) in &probs {
-                        if p <= 0.0 {
-                            continue;
-                        }
-                        acc += p;
-                        out_id = id;
-                        if acc >= target {
-                            break;
-                        }
-                    }
-                    out_id
-                } else {
-                    let fb = row_probs(i)?;
-                    sample_from_probs(&fb, rng_state)
-                };
-                emitted.push(picked);
-                break;
-            }
-        }
-        if accepted_drafts == n_draft {
-            let bonus_probs = row_probs(n_draft)?;
-            emitted.push(sample_from_probs(&bonus_probs, rng_state));
-        }
+        let (emitted, accepted_drafts) = verify_speculative_window_with_phase(
+            &drafts,
+            &q_dists,
+            &mut phase,
+            row_probs_at,
+            rng_state,
+        )?;
 
         let keep = 1 + accepted_drafts;
         self.dflash_al_ema = 0.85 * self.dflash_al_ema + 0.15 * (accepted_drafts as f64);
@@ -2389,6 +2389,170 @@ pub fn sample_from_logits_penalized(
     sample_from_logits(&adj, temperature, top_p, top_k, rng_state)
 }
 
+/// Phase-aware temperature configuration for lossless mid-window speculative verification.
+///
+/// Tracks `<think>` open/close transitions (plus optional early close on `<tool_call>`) inside a
+/// single DFlash2 / MTP verification window so tokens immediately after `</think>` (or `<tool_call>`)
+/// switch to `answer_temp` on the very next row — including `warm -> greedy` (`>0 -> 0`) and
+/// `greedy -> warm` (`0 -> >0`) transitions.
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseTempConfig {
+    pub in_think: bool,
+    pub think_temp: f32,
+    pub answer_temp: f32,
+    pub think_start_id: u32,
+    pub think_end_id: u32,
+    pub early_close_id: Option<u32>,
+}
+
+impl PhaseTempConfig {
+    /// Constant single-temperature config (zero phase switching).
+    pub fn constant(temperature: f32) -> Self {
+        Self {
+            in_think: false,
+            think_temp: temperature,
+            answer_temp: temperature,
+            think_start_id: u32::MAX,
+            think_end_id: u32::MAX,
+            early_close_id: None,
+        }
+    }
+
+    #[inline]
+    pub fn effective_temp(&self) -> f32 {
+        if self.in_think {
+            self.think_temp
+        } else {
+            self.answer_temp
+        }
+    }
+
+    #[inline]
+    pub fn has_phase_split(&self) -> bool {
+        (self.think_temp - self.answer_temp).abs() > 1e-4
+    }
+
+    #[inline]
+    pub fn max_temp(&self) -> f32 {
+        self.think_temp.max(self.answer_temp)
+    }
+
+    /// Updates `in_think` after emitting `tok`. Returns `true` if the phase flipped.
+    #[inline]
+    pub fn observe(&mut self, tok: u32) -> bool {
+        let prev = self.in_think;
+        if tok == self.think_start_id {
+            self.in_think = true;
+        } else if tok == self.think_end_id || self.early_close_id == Some(tok) {
+            self.in_think = false;
+        }
+        self.in_think != prev
+    }
+}
+
+/// Lossless Leviathan speculative rejection sampling across a verification window with mid-window
+/// phase-aware temperature switching (`warm -> cool`, `warm -> greedy`, `greedy -> warm`).
+///
+/// - `drafts`: proposed draft tokens `d_0 .. d_{k-1}`.
+/// - `q_dists`: draft proposal distributions for each position `i`. For greedy drafts, pass
+///   `vec![(drafts[i], 1.0)]` (exact one-hot proposal).
+/// - `phase`: starting phase before row `0` (already reflects `anchor`); updated in-place for every
+///   emitted token.
+/// - `row_probs_at(row_idx, row_temp)`: returns target distribution `p` for `row_idx` at `row_temp`
+///   (for `row_temp <= 1e-4`, returns one-hot `vec![(argmax, 1.0)]`).
+pub fn verify_speculative_window_with_phase<F>(
+    drafts: &[u32],
+    q_dists: &[Vec<(u32, f32)>],
+    phase: &mut PhaseTempConfig,
+    mut row_probs_at: F,
+    rng_state: &mut u64,
+) -> Result<(Vec<u32>, usize)>
+where
+    F: FnMut(usize, f32) -> Result<Vec<(u32, f32)>>,
+{
+    let n_draft = drafts.len();
+    let mut accepted_drafts = 0usize;
+    let mut emitted = Vec::with_capacity(n_draft + 1);
+    for i in 0..n_draft {
+        let row_temp = phase.effective_temp();
+        let mut probs = row_probs_at(i, row_temp)?;
+        let d_tok = drafts[i];
+        if row_temp <= 1e-4 {
+            // Exact greedy target `p = delta(argmax)`: accept iff draft equals argmax, else emit argmax.
+            let target_id = probs.first().map(|&(id, _)| id).unwrap_or(0);
+            emitted.push(target_id);
+            phase.observe(target_id);
+            if target_id == d_tok {
+                accepted_drafts += 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let p_d = probs
+            .iter()
+            .find(|&&(id, _)| id == d_tok)
+            .map(|&(_, p)| p)
+            .unwrap_or(0.0);
+        let q_vec = &q_dists[i];
+        let q_d = q_vec
+            .iter()
+            .find(|&&(id, _)| id == d_tok)
+            .map(|&(_, q)| q)
+            .unwrap_or(1.0);
+        if next_uniform_f32(rng_state) * q_d < p_d {
+            emitted.push(d_tok);
+            phase.observe(d_tok);
+            accepted_drafts += 1;
+        } else {
+            let mut res_sum = 0.0f32;
+            for (id, p) in &mut probs {
+                let q_i = q_vec
+                    .iter()
+                    .find(|&&(qid, _)| qid == *id)
+                    .map(|&(_, q)| q)
+                    .unwrap_or(0.0);
+                *p = (*p - q_i).max(0.0);
+                res_sum += *p;
+            }
+            let picked = if res_sum > 1e-12 {
+                let target = next_uniform_f32(rng_state) * res_sum;
+                let mut acc = 0.0f32;
+                let mut out_id = probs[0].0;
+                for &(id, p) in &probs {
+                    if p <= 0.0 {
+                        continue;
+                    }
+                    acc += p;
+                    out_id = id;
+                    if acc >= target {
+                        break;
+                    }
+                }
+                out_id
+            } else {
+                let fb = row_probs_at(i, row_temp)?;
+                sample_from_probs(&fb, rng_state)
+            };
+            emitted.push(picked);
+            phase.observe(picked);
+            break;
+        }
+    }
+    if accepted_drafts == n_draft {
+        let bonus_temp = phase.effective_temp();
+        let bonus_probs = row_probs_at(n_draft, bonus_temp)?;
+        let bonus_tok = if bonus_temp <= 1e-4 {
+            bonus_probs.first().map(|&(id, _)| id).unwrap_or(0)
+        } else {
+            sample_from_probs(&bonus_probs, rng_state)
+        };
+        emitted.push(bonus_tok);
+        phase.observe(bonus_tok);
+    }
+    Ok((emitted, accepted_drafts))
+}
+
 /// Validates and resolves `SMALLTIDE_KV_POOL_TOKENS` against `SMALLTIDE_MAX_SEQ`.
 /// - `0` (unset) defaults to `max_seq`.
 /// - Values smaller than `max_seq` are rejected with an explicit error.
@@ -2406,7 +2570,10 @@ pub fn resolve_kv_pool_tokens(kv_pool_tokens: usize, max_seq: usize) -> Result<u
 
 #[cfg(test)]
 mod kv_pool_config_tests {
-    use super::resolve_kv_pool_tokens;
+    use super::{
+        argmax_logits, resolve_kv_pool_tokens, truncated_target_probs,
+        verify_speculative_window_with_phase, PhaseTempConfig,
+    };
 
     #[test]
     fn kv_pool_defaults_to_max_seq_and_rejects_smaller() {
@@ -2415,5 +2582,220 @@ mod kv_pool_config_tests {
         assert_eq!(resolve_kv_pool_tokens(2_097_152, 1_048_576).unwrap(), 2_097_152);
         let err = resolve_kv_pool_tokens(524_288, 1_048_576).unwrap_err();
         assert!(err.to_string().contains("SMALLTIDE_KV_POOL_TOKENS"));
+    }
+
+    fn exact_softmax_row(logits: &[f32], temp: f32) -> Vec<(u32, f32)> {
+        if temp <= 1e-4 {
+            return vec![(argmax_logits(logits), 1.0)];
+        }
+        truncated_target_probs(logits, temp, 1.0, 0)
+    }
+
+    #[test]
+    fn phase_temp_config_transitions_and_early_close() {
+        let mut ph = PhaseTempConfig {
+            in_think: true,
+            think_temp: 0.93,
+            answer_temp: 0.60,
+            think_start_id: 10,
+            think_end_id: 11,
+            early_close_id: Some(12),
+        };
+        assert!(ph.has_phase_split());
+        assert!((ph.effective_temp() - 0.93).abs() < 1e-6);
+        assert!(!ph.observe(99));
+        assert!(ph.in_think);
+        // `</think>` flips immediately to answer_temp
+        assert!(ph.observe(11));
+        assert!(!ph.in_think);
+        assert!((ph.effective_temp() - 0.60).abs() < 1e-6);
+        // `<think>` re-opens thinking
+        assert!(ph.observe(10));
+        assert!(ph.in_think);
+        // `<tool_call>` early-closes thinking
+        assert!(ph.observe(12));
+        assert!(!ph.in_think);
+        assert!((ph.effective_temp() - 0.60).abs() < 1e-6);
+
+        let constant = PhaseTempConfig::constant(0.7);
+        assert!(!constant.has_phase_split());
+        assert!((constant.effective_temp() - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn verify_window_warm_to_cool_across_think_end() {
+        // Row 0 deterministically prefers `</think>` (id=1); row 1 has close logits [2.0, 1.4, 0.8]
+        // whose softmax at T=0.3 is sharply peaked (~0.87 / 0.12 / 0.01) vs T=1.2 (~0.52 / 0.31 / 0.18).
+        let row0 = [0.0f32, 30.0, 0.0];
+        let row1 = [2.0f32, 1.4, 0.8];
+        let expected_cool = exact_softmax_row(&row1, 0.3);
+        let q1 = vec![(0u32, 0.30), (1, 0.40), (2, 0.30)];
+
+        let mut counts = [0usize; 3];
+        let trials = 40_000usize;
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        for _ in 0..trials {
+            // Sample draft d1 from q1 so Leviathan rejection sampling is exact.
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
+            let d1 = if u < 0.30 {
+                0
+            } else if u < 0.70 {
+                1
+            } else {
+                2
+            };
+            let drafts = [1u32, d1];
+            let q_dists = vec![vec![(1u32, 1.0)], q1.clone()];
+            let mut ph = PhaseTempConfig {
+                in_think: true,
+                think_temp: 1.2,
+                answer_temp: 0.3,
+                think_start_id: 99,
+                think_end_id: 1,
+                early_close_id: None,
+            };
+            let (emitted, _) = verify_speculative_window_with_phase(
+                &drafts,
+                &q_dists,
+                &mut ph,
+                |r, t| {
+                    let logits = if r == 0 { &row0 } else { &row1 };
+                    Ok(exact_softmax_row(logits, t))
+                },
+                &mut rng,
+            )
+            .unwrap();
+            assert_eq!(emitted[0], 1);
+            assert!(!ph.in_think);
+            counts[emitted[1] as usize] += 1;
+        }
+        for &(id, p_exp) in &expected_cool {
+            let emp = counts[id as usize] as f32 / trials as f32;
+            assert!(
+                (emp - p_exp).abs() < 0.015,
+                "token {id}: empirical {emp:.4} vs expected cool {p_exp:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_window_warm_to_greedy_and_early_close() {
+        let row0_think_end = [0.0f32, 30.0, 0.0];
+        let row0_tool_call = [0.0f32, 0.0, 30.0];
+        let row1 = [1.0f32, 1.8, 1.2]; // exact argmax is 1
+        let q1 = vec![(0u32, 0.45), (1, 0.15), (2, 0.40)];
+        let mut rng = 0xCAFE_BABE_DEAD_BEEFu64;
+
+        for (boundary_tok, row0) in [(1u32, &row0_think_end), (2u32, &row0_tool_call)] {
+            for step in 0..2000usize {
+                let d1 = (step % 3) as u32;
+                let drafts = [boundary_tok, d1];
+                let q_dists = vec![vec![(boundary_tok, 1.0)], q1.clone()];
+                let mut ph = PhaseTempConfig {
+                    in_think: true,
+                    think_temp: 1.2,
+                    answer_temp: 0.0,
+                    think_start_id: 99,
+                    think_end_id: 1,
+                    early_close_id: Some(2),
+                };
+                let (emitted, accepted) = verify_speculative_window_with_phase(
+                    &drafts,
+                    &q_dists,
+                    &mut ph,
+                    |r, t| {
+                        let logits = if r == 0 { row0 } else { &row1 };
+                        Ok(exact_softmax_row(logits, t))
+                    },
+                    &mut rng,
+                )
+                .unwrap();
+                assert_eq!(emitted[0], boundary_tok);
+                assert_eq!(emitted[1], 1, "post-boundary row must emit exact argmax");
+                assert_eq!(accepted, if d1 == 1 { 2 } else { 1 });
+                assert!(!ph.in_think);
+            }
+        }
+    }
+
+    #[test]
+    fn verify_window_greedy_to_warm_across_think_end() {
+        // Row 0 is greedy (`think_temp = 0.0`) and emits `</think>` (id=1);
+        // Row 1 switches immediately to `answer_temp = 0.9` even though draft q1 is greedy one-hot!
+        let row0 = [0.0f32, 10.0, 0.0];
+        let row1 = [2.0f32, 1.5, 0.7];
+        let expected_warm = exact_softmax_row(&row1, 0.9);
+        let mut counts = [0usize; 3];
+        let trials = 40_000usize;
+        let mut rng = 0x0123_4567_89AB_CDEFu64;
+
+        for _ in 0..trials {
+            // Greedy one-hot draft proposes token 0 on row 1 (argmax) with q(0)=1.0.
+            let drafts = [1u32, 0u32];
+            let q_dists = vec![vec![(1u32, 1.0)], vec![(0u32, 1.0)]];
+            let mut ph = PhaseTempConfig {
+                in_think: true,
+                think_temp: 0.0,
+                answer_temp: 0.9,
+                think_start_id: 99,
+                think_end_id: 1,
+                early_close_id: None,
+            };
+            let (emitted, _) = verify_speculative_window_with_phase(
+                &drafts,
+                &q_dists,
+                &mut ph,
+                |r, t| {
+                    let logits = if r == 0 { &row0 } else { &row1 };
+                    Ok(exact_softmax_row(logits, t))
+                },
+                &mut rng,
+            )
+            .unwrap();
+            assert_eq!(emitted[0], 1);
+            counts[emitted[1] as usize] += 1;
+        }
+        for &(id, p_exp) in &expected_warm {
+            let emp = counts[id as usize] as f32 / trials as f32;
+            assert!(
+                (emp - p_exp).abs() < 0.015,
+                "token {id}: empirical {emp:.4} vs expected warm {p_exp:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_window_bonus_token_uses_post_think_temp() {
+        // Single draft token is `</think>` (accepted at warm temp); bonus row (r=1) must use greedy answer_temp=0.0.
+        let row0 = [0.0f32, 30.0, 0.0];
+        let row1 = [0.5f32, 0.9, 1.5]; // argmax is 2
+        let drafts = [1u32];
+        let q_dists = vec![vec![(1u32, 1.0)]];
+        let mut rng = 42u64;
+        for _ in 0..100 {
+            let mut ph = PhaseTempConfig {
+                in_think: true,
+                think_temp: 1.5,
+                answer_temp: 0.0,
+                think_start_id: 99,
+                think_end_id: 1,
+                early_close_id: None,
+            };
+            let (emitted, accepted) = verify_speculative_window_with_phase(
+                &drafts,
+                &q_dists,
+                &mut ph,
+                |r, t| {
+                    let logits = if r == 0 { &row0 } else { &row1 };
+                    Ok(exact_softmax_row(logits, t))
+                },
+                &mut rng,
+            )
+            .unwrap();
+            assert_eq!(accepted, 1);
+            assert_eq!(emitted, vec![1, 2]);
+            assert!(!ph.in_think);
+        }
     }
 }

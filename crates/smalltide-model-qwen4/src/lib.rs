@@ -24,7 +24,8 @@ pub mod weights;
 pub use config::Qwen4Config;
 pub use dflash2::{DFlash2KvSnapshot, Qwen4DFlash2Drafter, QWEN4_DFLASH_BLOCK};
 pub use engine::{
-    argmax_logits, sample_from_logits, sample_from_logits_penalized, BatchDecodeReq, Qwen4Engine,
+    argmax_logits, sample_from_logits, sample_from_logits_penalized,
+    verify_speculative_window_with_phase, BatchDecodeReq, PhaseTempConfig, Qwen4Engine,
     Qwen4EngineConfig, Qwen4SpecStats, Qwen4VramPressureStats,
 };
 pub use kv_pager::{Qwen4KvPagesSnapshot, Qwen4KvPool, QWEN4_KV_PAGE_POS};
