@@ -1198,6 +1198,196 @@ extern "C" __global__ void smalltide_qwen4_qsa_attn_reduce_f32(
 }
 
 // =================================================================================================
+// Tiled GQA-WMMA QSA attention for prefill (`rows >= 16`): one block computes one query row
+// for all 8 GQA heads of a KV head, sharing decoded FP16 K/V tiles (16 keys x 256 dims,
+// +8 half padding against LDS bank conflicts) across heads; the 2 warps split key tiles
+// round-robin and merge online-softmax state through LDS (same epilogue pattern as
+// `smalltide_attn_prefill_wmma`). Head dim is fixed at 256 (Qwen4 QSA geometry).
+// Grid: (n_kv_heads, rows), Block: 64 (2 Wave32 warps). Sparse-indexer compatible: logical
+// key tiles map through the same topk-group/tail selection as the scalar split kernel.
+// Numerics: Q pre-scaled by 0.0625, K scale per key applied to logits, V scale folded into
+// the FP16 V tile (keeps P in [0,1] without FP16 subnormal underflow), FP32 online softmax.
+// =================================================================================================
+extern "C" __global__ void smalltide_qwen4_qsa_attn_tiled_f32(
+    float* __restrict__ out,
+    const float* __restrict__ q,
+    const float* __restrict__ gate,
+    const uint8_t* __restrict__ k_cache,
+    const float* __restrict__ k_scales,
+    const uint8_t* __restrict__ v_cache,
+    const float* __restrict__ v_scales,
+    const uint32_t* __restrict__ page_table,
+    const uint32_t* __restrict__ topk_groups,
+    uint32_t n_q_heads,
+    uint32_t n_kv_heads,
+    uint32_t pos0,
+    uint32_t rows,
+    uint32_t budget_groups
+) {
+    uint32_t kvh = blockIdx.x;
+    uint32_t t = blockIdx.y;
+    if (kvh >= n_kv_heads || t >= rows) return;
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t nl = lane & 15u;
+    uint32_t half_ = lane >> 4;
+    uint32_t pos = pos0 + t;
+    uint32_t gqa = n_q_heads / n_kv_heads; // 8
+
+    uint32_t complete_groups = (pos + 1u) >> 2;
+    bool is_sparse = (topk_groups != nullptr) && (complete_groups > budget_groups);
+    uint32_t tail_start = complete_groups << 2;
+    uint32_t tail_len = (pos + 1u) - tail_start;
+    uint32_t sparse_main = budget_groups * 4u;
+    uint32_t n_keys = is_sparse ? (sparse_main + tail_len) : (pos + 1u);
+    const uint32_t* tg_row = is_sparse ? (topk_groups + static_cast<size_t>(t) * budget_groups) : nullptr;
+    auto key_pos = [&](uint32_t ki) -> uint32_t {
+        if (!is_sparse) return ki;
+        return (ki < sparse_main) ? ((tg_row[ki >> 2] << 2) | (ki & 3u)) : (tail_start + (ki - sparse_main));
+    };
+
+    __shared__ _Float16 s_p[2][16][16];
+    __shared__ _Float16 s_v[2][16][264];
+    __shared__ float s_m[2][16], s_l[2][16];
+    __shared__ float s_o[2][16][264];
+
+    // Q fragments: m-row = head index (lane & 15; heads 8..15 are zero padding), pre-scaled.
+    uint32_t qhA = kvh * gqa + nl;
+    bool validA = nl < gqa;
+    const float* qrow = q + (static_cast<size_t>(t) * n_q_heads + qhA) * 256u;
+    st_half8 qa[16];
+    #pragma unroll
+    for (uint32_t c = 0u; c < 16u; ++c) {
+        const float4* src = reinterpret_cast<const float4*>(qrow + c * 16u + half_ * 8u);
+        float4 u = validA ? src[0] : make_float4(0, 0, 0, 0), v = validA ? src[1] : make_float4(0, 0, 0, 0);
+        qa[c][0] = (_Float16)(u.x * 0.0625f); qa[c][1] = (_Float16)(u.y * 0.0625f);
+        qa[c][2] = (_Float16)(u.z * 0.0625f); qa[c][3] = (_Float16)(u.w * 0.0625f);
+        qa[c][4] = (_Float16)(v.x * 0.0625f); qa[c][5] = (_Float16)(v.y * 0.0625f);
+        qa[c][6] = (_Float16)(v.z * 0.0625f); qa[c][7] = (_Float16)(v.w * 0.0625f);
+    }
+
+    float m_run[8], l_run[8];
+    st_float8 o[16];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) { m_run[i] = -1e30f; l_run[i] = 0.0f; }
+    #pragma unroll
+    for (uint32_t c = 0u; c < 16u; ++c) o[c] = (st_float8){};
+
+    uint32_t n_tiles = (n_keys + 15u) >> 4;
+    for (uint32_t tile = warp; tile < n_tiles; tile += 2u) {
+        uint32_t k0 = tile * 16u;
+        uint32_t ki = k0 + nl;
+        bool kin = ki < n_keys;
+        uint32_t kvp = kin ? key_pos(ki) : 0u;
+        uint32_t slot = page_table[kvp / QWEN4_KV_PAGE_POS] * QWEN4_KV_PAGE_POS + (kvp % QWEN4_KV_PAGE_POS);
+        size_t head_slot = static_cast<size_t>(slot) * n_kv_heads + kvh;
+
+        // S = Q K^T over 16 dim chunks (this lane's key = nl).
+        st_float8 sacc0 = {}, sacc1 = {};
+        #pragma unroll
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            uint2 kw = kin ? *reinterpret_cast<const uint2*>(k_cache + head_slot * 256u + c * 16u + half_ * 8u) : make_uint2(0u, 0u);
+            float4 a = decode_fp8x4(kw.x), b = decode_fp8x4(kw.y);
+            st_half8 kf;
+            kf[0] = (_Float16)a.x; kf[1] = (_Float16)a.y; kf[2] = (_Float16)a.z; kf[3] = (_Float16)a.w;
+            kf[4] = (_Float16)b.x; kf[5] = (_Float16)b.y; kf[6] = (_Float16)b.z; kf[7] = (_Float16)b.w;
+            sacc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa[c], kf, sacc0);
+        }
+        (void)sacc1;
+        float kscale = kin ? k_scales[head_slot] : 0.0f;
+
+        // Logits, causal/sparse masks, online softmax (row max over the 16 key lanes) -> P in LDS.
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            uint32_t mi = half_ * 8u + i;
+            bool ok = (mi < gqa) && kin && (kvp <= pos);
+            float sc = ok ? sacc0[i] * kscale : -1e30f;
+            float mx = sc;
+            mx = fmaxf(mx, __shfl_xor(mx, 8, 32));
+            mx = fmaxf(mx, __shfl_xor(mx, 4, 32));
+            mx = fmaxf(mx, __shfl_xor(mx, 2, 32));
+            mx = fmaxf(mx, __shfl_xor(mx, 1, 32));
+            float mn = fmaxf(m_run[i], mx);
+            float al = expf(m_run[i] - mn);
+            float pv = ok ? expf(sc - mn) : 0.0f;
+            l_run[i] = l_run[i] * al + pv;
+            m_run[i] = mn;
+            #pragma unroll
+            for (uint32_t c = 0u; c < 16u; ++c) o[c][i] *= al;
+            s_p[warp][mi][nl] = (_Float16)pv;
+        }
+
+        // V tile [16 keys][256] FP8 -> scaled f16 into LDS (per warp).
+        #pragma unroll
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            uint32_t kir = k0 + r;
+            bool vin = kir < n_keys;
+            uint32_t kvpr = vin ? key_pos(kir) : 0u;
+            uint32_t vslot = page_table[kvpr / QWEN4_KV_PAGE_POS] * QWEN4_KV_PAGE_POS + (kvpr % QWEN4_KV_PAGE_POS);
+            size_t vhead = static_cast<size_t>(vslot) * n_kv_heads + kvh;
+            float vsc = vin ? v_scales[vhead] : 0.0f;
+            const uint32_t* vp = reinterpret_cast<const uint32_t*>(v_cache + vhead * 256u);
+            #pragma unroll
+            for (uint32_t dd = 0u; dd < 2u; ++dd) {
+                float4 vv = vin ? decode_fp8x4(vp[lane + dd * 32u]) : make_float4(0, 0, 0, 0);
+                s_v[warp][r][dd * 128u + lane * 4u + 0u] = (_Float16)(vv.x * vsc);
+                s_v[warp][r][dd * 128u + lane * 4u + 1u] = (_Float16)(vv.y * vsc);
+                s_v[warp][r][dd * 128u + lane * 4u + 2u] = (_Float16)(vv.z * vsc);
+                s_v[warp][r][dd * 128u + lane * 4u + 3u] = (_Float16)(vv.w * vsc);
+            }
+        }
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "wavefront");
+        st_half8 pa;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) pa[j] = s_p[warp][nl][half_ * 8u + j];
+        #pragma unroll
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            st_half8 vf;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) vf[j] = s_v[warp][half_ * 8u + j][c * 16u + nl];
+            o[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(pa, vf, o[c]);
+        }
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "wavefront");
+    }
+
+    // Publish per-warp (m, l, O) for the cross-warp merge.
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        float s = l_run[i];
+        s += __shfl_xor(s, 8, 32); s += __shfl_xor(s, 4, 32); s += __shfl_xor(s, 2, 32); s += __shfl_xor(s, 1, 32);
+        if (nl == 0u) { s_m[warp][half_ * 8u + i] = m_run[i]; s_l[warp][half_ * 8u + i] = s; }
+        #pragma unroll
+        for (uint32_t c = 0u; c < 16u; ++c) s_o[warp][half_ * 8u + i][c * 16u + nl] = o[c][i];
+    }
+    __syncthreads();
+
+    // Merge the 2 warps + sigmoid output gate; 64 threads = 16 head-rows x 4 dim-quarters.
+    uint32_t mrow = threadIdx.x >> 2;
+    uint32_t dpart = (threadIdx.x & 3u) * 64u;
+    if (mrow < gqa) {
+        uint32_t qh = kvh * gqa + mrow;
+        float mb = -1e30f;
+        for (uint32_t w = 0u; w < 2u; ++w) if (s_l[w][mrow] > 0.0f) mb = fmaxf(mb, s_m[w][mrow]);
+        float lb = 0.0f;
+        float fw[2];
+        for (uint32_t w = 0u; w < 2u; ++w) {
+            fw[w] = (s_l[w][mrow] > 0.0f) ? expf(s_m[w][mrow] - mb) : 0.0f;
+            lb += s_l[w][mrow] * fw[w];
+        }
+        float inv = (lb > 1e-30f) ? 1.0f / lb : 0.0f;
+        float* dst = out + (static_cast<size_t>(t) * n_q_heads + qh) * 256u + dpart;
+        const float* gp = gate + (static_cast<size_t>(t) * n_q_heads + qh) * 256u + dpart;
+        for (uint32_t d = 0u; d < 64u; ++d) {
+            float acc = fmaf(s_o[0][mrow][dpart + d], fw[0], 0.0f);
+            acc = fmaf(s_o[1][mrow][dpart + d], fw[1], acc);
+            dst[d] = acc * inv * sigmoid_f32(gp[d]);
+        }
+    }
+}
+
+// =================================================================================================
 // 6. MoE: 256-Expert Softmax Top-8 Router, 256-Expert GPU Row Grouper, Shared Expert Gate Add
 // =================================================================================================
 

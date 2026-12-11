@@ -90,6 +90,21 @@ VOPD: Serielle FMA-Ketten (z. B. `accum_w` in `hc_down_inj`) verhindern Dual-Iss
 4-Akkumulator-Strukturen (GEMV/down_inj-Warp-Variante) erlauben sie, brachten isoliert aber
 keinen Vorsprung, weil DRAM-limitiert.
 
+### Tiled-QSA-Prefill-Kernel: gebaut, gemessen, geparkt (2026-12-11)
+
+`smalltide_qwen4_qsa_attn_tiled_f32` (Block = 1 Query-Zeile × 8 GQA-Heads, 2 Warps splitten
+Key-Tiles, FP16-K/V-Tiles im LDS mit +8-Half-Padding, Online-Softmax in FP32, Sparse-Indexer
+identisch zum Split-Kernel) ist implementiert und registriert, aber **langsamer als der
+skalare Split-Kernel**: `--bench-prefill` 8192 tok 857 vs. 1059 tok/s (−19 %). Ursache:
+64-Thread-Blöcke bei ~52 KiB LDS ⇒ nur ~2 residenten Waves/CU; die LDS-Staging-Latenz wird
+nicht versteckt. Zusätzlich F16-Q/K-Rundung (_textdivergenz ab Zeichen 63 vs. Scalar-Pfad;
+Paritäts-Gate <1e-4 mit F16-WMMA prinzipiell nicht haltbar). Der Pfad ist jetzt per Default
+aus (`SMALLTIDE_QSA_TILED=1` zum Aktivieren). Für einen echten Gewinn bräuchte es
+AW=4-Warps mit FP8-V-Tiles + dim-gesplittetem Epilog (LDS ≤64 KiB) – separater Versuch,
+nicht Teil dieser Stufe. Der skalare Split-Kernel bleibt für Prefill der produktive Pfad;
+seine 34 ms/Chunk-Layer sind Latenz- (wave32_sum + expf seriell pro Key), nicht
+Bandbreiten-limitiert (K/V-Arbeitsmenge ~2 MiB im L2).
+
 ## Schritt 0 (Voraussetzung, klein): Kernel-/Segmentzeiten im Qwen4-Pfad sichtbar machen
 
 `SMALLTIDE_SEGTIME_KERNELS` bzw. Kernel-Timer existieren im HIP-Backend (`take_segment_times`/`take_kernel_times`, `crates/smalltide-backend-hip/src/backend.rs:405-467`), werden im Qwen4-Generate-Pfad aber nicht gedruckt (nur GLM5/Inkling nutzen sie).
