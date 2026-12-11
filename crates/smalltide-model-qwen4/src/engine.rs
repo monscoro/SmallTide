@@ -17,7 +17,7 @@ use crate::ple::PleNgramStore;
 use crate::state::{Qwen4KvSnapshot, Qwen4PrefixCheckpoint, Qwen4Scratch, Qwen4SeqState};
 use crate::vision::{Qwen4ImageSpan, Qwen4VisionEncodeStats, Qwen4VisionTower};
 use crate::weights::{DensePrecision, Qwen4DenseWeights, Qwen4OverlayReloadReport};
-use smalltide_core::{ComputeBackend, QueueKind, Result, Stream};
+use smalltide_core::{ComputeBackend, DeviceBuf, QueueKind, Result, Stream};
 use smalltide_tide::expert_map::ExpertMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -239,6 +239,9 @@ pub struct Qwen4Engine<B: ComputeBackend> {
     dflash_al_ema: f64,
     /// Optional explicit DFlash2 draft length override (`SMALLTIDE_SPEC_DRAFT_LEN`, `1..=7`).
     dflash_draft_override: Option<usize>,
+    /// Opt-in (`SMALLTIDE_LMHEAD_ARGMAX=1`): fused LM-head chunked argmax (greedy verify/decode
+    /// + Gumbel temperature sampling) instead of materializing [rows, vocab] logits.
+    lmhead_fused_argmax: bool,
 }
 
 impl<B: ComputeBackend> Qwen4Engine<B> {
@@ -453,6 +456,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             logits_host: vec![0.0f32; 0],
             dflash_ctx_pos: vec![0usize; num_lanes],
             dflash_al_ema: 3.0,
+            lmhead_fused_argmax: std::env::var("SMALLTIDE_LMHEAD_ARGMAX").map_or(false, |v| v.trim() == "1"),
             dflash_draft_override: std::env::var("SMALLTIDE_SPEC_DRAFT_LEN")
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
@@ -1163,6 +1167,55 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         Ok(&self.logits_host)
     }
 
+    fn lmhead_fp8_bufs(&self) -> Option<(DeviceBuf, DeviceBuf, usize, usize)> {
+        match &self.weights.lm_head {
+            crate::weights::Qwen4LinearWeight::Fp8 { w, scales, n_rows, k_cols } => {
+                Some((*w, *scales, *n_rows, *k_cols))
+            }
+            _ => None,
+        }
+    }
+
+    fn lmhead_fused_usable(&self) -> bool {
+        self.lmhead_fused_argmax && self.lmhead_fp8_bufs().is_some()
+    }
+
+    /// Fused LM-head argmax over `sc.x_mixed[0..rows]` (chunked, no logits materialization).
+    /// Partials reuse the head of the `sc.logits` scratch buffer (never materialized as logits
+    /// on this path). `mode` 0 = greedy, 1 = Gumbel-Max (`inv_temps` required).
+    fn fused_lmhead_argmax(
+        &self,
+        rows: usize,
+        mode: u32,
+        inv_temps: Option<DeviceBuf>,
+        seed: u64,
+        step: u64,
+    ) -> Result<()> {
+        let (w, scales, vocab, k_cols) = self.lmhead_fp8_bufs().ok_or_else(|| {
+            smalltide_core::SmallTideError::Unsupported("fused lm_head argmax requires FP8 lm_head".into())
+        })?;
+        let n_chunks = vocab.div_ceil(128);
+        let part_val = self.sc.logits;
+        let part_idx = self.sc.logits.slice(rows * n_chunks * 4, rows * n_chunks * 4);
+        self.backend.qwen4_lmhead_argmax(
+            self.sc.argmax_ids,
+            part_val,
+            part_idx,
+            self.sc.x_mixed,
+            w,
+            scales,
+            inv_temps,
+            rows,
+            vocab,
+            k_cols,
+            128,
+            mode,
+            seed,
+            step,
+            self.compute_stream,
+        )
+    }
+
     /// Fast GPU-side greedy argmax decode step on lane `0`.
     pub fn decode_step_greedy(&mut self, token: u32) -> Result<u32> {
         self.decode_step_greedy_lane(0, token)
@@ -1177,6 +1230,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         } else {
             None
         };
+        let fused_lm = self.lmhead_fused_usable();
         qwen4_forward_rows(
             &*self.backend,
             &self.cfg,
@@ -1187,7 +1241,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             &mut self.lanes[lane],
             &self.sc,
             &[token],
-            1,
+            if fused_lm { 0 } else { 1 },
             tap_layers,
             self.tap_mode,
             false,
@@ -1209,14 +1263,98 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 self.compute_stream,
             )?;
         }
-        self.backend.argmax_rows_fast(
-            self.sc.argmax_ids,
-            self.sc.argmax_scratch,
-            self.sc.logits,
-            1,
-            self.cfg.vocab_size,
+        if fused_lm {
+            self.fused_lmhead_argmax(1, 0, None, 0, 0)?;
+        } else {
+            self.backend.argmax_rows_fast(
+                self.sc.argmax_ids,
+                self.sc.argmax_scratch,
+                self.sc.logits,
+                1,
+                self.cfg.vocab_size,
+                self.compute_stream,
+            )?;
+        }
+        let mut out_id = [0u8; 4];
+        self.backend
+            .memcpy_d2h_sync(&mut out_id, self.sc.argmax_ids, 0, self.compute_stream)?;
+        Ok(u32::from_le_bytes(out_id))
+    }
+
+    /// Temperature-only sampled decode step via the fused LM-head Gumbel-Max kernel
+    /// (valid only for pure temperature sampling: no top-p/top-k/repetition penalty;
+    /// those keep using `decode_step_lane` + `sample_from_logits(_penalized)`).
+    /// Falls back to the logits path when the fused kernel is unavailable.
+    pub fn decode_step_gumbel_lane(
+        &mut self,
+        lane: usize,
+        token: u32,
+        temperature: f32,
+        seed: u64,
+        step: u64,
+    ) -> Result<u32> {
+        if temperature <= 1e-4 || !self.lmhead_fused_usable() {
+            if temperature <= 1e-4 {
+                return self.decode_step_greedy_lane(lane, token);
+            }
+            let mut rng = seed | 1;
+            let logits = self.decode_step_lane(lane, token)?.to_vec();
+            return Ok(sample_from_logits(&logits, temperature, 1.0, 0, &mut rng));
+        }
+        let pos0 = self.lanes[lane].pos;
+        self.ensure_kv_pages_for(lane, pos0 + 1)?;
+        let tap_layers = if self.dflash2.is_some() {
+            Some(&QWEN4_DFLASH_TAP_LAYERS)
+        } else {
+            None
+        };
+        qwen4_forward_rows(
+            &*self.backend,
+            &self.cfg,
+            &self.weights,
+            self.ple.as_ref(),
+            &mut self.pager,
+            &mut self.kv_pool,
+            &mut self.lanes[lane],
+            &self.sc,
+            &[token],
+            0,
+            tap_layers,
+            self.tap_mode,
+            false,
             self.compute_stream,
         )?;
+        self.pager.commit_watched_route(lane, pos0, token);
+        if let Some(ref mut df) = self.dflash2 {
+            df.commit_context_lane(lane, &self.sc.dflash_taps, pos0, 1, self.compute_stream)?;
+            self.dflash_ctx_pos[lane] = self.lanes[lane].pos;
+        }
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.on_target_chunk(
+                &self.cfg,
+                &self.weights,
+                &self.sc,
+                lane,
+                &[token],
+                self.lanes[lane].pos,
+                self.compute_stream,
+            )?;
+        }
+        // Upload 1/T into the argmax scratch words (stream-ordered before the kernel).
+        let inv_t = (1.0f32 / temperature).to_le_bytes();
+        unsafe {
+            let sl = self.backend.pinned_as_mut_slice(self.sc.pinned_in)?;
+            sl[..4].copy_from_slice(&inv_t);
+        }
+        self.backend.memcpy_h2d_async(
+            self.sc.argmax_scratch,
+            0,
+            self.sc.pinned_in,
+            0,
+            4,
+            self.compute_stream,
+        )?;
+        self.fused_lmhead_argmax(1, 1, Some(self.sc.argmax_scratch), seed, step)?;
         let mut out_id = [0u8; 4];
         self.backend
             .memcpy_d2h_sync(&mut out_id, self.sc.argmax_ids, 0, self.compute_stream)?;
@@ -1284,6 +1422,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         block.push(anchor);
         block.extend_from_slice(&drafts);
 
+        let fused_lm = self.lmhead_fused_usable();
         qwen4_forward_rows(
             &*self.backend,
             &self.cfg,
@@ -1294,7 +1433,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             &mut self.lanes[lane],
             &self.sc,
             &block,
-            m,
+            if fused_lm { 0 } else { m },
             Some(&QWEN4_DFLASH_TAP_LAYERS),
             self.tap_mode,
             true,
@@ -1302,14 +1441,18 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         )?;
         self.pager.commit_watched_route(lane, pos0, anchor);
 
-        self.backend.argmax_rows_fast(
-            self.sc.argmax_ids,
-            self.sc.argmax_scratch,
-            self.sc.logits,
-            m,
-            self.cfg.vocab_size,
-            self.compute_stream,
-        )?;
+        if fused_lm {
+            self.fused_lmhead_argmax(m, 0, None, 0, 0)?;
+        } else {
+            self.backend.argmax_rows_fast(
+                self.sc.argmax_ids,
+                self.sc.argmax_scratch,
+                self.sc.logits,
+                m,
+                self.cfg.vocab_size,
+                self.compute_stream,
+            )?;
+        }
         let mut raw_ids = [0u8; QWEN4_DFLASH_BLOCK * 4];
         self.backend
             .memcpy_d2h_sync(&mut raw_ids[..m * 4], self.sc.argmax_ids, 0, self.compute_stream)?;

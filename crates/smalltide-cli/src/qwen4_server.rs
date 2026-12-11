@@ -746,6 +746,12 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
         } else {
             let next = if temperature <= 1e-4 {
                 engine.decode_step_greedy(cur).expect("decode_step_greedy failed")
+            } else if std::env::var_os("SMALLTIDE_LMHEAD_GUMBEL").is_some() {
+                // Opt-in pure-temperature sampling via fused LM-head Gumbel-Max
+                // (bypasses the top_p/top_k truncation below by design).
+                engine
+                    .decode_step_gumbel_lane(0, cur, temperature, rng, generated.len() as u64)
+                    .expect("decode_step_gumbel failed")
             } else {
                 let lg = engine.decode_step(cur).expect("decode_step failed");
                 sample_from_logits(lg, temperature, 0.95, 20, &mut rng)

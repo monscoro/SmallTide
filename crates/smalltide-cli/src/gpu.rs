@@ -185,6 +185,10 @@ impl ComputeBackend for GpuBackend {
             GpuBackend::Cuda(b) => ComputeBackend::take_segment_times(b),
         }
     }
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_lmhead_argmax(&self, out_token: DeviceBuf, part_val: DeviceBuf, part_idx: DeviceBuf, x: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf, inv_temps: Option<DeviceBuf>, rows: usize, vocab: usize, k_cols: usize, chunk_cols: usize, mode: u32, seed: u64, step: u64, stream: Stream) -> Result<()> {
+        fwd!(self, qwen4_lmhead_argmax(out_token, part_val, part_idx, x, w_fp8, row_scales, inv_temps, rows, vocab, k_cols, chunk_cols, mode, seed, step, stream))
+    }
     fn device_info(&self) -> Result<DeviceInfo> { fwd!(self, device_info()) }
     fn resident_vram_info(&self) -> Option<(u64, u64)> { fwd!(self, resident_vram_info()) }
     fn alloc_device(&self, size_bytes: usize) -> Result<DeviceBuf> { fwd!(self, alloc_device(size_bytes)) }

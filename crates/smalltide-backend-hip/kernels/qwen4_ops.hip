@@ -2371,3 +2371,175 @@ extern "C" __global__ void smalltide_qwen4_gdn_recurrent_rollback_batch_f32(
     s4[static_cast<size_t>(v0 + 2u) * 32u + lane] = s2;
     s4[static_cast<size_t>(v0 + 3u) * 32u + lane] = s3;
 }
+
+// =================================================================================================
+// Fused LM-head chunked argmax (plasm `k_lmhead_q4_0_b4_r128` technique): computes FP8 logits
+// on the fly per 128-wide vocab chunk and tracks the running max in registers - no
+// [rows, vocab] logits buffer ever materializes in VRAM (saves ~2 x rows x vocab x 4 B of
+// GDDR6 traffic + Infinity-Cache thrash per step on 16 GB cards).
+//   mode 0 (greedy):  score = logit
+//   mode 1 (gumbel):  score = logit * inv_temps[row] + (-log(-log(u))), u from Philox4x32-10
+//                     keyed by (seed, step) and countered by (col, row) - exact temperature
+//                     sampling without any logits buffer (top-p/top-k/repetition stay on the
+//                     existing logits path; they need the full distribution).
+// Grid: (n_chunks, 1), Block: 128 (4 Wave32 warps, each owns chunk_cols/4 vocab rows).
+// All `rows` (<=8) share each weight load: a warp loads a vocab row's FP8 chunk once and
+// dots it against every token row's activation segment (L1-resident), so the 508 MB
+// lm_head weight matrix streams exactly once per step - like the GEMM it replaces.
+// part_val/part_idx: [rows, n_chunks] partial maxima written by this kernel.
+// =================================================================================================
+__device__ __forceinline__ float philox_gumbel(uint32_t col, uint32_t row, uint32_t step_lo,
+                                                uint32_t step_hi, uint32_t key0, uint32_t key1) {
+    uint32_t ctr0 = col, ctr1 = row, ctr2 = step_lo, ctr3 = step_hi;
+    #pragma unroll
+    for (int i = 0; i < 10; ++i) {
+        uint64_t p0 = (uint64_t)0xD2511F53u * ctr0;
+        uint64_t p1 = (uint64_t)0xCD9E8D57u * ctr2;
+        uint32_t r0 = (uint32_t)(p0 >> 32) ^ ctr1 ^ key0;
+        uint32_t r1 = (uint32_t)p0;
+        uint32_t r2 = (uint32_t)(p1 >> 32) ^ ctr3 ^ key1;
+        uint32_t r3 = (uint32_t)p1;
+        ctr0 = r0; ctr1 = r1; ctr2 = r2; ctr3 = r3;
+        key0 += 0x9E3779B9u;
+        key1 += 0xBB67AE85u;
+    }
+    float u = (float)(ctr0 >> 8) * (1.0f / 16777216.0f); // [0, 1)
+    u = fminf(1.0f - u, 1.0f - 1e-7f);                    // (0, 1)
+    u = fmaxf(u, 1e-7f);
+    return -logf(-logf(u));
+}
+
+extern "C" __global__ void smalltide_qwen4_lmhead_argmax_f32(
+    float* __restrict__ part_val,
+    uint32_t* __restrict__ part_idx,
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scales,
+    const float* __restrict__ inv_temps,
+    uint32_t rows,
+    uint32_t vocab,
+    uint32_t k_cols,
+    uint32_t chunk_cols,
+    uint32_t mode,
+    uint32_t seed_lo,
+    uint32_t seed_hi,
+    uint32_t step_lo,
+    uint32_t step_hi
+) {
+    uint32_t chunk = blockIdx.x;
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    if (rows > 8u) return; // contract: rows <= 8 (verify/decode widths)
+    uint32_t per_warp = chunk_cols >> 2;
+    uint32_t v_base = chunk * chunk_cols + warp * per_warp;
+    uint32_t v_end = min(v_base + per_warp, vocab);
+    uint32_t n_chunks = (vocab + chunk_cols - 1u) / chunk_cols;
+
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    uint32_t k16 = k_cols >> 4;
+
+    float best_val[8];
+    uint32_t best_idx[8];
+    #pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        best_val[r] = -3.4028235e38f;
+        best_idx[r] = v_base;
+    }
+    for (uint32_t v = v_base; v < v_end; ++v) {
+        const uint4* w4 = reinterpret_cast<const uint4*>(w_fp8 + static_cast<size_t>(v) * k_cols);
+        // Load this row's weight chunks for this lane once (4 chunks/lane at K=2048),
+        // decode once, then dot against every token row (x segments are L1-resident).
+        uint4 wv[4];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            uint32_t c = lane + i * 32u;
+            wv[i] = (c < k16) ? w4[c] : make_uint4(0u, 0u, 0u, 0u);
+        }
+        float sc_w = row_scales[v];
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const float4* xr = x4 + static_cast<size_t>(r) * (k_cols >> 2);
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                uint32_t c = lane + i * 32u;
+                if (c >= k16) break;
+                uint32_t base4 = c << 2;
+                float4 xv0 = xr[base4 + 0], xv1 = xr[base4 + 1], xv2 = xr[base4 + 2], xv3 = xr[base4 + 3];
+                float4 f0 = decode_fp8x4(wv[i].x), f1 = decode_fp8x4(wv[i].y), f2 = decode_fp8x4(wv[i].z), f3 = decode_fp8x4(wv[i].w);
+                a0 = fmaf(f0.x, xv0.x, a0); a0 = fmaf(f0.y, xv0.y, a0); a0 = fmaf(f0.z, xv0.z, a0); a0 = fmaf(f0.w, xv0.w, a0);
+                a1 = fmaf(f1.x, xv1.x, a1); a1 = fmaf(f1.y, xv1.y, a1); a1 = fmaf(f1.z, xv1.z, a1); a1 = fmaf(f1.w, xv1.w, a1);
+                a2 = fmaf(f2.x, xv2.x, a2); a2 = fmaf(f2.y, xv2.y, a2); a2 = fmaf(f2.z, xv2.z, a2); a2 = fmaf(f2.w, xv2.w, a2);
+                a3 = fmaf(f3.x, xv3.x, a3); a3 = fmaf(f3.y, xv3.y, a3); a3 = fmaf(f3.z, xv3.z, a3); a3 = fmaf(f3.w, xv3.w, a3);
+            }
+            float logit = wave32_sum((a0 + a1) + (a2 + a3)) * sc_w;
+            if (lane == 0u) {
+                float score = logit;
+                if (mode == 1u) {
+                    score = logit * inv_temps[r] + philox_gumbel(v, r, step_lo, step_hi, seed_lo, seed_hi);
+                }
+                if (score > best_val[r]) {
+                    best_val[r] = score;
+                    best_idx[r] = v;
+                }
+            }
+        }
+    }
+
+    __shared__ float s_val[8][4];
+    __shared__ uint32_t s_idx[8][4];
+    if (lane == 0u) {
+        for (uint32_t r = 0u; r < rows; ++r) {
+            s_val[r][warp] = best_val[r];
+            s_idx[r][warp] = best_idx[r];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        for (uint32_t r = 0u; r < rows; ++r) {
+            float bv = s_val[r][0];
+            uint32_t bi = s_idx[r][0];
+            for (uint32_t w = 1u; w < 4u; ++w) {
+                if (s_val[r][w] > bv) {
+                    bv = s_val[r][w];
+                    bi = s_idx[r][w];
+                }
+            }
+            part_val[static_cast<size_t>(r) * n_chunks + chunk] = bv;
+            part_idx[static_cast<size_t>(r) * n_chunks + chunk] = bi;
+        }
+    }
+}
+
+// Final reduction of the chunked partials: one Wave32 per row.
+extern "C" __global__ void smalltide_qwen4_argmax_reduce_f32(
+    uint32_t* __restrict__ out_token,
+    const float* __restrict__ part_val,
+    const uint32_t* __restrict__ part_idx,
+    uint32_t rows,
+    uint32_t n_chunks
+) {
+    uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+    uint32_t lane = threadIdx.x & 31u;
+    float best = -3.4028235e38f;
+    uint32_t best_idx = 0u;
+    const float* pv = part_val + static_cast<size_t>(row) * n_chunks;
+    const uint32_t* pi = part_idx + static_cast<size_t>(row) * n_chunks;
+    for (uint32_t c = lane; c < n_chunks; c += 32u) {
+        float v = pv[c];
+        if (v > best) {
+            best = v;
+            best_idx = pi[c];
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down(best, off, 32);
+        uint32_t oi = __shfl_down(best_idx, off, 32);
+        if (ov > best) {
+            best = ov;
+            best_idx = oi;
+        }
+    }
+    if (lane == 0u) out_token[row] = best_idx;
+}

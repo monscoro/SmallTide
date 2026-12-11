@@ -451,6 +451,32 @@ pub trait ComputeBackend: Send + Sync {
         Vec::new()
     }
 
+    /// Fused FP8 LM-head chunked argmax (no logits materialization): writes the winning
+    /// token id per row into `out_token`. `mode` 0 = greedy, 1 = Gumbel-Max temperature
+    /// sampling (`inv_temps` = [rows] f32 device buffer, `seed`/`step` key the Philox PRNG).
+    /// `part_val`/`part_idx` are caller scratch of `[rows, ceil(vocab/chunk_cols)]`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_lmhead_argmax(
+        &self,
+        _out_token: DeviceBuf,
+        _part_val: DeviceBuf,
+        _part_idx: DeviceBuf,
+        _x: DeviceBuf,
+        _w_fp8: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _inv_temps: Option<DeviceBuf>,
+        _rows: usize,
+        _vocab: usize,
+        _k_cols: usize,
+        _chunk_cols: usize,
+        _mode: u32,
+        _seed: u64,
+        _step: u64,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_lmhead_argmax".into()))
+    }
+
     // --- Core Neural Ops ---
     fn rms_norm(
         &self,
