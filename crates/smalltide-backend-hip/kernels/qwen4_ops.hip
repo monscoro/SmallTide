@@ -2733,3 +2733,56 @@ extern "C" __global__ void smalltide_qwen4_argmax_reduce_f32(
     }
     if (lane == 0u) out_token[row] = best_idx;
 }
+
+// =================================================================================================
+// Mapped coherent ring publish kernels (step 4): GPU-producer side of the zero-copy route /
+// final-token transport. Layout must match pager.rs MAPPED_* constants:
+//   step slot stride 20608 B; layer slot stride 512 B (ids u16[64] @0, weights f32[64] @128,
+//   ready_seq u64 @448); final slot @20480 (token_ids u32[8] @0, max_logits f32[8] @32,
+//   ready_seq u64 @64). Payload first, __threadfence_system(), flag last - the system-scope
+//   fence is what flushes stores across the PCIe root complex on WDDM.
+// =================================================================================================
+extern "C" __global__ void smalltide_qwen4_route_publish_f32(
+    uint8_t* __restrict__ mapped_step,
+    const uint32_t* __restrict__ route,
+    uint32_t layer,
+    uint32_t rows,
+    uint64_t seq
+) {
+    if (threadIdx.x != 0u || blockIdx.x != 0u) return;
+    uint8_t* slot = mapped_step + layer * 512u;
+    uint16_t* ids = reinterpret_cast<uint16_t*>(slot);
+    float* wts = reinterpret_cast<float*>(slot + 128u);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            ids[r * 8u + k] = (uint16_t)route[r * 16u + k];
+            wts[r * 8u + k] = __uint_as_float(route[r * 16u + 8u + k]);
+        }
+    }
+    __threadfence_system();
+    *reinterpret_cast<volatile uint64_t*>(slot + 448u) = seq;
+    __threadfence_system();
+}
+
+extern "C" __global__ void smalltide_qwen4_token_publish_f32(
+    uint8_t* __restrict__ mapped_final,
+    const uint32_t* __restrict__ argmax_ids,
+    const float* __restrict__ part_val,
+    uint32_t rows,
+    uint32_t n_chunks,
+    uint64_t seq
+) {
+    if (threadIdx.x != 0u || blockIdx.x != 0u) return;
+    uint32_t* tids = reinterpret_cast<uint32_t*>(mapped_final);
+    float* tvals = reinterpret_cast<float*>(mapped_final + 32u);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        tids[r] = argmax_ids[r];
+        float mx = -3.4028235e38f;
+        const float* pv = part_val + static_cast<size_t>(r) * n_chunks;
+        for (uint32_t c = 0u; c < n_chunks; ++c) mx = fmaxf(mx, pv[c]);
+        tvals[r] = mx;
+    }
+    __threadfence_system();
+    *reinterpret_cast<volatile uint64_t*>(mapped_final + 64u) = seq;
+    __threadfence_system();
+}

@@ -12,7 +12,7 @@ use crate::mtp::Qwen4MtpDrafter;
 use crate::packer::{
     detect_qwen4_expert_dtype, pack_qwen4_model, qwen4_slab_layout, qwen4_stide_filename,
 };
-use crate::pager::{Qwen4BulkRebalanceReport, Qwen4TidePager, Qwen4TidePagerConfig};
+use crate::pager::{Qwen4BulkRebalanceReport, Qwen4TidePager, Qwen4TidePagerConfig, MAPPED_FINAL_OFF};
 use crate::ple::PleNgramStore;
 use crate::state::{Qwen4KvSnapshot, Qwen4PrefixCheckpoint, Qwen4Scratch, Qwen4SeqState};
 use crate::vision::{Qwen4ImageSpan, Qwen4VisionEncodeStats, Qwen4VisionTower};
@@ -1275,6 +1275,32 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 self.compute_stream,
             )?;
         }
+        if fused_lm {
+            if let Some((seq, step_dev)) = self.pager.ring_current() {
+                let n_chunks = self.cfg.vocab_size.div_ceil(128);
+                let final_dev = step_dev.slice(MAPPED_FINAL_OFF, 128);
+                if self
+                    .backend
+                    .qwen4_publish_tokens_mapped(
+                        self.sc.argmax_ids,
+                        self.sc.logits,
+                        final_dev,
+                        1,
+                        n_chunks,
+                        seq,
+                        self.compute_stream,
+                    )
+                    .is_ok()
+                {
+                    let _ = self.backend.record_event(self.pager.route_ready_event, self.compute_stream);
+                    if let Some((ids, _)) = self.pager.ring_poll_tokens(1, seq) {
+                        if let Some(&id) = ids.first() {
+                            return Ok(id);
+                        }
+                    }
+                }
+            }
+        }
         let mut out_id = [0u8; 4];
         self.backend
             .memcpy_d2h_sync(&mut out_id, self.sc.argmax_ids, 0, self.compute_stream)?;
@@ -1453,14 +1479,44 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 self.compute_stream,
             )?;
         }
-        let mut raw_ids = [0u8; QWEN4_DFLASH_BLOCK * 4];
-        self.backend
-            .memcpy_d2h_sync(&mut raw_ids[..m * 4], self.sc.argmax_ids, 0, self.compute_stream)?;
-        self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
-        let mut target_preds = [0u32; QWEN4_DFLASH_BLOCK];
-        for i in 0..m {
-            target_preds[i] = u32::from_le_bytes(raw_ids[i * 4..i * 4 + 4].try_into().unwrap());
+        // Mapped ring final-token readback (fused path only; falls back to D2H sync).
+        let mut mapped_ids: Option<Vec<u32>> = None;
+        if fused_lm {
+            if let Some((seq, step_dev)) = self.pager.ring_current() {
+                let n_chunks = self.cfg.vocab_size.div_ceil(128);
+                let final_dev = step_dev.slice(MAPPED_FINAL_OFF, 128);
+                if self
+                    .backend
+                    .qwen4_publish_tokens_mapped(
+                        self.sc.argmax_ids,
+                        self.sc.logits,
+                        final_dev,
+                        m,
+                        n_chunks,
+                        seq,
+                        self.compute_stream,
+                    )
+                    .is_ok()
+                {
+                    let _ = self.backend.record_event(self.pager.route_ready_event, self.compute_stream);
+                    mapped_ids = self.pager.ring_poll_tokens(m, seq).map(|(ids, _)| ids);
+                }
+            }
         }
+        let mut target_preds = [0u32; QWEN4_DFLASH_BLOCK];
+        if let Some(ids) = mapped_ids {
+            for i in 0..m {
+                target_preds[i] = ids[i];
+            }
+        } else {
+            let mut raw_ids = [0u8; QWEN4_DFLASH_BLOCK * 4];
+            self.backend
+                .memcpy_d2h_sync(&mut raw_ids[..m * 4], self.sc.argmax_ids, 0, self.compute_stream)?;
+            for i in 0..m {
+                target_preds[i] = u32::from_le_bytes(raw_ids[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+        }
+        self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
 
         let mut accepted_drafts = 0usize;
         let mut emitted = Vec::with_capacity(m);
