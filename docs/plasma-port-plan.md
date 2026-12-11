@@ -61,6 +61,35 @@ durch das naive Bench-Layout (A-Tile-Reload pro N-Block) gedrückt – für eine
 gegen den echten SmallTide-Kernel nötig, nicht gegen diesen Bench-Zwilling. Gate (≥1,5×) damit
 **nicht pauschal erfüllt**, aber die Richtung (dichte GEMMs statt MoE) bestätigt.
 
+### VGPR-Audit (2026-12-11, aus HSACO-Symbolen `.num_vgpr`, Schwelle 128 VGPR ≈ ≤8 Waves/SIMD32)
+
+| Kernel | VGPR | Pfad |
+|---|---:|---|
+| `qwen4_hc_down_inj_fp8_f32` (R1-only-Variante: 45) | 101 | Plain-Decode HC |
+| `qwen4_hc_up_mix_reduce_fp8_f32` / `_wmma` | 49 / 49 | HC (68 SGPR im F32-Fall) |
+| `moe_w13_grouped_wmma2`, `moe_w2_grouped_wmma2` | 83 / 83 | Spec-MoE (35 %) |
+| `gemv_multi_wmma` / `gemv_fp8_e4m3_f32` / `gemv_multi` | 70 / 73 / 84 | Dense-GEMV |
+| `qwen4_gdn_recurrent_f32` | 59 | GDN |
+| `qwen4_qsa_attn_split_f32` / `qwen4_qsa_prep_f32` | 45 / 27 | QSA |
+| `qwen4_lmhead_argmax_f32` (neu, 2b) | 75 | LM-Head |
+| `gemm_fp8_rows_wmma_x16` | **168** | Prefill dense (41 %) |
+| `gemv_multi_rows` | **192** | Prefill dense (rows>16) |
+| `moe_w13_grouped_wmma_m64`, `moe_w2_..._m64` | **156 / 158** | Prefill-MoE |
+| `attn_prefill_wmma` | **185** | Inkling-Pfad (nicht Qwen4) |
+
+Fazit: Sämtliche Decode-/Spec-Hot-Kernel liegen unter 128 VGPR – die Occupancy-Falle ist dort
+nicht der Engpass (empirisch bestätigt: R1-Sonderkernel mit 45 statt 101 VGPR brachten `hc_down_inj`
+keinen Gewinn, s. Korrektur oben). Die >128-Kernel sind ausschließlich Prefill-WMMA-Kernels
+(unrolled m64/m32-Tiles), die compute-limitiert laufen; ein `__launch_bounds__`-A/B (≤128 VGPR
+erzwingen, ggf. Spills) ist dort ein offener, separater Versuch – Priorität niedrig, da Prefill
+nicht im Decode-Pfad wirkt. LDS-Bankkonflikte: Die verbliebenen LDS-Zugriffe in heißen Kerneln
+(`qsa_prep` s_buf, `moe_group_rows` Pair-Listen) sind uint32-skalar/koalesziert ohne
+Stride-Muster, die 4-Wege-Konflikte erzeugen; das frühere `s_x`-float4-Staging in
+`hc_up_mix_reduce` (Stride 8 Floats) ist durch den 2a-Registerpfad für rows=1 ersetzt.
+VOPD: Serielle FMA-Ketten (z. B. `accum_w` in `hc_down_inj`) verhindern Dual-Issue; die
+4-Akkumulator-Strukturen (GEMV/down_inj-Warp-Variante) erlauben sie, brachten isoliert aber
+keinen Vorsprung, weil DRAM-limitiert.
+
 ## Schritt 0 (Voraussetzung, klein): Kernel-/Segmentzeiten im Qwen4-Pfad sichtbar machen
 
 `SMALLTIDE_SEGTIME_KERNELS` bzw. Kernel-Timer existieren im HIP-Backend (`take_segment_times`/`take_kernel_times`, `crates/smalltide-backend-hip/src/backend.rs:405-467`), werden im Qwen4-Generate-Pfad aber nicht gedruckt (nur GLM5/Inkling nutzen sie).
