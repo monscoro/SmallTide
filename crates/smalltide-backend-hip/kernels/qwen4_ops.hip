@@ -1525,6 +1525,44 @@ extern "C" __global__ void smalltide_qwen4_hc_up_mix_reduce_fp8_f32(
     uint32_t d = blockIdx.x * 4u + warp;
     if (d >= hidden) return;
 
+    // rows==1 fast path: activation segment (2x float4/lane) stays in registers across all
+    // hc streams - no LDS staging, no syncthreads, no 16-row loop. Same dot nesting/silu/
+    // wave32_sum order as the generic path (ulp-level differences only under -ffast-math;
+    // verified via in-binary spec-vs-plain parity, see docs/plasma-port-plan.md).
+    if (rows == 1u && hc_count == 4u) {
+        float inv_c1 = 1.0f / static_cast<float>(hc_count);
+        float4 gv0 = reinterpret_cast<const float4*>(hc_down)[lane * 2u + 0u];
+        float4 gv1 = reinterpret_cast<const float4*>(hc_down)[lane * 2u + 1u];
+        float4 x0 = make_float4(gv0.x * inv_c1, gv0.y * inv_c1, gv0.z * inv_c1, gv0.w * inv_c1);
+        float4 x1 = make_float4(gv1.x * inv_c1, gv1.y * inv_c1, gv1.z * inv_c1, gv1.w * inv_c1);
+        x0 = make_float4(x0.x / (1.0f + expf(-x0.x)), x0.y / (1.0f + expf(-x0.y)),
+                         x0.z / (1.0f + expf(-x0.z)), x0.w / (1.0f + expf(-x0.w)));
+        x1 = make_float4(x1.x / (1.0f + expf(-x1.x)), x1.y / (1.0f + expf(-x1.y)),
+                         x1.z / (1.0f + expf(-x1.z)), x1.w / (1.0f + expf(-x1.w)));
+        float mix1 = 0.0f;
+        uint2 w8s[4];
+        #pragma unroll
+        for (uint32_t s = 0u; s < hc_count; ++s) {
+            w8s[s] = reinterpret_cast<const uint2*>(w_fp8 + static_cast<size_t>(s * hidden + d) * 256u)[lane];
+        }
+        for (uint32_t s = 0u; s < hc_count; ++s) {
+            uint32_t wrow = s * hidden + d;
+            uint2 w8 = w8s[s];
+            float4 w0 = decode_fp8x4(w8.x);
+            float4 w1 = decode_fp8x4(w8.y);
+            float sc_w = row_scales[wrow];
+            float dot = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w0.z, x0.z, w0.w * x0.w)));
+            dot = fmaf(w1.x, x1.x, fmaf(w1.y, x1.y, fmaf(w1.z, x1.z, fmaf(w1.w, x1.w, dot))));
+            float u = wave32_sum(dot) * sc_w;
+            if (lane == 0u) {
+                float hn = h_norm[s * hidden + d];
+                mix1 = fmaf(sigmoid_f32(u), hn, mix1);
+            }
+        }
+        if (lane == 0u) x_mixed[d] = mix1 * inv_c1;
+        return;
+    }
+
     __shared__ __align__(16) float s_x[16][256];
     float inv_c = 1.0f / static_cast<float>(hc_count);
     uint32_t total_x = rows * 256u;
