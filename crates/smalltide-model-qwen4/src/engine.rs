@@ -1243,8 +1243,6 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         Ok(u32::from_le_bytes(out_id))
     }
 
-    /// DFlash2 block-diffusion speculative step (greedy lossless verification) on lane `0`.
-    #[inline]
     /// `(total routed expert slots, VRAM hits)` snapshot of the pager counters.
     fn pager_route_snapshot(&self) -> (u64, u64) {
         let s = &self.pager.stats;
@@ -1277,6 +1275,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         bytes / (self.cache_aware_bw_gbs * 1e9) * 1e3
     }
 
+    /// EMA draft width, optionally (cache-aware) shrunk by the predicted rescue-DMA budget.
     fn effective_dflash_draft_len(&self) -> usize {
         if let Some(k) = self.dflash_draft_override {
             return k;
