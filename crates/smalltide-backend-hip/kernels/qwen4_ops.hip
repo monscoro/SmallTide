@@ -2106,6 +2106,60 @@ extern "C" __global__ void smalltide_gemv_fp8_swiglu_wmma(
     }
 }
 
+// Scalar rows=1 twin of the WMMA kernel above: y[n] = row_scale[n] * sum_k W[n,k] * silu(g[k]) * u[k],
+// with the activation formed on the fly (no separate `silu_mul` launch, no in-place overwrite of `g`).
+// Grid: (ceil(N / 4), 1, 1), Block: 128 (1 warp per output row, like `smalltide_gemv_fp8_e4m3_f32`).
+extern "C" __global__ void smalltide_gemv_fp8_swiglu_f32(
+    float* __restrict__ y,
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scales,
+    uint32_t n_rows,
+    uint32_t k_cols
+) {
+    uint32_t warp_in_block = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * 4u + warp_in_block;
+    if (row >= n_rows) return;
+
+    const uint4* w_vec = reinterpret_cast<const uint4*>(w_fp8 + static_cast<size_t>(row) * k_cols);
+    const float4* g_vec = reinterpret_cast<const float4*>(gate);
+    const float4* u_vec = reinterpret_cast<const float4*>(up);
+    uint32_t k_chunks16 = k_cols >> 4;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    auto dot16 = [&](uint4 w16, uint32_t c) {
+        uint32_t base4 = c << 2;
+        float4 gv0 = g_vec[base4 + 0], gv1 = g_vec[base4 + 1], gv2 = g_vec[base4 + 2], gv3 = g_vec[base4 + 3];
+        float4 uv0 = u_vec[base4 + 0], uv1 = u_vec[base4 + 1], uv2 = u_vec[base4 + 2], uv3 = u_vec[base4 + 3];
+        float4 x0 = make_float4(gv0.x / (1.0f + expf(-gv0.x)) * uv0.x, gv0.y / (1.0f + expf(-gv0.y)) * uv0.y,
+                                gv0.z / (1.0f + expf(-gv0.z)) * uv0.z, gv0.w / (1.0f + expf(-gv0.w)) * uv0.w);
+        float4 x1 = make_float4(gv1.x / (1.0f + expf(-gv1.x)) * uv1.x, gv1.y / (1.0f + expf(-gv1.y)) * uv1.y,
+                                gv1.z / (1.0f + expf(-gv1.z)) * uv1.z, gv1.w / (1.0f + expf(-gv1.w)) * uv1.w);
+        float4 x2 = make_float4(gv2.x / (1.0f + expf(-gv2.x)) * uv2.x, gv2.y / (1.0f + expf(-gv2.y)) * uv2.y,
+                                gv2.z / (1.0f + expf(-gv2.z)) * uv2.z, gv2.w / (1.0f + expf(-gv2.w)) * uv2.w);
+        float4 x3 = make_float4(gv3.x / (1.0f + expf(-gv3.x)) * uv3.x, gv3.y / (1.0f + expf(-gv3.y)) * uv3.y,
+                                gv3.z / (1.0f + expf(-gv3.z)) * uv3.z, gv3.w / (1.0f + expf(-gv3.w)) * uv3.w);
+        float4 d0 = decode_fp8x4(w16.x), d1 = decode_fp8x4(w16.y), d2 = decode_fp8x4(w16.z), d3 = decode_fp8x4(w16.w);
+        a0 = fmaf(d0.x, x0.x, a0); a0 = fmaf(d0.y, x0.y, a0); a0 = fmaf(d0.z, x0.z, a0); a0 = fmaf(d0.w, x0.w, a0);
+        a1 = fmaf(d1.x, x1.x, a1); a1 = fmaf(d1.y, x1.y, a1); a1 = fmaf(d1.z, x1.z, a1); a1 = fmaf(d1.w, x1.w, a1);
+        a2 = fmaf(d2.x, x2.x, a2); a2 = fmaf(d2.y, x2.y, a2); a2 = fmaf(d2.z, x2.z, a2); a2 = fmaf(d2.w, x2.w, a2);
+        a3 = fmaf(d3.x, x3.x, a3); a3 = fmaf(d3.y, x3.y, a3); a3 = fmaf(d3.z, x3.z, a3); a3 = fmaf(d3.w, x3.w, a3);
+    };
+    uint32_t c = lane;
+    for (; c + 32u < k_chunks16; c += 64u) {
+        uint4 wa = w_vec[c];
+        uint4 wb = w_vec[c + 32u];
+        dot16(wa, c);
+        dot16(wb, c + 32u);
+    }
+    if (c < k_chunks16) dot16(w_vec[c], c);
+
+    float sum = wave32_sum((a0 + a1) + (a2 + a3));
+    if (lane == 0u) y[row] = sum * row_scales[row];
+}
+
 // =================================================================================================
 // High-Impact Decode Launch Fusions (port of CUDA Pass-1/4 fusions):
 //   (a) `smalltide_qwen4_hc_inject_moe_f32`: fuses `moe_post_rows` + `shared_gate_add` + `hc_inject` + `next_norm`
