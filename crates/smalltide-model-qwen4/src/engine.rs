@@ -242,6 +242,13 @@ pub struct Qwen4Engine<B: ComputeBackend> {
     /// Opt-in (`SMALLTIDE_LMHEAD_ARGMAX=1`): fused LM-head chunked argmax (greedy verify/decode
     /// + Gumbel temperature sampling) instead of materializing [rows, vocab] logits.
     lmhead_fused_argmax: bool,
+    /// Rolling EMA of the Tier-0 VRAM hit fraction over routed expert slots (cache-aware drafting).
+    dflash_hit_ema: f64,
+    /// Opt-in (`SMALLTIDE_CACHE_AWARE_DFLASH=1`): shrink the verify width when the predicted
+    /// rescue-DMA time for the wider window would exceed `cache_aware_budget_ms`.
+    cache_aware_dflash: bool,
+    cache_aware_budget_ms: f64,
+    cache_aware_bw_gbs: f64,
 }
 
 impl<B: ComputeBackend> Qwen4Engine<B> {
@@ -461,6 +468,19 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .map(|k| k.clamp(1, QWEN4_DFLASH_BLOCK - 1)),
+            dflash_hit_ema: 0.95,
+            cache_aware_dflash: std::env::var("SMALLTIDE_CACHE_AWARE_DFLASH")
+                .map_or(false, |v| v.trim() == "1"),
+            cache_aware_budget_ms: std::env::var("SMALLTIDE_CACHE_AWARE_DMA_BUDGET_MS")
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| *v > 0.0)
+                .unwrap_or(15.0),
+            cache_aware_bw_gbs: std::env::var("SMALLTIDE_CACHE_AWARE_BW_GBS")
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| *v > 0.0)
+                .unwrap_or(12.0),
         };
         engine.logits_host.resize(engine.cfg.vocab_size, 0.0);
         for l in 0..num_lanes {
@@ -1389,18 +1409,57 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
 
     /// DFlash2 block-diffusion speculative step (greedy lossless verification) on lane `0`.
     #[inline]
+    /// `(total routed expert slots, VRAM hits)` snapshot of the pager counters.
+    fn pager_route_snapshot(&self) -> (u64, u64) {
+        let s = &self.pager.stats;
+        (
+            s.vram_hits + s.ram_rescues + s.nvme_rescues + s.rescues_skipped,
+            s.vram_hits,
+        )
+    }
+
+    /// Folds the routed slots of the just-finished verify pass into `dflash_hit_ema`.
+    fn note_dflash_verify_hit_rate(&mut self, before: (u64, u64)) {
+        let (total_now, hits_now) = self.pager_route_snapshot();
+        let routed = total_now.saturating_sub(before.0);
+        if routed > 0 {
+            let hits = hits_now.saturating_sub(before.1) as f64 / routed as f64;
+            self.dflash_hit_ema = (0.85 * self.dflash_hit_ema + 0.15 * hits).clamp(0.0, 1.0);
+        }
+    }
+
+    /// Predicted rescue-DMA time (ms) for verifying `n_draft + 1` rows: a verify window of
+    /// `rows` touches up to `8*rows` expert slots per layer, i.e. an expected
+    /// `n_experts * (1 - (1 - 1/n_experts)^(8*rows))` *unique* experts per layer, of which
+    /// the EMA miss fraction is streamed over PCIe.
+    fn predicted_rescue_dma_ms(&self, n_draft: usize) -> f64 {
+        let rows = (n_draft + 1) as f64;
+        let n_exp = self.cfg.num_experts.max(1) as f64;
+        let unique = n_exp * (1.0 - (1.0 - 1.0 / n_exp).powf(8.0 * rows));
+        let misses = unique * self.cfg.num_hidden_layers as f64 * (1.0 - self.dflash_hit_ema);
+        let bytes = misses * self.pager.slab_bytes as f64;
+        bytes / (self.cache_aware_bw_gbs * 1e9) * 1e3
+    }
+
     fn effective_dflash_draft_len(&self) -> usize {
         if let Some(k) = self.dflash_draft_override {
             return k;
         }
         if self.pager.all_resident {
-            QWEN4_DFLASH_BLOCK - 1
-        } else {
-            // On paged 16 GB GPUs, extra speculative rows multiply unique off-card expert misses;
-            // trim draft width dynamically to `ceil(al_ema) + 1` in `[3..=7]` so low-acceptance prose
-            // saves ~45% PCIe DMA while high-acceptance code still verifies the full 7-token block!
-            (self.dflash_al_ema.ceil() as usize + 1).clamp(3, QWEN4_DFLASH_BLOCK - 1)
+            return QWEN4_DFLASH_BLOCK - 1;
         }
+        // On paged 16 GB GPUs, extra speculative rows multiply unique off-card expert misses;
+        // trim draft width dynamically to `ceil(al_ema) + 1` in `[3..=7]` so low-acceptance prose
+        // saves ~45% PCIe DMA while high-acceptance code still verifies the full 7-token block!
+        let mut width = (self.dflash_al_ema.ceil() as usize + 1).clamp(3, QWEN4_DFLASH_BLOCK - 1);
+        if self.cache_aware_dflash {
+            // Cache-aware: only ever shrink the EMA width when the predicted rescue DMA of
+            // the wider window would blow the stall budget (verdict is lossless either way).
+            while width > 1 && self.predicted_rescue_dma_ms(width) > self.cache_aware_budget_ms {
+                width -= 1;
+            }
+        }
+        width
     }
 
     pub fn speculative_step_greedy(&mut self, anchor: u32) -> Result<Vec<u32>> {
@@ -1444,6 +1503,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
 
         let t_ver = std::time::Instant::now();
+        let hit_snap = self.pager_route_snapshot();
         let mut block = Vec::with_capacity(m);
         block.push(anchor);
         block.extend_from_slice(&drafts);
@@ -1535,6 +1595,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
 
         let keep = 1 + accepted_drafts;
         self.dflash_al_ema = 0.85 * self.dflash_al_ema + 0.15 * (accepted_drafts as f64);
+        self.note_dflash_verify_hit_rate(hit_snap);
         self.spec_stats.steps += 1;
         self.spec_stats.drafted += n_draft as u64;
         self.spec_stats.accepted += accepted_drafts as u64;
@@ -1660,6 +1721,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
 
         let t_ver = std::time::Instant::now();
+        let hit_snap = self.pager_route_snapshot();
         let mut block = Vec::with_capacity(m);
         block.push(anchor);
         block.extend_from_slice(&drafts);
@@ -1781,6 +1843,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
 
         let keep = 1 + accepted_drafts;
         self.dflash_al_ema = 0.85 * self.dflash_al_ema + 0.15 * (accepted_drafts as f64);
+        self.note_dflash_verify_hit_rate(hit_snap);
         self.spec_stats.steps += 1;
         self.spec_stats.drafted += n_draft as u64;
         self.spec_stats.accepted += accepted_drafts as u64;
@@ -2029,6 +2092,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         let n_draft = drafts.len();
         let m = n_draft + 1;
         let t_ver = std::time::Instant::now();
+        let hit_snap = self.pager_route_snapshot();
         let mut block = Vec::with_capacity(m);
         block.push(anchor);
         block.extend_from_slice(&drafts);
@@ -2092,6 +2156,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         }
         let keep = 1 + accepted_drafts;
         self.dflash_al_ema = 0.85 * self.dflash_al_ema + 0.15 * (accepted_drafts as f64);
+        self.note_dflash_verify_hit_rate(hit_snap);
         self.spec_stats.steps += 1;
         self.spec_stats.drafted += n_draft as u64;
         self.spec_stats.accepted += accepted_drafts as u64;
@@ -2162,6 +2227,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         let n_draft = drafts.len();
         let m = n_draft + 1;
         let t_ver = std::time::Instant::now();
+        let hit_snap = self.pager_route_snapshot();
         let mut block = Vec::with_capacity(m);
         block.push(anchor);
         block.extend_from_slice(&drafts);
@@ -2281,6 +2347,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
 
         let keep = 1 + accepted_drafts;
         self.dflash_al_ema = 0.85 * self.dflash_al_ema + 0.15 * (accepted_drafts as f64);
+        self.note_dflash_verify_hit_rate(hit_snap);
         self.spec_stats.steps += 1;
         self.spec_stats.drafted += n_draft as u64;
         self.spec_stats.accepted += accepted_drafts as u64;
