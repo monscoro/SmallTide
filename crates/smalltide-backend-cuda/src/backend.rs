@@ -3261,6 +3261,10 @@ impl ComputeBackend for CudaBackend {
         Ok(())
     }
 
+    fn take_host_stats(&self) -> (u64, f64, u64, f64) {
+        CudaBackend::take_host_stats(self)
+    }
+
     fn device_address(&self, buf: DeviceBuf) -> Result<u64> {
         self.dev_ptr(buf)
     }

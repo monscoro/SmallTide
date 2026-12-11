@@ -1243,6 +1243,11 @@ impl ComputeBackend for HipBackend {
         unsafe { check_hip((self.rt.hip_graph_launch)(exec, s), "hipGraphLaunch") }
     }
 
+    fn take_host_stats(&self) -> (u64, f64, u64, f64) {
+        let s = HipBackend::take_host_stats(self);
+        (s.launches, s.launch_ms, s.syncs, s.sync_wait_ms)
+    }
+
     fn destroy_graph(&self, graph: Graph) -> Result<()> {
         if let Some(g) = self.graphs.lock().unwrap().remove(&graph.0) {
             unsafe {

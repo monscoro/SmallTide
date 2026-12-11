@@ -431,6 +431,12 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::SmallTideError::Unsupported("graph capture".into()))
     }
 
+    /// Drains host-side launch/sync counters: `(launches, launch_ms, syncs, sync_wait_ms)`.
+    /// Default: backend does not count (returns zeros).
+    fn take_host_stats(&self) -> (u64, f64, u64, f64) {
+        (0, 0.0, 0, 0.0)
+    }
+
     // --- Core Neural Ops ---
     fn rms_norm(
         &self,

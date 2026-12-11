@@ -639,6 +639,10 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
         let _ = std::io::stdout().flush();
     }
 
+    let perf_stats = std::env::var_os("SMALLTIDE_PERF_STATS").is_some();
+    if perf_stats {
+        let _ = engine.backend.take_host_stats();
+    }
     let t_dec = Instant::now();
     let mut cur = first_tok;
     let use_dflash = engine.dflash2.is_some() || engine.mtp.is_some();
@@ -733,6 +737,21 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
         spec_info,
         ple_info,
     );
+    if perf_stats {
+        let (launches, launch_ms, syncs, sync_wait_ms) = engine.backend.take_host_stats();
+        let n = gen_dec.max(1) as f64;
+        eprintln!(
+            "[perf] decode window: {} tok | launches={} ({:.0}/tok, {:.1} ms, {:.1} us/launch) | syncs={} ({:.0}/tok, {:.1} ms wait)",
+            gen_dec,
+            launches,
+            launches as f64 / n,
+            launch_ms,
+            launch_ms * 1e3 / (launches.max(1) as f64),
+            syncs,
+            syncs as f64 / n,
+            sync_wait_ms,
+        );
+    }
 }
 
 /// Teacher-forced exact full-vocabulary KL divergence, Top-1/Top-5 agreement, Perplexity, and
