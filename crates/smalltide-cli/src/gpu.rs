@@ -155,6 +155,12 @@ macro_rules! fwd {
 }
 
 impl ComputeBackend for GpuBackend {
+    fn take_host_stats(&self) -> (u64, f64, u64, f64) {
+        match self {
+            GpuBackend::Hip(b) => ComputeBackend::take_host_stats(b),
+            GpuBackend::Cuda(b) => ComputeBackend::take_host_stats(b),
+        }
+    }
     fn device_info(&self) -> Result<DeviceInfo> { fwd!(self, device_info()) }
     fn resident_vram_info(&self) -> Option<(u64, u64)> { fwd!(self, resident_vram_info()) }
     fn alloc_device(&self, size_bytes: usize) -> Result<DeviceBuf> { fwd!(self, alloc_device(size_bytes)) }
