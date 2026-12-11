@@ -34,6 +34,22 @@ anders) · GDN 8,7 % · MoE 7,7 % · HC 7,3 % · `f32_to_f16` 6,6 %.
 **Konsequenz für die Reihenfolge:** GDN-Recurrent (Schritt 3 alt) fällt wegen 0,5–2 % Decode-Anteil
 hinter den HC-Kerneln zurück – neuer Kandidat: `hc_down_inj_fp8_f32`/`hc_up_mix_reduce_fp8_f32`
 sind im rows=1-Pfad skalare F32-Kernel (~40 µs für 2 MiB); Vektorisierung/WMMA-Variante prüfen.
+
+### Korrektur (2026-12-11, hc_down_inj-Mikrobench): Die 40 µs waren ein Timer-Artefakt
+
+Isolierter Mikrobench des `hc_down_inj`-Kernels (gleiche Shapes 256+16×8192, hipcc gfx1200):
+Block-pro-Zeile (Ist) **4,25 µs heiß / 6,11 µs mit kalten Gewichten (35 MiB Rotation > 32-MiB-IC,
+365 GB/s)**; Warp-pro-Zeile 4,19–4,74 µs; persistent 64 Blöcke 5,3–5,6 µs; persistent 32 Blöcke
+8,2 µs. Alle Varianten liegen am DRAM-Limit – es gibt keinen 5–6×-Hebel. Die Engine-Messung
+(40 µs/Launch) entsteht durch Event-Recording bei einbrechender CPU-Submit-Rate (Timer an →
+GPU-Queue leer → Event-Elapsed enthält Submit-Latenz). **Folge:** Die Schritt-0-Anteile kurzer
+Kernel (HC, Router, GDN, QSA im Plain-Decode) sind untereinander mit gleichem Phantom-Offset
+belastet; HC-Anteil real eher ~3–6 % statt 25 %. Lange Kernel (Spec-MoE, Prefill) sind davon
+prozentual kaum betroffen. `hc_down_inj`-Redesign daher **nicht gerechtfertigt** (kein Code
+geändert); der rows=1-Fast-Path in `hc_up_mix_reduce` (2a, −15 % im Timer-Vergleich bei
+identischen Bedingungen) bleibt bestehen. RMSNorm-Fusion scheidet aus: `qwen4_rmsnorm_1plus`
+läuft *vor* `hc_down_inj` (auf `hyper`), meist aus dem vorigen Inject bereits ready
+(`forward.rs:74-86`).
 QSA bleibt für Decode geparkt, ist aber im Prefill 26 % (eigener, späterer Punkt).
 
 **Schritt-1-Bench (`tools/plasma_prefill_wmma_bench.hip`, plasm-Layout + F16-Zwilling, gfx1200):**
