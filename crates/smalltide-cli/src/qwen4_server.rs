@@ -3601,6 +3601,11 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
             let mut exact_logits: Option<Vec<f32>> = None;
 
             if let Some((park_idx, park_reuse)) = park_hit {
+                // Take the hit out of the pool BEFORE parking this lane: parking inserts into the
+                // same pool, whose superseded-prefix drop and LRU/budget eviction can shift or
+                // remove `park_idx` (issue #9: a lane bigger than the whole budget evicted every
+                // entry, then `take(0)` panicked on an empty pool).
+                let mut conv = parked.take(park_idx);
                 park_lane_if_eligible(
                     &engine,
                     lane,
@@ -3611,7 +3616,6 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 let _ = engine.reset_lane(lane);
                 lane_meta[lane].clear();
 
-                let mut conv = parked.take(park_idx);
                 let lcp = common_prefix_len(&job.prompt_ids, &conv.tokens);
                 if let Some(cp_idx) = best_checkpoint_in(&job.prompt_ids, lcp, &conv.checkpoints) {
                     let cp_pos = conv.checkpoints[cp_idx].pos;
