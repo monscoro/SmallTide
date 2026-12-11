@@ -161,6 +161,30 @@ impl ComputeBackend for GpuBackend {
             GpuBackend::Cuda(b) => ComputeBackend::take_host_stats(b),
         }
     }
+    fn set_kernel_timing(&self, on: bool) -> Result<()> {
+        match self {
+            GpuBackend::Hip(b) => ComputeBackend::set_kernel_timing(b, on),
+            GpuBackend::Cuda(b) => ComputeBackend::set_kernel_timing(b, on),
+        }
+    }
+    fn take_kernel_times(&self) -> Vec<(&'static str, u64, f64)> {
+        match self {
+            GpuBackend::Hip(b) => ComputeBackend::take_kernel_times(b),
+            GpuBackend::Cuda(b) => ComputeBackend::take_kernel_times(b),
+        }
+    }
+    fn set_segment_timing(&self, on: bool) -> Result<()> {
+        match self {
+            GpuBackend::Hip(b) => ComputeBackend::set_segment_timing(b, on),
+            GpuBackend::Cuda(b) => ComputeBackend::set_segment_timing(b, on),
+        }
+    }
+    fn take_segment_times(&self) -> Vec<(&'static str, u64, f64)> {
+        match self {
+            GpuBackend::Hip(b) => ComputeBackend::take_segment_times(b),
+            GpuBackend::Cuda(b) => ComputeBackend::take_segment_times(b),
+        }
+    }
     fn device_info(&self) -> Result<DeviceInfo> { fwd!(self, device_info()) }
     fn resident_vram_info(&self) -> Option<(u64, u64)> { fwd!(self, resident_vram_info()) }
     fn alloc_device(&self, size_bytes: usize) -> Result<DeviceBuf> { fwd!(self, alloc_device(size_bytes)) }

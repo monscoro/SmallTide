@@ -10,6 +10,41 @@
 2. Plasm fährt mit **1 PM4-Ring-Dispatch-Batch, 1 Fence-Sync/Token, 0 Driver-Ioctls pro Kernel** (`kfd.asm:857-1013,1030-1035`, `main.asm:1214`). Unter WDDM/HIP nicht replizierbar (kein Ring-Zugriff); HIP-Graphs maßen hier 0,99×. Dispatch-*Zahl* ist ähnlich (~912–1137/Schritt vs. ~880 SmallTide/Spec-Step), der Dispatch-*Preis* ist es nicht.
 3. Plasm braucht 21,7 GiB (GGUF) bzw. 16,65 GiB (EXL3-INT8) VRAM und 2048-Token-FP32-KV (44+44 MiB, `qwen4_consts.inc:110-111`). Für 16 GB ist das kein Direktport, sondern nur Technik-Import.
 
+## Messergebnisse Schritt 0 + Schritt 1 (2026-12-11, RX 9060 XT, Kernel-Timer an)
+
+Timer-Verdrahtung: `ComputeBackend::{set,take}_kernel_times` (Trait, HIP/CUDA-Delegation) +
+Bucket-Print hinter `SMALLTIDE_PERF_STATS=1` in `run_qwen4_generate_with` (inkl. `--bench-prefill`).
+Achtung: Kernel-Timer (2 Events/Launch) verdoppelt die Launch-Kosten (Plain-Decode 19,7 statt
+~38 tok/s) – absolute tok/s mit Timer sind verzerrt, die Kernel-*Anteile* sind es nicht.
+Außerdem wurden 35 fehlende Feldnamen in `HipBackend::kernel_name` ergänzt (v. a. `qwen4_*`).
+
+**Plain-Decode** (127 tok, Kernel-Zeit gesamt 3,47 s): other (dichte FP8-GEMV) 48,5 % ·
+**HC 25,4 %** (`hc_down_inj_fp8` 414 ms + `hc_up_mix_reduce_fp8` 400 ms, je ~40 µs/Launch –
+skalare F32-Kernel trotz nur 2 MiB Gewichte) · MoE 16,3 % · Router 4,9 % · **QSA 2,8 %** ·
+**GDN-Recurrent 2,0 %** (62,6 ms). Syncs 41/tok.
+
+**Spec-Decode** (255 tok, 3,57 s): other 50,0 % (`gemv_multi_wmma` 1 626 ms = dichte Projektionen) ·
+MoE 35,5 % (`moe_w13_grouped_wmma2` 912 ms) · HC 9,5 % · Drafter 1,6 % · GDN 1,3 % · QSA 0,9 %.
+Syncs 14/tok, Launches 302/tok.
+
+**Prefill** (8192 tok, 2 Pässe, 11,41 s Kernel): dichte FP8-GEMMs (`gemm_fp8_rows_wmma_x16` +
+`_x16_m64`) 41 % · QSA 25,9 % (`qwen4_qsa_attn_split` 2 732 ms, nur Decode geparkt – Prefill ist
+anders) · GDN 8,7 % · MoE 7,7 % · HC 7,3 % · `f32_to_f16` 6,6 %.
+
+**Konsequenz für die Reihenfolge:** GDN-Recurrent (Schritt 3 alt) fällt wegen 0,5–2 % Decode-Anteil
+hinter den HC-Kerneln zurück – neuer Kandidat: `hc_down_inj_fp8_f32`/`hc_up_mix_reduce_fp8_f32`
+sind im rows=1-Pfad skalare F32-Kernel (~40 µs für 2 MiB); Vektorisierung/WMMA-Variante prüfen.
+QSA bleibt für Decode geparkt, ist aber im Prefill 26 % (eigener, späterer Punkt).
+
+**Schritt-1-Bench (`tools/plasma_prefill_wmma_bench.hip`, plasm-Layout + F16-Zwilling, gfx1200):**
+FP8 schlägt F16 im identischen Layout bei IC-residenten Gewichten um 1,4–1,5× (N=2048: M=256
+180,8 µs/11,9 TFLOPS vs. 268,4 µs/8,0 TFLOPS; N=1024: bis 2,8× bei M=64), bei N=12288
+(12 MiB, Row-Tiles verdrammen die Gewichte) Parität (1,42 TFLOPS beide). Absolute Werte sind
+durch das naive Bench-Layout (A-Tile-Reload pro N-Block) gedrückt – für eine Integration in
+`gemm_fp8_rows_wmma_x16` (dichte Prefill-GEMMs, 41 % der Prefill-Zeit) ist ein Layout-Vergleich
+gegen den echten SmallTide-Kernel nötig, nicht gegen diesen Bench-Zwilling. Gate (≥1,5×) damit
+**nicht pauschal erfüllt**, aber die Richtung (dichte GEMMs statt MoE) bestätigt.
+
 ## Schritt 0 (Voraussetzung, klein): Kernel-/Segmentzeiten im Qwen4-Pfad sichtbar machen
 
 `SMALLTIDE_SEGTIME_KERNELS` bzw. Kernel-Timer existieren im HIP-Backend (`take_segment_times`/`take_kernel_times`, `crates/smalltide-backend-hip/src/backend.rs:405-467`), werden im Qwen4-Generate-Pfad aber nicht gedruckt (nur GLM5/Inkling nutzen sie).

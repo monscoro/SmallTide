@@ -437,6 +437,20 @@ pub trait ComputeBackend: Send + Sync {
         (0, 0.0, 0, 0.0)
     }
 
+    /// Drains the host-side launch/sync counters (see `take_host_stats`).
+    fn set_kernel_timing(&self, _on: bool) -> Result<()> {
+        Ok(())
+    }
+    fn take_kernel_times(&self) -> Vec<(&'static str, u64, f64)> {
+        Vec::new()
+    }
+    fn set_segment_timing(&self, _on: bool) -> Result<()> {
+        Ok(())
+    }
+    fn take_segment_times(&self) -> Vec<(&'static str, u64, f64)> {
+        Vec::new()
+    }
+
     // --- Core Neural Ops ---
     fn rms_norm(
         &self,
