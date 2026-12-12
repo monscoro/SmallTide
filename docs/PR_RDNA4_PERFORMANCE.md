@@ -2,25 +2,20 @@
 
 ## Summary
 
-Improves Qwen4-35B-A3B decode throughput, host synchronization overhead, and
-multi-token memory traffic on **AMD RDNA 4 (`gfx1200`) under Windows 11 WDDM
-(`amdhip64_7.dll`)**, keeping non-HIP backends (`CUDA` / `CPU`) untouched via
-clean trait defaults. Validated on the RX 9060 XT 16 GB (`gfx1200`, 32 CUs,
-128-bit GDDR6, 32 MB Infinity Cache) + Ryzen 9 3900XT (64 GB DDR4, PCIe 3.0 x16,
-Windows 11 WDDM); the kernels are arch-generic `gfx12` and build for `gfx1201`
-as well, but `gfx1201` hardware was not re-measured in this series.
+Improves Qwen4-35B-A3B decode throughput and host synchronization overhead on
+**AMD RDNA 4 (`gfx1200`) under Windows 11 WDDM (`amdhip64_7.dll`)**, keeping
+CUDA/CPU backends untouched via trait defaults. Validated on the RX 9060 XT
+16 GB (32 CUs, 128-bit GDDR6, 32 MB Infinity Cache) + Ryzen 9 3900XT
+(PCIe 3.0 x16 measured at ~14 GB/s); kernels are arch-generic `gfx12`
+(`gfx1201` builds, not re-measured here).
 
-Parity is deterministic per configuration, and the matched-flag A/B toggles used
-for verification below (ring on/off, LM-head fused/unfused) measured
-byte-identical greedy outputs. Cross-configuration token identity is *not*
-guaranteed in paged mode: the faster suite shifts async expert-promotion timing,
-which can flip near-tie tokens (documented in Verification).
+Parity is deterministic per configuration; matched-flag A/B toggles measured
+byte-identical greedy output (see Verification for the paged-mode caveat).
 
-## Benchmarks (RX 9060 XT 16 GB `gfx1200`, Windows 11 WDDM, PCIe 3.0 x16)
+## Benchmarks (RX 9060 XT 16 GB `gfx1200`, timer-free, median of 3 after warm-up)
 
-*Timer-free (`SMALLTIDE_SEGTIME_KERNELS` off), 1 warm-up + median of 3 runs
-(`PLE_RAM_MB=20000`, `EXPERT_VRAM_MB=8700`, 12 GiB WDDM pressure cap). Host-stats
-rows are single spec runs per configuration (`SMALLTIDE_PERF_STATS=host`).*
+Config: `PLE_RAM_MB=20000`, `EXPERT_VRAM_MB=8700`, 12 GiB pressure cap.
+Host-stats rows are single spec runs each (`SMALLTIDE_PERF_STATS=host`).
 
 | Metric | Baseline (flags `0`) | RDNA4-Suite (defaults) | Delta |
 |---|---:|---:|---:|
@@ -33,71 +28,57 @@ rows are single spec runs per configuration (`SMALLTIDE_PERF_STATS=host`).*
 | **Host Sync-Wait (Spec run)** | `3752 ms` | **`466 ms`** | **`−87.6 %`** |
 | **Launch CPU Overhead (Spec run)** | `181.6 ms` | **`145.6 ms`** | **`−19.8 %`** |
 
-*(Detailed hardware/WDDM analysis, including evaluated dead-ends such as FP8-WMMA
-at `M<=16`, HIP Graphs `0.99x` under WDDM, and LDS-heavy tiled QSA, is documented
-in `docs/RDNA4_GFX1200_FINDINGS.md`.)*
+Dead-ends evaluated and rejected (FP8-WMMA at M≤16, HIP Graphs 0.99× on WDDM,
+tiled QSA prefill, 4-bit KV geometry) are documented in
+`docs/RDNA4_GFX1200_FINDINGS.md`.
 
 ## Key Changes
 
-1. **Zero-Copy Mapped Coherent Ring for Per-Layer Routing & Final Token ID
-   (`SMALLTIDE_MAPPED_RING`, default on for HIP, `=0` disables)**
-   - Allocates a cache-line-aligned 8-slot ring buffer
-     (`hipHostMallocMapped | hipHostMallocCoherent`) in `pager.rs` for the 40
-     per-layer routing tables (`rows <= 8`) and final token IDs.
-   - Adds lightweight HIP-only `route_publish` and `token_publish` kernels
-     (`__threadfence_system()` + sequence flag) paired with `hipEventRecord` /
-     `hipEventQuery` polling on the host. Note: raw flag-spinning alone never
-     observes the writes on WDDM (measured — L2 write-back flushes only at sync
-     points); event completion is the reliable signal.
-   - Eliminates 40 copy-stream D2H roundtrips per forward step while letting
-     Shared MLP + Pass-1 resident experts execute asynchronously. Includes a
-     500 ms timeout and automatic fallback to `memcpy_d2h_sync`
-     (`Unsupported` default on CUDA/CPU).
+1. **Mapped coherent ring** — `SMALLTIDE_MAPPED_RING` (on for HIP, `=0` off)
+   - GPU `route_publish`/`token_publish` kernels copy per-layer routes and final
+     token IDs into an 8-slot coherent mapped ring (`hipHostMallocMapped |
+     hipHostMallocCoherent`); host polls `hipEventQuery` (recorded after publish).
+   - Replaces 40 `memcpy_d2h_sync` route readbacks + final token D2H per step;
+     Shared/Pass-1 now overlap the host wait. 500 ms timeout → classic D2H fallback.
+   - Measured finding: flag-spinning alone never observes writes on WDDM
+     (L2 write-back flushes only at sync points); event completion is reliable.
 
-2. **Fused Chunked FP8 LM-Head Argmax + Gumbel-Max
-   (`SMALLTIDE_LMHEAD_ARGMAX`, default on for HIP; `SMALLTIDE_LMHEAD_GUMBEL` opt-in)**
-   - Streams the `248,320 × 2,048` FP8 `lm_head` once per 128-row vocabulary
-     chunk, shared across `M <= 8` rows (`smalltide_qwen4_lmhead_argmax_f32`),
-     reducing logits directly in registers without materializing
-     `M × 248,320 × f32` (~8 MiB at M=8) in VRAM or thrashing the 32 MB
-     Infinity Cache.
-   - Supports deterministic greedy reduction (for DFlash-2 verification and
-     greedy decode) as well as Philox4x32-10 Gumbel-Max sampling
-     (`SMALLTIDE_LMHEAD_GUMBEL=1`, pure temperature only); Top-P / Top-K /
-     Repetition-Penalty continue using `logits_filter_rows`.
+2. **Fused LM-head chunked argmax + Gumbel-Max** — `SMALLTIDE_LMHEAD_ARGMAX`
+   (on for HIP + FP8 lm_head, `=0` off; `SMALLTIDE_LMHEAD_GUMBEL` opt-in)
+   - Streams the 248,320×2,048 FP8 lm_head once per 128-row vocab chunk, shared
+     across ≤8 rows; no `[rows, vocab]` logits buffer (~8 MiB/step saved,
+     less Infinity-Cache thrash).
+   - Greedy mode wired into verify + plain decode; Gumbel-Max (Philox4x32-10)
+     for pure-temperature sampling. Top-p/top-k/repetition-penalty unchanged
+     on `logits_filter_rows`.
 
-3. **Cache-Aware Adaptive DFlash-2 Verify Width
-   (`SMALLTIDE_CACHE_AWARE_DFLASH`, default on, `=0` disables)**
-   - Uses the observed Tier-0 expert hit-rate EMA and a PCIe DMA rescue budget
-     to dynamically cap speculative verification width, preventing PCIe 3.0
-     rescue-DMA stalls on 16 GB cards. Measured neutral at the default
-     15 ms budget on warm-cache workloads (prose rescues/step 64.2 → 64.1);
-     at aggressive budgets it cuts rescues ~13 % at flat tok/s — a stall guard
-     for cold/paged situations, not a speed feature.
+3. **Cache-aware DFlash-2 verify width** — `SMALLTIDE_CACHE_AWARE_DFLASH`
+   (on, `=0` off)
+   - Tier-0 hit-rate EMA + PCIe rescue-DMA budget can only shrink the verify
+     window (lossless). Neutral at the default budget on warm-cache workloads;
+     rescue guard for cold/paged situations.
 
-4. **Hyper-Connection & Decode Micro-Fusions**
-   - Register-staged `rows=1` fast path for `hc_up_mix_reduce_fp8_f32`
-     (−15 % kernel time in timer A/B, avoiding LDS staging; note `-ffast-math`
-     reassociation can flip near-tie tokens vs the generic kernel).
-   - Scalar `rows=1` SwiGLU fusion (`gemv_fp8_swiglu_f32`) and GDN Conv/Gate
-     fusion in the decode batch (−40 to −70 launches/token). Tok/s-neutral on
-     this GPU-bound card; frees CPU submit budget on the 3900XT.
+4. **Decode micro-fusions**
+   - `hc_up_mix_reduce_fp8_f32` rows=1 register fast path (no LDS staging):
+     −15 % kernel time (timer A/B; `-ffast-math` reassociation may flip
+     near-tie tokens vs the generic kernel — in-binary parity unchanged).
+   - `gemv_fp8_swiglu_f32` rows=1 (−40 launches/token,
+     `SMALLTIDE_NO_SWIGLU_FUSE=1` opts out) and GDN conv+gate fusion (−30/token):
+     tok/s-neutral on this GPU-bound card, frees CPU submit budget.
+
+Parked behind flags, not in defaults: tiled GQA-WMMA prefill attention
+(`SMALLTIDE_QSA_TILED=1`; measured slower, 857 vs 1059 tok/s prefill).
 
 ## Verification & Safety
 
-- **Parity:** Matched-flag A/B toggles measured byte-identical greedy outputs
-  (plain 944 chars, spec 911 chars; ring on/off and LM-head fused/unfused);
-  same-config runs are deterministic. Cross-config token identity is *not*
-  guaranteed in paged mode: the faster suite shifts async expert-promotion
-  landing points, which can flip near-tie tokens (the baseline already shows
-  plain-vs-spec divergence at `DIFF@58` in bench-suite). Bench-suite DIFF
-  pattern is unchanged by this PR.
-- **WDDM Stability Stress Test:** Validated across 6,000+ forward passes /
-  >200,000 per-layer mapped polls (including continuous 4,688-token spec and
-  2,069-token plain runs to EOS at 50.3 / 42.7 tok/s) with no hangs or stale
-  routes observed and tok/s in the normal band throughout (no timeout
-  fallback storms).
-- **Safe Opt-Out & Cross-Backend Isolation:** Every feature has an explicit
-  `=0` opt-out env var. Publish/argmax trait methods default to `Unsupported`
-  on CUDA/CPU, so non-HIP paths execute the original code path unchanged;
-  LM-head fusion additionally requires an FP8 `lm_head`.
+- **Parity:** Matched-flag A/B toggles byte-identical (plain 944 chars, spec
+  911 chars); bench-suite DIFF pattern unchanged (`DIFF@58`, pre-existing).
+  Cross-config identity is not guaranteed in paged mode — the faster suite
+  shifts async promotion timing and can flip near-tie tokens (documented).
+- **Stress:** 6,000+ forward passes / >200k mapped polls (incl. continuous
+  4,688-token spec run to EOS at 50.3 tok/s, 2,069-token plain at 42.7 tok/s)
+  with no hangs or stale routes; tok/s stayed in the normal band throughout.
+- **Fallbacks:** every feature has an explicit `=0` opt-out; publish/argmax
+  trait methods default to `Unsupported` on CUDA/CPU, so non-HIP paths execute
+  the original code unchanged. `cargo test -p smalltide-model-qwen4 -p
+  smalltide-core` passes; release build clean.
