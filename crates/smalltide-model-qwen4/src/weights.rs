@@ -329,6 +329,8 @@ pub struct Qwen4DenseWeights<B: ComputeBackend> {
     pub final_hc_mixer: Qwen4HcWeights,
     pub lm_head: Qwen4LinearWeight,
     pub vram_bytes: usize,
+    /// Resolved path of the Tsuki overlay currently merged into the dense weights (`None` = clean base).
+    pub overlay_path: Option<String>,
 }
 
 /// Report returned by [`Qwen4DenseWeights::reload_overlay`] for hot-reloading Tsuki overlays
@@ -1039,6 +1041,7 @@ impl<B: ComputeBackend> Qwen4DenseWeights<B> {
                 t0.elapsed().as_secs_f64() * 1000.0
             );
         }
+        let overlay_path = up.overlay.as_ref().map(|ov| ov.path.display().to_string());
         drop(up);
 
         eprintln!(
@@ -1059,6 +1062,7 @@ impl<B: ComputeBackend> Qwen4DenseWeights<B> {
             final_hc_mixer,
             lm_head,
             vram_bytes,
+            overlay_path,
         })
     }
 
@@ -1094,6 +1098,9 @@ impl<B: ComputeBackend> Qwen4DenseWeights<B> {
                 Qwen4AttnWeights::Qsa(q) => {
                     let key = format!("{lp}.self_attn.o_proj.weight");
                     up.overwrite_linear_in_place(&mut st, &key, &q.o_proj)?;
+                    // Experimental Tsuki `v_proj` targets: always restore/apply so a reload to base clears them.
+                    let v_key = format!("{lp}.self_attn.v_proj.weight");
+                    up.overwrite_linear_in_place(&mut st, &v_key, &q.v_proj)?;
                 }
             }
             reloaded_targets += 1;
@@ -1111,6 +1118,7 @@ impl<B: ComputeBackend> Qwen4DenseWeights<B> {
             None => (None, 0, 0),
         };
         drop(up);
+        self.overlay_path = overlay_path.clone();
         if let Some(ref p) = overlay_path {
             eprintln!(
                 "[qwen4-overlay] Hot-reloaded {applied}/{total_keys} LoRA deltas ({reloaded_targets} dense targets) from {p} in {elapsed_ms:.0} ms"

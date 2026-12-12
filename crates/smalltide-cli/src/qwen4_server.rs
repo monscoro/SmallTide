@@ -1031,8 +1031,46 @@ fn bench_qwen4_dflash_speed<B: ComputeBackend>(
 }
 
 /// Multi-lane concurrent OpenAI-compatible HTTP server with common paged prefix cache for Qwen4.
+/// Exclusive job run on the live serving engine once every lane has drained (`POST /v1/host/job`):
+/// takes the request body and returns the JSON reply. Installed by `run_qwen4_serve_hosted`.
+pub type Qwen4HostJob<B> = Box<dyn FnMut(&mut Qwen4Engine<B>, &str) -> String>;
+
 pub fn run_qwen4_serve(args: &[String]) {
-    let (mut ecfg, _prompt, _max_tokens, _temp, _thinking) = build_qwen4_config_from_args(args);
+    let (mut ecfg, tok, host, port, explicit_lanes) = qwen4_serve_params(args);
+    let backend = Arc::new(GpuBackend::new_auto().unwrap_or_else(|e| {
+        eprintln!("error: init GPU backend: {e}");
+        std::process::exit(1);
+    }));
+    if !explicit_lanes {
+        let total_vram = backend.device_info().map(|d| d.total_vram_bytes).unwrap_or(0);
+        ecfg.lanes = if total_vram >= 40 * 1024 * 1024 * 1024 { 4 } else { 2 };
+    }
+    run_qwen4_serve_with(backend, ecfg, tok, &host, port, None);
+}
+
+/// Same server as `run_qwen4_serve`, on the CUDA backend, with `job` behind `POST /v1/host/job`.
+/// Used by `tsuki serve` so a dream runs on this engine (its expert pool and RAM/NVMe pager)
+/// instead of loading a second copy of the model.
+pub fn run_qwen4_serve_hosted(
+    args: &[String],
+    job: Qwen4HostJob<smalltide_backend_cuda::CudaBackend>,
+) {
+    let (mut ecfg, tok, host, port, explicit_lanes) = qwen4_serve_params(args);
+    let backend = Arc::new(smalltide_backend_cuda::CudaBackend::new_auto().unwrap_or_else(|e| {
+        eprintln!("error: init CUDA backend: {e}");
+        std::process::exit(1);
+    }));
+    if !explicit_lanes {
+        let total_vram = backend.device_info().map(|d| d.total_vram_bytes).unwrap_or(0);
+        ecfg.lanes = if total_vram >= 40 * 1024 * 1024 * 1024 { 4 } else { 2 };
+    }
+    run_qwen4_serve_with(backend, ecfg, tok, &host, port, Some(job));
+}
+
+fn qwen4_serve_params(
+    args: &[String],
+) -> (Qwen4EngineConfig, smalltide_io::tokenizer::BpeTokenizer, String, u16, bool) {
+    let (ecfg, _prompt, _max_tokens, _temp, _thinking) = build_qwen4_config_from_args(args);
     let mut host = std::env::var("SMALLTIDE_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
     let mut port: u16 = std::env::var("SMALLTIDE_PORT")
         .ok()
@@ -1056,15 +1094,7 @@ pub fn run_qwen4_serve(args: &[String]) {
     }
 
     let tok = load_qwen4_tokenizer(&ecfg.model_dir).expect("load Qwen4 tokenizer");
-    let backend = Arc::new(GpuBackend::new_auto().unwrap_or_else(|e| {
-        eprintln!("error: init GPU backend: {e}");
-        std::process::exit(1);
-    }));
-    if !explicit_lanes {
-        let total_vram = backend.device_info().map(|d| d.total_vram_bytes).unwrap_or(0);
-        ecfg.lanes = if total_vram >= 40 * 1024 * 1024 * 1024 { 4 } else { 2 };
-    }
-    run_qwen4_serve_with(backend, ecfg, tok, &host, port);
+    (ecfg, tok, host, port, explicit_lanes)
 }
 
 fn parse_thinking_controls(
@@ -1419,6 +1449,11 @@ enum ServerMsg {
         overlay: Option<String>,
         reply: mpsc::Sender<String>,
     },
+    /// Exclusive host job (`POST /v1/host/job`); `body` is passed to the installed `Qwen4HostJob`.
+    HostJob {
+        body: String,
+        reply: mpsc::Sender<String>,
+    },
 }
 
 struct ChatJob {
@@ -1641,6 +1676,28 @@ fn handle_http_client(
         match rx.recv_timeout(std::time::Duration::from_secs(120)) {
             Ok(payload) => write_http_json(&mut stream, "200 OK", &payload),
             Err(_) => write_http_json(&mut stream, "504 Gateway Timeout", r#"{"error":"overlay reload timeout"}"#),
+        }
+        return;
+    }
+    if path == "/v1/host/job" && (method == "POST" || method == "GET") {
+        // GET = capability probe (answered at once); POST = run the installed host job on the live
+        // engine once all lanes are idle. A job can take minutes, so there is no reply timeout.
+        let body_s = if method == "GET" {
+            r#"{"probe":true}"#.to_string()
+        } else {
+            String::from_utf8_lossy(&body).into_owned()
+        };
+        let (tx, rx) = mpsc::channel::<String>();
+        if msg_tx
+            .send(ServerMsg::HostJob { body: body_s, reply: tx })
+            .is_err()
+        {
+            write_http_json(&mut stream, "503 Service Unavailable", r#"{"error":"worker stopped"}"#);
+            return;
+        }
+        match rx.recv() {
+            Ok(payload) => write_http_json(&mut stream, "200 OK", &payload),
+            Err(_) => write_http_json(&mut stream, "500 Internal Server Error", r#"{"ok":false,"error":"host job aborted"}"#),
         }
         return;
     }
@@ -3126,6 +3183,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
     tok: smalltide_io::tokenizer::BpeTokenizer,
     host: &str,
     port: u16,
+    mut host_job: Option<Qwen4HostJob<B>>,
 ) {
     let model_dir = ecfg.model_dir.clone();
     let mut ecfg = ecfg;
@@ -3240,6 +3298,13 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
     let mut idle_since: Option<Instant> = None;
     let mut last_kv_defer_log: Option<Instant> = None;
     let mut pending_reload: Option<(Option<String>, mpsc::Sender<String>)> = None;
+    // Host job waiting for all lanes to drain (held in a `RefCell` so `handle_admin` can queue it).
+    let pending_host_job: std::cell::RefCell<Option<(String, mpsc::Sender<String>)>> =
+        std::cell::RefCell::new(None);
+    let host_job_enabled = host_job.is_some();
+    if host_job_enabled {
+        eprintln!("  POST http://127.0.0.1:{port}/v1/host/job   (host job on the live engine, e.g. `tsuki dream --server`)");
+    }
 
     let handle_admin = |msg: ServerMsg,
                             engine: &mut Qwen4Engine<B>,
@@ -3315,6 +3380,34 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     let _ = old_reply.send(r#"{"ok":false,"error":"superseded by newer reload request"}"#.to_string());
                 }
             }
+            ServerMsg::HostJob { body, reply } => {
+                let is_probe = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("probe").and_then(|p| p.as_bool()))
+                    .unwrap_or(false);
+                if !host_job_enabled {
+                    let _ = reply.send(
+                        r#"{"ok":false,"host_job":false,"error":"this server has no host job handler (start it with `tsuki serve`)"}"#
+                            .to_string(),
+                    );
+                } else if is_probe {
+                    let _ = reply.send(
+                        serde_json::json!({
+                            "ok": true,
+                            "host_job": true,
+                            "busy": pending_host_job.borrow().is_some(),
+                            "model_dir": std::fs::canonicalize(&model_dir).unwrap_or_else(|_| model_dir.clone()).to_string_lossy(),
+                            "lanes": n_lanes,
+                            "max_seq": max_seq,
+                        })
+                        .to_string(),
+                    );
+                } else if pending_host_job.borrow().is_some() {
+                    let _ = reply.send(r#"{"ok":false,"error":"another host job is already queued"}"#.to_string());
+                } else {
+                    *pending_host_job.borrow_mut() = Some((body, reply));
+                }
+            }
         }
     };
 
@@ -3329,7 +3422,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
 
         // 1. Drain newly arrived HTTP requests & admin queries (blocking when completely idle).
         let any_active = active.iter().any(|a| a.is_some());
-        if !any_active && pending.is_empty() && pending_reload.is_none() {
+        if !any_active && pending.is_empty() && pending_reload.is_none() && pending_host_job.borrow().is_none() {
             if !rebalanced_since_work && !engine.pager.all_resident {
                 if let Ok(rep) = engine.adaptive_rebalance(256) {
                     if rep.promoted > 0 {
@@ -3514,8 +3607,38 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
             let _ = reply.send(resp);
         }
 
+        // 1.6. Run a queued host job (e.g. a Tsuki dream) with exclusive use of the live engine once
+        //      all active lanes finish. It borrows the server's dense weights, expert pool, pager and
+        //      KV pool, so it needs no second copy of the model. Requests arriving meanwhile queue.
+        if pending_reload.is_none()
+            && pending_host_job.borrow().is_some()
+            && active.iter().all(|a| a.is_none())
+        {
+            let (body, reply) = pending_host_job.borrow_mut().take().unwrap();
+            // The job reuses the lanes' KV state: drop parked prefix caches like an overlay reload does.
+            for lm in &mut lane_meta {
+                lm.clear();
+            }
+            parked = ParkedConvPool::new(cache_mib * 1024 * 1024, cache_convs, park_min_tok);
+            let t_job = Instant::now();
+            eprintln!("[qwen4-host] Host job started on the live engine (new requests queue until it finishes)");
+            let resp = match host_job.as_mut() {
+                Some(job) => job(&mut engine, &body),
+                None => r#"{"ok":false,"error":"no host job handler"}"#.to_string(),
+            };
+            for lm in &mut lane_meta {
+                lm.clear();
+            }
+            eprintln!(
+                "[qwen4-host] Host job finished in {:.1}s; serving resumes ({} queued request(s))",
+                t_job.elapsed().as_secs_f64(),
+                pending.len()
+            );
+            let _ = reply.send(resp);
+        }
+
         // 2. Admit pending requests into idle lanes using common paged prefix cache!
-        while pending_reload.is_none() && !pending.is_empty() {
+        while pending_reload.is_none() && pending_host_job.borrow().is_none() && !pending.is_empty() {
             let lane_busy: Vec<bool> = active.iter().map(|a| a.is_some()).collect();
             if lane_busy.iter().all(|&b| b) {
                 break;

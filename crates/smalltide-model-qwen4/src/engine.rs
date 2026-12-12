@@ -239,6 +239,8 @@ pub struct Qwen4Engine<B: ComputeBackend> {
     dflash_al_ema: f64,
     /// Optional explicit DFlash2 draft length override (`SMALLTIDE_SPEC_DRAFT_LEN`, `1..=7`).
     dflash_draft_override: Option<usize>,
+    /// `Some` while a Tsuki dream runs on this (live serving) engine: see `hosted_dream_begin`.
+    pub hosted_dream: Option<crate::dream_tap::Qwen4HostedDream>,
 }
 
 impl<B: ComputeBackend> Qwen4Engine<B> {
@@ -457,6 +459,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .map(|k| k.clamp(1, QWEN4_DFLASH_BLOCK - 1)),
+            hosted_dream: None,
         };
         engine.logits_host.resize(engine.cfg.vocab_size, 0.0);
         for l in 0..num_lanes {

@@ -1,18 +1,8 @@
-mod auto_profile;
-mod chat_format;
-mod expert_map;
-mod glm5_chat;
-mod glm5_server;
-mod gpu;
-mod image;
-mod lane_prefix_cache;
-mod prefix_cache;
-mod prefix_disk;
-mod qwen4_chat;
-mod qwen4_server;
-mod server;
-mod settings;
-mod spec_cost;
+#[allow(unused_imports)]
+use smalltide_cli::{
+    auto_profile, chat_format, expert_map, glm5_chat, glm5_server, gpu, image, lane_prefix_cache, prefix_cache, prefix_disk, qwen4_chat, qwen4_server, server, settings, spec_cost,
+    extract_env_flag, reject_config_flag,
+};
 
 use smalltide_backend_cpu as cpu;
 use smalltide_backend_hip::{HipBackend, HipRuntime};
@@ -31,77 +21,6 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
-
-fn extract_env_flag(raw: Vec<String>) -> (Option<std::path::PathBuf>, Option<String>, Vec<String>) {
-    let mut env_path: Option<std::path::PathBuf> = None;
-    let mut overlay_override: Option<String> = None;
-    let mut out = Vec::with_capacity(raw.len());
-    let mut it = raw.into_iter();
-    if let Some(prog) = it.next() {
-        out.push(prog);
-    }
-    let mut after_dd = false;
-    while let Some(arg) = it.next() {
-        if after_dd {
-            out.push(arg);
-            continue;
-        }
-        if arg == "--" {
-            after_dd = true;
-            out.push(arg);
-            continue;
-        }
-        // Never interpret the prompt value following -p/--prompt as a flag.
-        if arg == "-p" || arg == "--prompt" {
-            out.push(arg);
-            if let Some(v) = it.next() {
-                out.push(v);
-            }
-            continue;
-        }
-        if arg == "--env" || arg == "-e" {
-            let Some(p) = it.next() else {
-                eprintln!("error: {arg} requires a file path");
-                std::process::exit(2);
-            };
-            env_path = Some(std::path::PathBuf::from(p));
-            continue;
-        }
-        if let Some(p) = arg.strip_prefix("--env=") {
-            if p.is_empty() {
-                eprintln!("error: --env= requires a file path");
-                std::process::exit(2);
-            }
-            env_path = Some(std::path::PathBuf::from(p));
-            continue;
-        }
-        if arg == "--overlay" {
-            let Some(p) = it.next() else {
-                eprintln!("error: --overlay requires a file path or 'auto'");
-                std::process::exit(2);
-            };
-            overlay_override = Some(p);
-            continue;
-        }
-        if let Some(p) = arg.strip_prefix("--overlay=") {
-            if p.is_empty() {
-                eprintln!("error: --overlay= requires a file path or 'auto'");
-                std::process::exit(2);
-            }
-            overlay_override = Some(p.to_string());
-            continue;
-        }
-        out.push(arg);
-    }
-    // Convenience positional form for `serve`: `smalltide-cli serve .env.monitor`
-    if env_path.is_none()
-        && out.get(1).map(String::as_str) == Some("serve")
-        && out.get(2).is_some_and(|a| !a.starts_with('-'))
-    {
-        env_path = Some(std::path::PathBuf::from(out.remove(2)));
-    }
-    (env_path, overlay_override, out)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectedEngine {
@@ -950,34 +869,6 @@ fn run_load_test(model_dir: &Path) {
         info_after.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         (info_before.free_vram_bytes.saturating_sub(info_after.free_vram_bytes)) as f64 / (1024.0 * 1024.0 * 1024.0),
     );
-}
-
-/// Engine/server configuration lives in `.env` (see `.env.headless.example` / `.env.monitor.example`); only per-request inputs
-/// are flags. Old configuration flags are rejected with a pointer to the variable.
-fn moved_to_env(flag: &str) -> Option<&'static str> {
-    Some(match flag {
-        "--model" => "SMALLTIDE_MODEL_DIR",
-        "--max-ctx" => "SMALLTIDE_MAX_CTX",
-        "--rescue-mode" => "SMALLTIDE_RESCUE_MODE",
-        "--rescue-threshold" => "SMALLTIDE_RESCUE_THRESHOLD",
-        "--nvfp4-slots" => "SMALLTIDE_NVFP4_SLOTS",
-        "--mxfp8-slots" => "SMALLTIDE_MXFP8_SLOTS",
-        "--mxfp8-host" => "SMALLTIDE_MXFP8_HOST",
-        "--ram-gb" => "SMALLTIDE_RAM_GB",
-        "--prefill" => "SMALLTIDE_PREFILL",
-        "--profile" => "SMALLTIDE_PROFILE",
-        "--host" => "SMALLTIDE_HOST",
-        "--port" => "SMALLTIDE_PORT",
-        _ => return None,
-    })
-}
-
-pub fn reject_config_flag(flag: &str) -> ! {
-    match moved_to_env(flag) {
-        Some(var) => eprintln!("{flag} is configured in your .env file now: set {var}=... (see .env.headless.example / .env.monitor.example)"),
-        None => eprintln!("unknown flag: {flag}"),
-    }
-    std::process::exit(2);
 }
 
 fn run_generate(args: &[String]) {

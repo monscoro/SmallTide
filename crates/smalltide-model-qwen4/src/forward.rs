@@ -4,7 +4,7 @@
 use crate::config::Qwen4Config;
 use crate::dream_tap::{
     apply_lora_branch, download_f32, download_u32, stream_target_sketch, upload_u32,
-    Qwen4DreamHooks, Qwen4StreamOp, QWEN4_ROLE_ATTN_OUT, QWEN4_ROLE_SHARED_DOWN,
+    value_target_forward_hook, Qwen4DreamHooks, Qwen4StreamOp, QWEN4_ROLE_ATTN_OUT, QWEN4_ROLE_SHARED_DOWN,
 };
 use crate::kv_pager::Qwen4KvPool;
 use crate::pager::Qwen4TidePager;
@@ -524,6 +524,16 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                     stream,
                 )?;
 
+                // Optional Dream hook 0: `v_proj` F32 LoRA side-branch (before the value is quantized into the KV cache)
+                if let Some(ref mut dh) = dream_hooks {
+                    if let Some(lora) = dh.lora {
+                        if let Some(Some(mat)) = lora.attn_value.get(layer_idx) {
+                            let vs = lora.value_scales.get(layer_idx).copied().unwrap_or(0.0);
+                            apply_lora_branch(backend, lora, mat, vs, sc.x_mixed, sc.qsa_v, rows, stream)?;
+                        }
+                    }
+                }
+
                 backend.qwen4_qsa_prep(
                     sc.qsa_q,
                     sc.qsa_gate,
@@ -616,6 +626,34 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                 if prof { t_qsa_attn += tp_q2.elapsed().as_secs_f64() * 1000.0; }
                 q.o_proj.matmul_rows(backend, sc.block_out, sc.qsa_out, rows, stream)?;
                 if prof { let _ = backend.sync_stream(stream); t_qsa_proj += tp_q3.elapsed().as_secs_f64() * 1000.0; }
+                // Optional Dream hook: experimental `v_proj` targets (attention pattern held fixed)
+                if let Some(ref mut dh) = dream_hooks {
+                    let cur_slice = dh.cur_slice;
+                    if let Some(ref mut ctx) = dh.stream_ctx {
+                        if ctx.value.is_some() {
+                            value_target_forward_hook(
+                                backend,
+                                ctx,
+                                layer_idx,
+                                sc.x_mixed,
+                                sc.qsa_q,
+                                sc.qsa_gate,
+                                kc,
+                                ks,
+                                state.page_table_gpu,
+                                topk_opt,
+                                cfg.num_attention_heads,
+                                cfg.num_key_value_heads,
+                                cfg.head_dim,
+                                budget_groups,
+                                pos0,
+                                rows,
+                                cur_slice,
+                                stream,
+                            )?;
+                        }
+                    }
+                }
             }
         }
 
@@ -672,7 +710,27 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                                 st.inj_a.extend_from_slice(&inj_pad[r * 16..r * 16 + c]);
                             }
                         }
+                        Qwen4StreamOp::Stage2CValueResid => {
+                            let has_vt = ctx
+                                .value
+                                .as_ref()
+                                .is_some_and(|v| v.targets.get(layer_idx).is_some_and(|t| t.is_some()));
+                            if has_vt {
+                                ctx.stashes[layer_idx].x_attn = download_f32(
+                                    backend,
+                                    x_attn_buf.slice(local_r0 * attn_in_f * 4, nr * attn_in_f * 4),
+                                    nr * attn_in_f,
+                                    stream,
+                                )?;
+                            }
+                        }
                         Qwen4StreamOp::None => {}
+                    }
+                    if let Some(v) = ctx.value.as_mut() {
+                        if v.capture_block_out == Some(layer_idx) {
+                            let cap = download_f32(backend, sc.block_out.slice(local_r0 * h * 4, nr * h * 4), nr * h, stream)?;
+                            v.cap_block_out.extend_from_slice(&cap);
+                        }
                     }
                 }
             }
@@ -877,7 +935,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                                     stream,
                                 )?;
                             }
-                            Qwen4StreamOp::None => {}
+                            Qwen4StreamOp::Stage2CValueResid | Qwen4StreamOp::None => {}
                         }
                     }
                 }

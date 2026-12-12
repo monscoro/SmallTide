@@ -393,6 +393,7 @@ struct KernelTable {
     qwen4_qsa_topk_groups_f32: Option<CuFunction>,
     qwen4_qsa_attn_split_f32: Option<CuFunction>,
     qwen4_qsa_attn_reduce_f32: Option<CuFunction>,
+    qwen4_qsa_attn_probs_f32: Option<CuFunction>,
     qwen4_router_softmax_topk8_f32: Option<CuFunction>,
     qwen4_moe_group_rows_256: Option<CuFunction>,
     qwen4_shared_gate_add_f32: Option<CuFunction>,
@@ -415,6 +416,7 @@ struct KernelTable {
     tsuki_gemm_atb_add_f32: Option<CuFunction>,
     tsuki_gemm_abt_scale_add_f32: Option<CuFunction>,
     tsuki_bf16_to_f32: Option<CuFunction>,
+    tsuki_fp8_to_f32: Option<CuFunction>,
     tsuki_elem_prep_f32: Option<CuFunction>,
     tsuki_moe_router_dy_f32: Option<CuFunction>,
     tsuki_router_fixed8_rows: Option<CuFunction>,
@@ -674,6 +676,7 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_qwen4_qsa_topk_groups_f32",
     "smalltide_qwen4_qsa_attn_split_f32",
     "smalltide_qwen4_qsa_attn_reduce_f32",
+    "smalltide_qwen4_qsa_attn_probs_f32",
     "smalltide_qwen4_router_softmax_topk8_f32",
     "smalltide_qwen4_moe_group_rows_256",
     "smalltide_qwen4_shared_gate_add_f32",
@@ -696,6 +699,7 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_tsuki_gemm_atb_add_f32",
     "smalltide_tsuki_gemm_abt_scale_add_f32",
     "smalltide_tsuki_bf16_to_f32",
+    "smalltide_tsuki_fp8_to_f32",
     "smalltide_tsuki_elem_prep_f32",
     "smalltide_tsuki_moe_router_dy_f32",
     "smalltide_tsuki_router_fixed8_rows",
@@ -766,7 +770,7 @@ pub struct CudaBackend {
     prefetch_sink: Mutex<Option<DeviceBuf>>,
     /// Native NVFP4 tensor-core MoE for chunked prefill (kernels/native_moe_ops.cuh): on when the
     /// cubin has the kernels (sm_120a) unless `SMALLTIDE_MOE_NATIVE=0`.
-    moe_native_on: bool,
+    moe_native_on: std::sync::atomic::AtomicBool,
     moe_native: Mutex<Option<NativeMoeScratch>>,
     /// Launches between two `cuStreamQuery` calls (0 = never). Under WDDM the driver queues
     /// launches and submits them in batches; without a nudge the card idles while a decode
@@ -1294,6 +1298,7 @@ impl CudaBackend {
             qwen4_qsa_topk_groups_f32: load_fn("smalltide_qwen4_qsa_topk_groups_f32"),
             qwen4_qsa_attn_split_f32: load_fn("smalltide_qwen4_qsa_attn_split_f32"),
             qwen4_qsa_attn_reduce_f32: load_fn("smalltide_qwen4_qsa_attn_reduce_f32"),
+            qwen4_qsa_attn_probs_f32: load_fn("smalltide_qwen4_qsa_attn_probs_f32"),
             qwen4_router_softmax_topk8_f32: load_fn("smalltide_qwen4_router_softmax_topk8_f32"),
             qwen4_moe_group_rows_256: load_fn("smalltide_qwen4_moe_group_rows_256"),
             qwen4_shared_gate_add_f32: load_fn("smalltide_qwen4_shared_gate_add_f32"),
@@ -1316,6 +1321,7 @@ impl CudaBackend {
             tsuki_gemm_atb_add_f32: load_fn("smalltide_tsuki_gemm_atb_add_f32"),
             tsuki_gemm_abt_scale_add_f32: load_fn("smalltide_tsuki_gemm_abt_scale_add_f32"),
             tsuki_bf16_to_f32: load_fn("smalltide_tsuki_bf16_to_f32"),
+            tsuki_fp8_to_f32: load_fn("smalltide_tsuki_fp8_to_f32"),
             tsuki_elem_prep_f32: load_fn("smalltide_tsuki_elem_prep_f32"),
             tsuki_moe_router_dy_f32: load_fn("smalltide_tsuki_moe_router_dy_f32"),
             tsuki_router_fixed8_rows: load_fn("smalltide_tsuki_router_fixed8_rows"),
@@ -1425,7 +1431,7 @@ impl CudaBackend {
             rel16: Mutex::new(HashMap::new()),
             prefetch_on: env_cached("SMALLTIDE_CUDA_GRAPH").map_or(true, |v| v.trim() != "0") && env_cached("SMALLTIDE_PREFETCH").map_or(false, |v| v.trim() == "1"),
             prefetch_sink: Mutex::new(None),
-            moe_native_on,
+            moe_native_on: std::sync::atomic::AtomicBool::new(moe_native_on),
             moe_native: Mutex::new(None),
             auto_graph_on: env_cached("SMALLTIDE_CUDA_GRAPH").map_or(true, |v| v.trim() != "0"),
             auto_graph: Mutex::new(AutoGraph::default()),
@@ -1629,6 +1635,44 @@ impl CudaBackend {
 
     fn alloc_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Live device buffers allocated at or after `mark` (see `ComputeBackend::alloc_mark`), used to
+    /// sweep what a hosted job left behind. Host-mapped views are not included.
+    pub fn device_bufs_since(&self, mark: u64) -> Vec<DeviceBuf> {
+        // The backend's own lazily grown scratch is never the caller's to free. Any new internal
+        // device-buffer cache must be listed here too.
+        let mut own: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for b in [
+            *self.gemm_x16.lock().unwrap(),
+            *self.gdn_wy_scratch.lock().unwrap(),
+            *self.prefetch_sink.lock().unwrap(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            own.insert(b.id);
+        }
+        if let Some((a, b)) = *self.mla_splitk.lock().unwrap() {
+            own.insert(a.id);
+            own.insert(b.id);
+        }
+        for b in self.rel16.lock().unwrap().values() {
+            own.insert(b.id);
+        }
+        if let Some(n) = self.moe_native.lock().unwrap().as_ref() {
+            for b in [n.xq, n.xs, n.xo, n.mq, n.ms, n.mo] {
+                own.insert(b.id);
+            }
+        }
+        let g = self.dev_bufs.lock().unwrap();
+        let mut v: Vec<DeviceBuf> = g
+            .iter()
+            .filter(|(id, e)| **id >= mark && !e.host_mapped_view && !own.contains(*id))
+            .map(|(id, e)| DeviceBuf { id: *id, offset_bytes: 0, size_bytes: e.size })
+            .collect();
+        v.sort_by_key(|b| b.id);
+        v
     }
 
     fn dev_ptr(&self, buf: DeviceBuf) -> Result<CuDevicePtr> {
@@ -3786,7 +3830,7 @@ impl ComputeBackend for CudaBackend {
         // Opt-in (`SMALLTIDE_MOE_NATIVE_ROWS=1`): for a handful of rows the tile kernel is slower than
         // the f16 kernels below (verify step 14.2 vs 13.5 ms at width 4).
         let (hs, is) = (mp.hidden_size, mp.intermediate_size);
-        if self.moe_native_on
+        if self.moe_native_on.load(Ordering::Relaxed)
             && matches!(mp.weight_dtype, DType::NVFP4)
             && hs % 128 == 0
             && is % 128 == 0
@@ -3862,7 +3906,7 @@ impl ComputeBackend for CudaBackend {
         let native_min: usize = env_cached("SMALLTIDE_MOE_NATIVE_ROWS_MIN").and_then(|v| v.trim().parse().ok()).unwrap_or(usize::MAX);
         let use_native_rows = env_cached("SMALLTIDE_MOE_NATIVE_ROWS").map_or(false, |v| v.trim() == "1")
             || rows >= native_min;
-        if self.moe_native_on
+        if self.moe_native_on.load(Ordering::Relaxed)
             && matches!(mp.weight_dtype, DType::NVFP4)
             && hs % 128 == 0
             && is % 128 == 0
@@ -5009,6 +5053,48 @@ impl ComputeBackend for CudaBackend {
         Ok(())
     }
 
+    fn qwen4_qsa_attn_probs(
+        &self,
+        probs: DeviceBuf,
+        q: DeviceBuf,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        page_table: DeviceBuf,
+        topk_groups: Option<DeviceBuf>,
+        n_q_heads: usize,
+        n_kv_heads: usize,
+        pos0: usize,
+        rows: usize,
+        budget_groups: usize,
+        n_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || n_cols == 0 {
+            return Ok(());
+        }
+        let (mut pp, mut pq, mut pkc, mut pks, mut ppt, mut ptg) = (
+            self.dev_ptr(probs)?,
+            self.dev_ptr(q)?,
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(page_table)?,
+            self.opt_dev_ptr(topk_groups)?,
+        );
+        let (mut nq, mut nkv, mut p0, mut r, mut bg, mut nc) = (
+            n_q_heads as u32,
+            n_kv_heads as u32,
+            pos0 as u32,
+            rows as u32,
+            budget_groups as u32,
+            n_cols as u32,
+        );
+        let mut args = [
+            arg(&mut pp), arg(&mut pq), arg(&mut pkc), arg(&mut pks), arg(&mut ppt), arg(&mut ptg),
+            arg(&mut nq), arg(&mut nkv), arg(&mut p0), arg(&mut r), arg(&mut bg), arg(&mut nc),
+        ];
+        self.launch(self.kernels.qwen4_qsa_attn_probs_f32, (nq, r, 1), 32, &mut args, stream, "qwen4_qsa_attn_probs_f32")
+    }
+
     fn qwen4_router_softmax_topk8(
         &self,
         route: DeviceBuf,
@@ -5707,6 +5793,41 @@ impl ComputeBackend for CudaBackend {
         )
     }
 
+    fn tsuki_fp8_to_f32(
+        &self,
+        out: DeviceBuf,
+        w: DeviceBuf,
+        row_scales: DeviceBuf,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if n_rows == 0 || k_cols == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pw, mut ps) = (self.dev_ptr(out)?, self.dev_ptr(w)?, self.dev_ptr(row_scales)?);
+        let (mut nr, mut kc) = (n_rows as u32, k_cols as u32);
+        let n = (n_rows * k_cols) as u32;
+        let mut args = [arg(&mut po), arg(&mut pw), arg(&mut ps), arg(&mut nr), arg(&mut kc)];
+        self.launch(
+            self.kernels.tsuki_fp8_to_f32,
+            (n.div_ceil(256), 1, 1),
+            256,
+            &mut args,
+            stream,
+            "tsuki_fp8_to_f32",
+        )
+    }
+
+    fn alloc_mark(&self) -> u64 {
+        self.next_id.load(Ordering::Relaxed)
+    }
+
+    fn set_moe_native(&self, on: bool) -> bool {
+        // Only ever turns the opt-in path off and back on: the kernels were checked at init.
+        self.moe_native_on.swap(on, Ordering::Relaxed)
+    }
+
     fn tsuki_elem_prep(
         &self,
         out: DeviceBuf,
@@ -6191,11 +6312,11 @@ impl ComputeBackend for CudaBackend {
     }
 
     fn moe_grouped_item_pairs(&self, weight_dtype: DType) -> Option<usize> {
-        (self.moe_native_on && matches!(weight_dtype, DType::NVFP4)).then_some(NVF4_ITEM_PAIRS)
+        (self.moe_native_on.load(Ordering::Relaxed) && matches!(weight_dtype, DType::NVFP4)).then_some(NVF4_ITEM_PAIRS)
     }
 
     fn moe_grouped(&self, out: DeviceBuf, mid: DeviceBuf, tmp: DeviceBuf, x: DeviceBuf, route: DeviceBuf, pool: DeviceBuf, desc: DeviceBuf, gp: GroupedMoeParams, reduce: bool, stream: Stream) -> Result<()> {
-        if self.moe_native_on && matches!(gp.weight_dtype, DType::NVFP4) {
+        if self.moe_native_on.load(Ordering::Relaxed) && matches!(gp.weight_dtype, DType::NVFP4) {
             if gp.n_work > 0 {
                 self.moe_grouped_nvf4(mid, tmp, x, route, pool, desc, gp, stream)?;
             }

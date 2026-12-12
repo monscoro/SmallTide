@@ -1440,6 +1440,29 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::SmallTideError::Unsupported("qwen4_qsa_attn".into()))
     }
 
+    /// Tsuki `--attn-value-targets` helper: causal attention probabilities
+    /// `probs [rows * n_q_heads, n_cols]` (column = absolute KV position) over the same key set as
+    /// [`Self::qwen4_qsa_attn`]. `probs` must be zeroed by the caller.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_attn_probs(
+        &self,
+        _probs: DeviceBuf,
+        _q: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _k_scales: DeviceBuf,
+        _page_table: DeviceBuf,
+        _topk_groups: Option<DeviceBuf>,
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _pos0: usize,
+        _rows: usize,
+        _budget_groups: usize,
+        _n_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_qsa_attn_probs".into()))
+    }
+
     /// 256-expert Softmax Top-8 router writing `[rows, row_stride_words]` (`8 ids + 8 weights`).
     #[allow(clippy::too_many_arguments)]
     fn qwen4_router_softmax_topk8(
@@ -1757,6 +1780,34 @@ pub trait ComputeBackend: Send + Sync {
         _stream: Stream,
     ) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("tsuki_bf16_to_f32".into()))
+    }
+
+    /// Unpacks a row-scaled FP8 E4M3FN dense weight (`w [n_rows, k_cols]` u8 + `row_scales [n_rows]` f32)
+    /// into F32 `out [n_rows, k_cols]`. Lets a Tsuki dream run on a live server's FP8 dense weights.
+    fn tsuki_fp8_to_f32(
+        &self,
+        _out: DeviceBuf,
+        _w: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _n_rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("tsuki_fp8_to_f32".into()))
+    }
+
+    /// Monotonic device-allocation watermark: every buffer allocated after this call has an id
+    /// `>=` the returned value. `0` on backends that do not track it.
+    fn alloc_mark(&self) -> u64 {
+        0
+    }
+
+    /// Switches the opt-in native NVFP4 MoE prefill path (`SMALLTIDE_MOE_NATIVE=1`, which quantizes
+    /// activations to 4 bits) on or off and returns the previous setting. A Tsuki dream needs the
+    /// exact-activation path: with 4-bit activations a tiny weight update does not move the output
+    /// smoothly, so neither its KL guard nor its gradients are meaningful.
+    fn set_moe_native(&self, _on: bool) -> bool {
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
