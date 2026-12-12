@@ -486,7 +486,7 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
             let take = (target_len - long_ids.len()).min(prompt_ids.len());
             long_ids.extend_from_slice(&prompt_ids[..take]);
         }
-        let pf_perf = std::env::var_os("SMALLTIDE_PERF_STATS").is_some();
+        let pf_perf = std::env::var("SMALLTIDE_PERF_STATS").map_or(false, |v| v.trim() != "host");
         if pf_perf {
             let _ = engine.backend.set_kernel_timing(true);
             let _ = engine.backend.take_kernel_times();
@@ -709,10 +709,14 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
     }
 
     let perf_stats = std::env::var_os("SMALLTIDE_PERF_STATS").is_some();
+    // `SMALLTIDE_PERF_STATS=host` = host counters only (no kernel-timer distortion).
+    let perf_kernels = std::env::var("SMALLTIDE_PERF_STATS").map_or(false, |v| v.trim() != "host");
     if perf_stats {
         let _ = engine.backend.take_host_stats();
-        let _ = engine.backend.set_kernel_timing(true);
-        let _ = engine.backend.take_kernel_times();
+        if perf_kernels {
+            let _ = engine.backend.set_kernel_timing(true);
+            let _ = engine.backend.take_kernel_times();
+        }
     }
     let t_dec = Instant::now();
     let mut cur = first_tok;
@@ -828,7 +832,9 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
             syncs as f64 / n,
             sync_wait_ms,
         );
-        print_qwen4_kernel_buckets(&*engine.backend);
+        if perf_kernels {
+            print_qwen4_kernel_buckets(&*engine.backend);
+        }
     }
 }
 
