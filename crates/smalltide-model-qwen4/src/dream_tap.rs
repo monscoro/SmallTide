@@ -17,6 +17,8 @@ use smalltide_core::{ComputeBackend, DeviceBuf, PinnedBuf, Result, SmallTideErro
 
 pub const QWEN4_ROLE_ATTN_OUT: u8 = 0;
 pub const QWEN4_ROLE_SHARED_DOWN: u8 = 1;
+/// Experimental (`tsuki dream --attn-value-targets`): `self_attn.v_proj.weight` `[512, 2048]` of the 10 QSA layers.
+pub const QWEN4_ROLE_ATTN_VALUE: u8 = 2;
 
 pub fn upload_f32_pinned<B: ComputeBackend>(
     b: &B,
@@ -133,6 +135,9 @@ pub struct Qwen4DreamLora {
     pub attn_out: Vec<Option<Qwen4LoraMat>>,    // [n_layers]
     pub shared_down: Vec<Option<Qwen4LoraMat>>, // [n_layers]
     pub scales: Vec<f32>,                       // [n_layers]
+    /// Optional `self_attn.v_proj` side-branches (QSA layers only) with their own per-layer scales.
+    pub attn_value: Vec<Option<Qwen4LoraMat>>,  // [n_layers]
+    pub value_scales: Vec<f32>,                 // [n_layers]
     pub d_tmp: DeviceBuf,                       // [max_rows * max_rank]
     pub d_b_t: DeviceBuf,                       // [max_out * max_rank] (scratch for B^T if needed)
     pub max_rank: usize,
@@ -192,6 +197,8 @@ pub enum Qwen4StreamOp {
     Phase0U0Sketch,
     Stage1QSketchFused,
     Stage2BWoodbury,
+    /// Forward-only pass that subtracts the solved `v_proj` fit from the `o_proj` targets of the QSA layers.
+    Stage2CValueResid,
 }
 
 #[derive(Clone)]
@@ -207,6 +214,58 @@ pub struct Qwen4TargetSlot {
     pub k_sk: usize,
     pub d_g: Option<DeviceBuf>,  // [rank, rank]
     pub d_r: Option<DeviceBuf>,  // [out_f, rank]
+}
+
+/// Per-QSA-layer state of the experimental `self_attn.v_proj` target (`--attn-value-targets`).
+///
+/// With the attention pattern `a` held fixed, head `h` of token `t` reads
+/// `z[t,h] = sigmoid(gate[t,h]) * (Wv[kv(h)] @ xbar[t,h])`, `xbar[t,h] = sum_s a[t,h,s] x[s]`
+/// (`x` = the `v_proj` input). 8 query heads share one KV head, so each KV head owns a Gram.
+pub struct Qwen4ValueTarget {
+    pub in_f: usize,  // hidden (2048)
+    pub out_f: usize, // n_kv_heads * head_dim (512)
+    pub r0: usize,
+    pub k_sk: usize,
+    pub rank: usize,
+    pub d_sk: Option<DeviceBuf>,     // [in_f, k_sk] range sketch of xbar
+    pub d_q: Option<DeviceBuf>,      // [in_f, rank] null-space basis
+    pub d_g: Option<DeviceBuf>,      // [n_kv_heads, rank, rank]
+    pub d_r: Option<DeviceBuf>,      // [out_f, rank]
+    pub d_x_full: Option<DeviceBuf>, // [max_seq, in_f] source inputs of the current sequence (sketch / check)
+    pub d_x_q: Option<DeviceBuf>,    // [max_seq, rank] source inputs projected on `d_q`
+    pub d_pull: Option<DeviceBuf>,   // [h, h] = (Wo Wo^T + lambda I)^-1
+    pub d_c: Option<DeviceBuf>,      // [out_f, rank] solved `dWv` in `d_q` coordinates (Stage 2C)
+    pub d_r_corr: Option<DeviceBuf>, // [h, rank_o] sum_t delta_t (z_t Q_o)^T, subtracted from the o_proj `R`
+    pub d_grad: Option<DeviceBuf>,   // [out_f, in_f] exact local gradient (`--value-check` only)
+    /// `--value-check` only: per-output-dim Gram with the gate inside, `[out_f, rank * rank]`
+    /// (`G_i = sum_t sigmoid(gate_ti)^2 (xbar_t Q)^T (xbar_t Q)`), to compare with the shared-Gram solve.
+    pub d_gx: Option<DeviceBuf>,
+    pub keep_dy: bool,
+    // Host stashes of the current chunk (`nr` response rows)
+    pub xbar_q: Vec<f32>,    // [nr * n_q_heads * rank]
+    pub gate: Vec<f32>,      // [nr * n_q_heads * head_dim] pre-sigmoid
+    pub xbar_full: Vec<f32>, // [nr * n_q_heads * in_f] (`d_grad` only)
+    /// `--value-check`: weighted `dy_attn` of the current sequence, `[seq_rows * h]`.
+    pub dy_w_seq: Vec<f32>,
+}
+
+/// Shared scratch of the `v_proj` targets.
+pub struct Qwen4ValueCtx {
+    pub targets: Vec<Option<Qwen4ValueTarget>>, // [n_layers]
+    pub sub_rows: usize,
+    pub max_seq: usize,
+    pub d_probs: DeviceBuf,  // [sub_rows * n_q_heads * max_seq]
+    pub d_w: DeviceBuf,      // [max_seq * max_k]
+    pub d_xbar: DeviceBuf,   // [sub_rows * n_q_heads * max(max_k, in_f when checking)]
+    pub d_g_rand: DeviceBuf, // [max_resp_rows * n_q_heads * max_k]
+    pub d_u: DeviceBuf,      // [max_chunk * h]
+    pub d_z: DeviceBuf,      // [max_chunk * n_q_heads * head_dim]
+    pub d_zg: DeviceBuf,     // [max_chunk * (n_q_heads / n_kv_heads) * head_dim]
+    pub d_xg: DeviceBuf,     // [max_chunk * (n_q_heads / n_kv_heads) * max(max_k, in_f when checking)]
+    pub d_delta: DeviceBuf,  // [max_chunk * h]
+    /// `--value-check`: capture `block_out` of this layer for the response rows.
+    pub capture_block_out: Option<usize>,
+    pub cap_block_out: Vec<f32>,
 }
 
 /// Per-layer stashed host/GPU tensors for a single Stage 2B chunk (`nr <= chunk_cap` active response rows).
@@ -252,7 +311,7 @@ pub struct Qwen4GpuStreamCtx {
     pub d_w_tmp: DeviceBuf,    // [max(2048*512, 256*2048)] F32 temp weight
     // MoE VJP GPU scratch (reusing exact SmallTide `tsuki_moe_vjp_*` kernels!)
     pub d_moe_gu: DeviceBuf,       // [max_chunk * 8 * 2 * 512]
-    pub d_moe_align: DeviceBuf,    // [max_chunk * 8 * 8]
+    pub d_moe_align: DeviceBuf,    // [max_chunk * 8 pairs * 16 (TSUKI_ALIGN_STRIDE)]
     pub d_moe_gx_pair: DeviceBuf,  // [max_chunk * 8 * 2048]
     pub d_moe_neg_logits: DeviceBuf, // [max_chunk * 256] filled with -20.0f32 -> exact softmax top-8 VJP!
     pub d_moe_dx: DeviceBuf,       // [max_chunk * 2048]
@@ -277,6 +336,8 @@ pub struct Qwen4GpuStreamCtx {
     pub capture_probe_dy: bool,
     pub probe_dy_attn: Vec<Vec<f32>>,    // [n_layers][seq_rows * 2048]
     pub probe_dy_sh_down: Vec<Vec<f32>>, // [n_layers][seq_rows * 2048]
+    /// Experimental `self_attn.v_proj` targets (`None` = unchanged behaviour).
+    pub value: Option<Qwen4ValueCtx>,
 }
 
 /// Finite-difference probe: adds `eps * delta[resp_row]` to `block_out` (AttnOut) or `shared_out` (SharedDown).
@@ -462,6 +523,349 @@ fn accumulate_woodbury_gpu<B: ComputeBackend>(
     Ok(())
 }
 
+/// Forward-side hook of the `v_proj` targets, run right after the QSA attention of `layer_idx`:
+/// caches the `v_proj` inputs of the chunk and, for the active response rows, either sketches the
+/// range of `xbar` (Phase 0 / Stage 1) or stashes `xbar @ Q` and the output gate (Stage 2B / 2C).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn value_target_forward_hook<B: ComputeBackend>(
+    b: &B,
+    ctx: &mut Qwen4GpuStreamCtx,
+    layer_idx: usize,
+    x_mixed: DeviceBuf,    // [rows, in_f]
+    q_rot: DeviceBuf,      // [rows, n_q, hd] (normed + RoPE)
+    gate: DeviceBuf,       // [rows, n_q, hd] (pre-sigmoid)
+    k_cache: DeviceBuf,
+    k_scales: DeviceBuf,
+    page_table: DeviceBuf,
+    topk: Option<DeviceBuf>,
+    n_q: usize,
+    n_kv: usize,
+    hd: usize,
+    budget_groups: usize,
+    pos0: usize,
+    rows: usize,
+    cur_slice: (usize, usize, usize),
+    stream: Stream,
+) -> Result<()> {
+    let op = ctx.op;
+    let Some(vctx) = ctx.value.as_mut() else {
+        return Ok(());
+    };
+    let (sub_rows, max_seq, d_probs, d_w, d_xbar, d_g_rand) =
+        (vctx.sub_rows.max(1), vctx.max_seq, vctx.d_probs, vctx.d_w, vctx.d_xbar, vctx.d_g_rand);
+    let Some(vt) = vctx.targets.get_mut(layer_idx).and_then(|t| t.as_mut()) else {
+        return Ok(());
+    };
+    let sketch = matches!(op, Qwen4StreamOp::Phase0U0Sketch | Qwen4StreamOp::Stage1QSketchFused);
+    let stats = matches!(op, Qwen4StreamOp::Stage2BWoodbury | Qwen4StreamOp::Stage2CValueResid);
+    if !sketch && !stats {
+        return Ok(());
+    }
+    let in_f = vt.in_f;
+    if pos0 + rows > max_seq {
+        return Err(SmallTideError::Unsupported(format!(
+            "value target: sequence position {} exceeds the source cache ({max_seq})",
+            pos0 + rows
+        )));
+    }
+
+    // Source inputs of every row of this chunk (prompt rows included: they are attention sources).
+    let want_full = sketch || vt.d_grad.is_some();
+    if want_full {
+        if let Some(xf) = vt.d_x_full {
+            b.vec_copy(xf.slice(pos0 * in_f * 4, rows * in_f * 4), x_mixed, rows * in_f, stream)?;
+        }
+    }
+    if stats && vt.rank > 0 {
+        if let (Some(xq), Some(dq)) = (vt.d_x_q, vt.d_q) {
+            b.tsuki_gemm_ab(xq.slice(pos0 * vt.rank * 4, rows * vt.rank * 4), x_mixed, dq, rows, in_f, vt.rank, 0.0, stream)?;
+        }
+    }
+
+    let (local_r0, resp_r0, nr) = cur_slice;
+    vt.xbar_q.clear();
+    vt.gate.clear();
+    vt.xbar_full.clear();
+    if nr == 0 {
+        return Ok(());
+    }
+    let n_cols = pos0 + rows;
+    let mut sb = 0usize;
+    while sb < nr {
+        let nb = (nr - sb).min(sub_rows);
+        let lr = local_r0 + sb;
+        let n_pr = nb * n_q;
+        b.zero_f32(d_probs, n_pr * n_cols, stream)?;
+        b.qwen4_qsa_attn_probs(
+            d_probs,
+            q_rot.slice(lr * n_q * hd * 4, nb * n_q * hd * 4),
+            k_cache,
+            k_scales,
+            page_table,
+            topk.map(|t| t.slice(lr * budget_groups * 4, nb * budget_groups * 4)),
+            n_q,
+            n_kv,
+            pos0 + lr,
+            nb,
+            budget_groups,
+            n_cols,
+            stream,
+        )?;
+        if sketch {
+            if let (Some(d_sk), Some(xf)) = (vt.d_sk, vt.d_x_full) {
+                // sketch [in_f, k] += Xbar^T G = X^T (A^T G)
+                let k = vt.k_sk;
+                b.zero_f32(d_w, n_cols * k, stream)?;
+                let g = d_g_rand.slice((resp_r0 + sb) * n_q * k * 4, n_pr * k * 4);
+                b.tsuki_gemm_atb_add(d_w, d_probs, g, n_pr, n_cols, k, stream)?;
+                b.tsuki_gemm_atb_add(d_sk, xf, d_w, n_cols, in_f, k, stream)?;
+            }
+        } else {
+            if vt.rank > 0 {
+                if let Some(xq) = vt.d_x_q {
+                    b.tsuki_gemm_ab(d_xbar, d_probs, xq, n_pr, n_cols, vt.rank, 0.0, stream)?;
+                    vt.xbar_q.extend_from_slice(&download_f32(b, d_xbar, n_pr * vt.rank, stream)?);
+                }
+            }
+            if vt.d_grad.is_some() {
+                if let Some(xf) = vt.d_x_full {
+                    b.tsuki_gemm_ab(d_xbar, d_probs, xf, n_pr, n_cols, in_f, 0.0, stream)?;
+                    vt.xbar_full.extend_from_slice(&download_f32(b, d_xbar, n_pr * in_f, stream)?);
+                }
+            }
+        }
+        sb += nb;
+    }
+    if stats {
+        vt.gate = download_f32(b, gate.slice(local_r0 * n_q * hd * 4, nr * n_q * hd * 4), nr * n_q * hd, stream)?;
+    }
+    Ok(())
+}
+
+/// Stage 2B accumulation of the `v_proj` target of layer `l` for one chunk:
+///   `dz = Wo^T (Wo Wo^T + lambda I)^-1 dy`, `zt = sigmoid(gate) * dz`,
+///   per KV head `g`: `R_g += zt_g^T (xbar_g Q)`, `G_g += (xbar_g Q)^T (xbar_g Q)`.
+/// The gate is applied on the pulled-back target only (it is dropped from the Gram).
+#[allow(clippy::too_many_arguments)]
+fn value_target_accumulate<B: ComputeBackend>(
+    b: &B,
+    q: &crate::weights::Qwen4QsaWeights,
+    ctx: &Qwen4GpuStreamCtx,
+    l: usize,
+    n_q: usize,
+    n_kv: usize,
+    hd: usize,
+    h: usize,
+    dy_w: &[f32],    // [nr * h] already scaled by adv_t * sqrt(w_t)
+    row_sqw: &[f32], // [nr]
+    nr: usize,
+    stream: Stream,
+) -> Result<()> {
+    let Some(vctx) = ctx.value.as_ref() else {
+        return Ok(());
+    };
+    let Some(vt) = vctx.targets.get(l).and_then(|t| t.as_ref()) else {
+        return Ok(());
+    };
+    let (Some(d_pull), Some(d_g), Some(d_r)) = (vt.d_pull, vt.d_g, vt.d_r) else {
+        return Ok(());
+    };
+    let rank = vt.rank;
+    let zf = n_q * hd;
+    let per = n_q / n_kv.max(1);
+    if rank == 0 || nr == 0 || vt.xbar_q.len() != nr * n_q * rank || vt.gate.len() != nr * zf {
+        return Ok(());
+    }
+    upload_f32_pinned(b, ctx.pinned_stage, ctx.d_dy_buf, dy_w, stream)?;
+    b.tsuki_gemm_ab(vctx.d_u, ctx.d_dy_buf, d_pull, nr, h, h, 0.0, stream)?;
+    let wo = ensure_linear_f32(b, &q.o_proj, ctx.d_w_tmp, stream)?;
+    b.tsuki_gemm_ab(vctx.d_z, vctx.d_u, wo, nr, h, zf, 0.0, stream)?;
+    let dz = download_f32(b, vctx.d_z, nr * zf, stream)?;
+    // `--value-check`: exact local gradient uses the transposed pullback `Wo^T dy` instead.
+    let check = vt.d_grad.is_some() && vt.xbar_full.len() == nr * n_q * vt.in_f;
+    let dz_true = if check {
+        b.tsuki_gemm_ab(vctx.d_z, ctx.d_dy_buf, wo, nr, h, zf, 0.0, stream)?;
+        Some(download_f32(b, vctx.d_z, nr * zf, stream)?)
+    } else {
+        None
+    };
+
+    let mut zg = vec![0.0f32; nr * per * hd];
+    let mut xg = vec![0.0f32; nr * per * rank];
+    for g in 0..n_kv {
+        for t in 0..nr {
+            let sqw = row_sqw[t];
+            for j in 0..per {
+                let hq = g * per + j;
+                let gt = &vt.gate[(t * n_q + hq) * hd..(t * n_q + hq + 1) * hd];
+                let dzr = &dz[t * zf + hq * hd..t * zf + (hq + 1) * hd];
+                let zdst = &mut zg[(t * per + j) * hd..(t * per + j + 1) * hd];
+                for i in 0..hd {
+                    zdst[i] = sigmoid(gt[i]) * dzr[i];
+                }
+                let xsrc = &vt.xbar_q[(t * n_q + hq) * rank..(t * n_q + hq + 1) * rank];
+                let xdst = &mut xg[(t * per + j) * rank..(t * per + j + 1) * rank];
+                for a in 0..rank {
+                    xdst[a] = xsrc[a] * sqw;
+                }
+            }
+        }
+        upload_f32_pinned(b, ctx.pinned_stage, vctx.d_zg, &zg, stream)?;
+        upload_f32_pinned(b, ctx.pinned_stage, vctx.d_xg, &xg, stream)?;
+        b.tsuki_gemm_atb_add(d_r.slice(g * hd * rank * 4, hd * rank * 4), vctx.d_zg, vctx.d_xg, nr * per, hd, rank, stream)?;
+        b.tsuki_gemm_atb_add(d_g.slice(g * rank * rank * 4, rank * rank * 4), vctx.d_xg, vctx.d_xg, nr * per, rank, rank, stream)?;
+
+        if let (Some(d_grad), Some(dzt)) = (vt.d_grad, dz_true.as_ref()) {
+            let in_f = vt.in_f;
+            let mut xf = vec![0.0f32; nr * per * in_f];
+            for t in 0..nr {
+                let sqw = row_sqw[t];
+                for j in 0..per {
+                    let hq = g * per + j;
+                    let gt = &vt.gate[(t * n_q + hq) * hd..(t * n_q + hq + 1) * hd];
+                    let dzr = &dzt[t * zf + hq * hd..t * zf + (hq + 1) * hd];
+                    let zdst = &mut zg[(t * per + j) * hd..(t * per + j + 1) * hd];
+                    for i in 0..hd {
+                        zdst[i] = sigmoid(gt[i]) * dzr[i];
+                    }
+                    let xsrc = &vt.xbar_full[(t * n_q + hq) * in_f..(t * n_q + hq + 1) * in_f];
+                    let xdst = &mut xf[(t * per + j) * in_f..(t * per + j + 1) * in_f];
+                    for a in 0..in_f {
+                        xdst[a] = xsrc[a] * sqw;
+                    }
+                }
+            }
+            upload_f32_pinned(b, ctx.pinned_stage, vctx.d_zg, &zg, stream)?;
+            upload_f32(b, vctx.d_xg, &xf, stream)?;
+            b.tsuki_gemm_atb_add(d_grad.slice(g * hd * in_f * 4, hd * in_f * 4), vctx.d_zg, vctx.d_xg, nr * per, hd, in_f, stream)?;
+
+            // Exact per-output-dim Gram (gate inside): G_i += sum_rows sigmoid(gate)^2 * vec(x x^T)
+            if let Some(d_gx) = vt.d_gx {
+                let kk = rank * rank;
+                if kk <= in_f {
+                    let mut pp = vec![0.0f32; nr * per * kk];
+                    for t in 0..nr {
+                        for j in 0..per {
+                            let hq = g * per + j;
+                            let gt = &vt.gate[(t * n_q + hq) * hd..(t * n_q + hq + 1) * hd];
+                            let zdst = &mut zg[(t * per + j) * hd..(t * per + j + 1) * hd];
+                            for i in 0..hd {
+                                let sg = sigmoid(gt[i]);
+                                zdst[i] = sg * sg;
+                            }
+                            let xr = &xg[(t * per + j) * rank..(t * per + j + 1) * rank];
+                            let pdst = &mut pp[(t * per + j) * kk..(t * per + j + 1) * kk];
+                            for a in 0..rank {
+                                for c in 0..rank {
+                                    pdst[a * rank + c] = xr[a] * xr[c];
+                                }
+                            }
+                        }
+                    }
+                    upload_f32_pinned(b, ctx.pinned_stage, vctx.d_zg, &zg, stream)?;
+                    upload_f32(b, vctx.d_xg, &pp, stream)?;
+                    b.tsuki_gemm_atb_add(d_gx.slice(g * hd * kk * 4, hd * kk * 4), vctx.d_zg, vctx.d_xg, nr * per, hd, kk, stream)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stage 2C (forward-only): for every QSA layer with a solved `v_proj` fit `C` (in `Q` coordinates),
+/// computes the block-output change it already explains,
+///   `delta_t = Wo (sigmoid(gate_t) * (C xbar_t))`,
+/// and accumulates `sum_t delta_t (z_t Q_o)^T` so the `o_proj` target can be solved on the residual.
+pub(crate) fn run_qwen4_value_resid_chunk<B: ComputeBackend>(
+    engine: &mut Qwen4Engine<B>,
+    ctx: &mut Qwen4GpuStreamCtx,
+    resp_r0: usize,
+    nr: usize,
+) -> Result<()> {
+    if nr == 0 {
+        return Ok(());
+    }
+    let b = &*engine.backend;
+    let stream = engine.compute_stream;
+    let cfg = &engine.cfg;
+    let h = cfg.hidden_size;
+    let (n_q, n_kv, hd) = (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim);
+    let zf = n_q * hd;
+    let per = n_q / n_kv.max(1);
+    let Some(vctx) = ctx.value.as_ref() else {
+        return Ok(());
+    };
+    let row_sqw = &ctx.seq_row_sqrt_w[resp_r0..resp_r0 + nr];
+    for l in 0..cfg.num_hidden_layers {
+        let Some(vt) = vctx.targets.get(l).and_then(|t| t.as_ref()) else {
+            continue;
+        };
+        let (Some(d_c), Some(d_r_corr)) = (vt.d_c, vt.d_r_corr) else {
+            continue;
+        };
+        let crate::weights::Qwen4AttnWeights::Qsa(q) = &engine.weights.layers[l].attn else {
+            continue;
+        };
+        let Some(slot) = ctx.layer_targets[l].iter().find(|s| s.role == QWEN4_ROLE_ATTN_OUT) else {
+            continue;
+        };
+        let Some(d_qo) = slot.d_q else {
+            continue;
+        };
+        let rank = vt.rank;
+        let st = &ctx.stashes[l];
+        if rank == 0 || slot.rank == 0 || vt.xbar_q.len() != nr * n_q * rank || vt.gate.len() != nr * zf || st.x_attn.len() != nr * zf {
+            continue;
+        }
+        let mut xg = vec![0.0f32; nr * per * rank];
+        let mut zt = vec![0.0f32; nr * zf];
+        for g in 0..n_kv {
+            for t in 0..nr {
+                let sqw = row_sqw[t];
+                for j in 0..per {
+                    let hq = g * per + j;
+                    let xsrc = &vt.xbar_q[(t * n_q + hq) * rank..(t * n_q + hq + 1) * rank];
+                    let xdst = &mut xg[(t * per + j) * rank..(t * per + j + 1) * rank];
+                    for a in 0..rank {
+                        xdst[a] = xsrc[a] * sqw;
+                    }
+                }
+            }
+            upload_f32_pinned(b, ctx.pinned_stage, vctx.d_xg, &xg, stream)?;
+            // pre [nr*per, hd] = xg [nr*per, rank] @ C_g^T, C_g stored [hd, rank]
+            b.tsuki_gemm_abt_scale_add(vctx.d_zg, vctx.d_xg, d_c.slice(g * hd * rank * 4, hd * rank * 4), nr * per, rank, hd, 1.0, 0.0, stream)?;
+            let pre = download_f32(b, vctx.d_zg, nr * per * hd, stream)?;
+            for t in 0..nr {
+                for j in 0..per {
+                    let hq = g * per + j;
+                    let gt = &vt.gate[(t * n_q + hq) * hd..(t * n_q + hq + 1) * hd];
+                    let src = &pre[(t * per + j) * hd..(t * per + j + 1) * hd];
+                    let dst = &mut zt[t * zf + hq * hd..t * zf + (hq + 1) * hd];
+                    for i in 0..hd {
+                        dst[i] = sigmoid(gt[i]) * src[i];
+                    }
+                }
+            }
+        }
+        upload_f32_pinned(b, ctx.pinned_stage, vctx.d_z, &zt, stream)?;
+        q.o_proj.matmul_rows(b, vctx.d_delta, vctx.d_z, nr, stream)?;
+        // zq [nr, rank_o] = (sqrt(w) z) @ Q_o
+        let mut xw = vec![0.0f32; nr * zf];
+        for t in 0..nr {
+            let sqw = row_sqw[t];
+            let src = &st.x_attn[t * zf..(t + 1) * zf];
+            let dst = &mut xw[t * zf..(t + 1) * zf];
+            for d in 0..zf {
+                dst[d] = src[d] * sqw;
+            }
+        }
+        upload_f32_pinned(b, ctx.pinned_stage, ctx.d_x_buf, &xw, stream)?;
+        b.tsuki_gemm_ab(ctx.d_tmp_proj, ctx.d_x_buf, d_qo, nr, zf, slot.rank, 0.0, stream)?;
+        b.tsuki_gemm_atb_add(d_r_corr, vctx.d_delta, ctx.d_tmp_proj, nr, h, slot.rank, stream)?;
+    }
+    Ok(())
+}
+
 /// Converts a `Qwen4LinearWeight` (BF16 or F32) to F32 inside `dst_f32` (`[n_rows, k_cols]`) on GPU.
 fn ensure_linear_f32<B: ComputeBackend>(
     b: &B,
@@ -475,9 +879,128 @@ fn ensure_linear_f32<B: ComputeBackend>(
             b.tsuki_bf16_to_f32(dst_f32, buf, n_rows * k_cols, stream)?;
             Ok(dst_f32)
         }
-        Qwen4LinearWeight::Fp8 { .. } => Err(SmallTideError::Unsupported(
-            "Qwen4 Method-B Stage 2B requires DensePrecision::Bf16 (set dense_precision = Bf16 during dream)".into(),
-        )),
+        // Live serving engines keep dense weights as row-scaled FP8: unpack exactly what is served.
+        Qwen4LinearWeight::Fp8 { w: buf, scales, n_rows, k_cols } => {
+            b.tsuki_fp8_to_f32(dst_f32, buf, scales, n_rows, k_cols, stream)?;
+            Ok(dst_f32)
+        }
+    }
+}
+
+/// Bookkeeping of a Tsuki dream hosted on a live serving engine (`Qwen4Engine::hosted_dream_begin`).
+///
+/// A hosted dream borrows everything the server already holds in VRAM (dense weights, the MoE
+/// expert pool and its RAM/NVMe pager, the KV pool) instead of loading a second engine, so its
+/// extra VRAM is only the dream statistics.
+#[derive(Debug, Clone)]
+pub struct Qwen4HostedDream {
+    saved_rescue_mode: crate::pager::Qwen4RescueMode,
+    saved_priors_update: bool,
+    saved_prefill_chunk: usize,
+    saved_moe_native: bool,
+    /// Device-allocation id ranges `[lo, hi)` made by the engine itself while the dream ran
+    /// (KV-pool growth, expert-pool resizes under VRAM pressure): these stay with the engine.
+    pub engine_alloc_ranges: Vec<(u64, u64)>,
+    /// Expert-pool slots (`vram_cap + ring_cap`) when the dream started.
+    pub pool_slots_start: usize,
+    /// Pager counters when the dream started (subtract from the live ones for the dream's share).
+    pub stats_start: crate::pager::Qwen4PagerStats,
+}
+
+impl<B: ComputeBackend> Qwen4Engine<B> {
+    /// Prepares this live serving engine for a Tsuki dream. The caller must have drained all lanes:
+    /// their KV state is dropped. Missed experts are rescued exactly (never renormalised away) for
+    /// the duration, and dream traffic is kept out of the learned routing priors.
+    pub fn hosted_dream_begin(&mut self) -> Result<()> {
+        if self.hosted_dream.is_some() {
+            return Err(SmallTideError::Unsupported("a hosted dream is already running".into()));
+        }
+        for l in 0..self.lanes.len() {
+            self.reset_lane(l)?;
+        }
+        let st = Qwen4HostedDream {
+            saved_rescue_mode: self.pager.rescue_mode,
+            saved_priors_update: self.pager.priors_update,
+            saved_prefill_chunk: self.prefill_chunk,
+            // Exact activations for the dream (the opt-in native NVFP4 MoE quantizes them to 4 bits).
+            saved_moe_native: self.backend.set_moe_native(false),
+            engine_alloc_ranges: Vec::new(),
+            pool_slots_start: self.pager.vram_cap + self.pager.ring_cap,
+            stats_start: self.pager.stats.clone(),
+        };
+        self.pager.rescue_mode = crate::pager::Qwen4RescueMode::Exact;
+        self.pager.priors_update = false;
+        // Dream scratch is sized for 256-row chunks (the standalone dream engine's prefill chunk).
+        self.prefill_chunk = self.prefill_chunk.min(256);
+        self.hosted_dream = Some(st);
+        Ok(())
+    }
+
+    /// Ends a hosted dream: restores the pager's serving settings and frees the dream lane's KV pages.
+    pub fn hosted_dream_end(&mut self) -> Option<Qwen4HostedDream> {
+        let st = self.hosted_dream.take()?;
+        self.pager.rescue_mode = st.saved_rescue_mode;
+        self.pager.priors_update = st.saved_priors_update;
+        self.prefill_chunk = st.saved_prefill_chunk;
+        if st.saved_moe_native {
+            self.backend.set_moe_native(true);
+        }
+        for l in 0..self.lanes.len() {
+            let _ = self.reset_lane(l);
+        }
+        Some(st)
+    }
+
+    /// Runs a full sequence prefill for a dream. On a live serving engine (hosted dream) it first
+    /// lets the pager yield cold experts if VRAM is tight and reserves KV pages from the shared pool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_for_dream(
+        &mut self,
+        ids: &[u32],
+        pos_start: usize,
+        pos_end: usize,
+        want_final_vjp: bool,
+        lora: Option<&Qwen4DreamLora>,
+        inject: Option<Qwen4DreamInject>,
+        route_record: Option<&mut Qwen4RouteTrace>,
+        route_replay: Option<&Qwen4RouteTrace>,
+        stream_ctx: Option<&mut Qwen4GpuStreamCtx>,
+        chunk_override: Option<usize>,
+    ) -> Result<Qwen4DreamCapture> {
+        if self.hosted_dream.is_none() {
+            return self.prefill_for_dream_inner(
+                ids, pos_start, pos_end, want_final_vjp, lora, inject, route_record, route_replay,
+                stream_ctx, chunk_override,
+            );
+        }
+        let m0 = self.backend.alloc_mark();
+        let pre = self.reset_lane(0).and_then(|_| {
+            self.maybe_adapt_vram_pressure(false)?;
+            if !self.reserve_kv_for_prompt(0, ids.len())? {
+                return Err(SmallTideError::Unsupported(format!(
+                    "hosted dream: the server's KV pool cannot hold a {}-token sequence (raise SMALLTIDE_KV_POOL_TOKENS / SMALLTIDE_MAX_SEQ)",
+                    ids.len()
+                )));
+            }
+            Ok(())
+        });
+        let res = match pre {
+            Ok(()) => self.prefill_for_dream_inner(
+                ids, pos_start, pos_end, want_final_vjp, lora, inject, route_record, route_replay,
+                stream_ctx, chunk_override,
+            ),
+            Err(e) => Err(e),
+        };
+        let m1 = self.backend.alloc_mark();
+        if m1 > m0 {
+            if let Some(st) = self.hosted_dream.as_mut() {
+                match st.engine_alloc_ranges.last_mut() {
+                    Some(last) if last.1 == m0 => last.1 = m1,
+                    _ => st.engine_alloc_ranges.push((m0, m1)),
+                }
+            }
+        }
+        res
     }
 }
 
@@ -520,7 +1043,6 @@ pub(crate) fn run_qwen4_method_b_chunk<B: ComputeBackend>(
     let mut dh = ctx.seq_dh_top[resp_r0 * hc_h..(resp_r0 + nr) * hc_h].to_vec();
     let row_sw = &ctx.seq_row_weights[resp_r0..resp_r0 + nr];
     let row_sqw = &ctx.seq_row_sqrt_w[resp_r0..resp_r0 + nr];
-
     let mut dy_mlp = vec![0.0f32; nr * h];
     let mut dy_sh_down = vec![0.0f32; nr * h];
     let mut dy_sh_down_w = vec![0.0f32; nr * h];
@@ -611,7 +1133,7 @@ pub(crate) fn run_qwen4_method_b_chunk<B: ComputeBackend>(
                 upload_f32_pinned(b, ctx.pinned_stage, ctx.d_dy_buf, &dy_mlp, stream)?;
                 upload_u32_pinned(b, ctx.pinned_stage, ctx.d_moe_route, &st.route, stream)?;
                 b.zero_f32(ctx.d_moe_gx_pair, nr * 8 * h, stream)?;
-                b.zero_f32(ctx.d_moe_align, nr * 8 * 8, stream)?;
+                b.zero_f32(ctx.d_moe_align, nr * 8 * 16, stream)?;
 
                 let expert_dtype = engine.pager.expert_dtype;
                 let pool = engine.pager.expert_pool;
@@ -817,6 +1339,30 @@ pub(crate) fn run_qwen4_method_b_chunk<B: ComputeBackend>(
                 accumulate_woodbury_gpu(b, ctx, slot, &x_attn_w, &dy_attn_w, nr, stream)?;
             }
         }
+        // Experimental `v_proj` target of this QSA layer (same weighted `dy_attn`, pulled back through `o_proj`).
+        if ctx.value.is_some() {
+            if let crate::weights::Qwen4AttnWeights::Qsa(q) = &lw.attn {
+                value_target_accumulate(
+                    b,
+                    q,
+                    ctx,
+                    l,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    h,
+                    &dy_attn_w,
+                    row_sqw,
+                    nr,
+                    stream,
+                )?;
+                if let Some(vt) = ctx.value.as_mut().and_then(|v| v.targets.get_mut(l)).and_then(|t| t.as_mut()) {
+                    if vt.keep_dy {
+                        vt.dy_w_seq.extend_from_slice(&dy_attn_w);
+                    }
+                }
+            }
+        }
         // ---- 5. Method-B cut: GDN/QSA token-mixing backward is cut; `dH` flows straight to `l - 1`! ----
     }
     Ok(())
@@ -915,7 +1461,8 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
     /// Runs a full sequence prefill (`ids`) on lane 0 with optional Dream hooks (`lora`, `route_record`,
     /// `route_replay`, `stream_ctx`), returning captured `final_mixed` (and optional `final_hc_mixer` state)
     /// for token positions `pos_start..pos_end`!
-    pub fn prefill_for_dream(
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_for_dream_inner(
         &mut self,
         ids: &[u32],
         pos_start: usize,
@@ -991,6 +1538,8 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 if let Some(ref mut ctx) = stream_ctx {
                     if ctx.op == Qwen4StreamOp::Stage2BWoodbury {
                         run_qwen4_method_b_chunk(self, ctx, resp_r0, nr)?;
+                    } else if ctx.op == Qwen4StreamOp::Stage2CValueResid {
+                        run_qwen4_value_resid_chunk(self, ctx, resp_r0, nr)?;
                     }
                 }
             }
@@ -1015,6 +1564,12 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 crate::weights::Qwen4AttnWeights::Qsa(q) => &q.o_proj,
             },
             QWEN4_ROLE_SHARED_DOWN => &lw.shared_down_proj,
+            QWEN4_ROLE_ATTN_VALUE => match &lw.attn {
+                crate::weights::Qwen4AttnWeights::Qsa(q) => &q.v_proj,
+                crate::weights::Qwen4AttnWeights::Gdn(_) => {
+                    return Err(SmallTideError::Unsupported("v_proj target exists only on QSA layers".into()))
+                }
+            },
             _ => return Err(SmallTideError::Unsupported("invalid Qwen4 role".into())),
         };
         match *w {
@@ -1055,6 +1610,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                     format!("model.language_model.layers.{layer_idx}.self_attn.o_proj.weight")
                 }
             },
+            QWEN4_ROLE_ATTN_VALUE => format!("model.language_model.layers.{layer_idx}.self_attn.v_proj.weight"),
             _ => format!("model.language_model.layers.{layer_idx}.mlp.shared_expert.down_proj.weight"),
         }
     }

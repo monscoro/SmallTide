@@ -1306,6 +1306,100 @@ extern "C" __global__ void smalltide_qwen4_qsa_attn_reduce_f32(
     );
 }
 
+// Tsuki `--attn-value-targets` helper (dream only, never launched while serving):
+// writes the causal attention probabilities `probs [rows * n_q_heads, n_cols]`
+// (row = r * n_q_heads + qh, column = absolute KV position) using the SAME FP8-K logits and the SAME
+// dense / sparse (top-k groups + tail) key set as `smalltide_qwen4_qsa_attn_split_f32`.
+// The caller zeroes `probs` first, so unselected positions stay 0.
+// Grid: (n_q_heads, rows, 1), Block: 32 (one warp, 8 dims per lane).
+extern "C" __global__ void smalltide_qwen4_qsa_attn_probs_f32(
+    float* __restrict__ probs,
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ k_cache,
+    const float* __restrict__ k_scales,
+    const uint32_t* __restrict__ page_table,
+    const uint32_t* __restrict__ topk_groups,
+    uint32_t n_q_heads,
+    uint32_t n_kv_heads,
+    uint32_t pos0,
+    uint32_t rows,
+    uint32_t budget_groups,
+    uint32_t n_cols
+) {
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t qh = blockIdx.x;
+    uint32_t r = blockIdx.y;
+    if (qh >= n_q_heads || r >= rows) return;
+
+    uint32_t kvh = qh / (n_q_heads / n_kv_heads);
+    uint32_t pos = pos0 + r;
+    uint32_t complete_groups = (pos + 1u) >> 2;
+    bool is_sparse = (topk_groups != nullptr) && (complete_groups > budget_groups);
+    uint32_t tail_start = complete_groups << 2;
+    uint32_t tail_len = (pos + 1u) - tail_start;
+    uint32_t sparse_main = budget_groups * 4u;
+    uint32_t n_keys = is_sparse ? (sparse_main + tail_len) : (pos + 1u);
+    const uint32_t* tg_row = is_sparse ? (topk_groups + static_cast<size_t>(r) * budget_groups) : nullptr;
+
+    const float4* q4p = reinterpret_cast<const float4*>(q + (static_cast<size_t>(r) * n_q_heads + qh) * 256u);
+    const float4 q0 = q4p[lane];
+    const float4 q1 = q4p[lane + 32u];
+    const float scale = 0.0625f; // 1 / sqrt(256)
+    float* prow = probs + (static_cast<size_t>(r) * n_q_heads + qh) * n_cols;
+
+    // Pass 1: raw logits (lane 0 stores) + running max.
+    float m_cur = -1e30f;
+    for (uint32_t ki = 0u; ki < n_keys; ++ki) {
+        uint32_t kv_pos;
+        if (is_sparse) {
+            kv_pos = (ki < sparse_main) ? ((tg_row[ki >> 2] << 2) | (ki & 3u)) : (tail_start + (ki - sparse_main));
+        } else {
+            kv_pos = ki;
+        }
+        uint32_t phys_pos = page_table[kv_pos / QWEN4_KV_PAGE_POS] * QWEN4_KV_PAGE_POS + (kv_pos % QWEN4_KV_PAGE_POS);
+        size_t head_slot = static_cast<size_t>(phys_pos) * n_kv_heads + kvh;
+        const uint32_t* kp = reinterpret_cast<const uint32_t*>(k_cache + head_slot * 256u);
+        float4 k0 = decode_fp8x4(__ldg(kp + lane));
+        float4 k1 = decode_fp8x4(__ldg(kp + lane + 32u));
+        float ksc = __ldg(k_scales + head_slot);
+        float dot = fmaf(q0.x, k0.x, fmaf(q0.y, k0.y, fmaf(q0.z, k0.z, q0.w * k0.w)));
+        dot = fmaf(q1.x, k1.x, fmaf(q1.y, k1.y, fmaf(q1.z, k1.z, fmaf(q1.w, k1.w, dot))));
+        float logit = wave32_sum(dot) * ksc * scale;
+        m_cur = fmaxf(m_cur, logit);
+        if (lane == 0u && kv_pos < n_cols) prow[kv_pos] = logit;
+    }
+    __syncwarp();
+
+    // Pass 2: exp(logit - max) in place (lane-strided) + warp sum.
+    float l_part = 0.0f;
+    for (uint32_t ki = lane; ki < n_keys; ki += 32u) {
+        uint32_t kv_pos;
+        if (is_sparse) {
+            kv_pos = (ki < sparse_main) ? ((tg_row[ki >> 2] << 2) | (ki & 3u)) : (tail_start + (ki - sparse_main));
+        } else {
+            kv_pos = ki;
+        }
+        if (kv_pos < n_cols) {
+            float p = __expf(prow[kv_pos] - m_cur);
+            prow[kv_pos] = p;
+            l_part += p;
+        }
+    }
+    float l_tot = wave32_sum(l_part);
+    float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+
+    // Pass 3: normalize.
+    for (uint32_t ki = lane; ki < n_keys; ki += 32u) {
+        uint32_t kv_pos;
+        if (is_sparse) {
+            kv_pos = (ki < sparse_main) ? ((tg_row[ki >> 2] << 2) | (ki & 3u)) : (tail_start + (ki - sparse_main));
+        } else {
+            kv_pos = ki;
+        }
+        if (kv_pos < n_cols) prow[kv_pos] *= inv_l;
+    }
+}
+
 // =================================================================================================
 // 6. MoE: 256-Expert Softmax Top-8 Router, 256-Expert GPU Row Grouper, Shared Expert Gate Add
 // =================================================================================================

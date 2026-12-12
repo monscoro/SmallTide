@@ -249,6 +249,8 @@ pub struct Qwen4Engine<B: ComputeBackend> {
     cache_aware_dflash: bool,
     cache_aware_budget_ms: f64,
     cache_aware_bw_gbs: f64,
+    /// `Some` while a Tsuki dream runs on this (live serving) engine: see `hosted_dream_begin`.
+    pub hosted_dream: Option<crate::dream_tap::Qwen4HostedDream>,
 }
 
 impl<B: ComputeBackend> Qwen4Engine<B> {
@@ -481,6 +483,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 .and_then(|s| s.trim().parse::<f64>().ok())
                 .filter(|v| *v > 0.0)
                 .unwrap_or(12.0),
+            hosted_dream: None,
         };
         engine.logits_host.resize(engine.cfg.vocab_size, 0.0);
         for l in 0..num_lanes {

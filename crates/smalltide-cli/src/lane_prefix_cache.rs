@@ -253,3 +253,68 @@ pub fn select_idle_lane<CP: PrefixCheckpointLike>(
         .min_by_key(|&i| (lanes[i].live_resumes > 0, lanes[i].last_used_tick))
         .map(|i| (i, 0))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Cp(Vec<u32>);
+    impl PrefixCheckpointLike for Cp {
+        fn pos(&self) -> usize {
+            self.0.len()
+        }
+        fn tokens(&self) -> &[u32] {
+            &self.0
+        }
+        fn has_logits(&self) -> bool {
+            false
+        }
+        fn host_bytes(&self) -> usize {
+            0
+        }
+    }
+    struct Kv;
+    impl KvSnapshotLike for Kv {
+        fn host_bytes(&self) -> usize {
+            0
+        }
+    }
+
+    fn conv(tokens: Vec<u32>, bytes: usize) -> ParkedConv<Cp, Kv> {
+        ParkedConv {
+            checkpoints: vec![Cp(tokens.clone())],
+            tokens,
+            kv: Kv,
+            prompt_end: 0,
+            resumes: 0,
+            tick: 0,
+            bytes,
+        }
+    }
+
+    /// Issue #9: an index from `find_best` is invalidated by a later `insert`. Parking a lane larger
+    /// than the whole budget evicts every entry, so the hit must be taken out of the pool first.
+    #[test]
+    fn find_best_index_must_be_taken_before_insert() {
+        let hit: Vec<u32> = (0..100).collect();
+        let prompt: Vec<u32> = (0..120).collect();
+        let lane_tokens: Vec<u32> = (1000..1300).collect();
+
+        // Wrong order: insert first empties the pool, so the index no longer exists.
+        let mut pool = ParkedConvPool::new(500, 4, 1);
+        pool.insert(conv(hit.clone(), 400));
+        let (idx, _) = pool.find_best(&prompt, 0).expect("parked hit");
+        let (kept, evicted) = pool.insert(conv(lane_tokens.clone(), 900));
+        assert!(!kept);
+        assert_eq!(evicted, 2);
+        assert!(idx >= pool.entries.len(), "stale index into an emptied pool");
+
+        // Right order: take the hit first, then park the lane.
+        let mut pool = ParkedConvPool::new(500, 4, 1);
+        pool.insert(conv(hit.clone(), 400));
+        let (idx, _) = pool.find_best(&prompt, 0).expect("parked hit");
+        let taken = pool.take(idx);
+        pool.insert(conv(lane_tokens, 900));
+        assert_eq!(taken.tokens, hit);
+    }
+}
