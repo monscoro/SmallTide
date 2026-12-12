@@ -89,8 +89,13 @@ non-Qwen4 engines are untouched.
 ## Parity & stress evidence
 
 - Plain greedy and spec greedy outputs **byte-identical** ring-on vs ring-off
-  (same binary, LM-head flag on in both); bench-suite DIFF pattern unchanged
-  (`DIFF@58`, pre-existing).
+  (same binary, LM-head flag on in both, measured pre-merge and re-verified
+  same-config determinism post-merge: defaults-vs-defaults and off-vs-off runs
+  are each byte-identical; cross-config token identity is *not* guaranteed in
+  paged mode because the faster ring path shifts async promotion landing
+  points — rescue counts and tokens then legitimately diverge, as they already
+  do between plain and speculative decoding in the baseline suite);
+  bench-suite DIFF pattern unchanged (`DIFF@58`, pre-existing).
 - Fused LM-head plain greedy byte-identical to unfused; Gumbel smoke run at
   T=0.7 produces coherent sampled text.
 - Stress: spec run to EOS (4,688 tok) + plain run (2,069 tok) + parity/bench
