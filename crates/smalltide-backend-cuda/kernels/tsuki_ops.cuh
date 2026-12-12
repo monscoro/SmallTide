@@ -284,6 +284,19 @@ extern "C" __global__ void smalltide_tsuki_bf16_to_f32(
     out[i] = __uint_as_float(bits);
 }
 
+// 5b. Row-scaled FP8 E4M3FN -> F32 unpack (dream on a live server's FP8 dense weights)
+extern "C" __global__ void smalltide_tsuki_fp8_to_f32(
+    float* __restrict__ out,
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ row_scales,
+    uint32_t n_rows,
+    uint32_t k_cols
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_rows * k_cols) return;
+    out[i] = decode_fp8_e4m3fn(static_cast<uint32_t>(w[i])) * row_scales[i / k_cols];
+}
+
 // ---------------------------------------------------------------------------
 // 6. Elementwise helpers:
 //    mode 0: out[r, d] = attn[r, d] * sigmoid(gate[r, d]) * (sw ? sw[r] : 1.0)
