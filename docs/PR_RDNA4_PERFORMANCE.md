@@ -6,6 +6,26 @@
 Ryzen 9 3900XT, PCIe 3.0 x16 (~14 GB/s measured H2D).
 Full measurements and rejected-hypothesis log: `docs/RDNA4_GFX1200_FINDINGS.md`.
 
+## Benchmarks (`gfx1200`, timer-free, median of 3 after warm-up)
+
+Config: `PLE_RAM_MB=20000`, `EXPERT_VRAM_MB=8700`, pressure budget 12288 MiB.
+
+| Metric | Baseline (all flags 0) | RDNA4 suite | Δ |
+|---|---:|---:|---:|
+| Bench-suite plain decode (warm) | 42.6 tok/s | **50.4 tok/s** | **+18.3 %** |
+| Bench-suite spec winner (warm) | 68.3 tok/s | 68.5 tok/s | +0.3 % |
+| Spec verify step | 37.97 ms | 36.77 ms | −3.2 % |
+| Prose spec (miss-heavy) | 48.6 tok/s | 49.7 tok/s | +2.3 % |
+| Prefill 8192 (warm) | 1062 tok/s | 1057 tok/s | −0.5 % |
+| Host syncs/token (spec) | 14.3 | 0.34 | −97.6 % |
+| Host sync wait (spec run) | 3752 ms | 466 ms | −87.6 % |
+| Host launches/token (spec) | 302 | 320 | +5.9 % (publish kernels) |
+
+Known non-wins (documented in `docs/RDNA4_GFX1200_FINDINGS.md` §3): FP8-WMMA at
+M≤16, HIP graphs on WDDM (0.99×), 4-bit KV on Qwen4 geometry, `hc_down_inj`
+redesign (isolated bench: already at DRAM limit; engine figure was a timer
+artifact), tiled GQA-WMMA prefill (occupancy), GDN-recurrent rewrite (≤2 %).
+
 ## Motivation
 
 On 16 GB RDNA4 under WDDM, Qwen4 decode was host-bound in a specific way: every
@@ -77,23 +97,3 @@ non-Qwen4 engines are untouched.
   runs — >200k layer polls, no hang, no stale-route symptoms, no timeout
   collapse in tok/s.
 - `cargo test -p smalltide-model-qwen4 -p smalltide-core`: passing.
-
-## Benchmarks (`gfx1200`, timer-free, median of 3 after warm-up)
-
-Config: `PLE_RAM_MB=20000`, `EXPERT_VRAM_MB=8700`, pressure budget 12288 MiB.
-
-| Metric | Baseline (all flags 0) | RDNA4 suite | Δ |
-|---|---:|---:|---:|
-| Bench-suite plain decode (warm) | 42.6 tok/s | **50.4 tok/s** | **+18.3 %** |
-| Bench-suite spec winner (warm) | 68.3 tok/s | 68.5 tok/s | +0.3 % |
-| Spec verify step | 37.97 ms | 36.77 ms | −3.2 % |
-| Prose spec (miss-heavy) | 48.6 tok/s | 49.7 tok/s | +2.3 % |
-| Prefill 8192 (warm) | 1062 tok/s | 1057 tok/s | −0.5 % |
-| Host syncs/token (spec) | 14.3 | 0.34 | −97.6 % |
-| Host sync wait (spec run) | 3752 ms | 466 ms | −87.6 % |
-| Host launches/token (spec) | 302 | 320 | +5.9 % (publish kernels) |
-
-Known non-wins (documented in `docs/RDNA4_GFX1200_FINDINGS.md` §3): FP8-WMMA at
-M≤16, HIP graphs on WDDM (0.99×), 4-bit KV on Qwen4 geometry, `hc_down_inj`
-redesign (isolated bench: already at DRAM limit; engine figure was a timer
-artifact), tiled GQA-WMMA prefill (occupancy), GDN-recurrent rewrite (≤2 %).
