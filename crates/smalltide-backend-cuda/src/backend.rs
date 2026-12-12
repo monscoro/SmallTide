@@ -3261,6 +3261,23 @@ impl ComputeBackend for CudaBackend {
         Ok(())
     }
 
+    fn take_host_stats(&self) -> (u64, f64, u64, f64) {
+        CudaBackend::take_host_stats(self)
+    }
+
+    fn set_kernel_timing(&self, on: bool) -> Result<()> {
+        CudaBackend::set_kernel_timing(self, on)
+    }
+    fn take_kernel_times(&self) -> Vec<(&'static str, u64, f64)> {
+        CudaBackend::take_kernel_times(self)
+    }
+    fn set_segment_timing(&self, on: bool) -> Result<()> {
+        CudaBackend::set_segment_timing(self, on)
+    }
+    fn take_segment_times(&self) -> Vec<(&'static str, u64, f64)> {
+        CudaBackend::take_segment_times(self)
+    }
+
     fn device_address(&self, buf: DeviceBuf) -> Result<u64> {
         self.dev_ptr(buf)
     }

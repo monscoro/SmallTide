@@ -330,11 +330,17 @@ pub struct CoreKernels {
     pub qwen4_hc_down_inj_fp8_f32: HipFunction,
     pub qwen4_hc_up_mix_reduce_fp8_wmma: HipFunction,
     pub gemv_fp8_swiglu_wmma: HipFunction,
+    pub gemv_fp8_swiglu_f32: HipFunction,
     pub qwen4_gdn_conv1d_silu_gate_f32: HipFunction,
     pub qwen4_hc_inject_moe_f32: HipFunction,
     pub qwen4_router_topk8_group_256: HipFunction,
     pub vec_copy_batch_f32: HipFunction,
     pub qwen4_gdn_recurrent_rollback_batch_f32: HipFunction,
+    pub qwen4_lmhead_argmax_f32: HipFunction,
+    pub qwen4_argmax_reduce_f32: HipFunction,
+    pub qwen4_qsa_attn_tiled_f32: HipFunction,
+    pub qwen4_route_publish_f32: HipFunction,
+    pub qwen4_token_publish_f32: HipFunction,
 }
 
 pub struct HipRuntime {
@@ -767,11 +773,17 @@ impl HipRuntime {
             qwen4_hc_down_inj_fp8_f32: get_fn("smalltide_qwen4_hc_down_inj_fp8_f32")?,
             qwen4_hc_up_mix_reduce_fp8_wmma: get_fn("smalltide_qwen4_hc_up_mix_reduce_fp8_wmma")?,
             gemv_fp8_swiglu_wmma: get_fn("smalltide_gemv_fp8_swiglu_wmma")?,
+            gemv_fp8_swiglu_f32: get_fn("smalltide_gemv_fp8_swiglu_f32")?,
             qwen4_gdn_conv1d_silu_gate_f32: get_fn("smalltide_qwen4_gdn_conv1d_silu_gate_f32")?,
             qwen4_hc_inject_moe_f32: get_fn("smalltide_qwen4_hc_inject_moe_f32")?,
             qwen4_router_topk8_group_256: get_fn("smalltide_qwen4_router_topk8_group_256")?,
             vec_copy_batch_f32: get_fn("smalltide_vec_copy_batch_f32")?,
             qwen4_gdn_recurrent_rollback_batch_f32: get_fn("smalltide_qwen4_gdn_recurrent_rollback_batch_f32")?,
+            qwen4_lmhead_argmax_f32: get_fn("smalltide_qwen4_lmhead_argmax_f32")?,
+            qwen4_argmax_reduce_f32: get_fn("smalltide_qwen4_argmax_reduce_f32")?,
+            qwen4_qsa_attn_tiled_f32: get_fn("smalltide_qwen4_qsa_attn_tiled_f32")?,
+            qwen4_route_publish_f32: get_fn("smalltide_qwen4_route_publish_f32")?,
+            qwen4_token_publish_f32: get_fn("smalltide_qwen4_token_publish_f32")?,
         })
     }
 

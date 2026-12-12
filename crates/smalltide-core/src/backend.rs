@@ -431,6 +431,82 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::SmallTideError::Unsupported("graph capture".into()))
     }
 
+    /// Drains host-side launch/sync counters: `(launches, launch_ms, syncs, sync_wait_ms)`.
+    /// Default: backend does not count (returns zeros).
+    fn take_host_stats(&self) -> (u64, f64, u64, f64) {
+        (0, 0.0, 0, 0.0)
+    }
+
+    /// Drains the host-side launch/sync counters (see `take_host_stats`).
+    fn set_kernel_timing(&self, _on: bool) -> Result<()> {
+        Ok(())
+    }
+    fn take_kernel_times(&self) -> Vec<(&'static str, u64, f64)> {
+        Vec::new()
+    }
+    fn set_segment_timing(&self, _on: bool) -> Result<()> {
+        Ok(())
+    }
+    fn take_segment_times(&self) -> Vec<(&'static str, u64, f64)> {
+        Vec::new()
+    }
+
+    /// Fused FP8 LM-head chunked argmax (no logits materialization): writes the winning
+    /// token id per row into `out_token`. `mode` 0 = greedy, 1 = Gumbel-Max temperature
+    /// sampling (`inv_temps` = [rows] f32 device buffer, `seed`/`step` key the Philox PRNG).
+    /// `part_val`/`part_idx` are caller scratch of `[rows, ceil(vocab/chunk_cols)]`.
+    #[allow(clippy::too_many_arguments)]
+    /// Publishes one layer's routes (`route` = [rows,16] ids+weight-bits) into a mapped
+    /// coherent ring step slot (device view). Default: Unsupported (caller falls back
+    /// to the D2H-sync transport).
+    fn qwen4_publish_route_mapped(
+        &self,
+        _route: DeviceBuf,
+        _mapped_step: DeviceBuf,
+        _layer: usize,
+        _rows: usize,
+        _seq: u64,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("route publish mapped".into()))
+    }
+
+    /// Publishes final token ids (+ per-row max logits from the chunked-argmax partials)
+    /// into the mapped ring's final slot. Default: Unsupported (caller falls back to D2H).
+    fn qwen4_publish_tokens_mapped(
+        &self,
+        _argmax_ids: DeviceBuf,
+        _part_val: DeviceBuf,
+        _mapped_final: DeviceBuf,
+        _rows: usize,
+        _n_chunks: usize,
+        _seq: u64,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("token publish mapped".into()))
+    }
+
+    fn qwen4_lmhead_argmax(
+        &self,
+        _out_token: DeviceBuf,
+        _part_val: DeviceBuf,
+        _part_idx: DeviceBuf,
+        _x: DeviceBuf,
+        _w_fp8: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _inv_temps: Option<DeviceBuf>,
+        _rows: usize,
+        _vocab: usize,
+        _k_cols: usize,
+        _chunk_cols: usize,
+        _mode: u32,
+        _seed: u64,
+        _step: u64,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_lmhead_argmax".into()))
+    }
+
     // --- Core Neural Ops ---
     fn rms_norm(
         &self,

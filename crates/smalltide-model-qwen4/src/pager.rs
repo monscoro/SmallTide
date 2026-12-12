@@ -30,6 +30,26 @@ use std::time::Instant;
 
 pub const MISSING_SLOT: u32 = 0xFFFF_FFFF;
 
+// ---- Mapped coherent route/token ring (step 4, opt-in `SMALLTIDE_MAPPED_RING=1`) ----
+// Zero-copy GPU->host transport replacing per-layer `memcpy_d2h_sync` route readbacks and
+// the final token-id D2H on HIP: the GPU writes payloads into coherent mapped host memory,
+// fences system-scope, then publishes a monotonic `ready_seq`; the host polls it (with a
+// timeout fallback to the classic sync path). Layout must match qwen4_ops.hip publish kernels.
+pub const MAPPED_RING_STEPS: usize = 8;
+pub const MAPPED_LAYER_STRIDE: usize = 512;
+pub const MAPPED_READY_OFF: usize = 448;
+pub const MAPPED_FINAL_OFF: usize = 40 * MAPPED_LAYER_STRIDE; // 20480
+pub const MAPPED_FINAL_READY_OFF: usize = 64;
+pub const MAPPED_STEP_STRIDE: usize = MAPPED_FINAL_OFF + 128;
+pub const MAPPED_RING_BYTES: usize = MAPPED_STEP_STRIDE * MAPPED_RING_STEPS;
+
+pub struct MappedRingState {
+    pub dev: DeviceBuf,
+    pub pinned: PinnedBuf,
+    pub seq: u64,
+    pub timeouts: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Qwen4RescueMode {
     /// Rescue missed experts whose routing weight >= `rescue_threshold` (plus MUST >= `rescue_must_threshold`).
@@ -251,6 +271,10 @@ pub struct Qwen4TidePager<B: ComputeBackend> {
     pub vram_bytes: usize,
     /// Live `/expert-map` telemetry (routes captured ONLY when `watch_routes` is enabled).
     pub watch_routes: bool,
+    /// Zero-copy mapped coherent route/token ring (opt-in, see constants above).
+    pub mapped_ring: Option<MappedRingState>,
+    /// `(seq, step-slot device slice)` of the in-flight forward pass, set by `ring_begin_step`.
+    pub ring_current: Option<(u64, DeviceBuf)>,
     pub events: EventLog,
     pub routes: RouteLog,
     pending_route: Vec<(u16, f32, bool)>,
@@ -756,6 +780,30 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         let rescue_done_event = backend.create_event()?;
         let route_renorm_pinned = backend.alloc_pinned(4096 * 64)?;
 
+        // Mapped coherent ring (opt-in): coherent mapped host memory; GPU publish kernels
+        // write payload + system-fence + seq flag, host polls. Any failure disables it and
+        // the classic memcpy_d2h_sync transport is used unchanged.
+        let mapped_ring = if std::env::var("SMALLTIDE_MAPPED_RING").map_or(false, |v| v.trim() == "1") {
+            match backend.alloc_host_signal(MAPPED_RING_BYTES) {
+                Ok((dev, pinned)) => {
+                    if let Ok(sl) = unsafe { backend.pinned_as_mut_slice(pinned) } {
+                        sl.fill(0);
+                    }
+                    eprintln!(
+                        "[qwen4-tide] mapped coherent route ring enabled ({} steps x {} B)",
+                        MAPPED_RING_STEPS, MAPPED_STEP_STRIDE
+                    );
+                    Some(MappedRingState { dev, pinned, seq: 0, timeouts: 0 })
+                }
+                Err(e) => {
+                    eprintln!("[qwen4-tide] mapped ring alloc failed ({e}); falling back to D2H sync transport");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             backend,
             db,
@@ -811,6 +859,8 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             stats,
             vram_bytes,
             watch_routes: false,
+            mapped_ring,
+            ring_current: None,
             events: EventLog::default(),
             routes: RouteLog::default(),
             pending_route: Vec::new(),
@@ -939,6 +989,105 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             self.priors_tokens += rows as u64;
             self.priors_dirty_tokens += rows as u64;
         }
+    }
+
+    /// Starts a new mapped-ring step (monotonic seq, round-robin slot) and remembers the
+    /// current (seq, device slice) for publish/poll within this forward pass.
+    pub fn ring_begin_step(&mut self) -> Option<(u64, DeviceBuf)> {
+        let ring = self.mapped_ring.as_mut()?;
+        ring.seq += 1;
+        let seq = ring.seq;
+        let slot = (seq as usize) % MAPPED_RING_STEPS;
+        let dev = ring.dev.slice(slot * MAPPED_STEP_STRIDE, MAPPED_STEP_STRIDE);
+        self.ring_current = Some((seq, dev));
+        Some((seq, dev))
+    }
+
+    pub fn ring_current(&self) -> Option<(u64, DeviceBuf)> {
+        self.ring_current
+    }
+
+    /// Waits (bounded, ~500 ms) for the route/token ready event recorded right after the
+    /// publish kernel. NOTE (measured on RX 9060 XT / WDDM): payload+flag stores to coherent
+    /// mapped memory become host-visible only at stream sync points - flag polling alone
+    /// never observes them, but after event completion they are reliably visible
+    /// (isolation probe: event-poll variant OK, flag-poll variants all timed out).
+    /// Returns false on timeout - caller MUST fall back to the sync transport then.
+    fn ring_wait_event(&mut self) -> bool {
+        let ev = self.route_ready_event;
+        let start = Instant::now();
+        let mut spins: u32 = 0;
+        loop {
+            if self.backend.query_event(ev).unwrap_or(false) {
+                return true;
+            }
+            spins = spins.wrapping_add(1);
+            if spins % 64 == 0 && start.elapsed().as_millis() > 500 {
+                if let Some(r) = self.mapped_ring.as_mut() {
+                    r.timeouts += 1;
+                }
+                return false;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn ring_check_flag(&self, off: usize, seq: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        let pinned = match self.mapped_ring.as_ref() {
+            Some(r) => r.pinned,
+            None => return false,
+        };
+        let sl = match unsafe { self.backend.pinned_as_mut_slice(pinned) } {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        // SAFETY: offsets are 8-byte aligned by construction (512 B strides).
+        let flag = unsafe { &*(sl.as_ptr().add(off) as *const std::sync::atomic::AtomicU64) };
+        flag.load(Ordering::Acquire) == seq
+    }
+
+    /// Polls one layer's route slot; on success returns the route in the legacy
+    /// `[rows, 16]` u32 layout (ids then weight-bits per row) for `try_stage_rescues_split`.
+    pub fn ring_poll_route(&mut self, layer: usize, rows: usize, seq: u64) -> Option<Vec<u32>> {
+        let pinned = self.mapped_ring.as_ref()?.pinned;
+        let slot = (seq as usize) % MAPPED_RING_STEPS;
+        let base = slot * MAPPED_STEP_STRIDE + layer * MAPPED_LAYER_STRIDE;
+        if !self.ring_wait_event() || !self.ring_check_flag(base + MAPPED_READY_OFF, seq) {
+            return None;
+        }
+        let sl = unsafe { self.backend.pinned_as_mut_slice(pinned).ok()? };
+        let ids_src = &sl[base..base + 128];
+        let wts_src = &sl[base + 128..base + 128 + rows * 8 * 4];
+        let mut out = vec![0u32; rows * 16];
+        for r in 0..rows {
+            for k in 0..8 {
+                let id = u16::from_le_bytes([ids_src[(r * 8 + k) * 2], ids_src[(r * 8 + k) * 2 + 1]]);
+                out[r * 16 + k] = id as u32;
+                let wb = &wts_src[(r * 8 + k) * 4..(r * 8 + k) * 4 + 4];
+                out[r * 16 + 8 + k] = u32::from_le_bytes([wb[0], wb[1], wb[2], wb[3]]);
+            }
+        }
+        Some(out)
+    }
+
+    /// Polls the final-token slot; on success returns `(token_ids[..rows], max_logits[..rows])`.
+    pub fn ring_poll_tokens(&mut self, rows: usize, seq: u64) -> Option<(Vec<u32>, Vec<f32>)> {
+        let pinned = self.mapped_ring.as_ref()?.pinned;
+        let slot = (seq as usize) % MAPPED_RING_STEPS;
+        let base = slot * MAPPED_STEP_STRIDE + MAPPED_FINAL_OFF;
+        if !self.ring_wait_event() || !self.ring_check_flag(base + MAPPED_FINAL_READY_OFF, seq) {
+            return None;
+        }
+        let sl = unsafe { self.backend.pinned_as_mut_slice(pinned).ok()? };
+        let mut ids = Vec::with_capacity(rows);
+        let mut vals = Vec::with_capacity(rows);
+        for r in 0..rows {
+            ids.push(u32::from_le_bytes([sl[base + r * 4], sl[base + r * 4 + 1], sl[base + r * 4 + 2], sl[base + r * 4 + 3]]));
+            let vb = &sl[base + 32 + r * 4..base + 32 + r * 4 + 4];
+            vals.push(f32::from_le_bytes([vb[0], vb[1], vb[2], vb[3]]));
+        }
+        Some((ids, vals))
     }
 
     /// Atomically persists learned routing priors to `<model_dir>/tide_priors.json` when enough
@@ -2338,6 +2487,10 @@ impl<B: ComputeBackend> Drop for Qwen4TidePager<B> {
         }
         let _ = self.backend.free_device(self.rescue_only_st_gpu);
         let _ = self.backend.free_device(self.merged_st_gpu);
+        if let Some(ring) = &self.mapped_ring {
+            let _ = self.backend.free_device(ring.dev);
+            let _ = self.backend.free_pinned(ring.pinned);
+        }
         for &(pb, _) in &self.ram_pinned_chunks {
             let _ = self.backend.free_pinned(pb);
         }

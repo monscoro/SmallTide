@@ -34,9 +34,53 @@ function Find-Cargo {
     throw "cargo.exe not found on PATH or at $fallback. Install Rust from https://rustup.rs"
 }
 
+function Ensure-MsvcEnv {
+    # ROCm's clang/hipcc on Windows needs MSVC C++ stdlib headers (e.g. cmath/cstdlib).
+    # If the VS dev environment isn't active, try to load vcvars64.bat automatically.
+    if ($env:VCToolsInstallDir -or (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+        return
+    }
+
+    $vcvars = $null
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $vsPath = & $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath -latest 2>$null | Select-Object -First 1
+        if ($vsPath) {
+            $candidate = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+            if (Test-Path $candidate) { $vcvars = $candidate }
+        }
+    }
+    if (-not $vcvars) {
+        foreach ($candidate in @(
+            "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
+            "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat",
+            "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+        )) {
+            if (Test-Path $candidate) { $vcvars = $candidate; break }
+        }
+    }
+    if (-not $vcvars) { return }
+
+    Write-Host "[build] Loading MSVC environment (needed for ROCm/HIP on Windows): $vcvars" -ForegroundColor Cyan
+    $tmpCmd = Join-Path $env:TEMP "smalltide-vcvars-$PID.cmd"
+    Set-Content -Path $tmpCmd -Encoding Ascii -Value "@echo off`r`ncall `"$vcvars`" >nul 2>&1`r`nset"
+    $output = & cmd.exe /c $tmpCmd
+    Remove-Item $tmpCmd -ErrorAction SilentlyContinue
+    foreach ($line in $output) {
+        if ($line -match '^([^=]+)=(.*)$') {
+            [System.Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
+        }
+    }
+}
+
 $cargo = Find-Cargo
-$profileArgs = if ($DebugBuild) { @() } else { @("--release") }
-$offlineArgs = if ($Offline) { @("--offline") } else { @() }
+Ensure-MsvcEnv
+$profileArgs = @()
+if (-not $DebugBuild) { $profileArgs = @("--release") }
+$offlineArgs = @()
+if ($Offline) { $offlineArgs = @("--offline") }
 $profileDir = if ($DebugBuild) { "debug" } else { "release" }
 $exePath = Join-Path $Root "target\$profileDir\smalltide-cli.exe"
 

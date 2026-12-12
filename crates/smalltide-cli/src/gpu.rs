@@ -155,6 +155,46 @@ macro_rules! fwd {
 }
 
 impl ComputeBackend for GpuBackend {
+    fn take_host_stats(&self) -> (u64, f64, u64, f64) {
+        match self {
+            GpuBackend::Hip(b) => ComputeBackend::take_host_stats(b),
+            GpuBackend::Cuda(b) => ComputeBackend::take_host_stats(b),
+        }
+    }
+    fn set_kernel_timing(&self, on: bool) -> Result<()> {
+        match self {
+            GpuBackend::Hip(b) => ComputeBackend::set_kernel_timing(b, on),
+            GpuBackend::Cuda(b) => ComputeBackend::set_kernel_timing(b, on),
+        }
+    }
+    fn take_kernel_times(&self) -> Vec<(&'static str, u64, f64)> {
+        match self {
+            GpuBackend::Hip(b) => ComputeBackend::take_kernel_times(b),
+            GpuBackend::Cuda(b) => ComputeBackend::take_kernel_times(b),
+        }
+    }
+    fn set_segment_timing(&self, on: bool) -> Result<()> {
+        match self {
+            GpuBackend::Hip(b) => ComputeBackend::set_segment_timing(b, on),
+            GpuBackend::Cuda(b) => ComputeBackend::set_segment_timing(b, on),
+        }
+    }
+    fn take_segment_times(&self) -> Vec<(&'static str, u64, f64)> {
+        match self {
+            GpuBackend::Hip(b) => ComputeBackend::take_segment_times(b),
+            GpuBackend::Cuda(b) => ComputeBackend::take_segment_times(b),
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_lmhead_argmax(&self, out_token: DeviceBuf, part_val: DeviceBuf, part_idx: DeviceBuf, x: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf, inv_temps: Option<DeviceBuf>, rows: usize, vocab: usize, k_cols: usize, chunk_cols: usize, mode: u32, seed: u64, step: u64, stream: Stream) -> Result<()> {
+        fwd!(self, qwen4_lmhead_argmax(out_token, part_val, part_idx, x, w_fp8, row_scales, inv_temps, rows, vocab, k_cols, chunk_cols, mode, seed, step, stream))
+    }
+    fn qwen4_publish_route_mapped(&self, route: DeviceBuf, mapped_step: DeviceBuf, layer: usize, rows: usize, seq: u64, stream: Stream) -> Result<()> {
+        fwd!(self, qwen4_publish_route_mapped(route, mapped_step, layer, rows, seq, stream))
+    }
+    fn qwen4_publish_tokens_mapped(&self, argmax_ids: DeviceBuf, part_val: DeviceBuf, mapped_final: DeviceBuf, rows: usize, n_chunks: usize, seq: u64, stream: Stream) -> Result<()> {
+        fwd!(self, qwen4_publish_tokens_mapped(argmax_ids, part_val, mapped_final, rows, n_chunks, seq, stream))
+    }
     fn device_info(&self) -> Result<DeviceInfo> { fwd!(self, device_info()) }
     fn resident_vram_info(&self) -> Option<(u64, u64)> { fwd!(self, resident_vram_info()) }
     fn alloc_device(&self, size_bytes: usize) -> Result<DeviceBuf> { fwd!(self, alloc_device(size_bytes)) }
