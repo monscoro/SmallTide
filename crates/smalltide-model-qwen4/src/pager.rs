@@ -30,7 +30,7 @@ use std::time::Instant;
 
 pub const MISSING_SLOT: u32 = 0xFFFF_FFFF;
 
-// ---- Mapped coherent route/token ring (step 4, opt-in `SMALLTIDE_MAPPED_RING=1`) ----
+// ---- Mapped coherent route/token ring (step 4; default ON for HIP, `SMALLTIDE_MAPPED_RING=0` disables) ----
 // Zero-copy GPU->host transport replacing per-layer `memcpy_d2h_sync` route readbacks and
 // the final token-id D2H on HIP: the GPU writes payloads into coherent mapped host memory,
 // fences system-scope, then publishes a monotonic `ready_seq`; the host polls it (with a
@@ -783,7 +783,11 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         // Mapped coherent ring (opt-in): coherent mapped host memory; GPU publish kernels
         // write payload + system-fence + seq flag, host polls. Any failure disables it and
         // the classic memcpy_d2h_sync transport is used unchanged.
-        let mapped_ring = if std::env::var("SMALLTIDE_MAPPED_RING").map_or(false, |v| v.trim() == "1") {
+        // Default ON for HIP backends (opt out with SMALLTIDE_MAPPED_RING=0); the publish
+        // kernels are HIP-only, other backends fall back to the D2H sync transport.
+        let ring_wanted = std::env::var("SMALLTIDE_MAPPED_RING").map_or(true, |v| v.trim() != "0")
+            && backend.device_info().map_or(false, |i| i.backend_name == "hip");
+        let mapped_ring = if ring_wanted {
             match backend.alloc_host_signal(MAPPED_RING_BYTES) {
                 Ok((dev, pinned)) => {
                     if let Ok(sl) = unsafe { backend.pinned_as_mut_slice(pinned) } {

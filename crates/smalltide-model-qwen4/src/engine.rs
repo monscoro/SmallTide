@@ -239,13 +239,15 @@ pub struct Qwen4Engine<B: ComputeBackend> {
     dflash_al_ema: f64,
     /// Optional explicit DFlash2 draft length override (`SMALLTIDE_SPEC_DRAFT_LEN`, `1..=7`).
     dflash_draft_override: Option<usize>,
-    /// Opt-in (`SMALLTIDE_LMHEAD_ARGMAX=1`): fused LM-head chunked argmax (greedy verify/decode
-    /// + Gumbel temperature sampling) instead of materializing [rows, vocab] logits.
+    /// Fused LM-head chunked argmax (greedy verify/decode + Gumbel temperature sampling)
+    /// instead of materializing [rows, vocab] logits. Default ON for HIP backends
+    /// (`SMALLTIDE_LMHEAD_ARGMAX=0` disables; requires FP8 lm_head).
     lmhead_fused_argmax: bool,
     /// Rolling EMA of the Tier-0 VRAM hit fraction over routed expert slots (cache-aware drafting).
     dflash_hit_ema: f64,
-    /// Opt-in (`SMALLTIDE_CACHE_AWARE_DFLASH=1`): shrink the verify width when the predicted
-    /// rescue-DMA time for the wider window would exceed `cache_aware_budget_ms`.
+    /// Cache-aware draft width (default ON, `SMALLTIDE_CACHE_AWARE_DFLASH=0` disables):
+    /// shrink the verify width when the predicted rescue-DMA time for the wider window
+    /// would exceed `cache_aware_budget_ms`.
     cache_aware_dflash: bool,
     cache_aware_budget_ms: f64,
     cache_aware_bw_gbs: f64,
@@ -441,6 +443,9 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             }
         }
 
+        // Fused LM-head argmax + mapped ring are HIP-only fast paths; default them ON for
+        // HIP (opt out with =0), keep the classic logits/D2H paths elsewhere.
+        let backend_is_hip = backend.device_info().map_or(false, |i| i.backend_name == "hip");
         let mut engine = Self {
             backend,
             model_dir: ecfg.model_dir.clone(),
@@ -463,14 +468,15 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             logits_host: vec![0.0f32; 0],
             dflash_ctx_pos: vec![0usize; num_lanes],
             dflash_al_ema: 3.0,
-            lmhead_fused_argmax: std::env::var("SMALLTIDE_LMHEAD_ARGMAX").map_or(false, |v| v.trim() == "1"),
+            lmhead_fused_argmax: backend_is_hip
+                && std::env::var("SMALLTIDE_LMHEAD_ARGMAX").map_or(true, |v| v.trim() != "0"),
             dflash_draft_override: std::env::var("SMALLTIDE_SPEC_DRAFT_LEN")
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .map(|k| k.clamp(1, QWEN4_DFLASH_BLOCK - 1)),
             dflash_hit_ema: 0.95,
             cache_aware_dflash: std::env::var("SMALLTIDE_CACHE_AWARE_DFLASH")
-                .map_or(false, |v| v.trim() == "1"),
+                .map_or(true, |v| v.trim() != "0"),
             cache_aware_budget_ms: std::env::var("SMALLTIDE_CACHE_AWARE_DMA_BUDGET_MS")
                 .ok()
                 .and_then(|s| s.trim().parse::<f64>().ok())
