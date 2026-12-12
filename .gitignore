@@ -3,6 +3,10 @@
 **/*.rs.bk
 Cargo.lock
 
+# Local build binaries
+/smalltide-cli.exe
+/smalltide-cli
+
 # Compiled HIP / CUDA / SPIR-V artifacts
 *.hsaco
 *.co
