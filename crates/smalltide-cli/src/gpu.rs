@@ -185,6 +185,16 @@ impl ComputeBackend for GpuBackend {
             GpuBackend::Cuda(b) => ComputeBackend::take_segment_times(b),
         }
     }
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_lmhead_argmax(&self, out_token: DeviceBuf, out_val: DeviceBuf, part_val: DeviceBuf, part_idx: DeviceBuf, x: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf, rows: usize, vocab: usize, k_cols: usize, chunk_cols: usize, stream: Stream) -> Result<()> {
+        fwd!(self, qwen4_lmhead_argmax(out_token, out_val, part_val, part_idx, x, w_fp8, row_scales, rows, vocab, k_cols, chunk_cols, stream))
+    }
+    fn qwen4_publish_route_mapped(&self, route: DeviceBuf, mapped_step: DeviceBuf, layer: usize, rows: usize, seq: u64, stream: Stream) -> Result<()> {
+        fwd!(self, qwen4_publish_route_mapped(route, mapped_step, layer, rows, seq, stream))
+    }
+    fn qwen4_publish_tokens_mapped(&self, argmax_ids: DeviceBuf, argmax_vals: DeviceBuf, mapped_final: DeviceBuf, rows: usize, seq: u64, stream: Stream) -> Result<()> {
+        fwd!(self, qwen4_publish_tokens_mapped(argmax_ids, argmax_vals, mapped_final, rows, seq, stream))
+    }
     fn device_info(&self) -> Result<DeviceInfo> { fwd!(self, device_info()) }
     fn resident_vram_info(&self) -> Option<(u64, u64)> { fwd!(self, resident_vram_info()) }
     fn alloc_device(&self, size_bytes: usize) -> Result<DeviceBuf> { fwd!(self, alloc_device(size_bytes)) }

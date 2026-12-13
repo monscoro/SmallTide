@@ -2333,3 +2333,184 @@ extern "C" __global__ void smalltide_qwen4_gdn_recurrent_rollback_batch_f32(
     s4[static_cast<size_t>(v0 + 2u) * 32u + lane] = s2;
     s4[static_cast<size_t>(v0 + 3u) * 32u + lane] = s3;
 }
+
+// =================================================================================================
+// Fused FP8 LM-head chunked greedy argmax: computes FP8 logits on the fly per vocab chunk and
+// tracks the running max in registers (no [rows, vocab] logits buffer materialized in VRAM).
+// Grid: (n_chunks, 1), Block: 128 (4 Wave32 warps, each owns chunk_cols/4 vocab rows).
+// Contract: 1 <= rows <= 8, k_cols <= 2048, k_cols % 16 == 0, chunk_cols >= 4, chunk_cols % 4 == 0.
+// =================================================================================================
+extern "C" __global__ void smalltide_qwen4_lmhead_argmax_f32(
+    float* __restrict__ part_val,
+    uint32_t* __restrict__ part_idx,
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scales,
+    uint32_t rows,
+    uint32_t vocab,
+    uint32_t k_cols,
+    uint32_t chunk_cols
+) {
+    if (rows == 0u || rows > 8u || k_cols == 0u || k_cols > 2048u || (k_cols & 15u) != 0u ||
+        chunk_cols < 4u || (chunk_cols & 3u) != 0u) {
+        return;
+    }
+    uint32_t chunk = blockIdx.x;
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t per_warp = chunk_cols >> 2;
+    uint32_t v_base = chunk * chunk_cols + warp * per_warp;
+    uint32_t v_end = min(v_base + per_warp, vocab);
+    uint32_t n_chunks = (vocab + chunk_cols - 1u) / chunk_cols;
+
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    uint32_t k16 = k_cols >> 4;
+
+    float best_val[8];
+    uint32_t best_idx[8];
+    #pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        best_val[r] = -3.4028235e38f;
+        best_idx[r] = 0u;
+    }
+    for (uint32_t v = v_base; v < v_end; ++v) {
+        const uint4* w4 = reinterpret_cast<const uint4*>(w_fp8 + static_cast<size_t>(v) * k_cols);
+        uint4 wv[4];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            uint32_t c = lane + i * 32u;
+            wv[i] = (c < k16) ? w4[c] : make_uint4(0u, 0u, 0u, 0u);
+        }
+        float sc_w = row_scales[v];
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const float4* xr = x4 + static_cast<size_t>(r) * (k_cols >> 2);
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                uint32_t c = lane + i * 32u;
+                if (c >= k16) break;
+                uint32_t base4 = c << 2;
+                float4 xv0 = xr[base4 + 0], xv1 = xr[base4 + 1], xv2 = xr[base4 + 2], xv3 = xr[base4 + 3];
+                float4 f0 = decode_fp8x4(wv[i].x), f1 = decode_fp8x4(wv[i].y), f2 = decode_fp8x4(wv[i].z), f3 = decode_fp8x4(wv[i].w);
+                a0 = fmaf(f0.x, xv0.x, a0); a0 = fmaf(f0.y, xv0.y, a0); a0 = fmaf(f0.z, xv0.z, a0); a0 = fmaf(f0.w, xv0.w, a0);
+                a1 = fmaf(f1.x, xv1.x, a1); a1 = fmaf(f1.y, xv1.y, a1); a1 = fmaf(f1.z, xv1.z, a1); a1 = fmaf(f1.w, xv1.w, a1);
+                a2 = fmaf(f2.x, xv2.x, a2); a2 = fmaf(f2.y, xv2.y, a2); a2 = fmaf(f2.z, xv2.z, a2); a2 = fmaf(f2.w, xv2.w, a2);
+                a3 = fmaf(f3.x, xv3.x, a3); a3 = fmaf(f3.y, xv3.y, a3); a3 = fmaf(f3.z, xv3.z, a3); a3 = fmaf(f3.w, xv3.w, a3);
+            }
+            float logit = wave32_sum((a0 + a1) + (a2 + a3)) * sc_w;
+            if (lane == 0u && logit > best_val[r]) {
+                best_val[r] = logit;
+                best_idx[r] = v;
+            }
+        }
+    }
+
+    __shared__ float s_val[8][4];
+    __shared__ uint32_t s_idx[8][4];
+    if (lane == 0u) {
+        for (uint32_t r = 0u; r < rows; ++r) {
+            s_val[r][warp] = best_val[r];
+            s_idx[r][warp] = best_idx[r];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        for (uint32_t r = 0u; r < rows; ++r) {
+            float bv = s_val[r][0];
+            uint32_t bi = s_idx[r][0];
+            for (uint32_t w = 1u; w < 4u; ++w) {
+                if (s_val[r][w] > bv) {
+                    bv = s_val[r][w];
+                    bi = s_idx[r][w];
+                }
+            }
+            part_val[static_cast<size_t>(r) * n_chunks + chunk] = bv;
+            part_idx[static_cast<size_t>(r) * n_chunks + chunk] = bi;
+        }
+    }
+}
+
+// Final reduction of chunked partials: one Wave32 per row, writing winning token id + value.
+extern "C" __global__ void smalltide_qwen4_argmax_reduce_f32(
+    uint32_t* __restrict__ out_token,
+    float* __restrict__ out_val,
+    const float* __restrict__ part_val,
+    const uint32_t* __restrict__ part_idx,
+    uint32_t rows,
+    uint32_t n_chunks
+) {
+    uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+    uint32_t lane = threadIdx.x & 31u;
+    float best = -3.4028235e38f;
+    uint32_t best_idx = 0u;
+    const float* pv = part_val + static_cast<size_t>(row) * n_chunks;
+    const uint32_t* pi = part_idx + static_cast<size_t>(row) * n_chunks;
+    for (uint32_t c = lane; c < n_chunks; c += 32u) {
+        float v = pv[c];
+        if (v > best) {
+            best = v;
+            best_idx = pi[c];
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down(best, off, 32);
+        uint32_t oi = __shfl_down(best_idx, off, 32);
+        if (ov > best) {
+            best = ov;
+            best_idx = oi;
+        }
+    }
+    if (lane == 0u) {
+        out_token[row] = best_idx;
+        if (out_val != nullptr) out_val[row] = best;
+    }
+}
+
+// =================================================================================================
+// Mapped coherent ring publish kernels: GPU-producer side of zero-copy route / final-token transport.
+// Layout matches pager.rs MAPPED_* constants:
+//   layer slot stride 512 B (ids u16[64] @0, weights f32[64] @128, ready_seq u64 @448);
+//   final slot 128 B (token_ids u32[8] @0, max_logits f32[8] @32, ready_seq u64 @64).
+// =================================================================================================
+extern "C" __global__ void smalltide_qwen4_route_publish_f32(
+    uint8_t* __restrict__ mapped_step,
+    const uint32_t* __restrict__ route,
+    uint32_t layer,
+    uint32_t rows,
+    uint64_t seq
+) {
+    if (threadIdx.x != 0u || blockIdx.x != 0u || rows > 8u) return;
+    uint8_t* slot = mapped_step + static_cast<size_t>(layer) * 512u;
+    uint16_t* ids = reinterpret_cast<uint16_t*>(slot);
+    float* wts = reinterpret_cast<float*>(slot + 128u);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            ids[r * 8u + k] = static_cast<uint16_t>(route[r * 16u + k]);
+            wts[r * 8u + k] = __uint_as_float(route[r * 16u + 8u + k]);
+        }
+    }
+    __threadfence_system();
+    *reinterpret_cast<volatile uint64_t*>(slot + 448u) = seq;
+    __threadfence_system();
+}
+
+extern "C" __global__ void smalltide_qwen4_token_publish_f32(
+    uint8_t* __restrict__ mapped_final,
+    const uint32_t* __restrict__ argmax_ids,
+    const float* __restrict__ argmax_vals,
+    uint32_t rows,
+    uint64_t seq
+) {
+    if (threadIdx.x != 0u || blockIdx.x != 0u || rows > 8u) return;
+    uint32_t* tids = reinterpret_cast<uint32_t*>(mapped_final);
+    float* tvals = reinterpret_cast<float*>(mapped_final + 32u);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        tids[r] = argmax_ids[r];
+        tvals[r] = (argmax_vals != nullptr) ? argmax_vals[r] : 0.0f;
+    }
+    __threadfence_system();
+    *reinterpret_cast<volatile uint64_t*>(mapped_final + 64u) = seq;
+    __threadfence_system();
+}

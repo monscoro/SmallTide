@@ -411,6 +411,10 @@ struct KernelTable {
     gemv_multi_wmma_n8_nw4: Option<CuFunction>,
     gemv_fp8_swiglu_xstream_kw: Option<CuFunction>,
     qwen4_gdn_conv1d_silu_gate_f32: Option<CuFunction>,
+    qwen4_lmhead_argmax_f32: Option<CuFunction>,
+    qwen4_argmax_reduce_f32: Option<CuFunction>,
+    qwen4_route_publish_f32: Option<CuFunction>,
+    qwen4_token_publish_f32: Option<CuFunction>,
     tsuki_logits_logp_ent_top64_f32: Option<CuFunction>,
     tsuki_gemm_ab_f32: Option<CuFunction>,
     tsuki_gemm_atb_add_f32: Option<CuFunction>,
@@ -694,6 +698,10 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_gemv_multi_wmma_n8_nw4",
     "smalltide_gemv_fp8_swiglu_xstream_kw",
     "smalltide_qwen4_gdn_conv1d_silu_gate_f32",
+    "smalltide_qwen4_lmhead_argmax_f32",
+    "smalltide_qwen4_argmax_reduce_f32",
+    "smalltide_qwen4_route_publish_f32",
+    "smalltide_qwen4_token_publish_f32",
     "smalltide_tsuki_logits_logp_ent_top64_f32",
     "smalltide_tsuki_gemm_ab_f32",
     "smalltide_tsuki_gemm_atb_add_f32",
@@ -1316,6 +1324,10 @@ impl CudaBackend {
             gemv_multi_wmma_n8_nw4: load_fn("smalltide_gemv_multi_wmma_n8_nw4"),
             gemv_fp8_swiglu_xstream_kw: load_fn("smalltide_gemv_fp8_swiglu_xstream_kw"),
             qwen4_gdn_conv1d_silu_gate_f32: load_fn("smalltide_qwen4_gdn_conv1d_silu_gate_f32"),
+            qwen4_lmhead_argmax_f32: load_fn("smalltide_qwen4_lmhead_argmax_f32"),
+            qwen4_argmax_reduce_f32: load_fn("smalltide_qwen4_argmax_reduce_f32"),
+            qwen4_route_publish_f32: load_fn("smalltide_qwen4_route_publish_f32"),
+            qwen4_token_publish_f32: load_fn("smalltide_qwen4_token_publish_f32"),
             tsuki_logits_logp_ent_top64_f32: load_fn("smalltide_tsuki_logits_logp_ent_top64_f32"),
             tsuki_gemm_ab_f32: load_fn("smalltide_tsuki_gemm_ab_f32"),
             tsuki_gemm_atb_add_f32: load_fn("smalltide_tsuki_gemm_atb_add_f32"),
@@ -3323,6 +3335,134 @@ impl ComputeBackend for CudaBackend {
 
     fn take_segment_times(&self) -> Vec<(&'static str, u64, f64)> {
         CudaBackend::take_segment_times(self)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_lmhead_argmax(
+        &self,
+        out_token: DeviceBuf,
+        out_val: DeviceBuf,
+        part_val: DeviceBuf,
+        part_idx: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        vocab: usize,
+        k_cols: usize,
+        chunk_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0
+            || rows > 8
+            || vocab == 0
+            || k_cols == 0
+            || k_cols > 2048
+            || k_cols % 16 != 0
+            || chunk_cols < 4
+            || chunk_cols % 4 != 0
+            || self.kernels.qwen4_lmhead_argmax_f32.is_none()
+            || self.kernels.qwen4_argmax_reduce_f32.is_none()
+        {
+            return Err(SmallTideError::Unsupported(format!(
+                "qwen4_lmhead_argmax unavailable (rows={rows}, vocab={vocab}, k_cols={k_cols}, chunk_cols={chunk_cols})"
+            )));
+        }
+        let mut n_chunks = vocab.div_ceil(chunk_cols) as u32;
+        let (mut pot, mut pov, mut ppv, mut ppi, mut px, mut pw, mut psc) = (
+            self.dev_ptr(out_token)?,
+            self.dev_ptr(out_val)?,
+            self.dev_ptr(part_val)?,
+            self.dev_ptr(part_idx)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(w_fp8)?,
+            self.dev_ptr(row_scales)?,
+        );
+        let (mut nr, mut nv, mut nk, mut nc) = (
+            rows as u32,
+            vocab as u32,
+            k_cols as u32,
+            chunk_cols as u32,
+        );
+        let mut args = [
+            arg(&mut ppv), arg(&mut ppi), arg(&mut px), arg(&mut pw), arg(&mut psc),
+            arg(&mut nr), arg(&mut nv), arg(&mut nk), arg(&mut nc),
+        ];
+        self.launch(
+            self.kernels.qwen4_lmhead_argmax_f32,
+            (n_chunks, 1, 1),
+            128,
+            &mut args,
+            stream,
+            "qwen4_lmhead_argmax_f32",
+        )?;
+        let mut rargs = [arg(&mut pot), arg(&mut pov), arg(&mut ppv), arg(&mut ppi), arg(&mut nr), arg(&mut n_chunks)];
+        self.launch(
+            self.kernels.qwen4_argmax_reduce_f32,
+            (rows as u32, 1, 1),
+            32,
+            &mut rargs,
+            stream,
+            "qwen4_argmax_reduce_f32",
+        )
+    }
+
+    fn qwen4_publish_route_mapped(
+        &self,
+        route: DeviceBuf,
+        mapped_step: DeviceBuf,
+        layer: usize,
+        rows: usize,
+        seq: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || rows > 8 || self.kernels.qwen4_route_publish_f32.is_none() {
+            return Err(SmallTideError::Unsupported(format!(
+                "qwen4_publish_route_mapped unavailable (rows={rows})"
+            )));
+        }
+        let (mut pm, mut pr) = (self.dev_ptr(mapped_step)?, self.dev_ptr(route)?);
+        let (mut lay, mut nr, mut sq) = (layer as u32, rows as u32, seq);
+        let mut args = [arg(&mut pm), arg(&mut pr), arg(&mut lay), arg(&mut nr), arg(&mut sq)];
+        self.launch(
+            self.kernels.qwen4_route_publish_f32,
+            (1, 1, 1),
+            32,
+            &mut args,
+            stream,
+            "qwen4_route_publish_f32",
+        )
+    }
+
+    fn qwen4_publish_tokens_mapped(
+        &self,
+        argmax_ids: DeviceBuf,
+        argmax_vals: DeviceBuf,
+        mapped_final: DeviceBuf,
+        rows: usize,
+        seq: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || rows > 8 || self.kernels.qwen4_token_publish_f32.is_none() {
+            return Err(SmallTideError::Unsupported(format!(
+                "qwen4_publish_tokens_mapped unavailable (rows={rows})"
+            )));
+        }
+        let (mut pm, mut pa, mut pv) = (
+            self.dev_ptr(mapped_final)?,
+            self.dev_ptr(argmax_ids)?,
+            self.dev_ptr(argmax_vals)?,
+        );
+        let (mut nr, mut sq) = (rows as u32, seq);
+        let mut args = [arg(&mut pm), arg(&mut pa), arg(&mut pv), arg(&mut nr), arg(&mut sq)];
+        self.launch(
+            self.kernels.qwen4_token_publish_f32,
+            (1, 1, 1),
+            32,
+            &mut args,
+            stream,
+            "qwen4_token_publish_f32",
+        )
     }
 
     fn device_address(&self, buf: DeviceBuf) -> Result<u64> {
@@ -10506,6 +10646,202 @@ mod tests {
         b.free_device(dev_in).unwrap();
         b.free_pinned(pinned).unwrap();
         b.destroy_event(ev).unwrap();
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn qwen4_lmhead_argmax_and_mapped_ring_parity_and_bench() {
+        let Ok(b) = CudaBackend::new(0) else { return; };
+        let stream = b.create_stream(smalltide_core::QueueKind::Compute).unwrap();
+        let copy_stream = b.create_stream(smalltide_core::QueueKind::AsyncCopyH2D).unwrap();
+        let ev = b.create_event().unwrap();
+
+        let vocab = 248_320usize;
+        let k_cols = 2048usize;
+        let max_rows = 8usize;
+        let n_chunks = vocab.div_ceil(128);
+
+        // Deterministic non-trivial FP8 weights + scales + activations (distinct winners per row).
+        let mut h_w = vec![0x38u8; vocab * k_cols]; // +1.0 in FP8 E4M3
+        let mut h_sc = vec![0.01f32; vocab];
+        let winners = [17usize, 4099, 123_456, 200_001, 248_319, 65_535, 131_072, 999];
+        for (r, &win) in winners.iter().enumerate() {
+            // Make row `win` strongly aligned with activation row `r` by putting +2.0 (0x40) on unique segment.
+            let seg = r * 64;
+            for k in 0..k_cols {
+                h_w[win * k_cols + k] = if k >= seg && k < seg + 64 { 0x48 } else { 0x00 }; // +4.0 on segment
+            }
+            h_sc[win] = 1.0;
+        }
+        let mut h_x = vec![0.01f32; max_rows * k_cols];
+        for r in 0..max_rows {
+            let seg = r * 64;
+            for k in seg..seg + 64 {
+                h_x[r * k_cols + k] = 2.0 + (r as f32) * 0.1;
+            }
+        }
+
+        let d_w = b.alloc_device(h_w.len()).unwrap();
+        let d_sc = b.alloc_device(h_sc.len() * 4).unwrap();
+        let d_x = b.alloc_device(h_x.len() * 4).unwrap();
+        let d_logits = b.alloc_device(max_rows * vocab * 4).unwrap();
+        let d_argmax = b.alloc_device(max_rows * 4).unwrap();
+        let d_arg_sc = b.alloc_device(max_rows * 64 * 4).unwrap();
+        let p_up = b.alloc_pinned(h_w.len()).unwrap();
+
+        let upload = |dst: smalltide_core::DeviceBuf, src: &[u8]| {
+            unsafe {
+                let sl = b.pinned_as_mut_slice(p_up).unwrap();
+                sl[..src.len()].copy_from_slice(src);
+            }
+            b.memcpy_h2d_async(dst, 0, p_up, 0, src.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+        };
+        upload(d_w, &h_w);
+        upload(d_sc, unsafe { std::slice::from_raw_parts(h_sc.as_ptr() as *const u8, h_sc.len() * 4) });
+        upload(d_x, unsafe { std::slice::from_raw_parts(h_x.as_ptr() as *const u8, h_x.len() * 4) });
+
+        for &rows in &[1usize, 4, 8] {
+            // Unfused baseline
+            if rows == 1 {
+                b.gemv_fp8(d_logits, d_x, d_w, d_sc, vocab, k_cols, stream).unwrap();
+            } else {
+                b.gemm_fp8_rows_decode(d_logits, d_x, d_w, d_sc, rows, vocab, k_cols, stream).unwrap();
+            }
+            b.argmax_rows_fast(d_argmax, d_arg_sc, d_logits, rows, vocab, stream).unwrap();
+            let mut ref_ids = vec![0u32; rows];
+            b.memcpy_d2h_sync(
+                unsafe { std::slice::from_raw_parts_mut(ref_ids.as_mut_ptr() as *mut u8, rows * 4) },
+                d_argmax,
+                0,
+                stream,
+            )
+            .unwrap();
+
+            // Fused chunked argmax
+            let part_bytes = rows * n_chunks * 4;
+            let pv = d_logits.slice(0, part_bytes);
+            let pi = d_logits.slice(part_bytes, part_bytes);
+            let ov = d_logits.slice(part_bytes * 2, rows * 4);
+            b.qwen4_lmhead_argmax(d_argmax, ov, pv, pi, d_x, d_w, d_sc, rows, vocab, k_cols, 128, stream)
+                .unwrap();
+            let mut got_ids = vec![0u32; rows];
+            b.memcpy_d2h_sync(
+                unsafe { std::slice::from_raw_parts_mut(got_ids.as_mut_ptr() as *mut u8, rows * 4) },
+                d_argmax,
+                0,
+                stream,
+            )
+            .unwrap();
+            assert_eq!(got_ids, ref_ids, "fused lmhead argmax mismatch at rows={rows}");
+            for r in 0..rows {
+                assert_eq!(got_ids[r] as usize, winners[r], "wrong winner at row={r}");
+            }
+
+            // Benchmark fused vs unfused (20 iters after warmup)
+            let iters = 20usize;
+            for _ in 0..5 {
+                if rows == 1 {
+                    b.gemv_fp8(d_logits, d_x, d_w, d_sc, vocab, k_cols, stream).unwrap();
+                } else {
+                    b.gemm_fp8_rows_decode(d_logits, d_x, d_w, d_sc, rows, vocab, k_cols, stream).unwrap();
+                }
+                b.argmax_rows_fast(d_argmax, d_arg_sc, d_logits, rows, vocab, stream).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                if rows == 1 {
+                    b.gemv_fp8(d_logits, d_x, d_w, d_sc, vocab, k_cols, stream).unwrap();
+                } else {
+                    b.gemm_fp8_rows_decode(d_logits, d_x, d_w, d_sc, rows, vocab, k_cols, stream).unwrap();
+                }
+                b.argmax_rows_fast(d_argmax, d_arg_sc, d_logits, rows, vocab, stream).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let unfused_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            for _ in 0..5 {
+                b.qwen4_lmhead_argmax(d_argmax, ov, pv, pi, d_x, d_w, d_sc, rows, vocab, k_cols, 128, stream)
+                    .unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                b.qwen4_lmhead_argmax(d_argmax, ov, pv, pi, d_x, d_w, d_sc, rows, vocab, k_cols, 128, stream)
+                    .unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let fused_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!(
+                "[cuda-lmhead-bench] rows={rows}: unfused={unfused_us:.1} us | fused={fused_us:.1} us ({:.2}x)",
+                unfused_us / fused_us.max(1e-6)
+            );
+        }
+
+        // Mapped coherent ring parity + round-trip latency vs memcpy_d2h_sync
+        let (ring_dev, ring_pin) = b.alloc_host_signal(8 * (40 * 512 + 128)).unwrap();
+        unsafe { b.pinned_as_mut_slice(ring_pin).unwrap().fill(0); }
+        let d_route = b.alloc_device(8 * 64).unwrap();
+        let mut h_route = [0u32; 8 * 16];
+        for r in 0..8 {
+            for k in 0..8 {
+                h_route[r * 16 + k] = (r * 31 + k * 7) as u32;
+                h_route[r * 16 + 8 + k] = (0.125f32 * (k as f32 + 1.0)).to_bits();
+            }
+        }
+        upload(d_route, unsafe { std::slice::from_raw_parts(h_route.as_ptr() as *const u8, h_route.len() * 4) });
+
+        let iters = 200usize;
+        let t_ring = std::time::Instant::now();
+        for seq in 1..=(iters as u64) {
+            let slot = (seq as usize) % 8;
+            let step_stride = 40 * 512 + 128;
+            let step_dev = ring_dev.slice(slot * step_stride, step_stride);
+            let layer = (seq as usize) % 40;
+            b.qwen4_publish_route_mapped(d_route, step_dev, layer, 8, seq, stream).unwrap();
+            b.record_event(ev, stream).unwrap();
+            while !b.query_event(ev).unwrap() {
+                std::hint::spin_loop();
+            }
+            let base = slot * step_stride + layer * 512;
+            let sl = unsafe { b.pinned_as_mut_slice(ring_pin).unwrap() };
+            let flag = u64::from_le_bytes(sl[base + 448..base + 456].try_into().unwrap());
+            assert_eq!(flag, seq, "mapped ring seq mismatch at seq={seq}");
+            for r in 0..8 {
+                for k in 0..8 {
+                    let id = u16::from_le_bytes([sl[base + (r * 8 + k) * 2], sl[base + (r * 8 + k) * 2 + 1]]) as u32;
+                    assert_eq!(id, h_route[r * 16 + k]);
+                }
+            }
+        }
+        let ring_us = t_ring.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let mut d2h_buf = [0u8; 8 * 64];
+        let t_d2h = std::time::Instant::now();
+        for _ in 0..iters {
+            b.record_event(ev, stream).unwrap();
+            b.stream_wait_event(copy_stream, ev).unwrap();
+            b.memcpy_d2h_sync(&mut d2h_buf, d_route, 0, copy_stream).unwrap();
+        }
+        let d2h_us = t_d2h.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!(
+            "[cuda-ring-bench] 8-row route roundtrip: mapped_ring={ring_us:.1} us | copy_stream_d2h_sync={d2h_us:.1} us ({:.2}x)",
+            d2h_us / ring_us.max(1e-6)
+        );
+
+        b.free_device(ring_dev).unwrap();
+        b.free_pinned(ring_pin).unwrap();
+        b.free_device(d_route).unwrap();
+        b.free_device(d_w).unwrap();
+        b.free_device(d_sc).unwrap();
+        b.free_device(d_x).unwrap();
+        b.free_device(d_logits).unwrap();
+        b.free_device(d_argmax).unwrap();
+        b.free_device(d_arg_sc).unwrap();
+        b.free_pinned(p_up).unwrap();
+        b.destroy_event(ev).unwrap();
+        b.destroy_stream(copy_stream).unwrap();
         b.destroy_stream(stream).unwrap();
     }
 }

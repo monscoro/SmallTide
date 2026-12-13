@@ -289,6 +289,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
         (None, state.rope_delta, state.rope_delta)
     };
     pager.begin_step_rescues(rows);
+    pager.ring_begin_step();
     backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
     if ple_ready {
         backend.memcpy_h2d_async(sc.ple_emb, 0, sc.pinned_ple, 0, ple_bytes, stream)?;
@@ -956,6 +957,14 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
         let mut overlapped_rescued: Option<crate::pager::StagedRescues> = None;
         let mut overlapped_overflow: Option<Vec<u32>> = None;
         if !pager.all_resident && rows <= 16 {
+            let mut ring_published = false;
+            if rows <= 8 {
+                if let Some((seq, step_dev)) = pager.ring_current() {
+                    ring_published = backend
+                        .qwen4_publish_route_mapped(sc.route, step_dev, layer_idx, rows, seq, stream)
+                        .is_ok();
+                }
+            }
             backend.record_event(pager.route_ready_event, stream)?;
             run_shared_down_dream(&mut dream_hooks)?;
             if use_split_overlap {
@@ -976,14 +985,25 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                 )?;
             }
 
-            backend.stream_wait_event(pager.copy_stream, pager.route_ready_event)?;
             let mut r_host = vec![0u32; rows * 16];
-            backend.memcpy_d2h_sync(
-                unsafe { std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64) },
-                sc.route,
-                0,
-                pager.copy_stream,
-            )?;
+            let mut got_route = false;
+            if ring_published {
+                if let Some((seq, _)) = pager.ring_current() {
+                    if let Some(v) = pager.ring_poll_route(layer_idx, rows, seq) {
+                        r_host = v;
+                        got_route = true;
+                    }
+                }
+            }
+            if !got_route {
+                backend.stream_wait_event(pager.copy_stream, pager.route_ready_event)?;
+                backend.memcpy_d2h_sync(
+                    unsafe { std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64) },
+                    sc.route,
+                    0,
+                    pager.copy_stream,
+                )?;
+            }
             if watch_this {
                 let mut r0 = [0u32; 16];
                 r0.copy_from_slice(&r_host[..16]);
@@ -1508,6 +1528,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
         }
     }
     pager.begin_step_rescues(rows);
+    pager.ring_begin_step();
     backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
     if ple_ready {
         backend.memcpy_h2d_async(sc.ple_emb, 0, sc.pinned_ple, 0, ple_bytes, stream)?;
@@ -1846,6 +1867,14 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
             pager.stats.vram_hits += (rows * 8) as u64;
             (Some(crate::pager::StagedRescues::default()), None)
         } else {
+            let mut ring_published = false;
+            if rows <= 8 {
+                if let Some((seq, step_dev)) = pager.ring_current() {
+                    ring_published = backend
+                        .qwen4_publish_route_mapped(sc.route, step_dev, layer_idx, rows, seq, stream)
+                        .is_ok();
+                }
+            }
             backend.record_event(pager.route_ready_event, stream)?;
             lw.shared_down_proj.matmul_swiglu_rows(backend, sc.shared_out, sc.shared_g, sc.shared_u, rows, stream)?;
             // Pass 1 (VRAM-Hit MoE): runs on `compute_stream` in parallel with `copy_stream` rescue DMAs!
@@ -1871,16 +1900,27 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
                 stream,
             )?;
 
-            backend.stream_wait_event(pager.copy_stream, pager.route_ready_event)?;
             let mut r_host = vec![0u32; rows * 16];
-            backend.memcpy_d2h_sync(
-                unsafe {
-                    std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64)
-                },
-                sc.route,
-                0,
-                pager.copy_stream,
-            )?;
+            let mut got_route = false;
+            if ring_published {
+                if let Some((seq, _)) = pager.ring_current() {
+                    if let Some(v) = pager.ring_poll_route(layer_idx, rows, seq) {
+                        r_host = v;
+                        got_route = true;
+                    }
+                }
+            }
+            if !got_route {
+                backend.stream_wait_event(pager.copy_stream, pager.route_ready_event)?;
+                backend.memcpy_d2h_sync(
+                    unsafe {
+                        std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64)
+                    },
+                    sc.route,
+                    0,
+                    pager.copy_stream,
+                )?;
+            }
             if watch_this {
                 let mut r0 = [0u32; 16];
                 r0.copy_from_slice(&r_host[..16]);

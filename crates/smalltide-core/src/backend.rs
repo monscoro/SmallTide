@@ -457,6 +457,57 @@ pub trait ComputeBackend: Send + Sync {
         Vec::new()
     }
 
+    /// Fused FP8 LM-head chunked greedy argmax (no `[rows, vocab]` logits materialization):
+    /// writes the winning token id per row into `out_token` and winning logit per row into
+    /// `out_val`. `part_val`/`part_idx` are caller scratch of `[rows, ceil(vocab/chunk_cols)]`.
+    /// Default: Unsupported (caller falls back to `lm_head` + `argmax_rows_fast`).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_lmhead_argmax(
+        &self,
+        _out_token: DeviceBuf,
+        _out_val: DeviceBuf,
+        _part_val: DeviceBuf,
+        _part_idx: DeviceBuf,
+        _x: DeviceBuf,
+        _w_fp8: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _rows: usize,
+        _vocab: usize,
+        _k_cols: usize,
+        _chunk_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_lmhead_argmax".into()))
+    }
+
+    /// Publishes one layer's routes (`route` = `[rows, 16]` ids + weight bits, `rows <= 8`)
+    /// into a mapped coherent ring step slot (device view). Default: Unsupported.
+    fn qwen4_publish_route_mapped(
+        &self,
+        _route: DeviceBuf,
+        _mapped_step: DeviceBuf,
+        _layer: usize,
+        _rows: usize,
+        _seq: u64,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_publish_route_mapped".into()))
+    }
+
+    /// Publishes final token ids + per-row max logits (`rows <= 8`) into the mapped ring's
+    /// final slot. Default: Unsupported.
+    fn qwen4_publish_tokens_mapped(
+        &self,
+        _argmax_ids: DeviceBuf,
+        _argmax_vals: DeviceBuf,
+        _mapped_final: DeviceBuf,
+        _rows: usize,
+        _seq: u64,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_publish_tokens_mapped".into()))
+    }
+
     // --- Core Neural Ops ---
     fn rms_norm(
         &self,

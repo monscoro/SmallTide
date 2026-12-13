@@ -17,7 +17,7 @@ use crate::ple::PleNgramStore;
 use crate::state::{Qwen4KvSnapshot, Qwen4PrefixCheckpoint, Qwen4Scratch, Qwen4SeqState};
 use crate::vision::{Qwen4ImageSpan, Qwen4VisionEncodeStats, Qwen4VisionTower};
 use crate::weights::{DensePrecision, Qwen4DenseWeights, Qwen4OverlayReloadReport};
-use smalltide_core::{ComputeBackend, QueueKind, Result, Stream};
+use smalltide_core::{ComputeBackend, DeviceBuf, QueueKind, Result, Stream};
 use smalltide_tide::expert_map::ExpertMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -239,6 +239,9 @@ pub struct Qwen4Engine<B: ComputeBackend> {
     dflash_al_ema: f64,
     /// Optional explicit DFlash2 draft length override (`SMALLTIDE_SPEC_DRAFT_LEN`, `1..=7`).
     dflash_draft_override: Option<usize>,
+    /// Fused FP8 LM-head chunked greedy argmax (no `[rows, vocab]` logits materialization).
+    /// Default ON for HIP backends (`SMALLTIDE_LMHEAD_ARGMAX=0` disables, `=1` enables on CUDA).
+    lmhead_fused_argmax: bool,
     /// `Some` while a Tsuki dream runs on this (live serving) engine: see `hosted_dream_begin`.
     pub hosted_dream: Option<crate::dream_tap::Qwen4HostedDream>,
 }
@@ -433,6 +436,14 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             }
         }
 
+        let backend_is_hip = backend.device_info().map_or(false, |i| i.backend_name == "hip");
+        let lmhead_fused_argmax = match std::env::var("SMALLTIDE_LMHEAD_ARGMAX") {
+            Ok(v) => {
+                let s = v.trim().to_ascii_lowercase();
+                !(s.is_empty() || matches!(s.as_str(), "0" | "false" | "off" | "no"))
+            }
+            Err(_) => backend_is_hip,
+        };
         let mut engine = Self {
             backend,
             model_dir: ecfg.model_dir.clone(),
@@ -459,6 +470,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .map(|k| k.clamp(1, QWEN4_DFLASH_BLOCK - 1)),
+            lmhead_fused_argmax,
             hosted_dream: None,
         };
         engine.logits_host.resize(engine.cfg.vocab_size, 0.0);
@@ -1166,6 +1178,54 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         Ok(&self.logits_host)
     }
 
+    fn lmhead_fp8_bufs(&self) -> Option<(DeviceBuf, DeviceBuf, usize, usize)> {
+        match &self.weights.lm_head {
+            crate::weights::Qwen4LinearWeight::Fp8 { w, scales, n_rows, k_cols } => {
+                Some((*w, *scales, *n_rows, *k_cols))
+            }
+            _ => None,
+        }
+    }
+
+    fn lmhead_fused_usable(&self, rows: usize) -> bool {
+        if !self.lmhead_fused_argmax || rows == 0 || rows > 8 {
+            return false;
+        }
+        self.lmhead_fp8_bufs()
+            .map_or(false, |(_, _, vocab, k_cols)| {
+                vocab > 0 && k_cols > 0 && k_cols <= 2048 && k_cols % 16 == 0
+            })
+    }
+
+    /// Fused FP8 LM-head chunked greedy argmax over `sc.x_mixed[0..rows]`.
+    /// Reuses the head of `sc.logits` for chunk partials + per-row winning values,
+    /// returning the `[rows] f32` winning-value buffer for optional mapped-ring publish.
+    fn fused_lmhead_argmax(&self, rows: usize) -> Result<DeviceBuf> {
+        let (w, scales, vocab, k_cols) = self.lmhead_fp8_bufs().ok_or_else(|| {
+            smalltide_core::SmallTideError::Unsupported("fused lm_head argmax requires FP8 lm_head".into())
+        })?;
+        let n_chunks = vocab.div_ceil(128);
+        let part_bytes = rows * n_chunks * 4;
+        let part_val = self.sc.logits.slice(0, part_bytes);
+        let part_idx = self.sc.logits.slice(part_bytes, part_bytes);
+        let out_val = self.sc.logits.slice(part_bytes * 2, rows * 4);
+        self.backend.qwen4_lmhead_argmax(
+            self.sc.argmax_ids,
+            out_val,
+            part_val,
+            part_idx,
+            self.sc.x_mixed,
+            w,
+            scales,
+            rows,
+            vocab,
+            k_cols,
+            128,
+            self.compute_stream,
+        )?;
+        Ok(out_val)
+    }
+
     /// Fast GPU-side greedy argmax decode step on lane `0`.
     pub fn decode_step_greedy(&mut self, token: u32) -> Result<u32> {
         self.decode_step_greedy_lane(0, token)
@@ -1180,6 +1240,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         } else {
             None
         };
+        let fused_lm = self.lmhead_fused_usable(1);
         qwen4_forward_rows(
             &*self.backend,
             &self.cfg,
@@ -1190,13 +1251,36 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             &mut self.lanes[lane],
             &self.sc,
             &[token],
-            1,
+            if fused_lm { 0 } else { 1 },
             tap_layers,
             self.tap_mode,
             false,
             self.compute_stream,
         )?;
         self.pager.commit_watched_route(lane, pos0, token);
+        // Run fused LM-head BEFORE `mtp.on_target_chunk`, because `mtp` reuses `sc.x_mixed`!
+        let mut ring_token_seq: Option<u64> = None;
+        if fused_lm {
+            let out_val = self.fused_lmhead_argmax(1)?;
+            if let Some((seq, final_dev)) = self.pager.ring_final_slot() {
+                if self
+                    .backend
+                    .qwen4_publish_tokens_mapped(
+                        self.sc.argmax_ids,
+                        out_val,
+                        final_dev,
+                        1,
+                        seq,
+                        self.compute_stream,
+                    )
+                    .is_ok()
+                {
+                    if self.backend.record_event(self.pager.route_ready_event, self.compute_stream).is_ok() {
+                        ring_token_seq = Some(seq);
+                    }
+                }
+            }
+        }
         if let Some(ref mut df) = self.dflash2 {
             df.commit_context_lane(lane, &self.sc.dflash_taps, pos0, 1, self.compute_stream)?;
             self.dflash_ctx_pos[lane] = self.lanes[lane].pos;
@@ -1212,14 +1296,23 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 self.compute_stream,
             )?;
         }
-        self.backend.argmax_rows_fast(
-            self.sc.argmax_ids,
-            self.sc.argmax_scratch,
-            self.sc.logits,
-            1,
-            self.cfg.vocab_size,
-            self.compute_stream,
-        )?;
+        if !fused_lm {
+            self.backend.argmax_rows_fast(
+                self.sc.argmax_ids,
+                self.sc.argmax_scratch,
+                self.sc.logits,
+                1,
+                self.cfg.vocab_size,
+                self.compute_stream,
+            )?;
+        }
+        if let Some(seq) = ring_token_seq {
+            if let Some((ids, _)) = self.pager.ring_poll_tokens(1, seq) {
+                if let Some(&id) = ids.first() {
+                    return Ok(id);
+                }
+            }
+        }
         let mut out_id = [0u8; 4];
         self.backend
             .memcpy_d2h_sync(&mut out_id, self.sc.argmax_ids, 0, self.compute_stream)?;
@@ -1287,6 +1380,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         block.push(anchor);
         block.extend_from_slice(&drafts);
 
+        let fused_lm = self.lmhead_fused_usable(m);
         qwen4_forward_rows(
             &*self.backend,
             &self.cfg,
@@ -1297,7 +1391,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             &mut self.lanes[lane],
             &self.sc,
             &block,
-            m,
+            if fused_lm { 0 } else { m },
             Some(&QWEN4_DFLASH_TAP_LAYERS),
             self.tap_mode,
             true,
@@ -1305,22 +1399,51 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         )?;
         self.pager.commit_watched_route(lane, pos0, anchor);
 
-        self.backend.argmax_rows_fast(
-            self.sc.argmax_ids,
-            self.sc.argmax_scratch,
-            self.sc.logits,
-            m,
-            self.cfg.vocab_size,
-            self.compute_stream,
-        )?;
-        let mut raw_ids = [0u8; QWEN4_DFLASH_BLOCK * 4];
-        self.backend
-            .memcpy_d2h_sync(&mut raw_ids[..m * 4], self.sc.argmax_ids, 0, self.compute_stream)?;
-        self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
-        let mut target_preds = [0u32; QWEN4_DFLASH_BLOCK];
-        for i in 0..m {
-            target_preds[i] = u32::from_le_bytes(raw_ids[i * 4..i * 4 + 4].try_into().unwrap());
+        let mut mapped_ids: Option<Vec<u32>> = None;
+        if fused_lm {
+            let out_val = self.fused_lmhead_argmax(m)?;
+            if let Some((seq, final_dev)) = self.pager.ring_final_slot() {
+                if self
+                    .backend
+                    .qwen4_publish_tokens_mapped(
+                        self.sc.argmax_ids,
+                        out_val,
+                        final_dev,
+                        m,
+                        seq,
+                        self.compute_stream,
+                    )
+                    .is_ok()
+                {
+                    if self.backend.record_event(self.pager.route_ready_event, self.compute_stream).is_ok() {
+                        mapped_ids = self.pager.ring_poll_tokens(m, seq).map(|(ids, _)| ids);
+                    }
+                }
+            }
+        } else {
+            self.backend.argmax_rows_fast(
+                self.sc.argmax_ids,
+                self.sc.argmax_scratch,
+                self.sc.logits,
+                m,
+                self.cfg.vocab_size,
+                self.compute_stream,
+            )?;
         }
+        let mut target_preds = [0u32; QWEN4_DFLASH_BLOCK];
+        if let Some(ids) = mapped_ids {
+            for i in 0..m {
+                target_preds[i] = ids[i];
+            }
+        } else {
+            let mut raw_ids = [0u8; QWEN4_DFLASH_BLOCK * 4];
+            self.backend
+                .memcpy_d2h_sync(&mut raw_ids[..m * 4], self.sc.argmax_ids, 0, self.compute_stream)?;
+            for i in 0..m {
+                target_preds[i] = u32::from_le_bytes(raw_ids[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+        }
+        self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
 
         let mut accepted_drafts = 0usize;
         let mut emitted = Vec::with_capacity(m);
