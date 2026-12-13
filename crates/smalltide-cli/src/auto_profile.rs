@@ -125,6 +125,44 @@ pub fn query_system_ram() -> (u64, u64) {
     }
 }
 
+/// Resolves Qwen4 model/drafter directories: explicit `--model-dir` /
+/// `--dflash2-dir` win, then pre-set `SMALLTIDE_MODEL_DIR` /
+/// `SMALLTIDE_DFLASH2_DIR` environment variables (ignoring Inkling-2 paths that
+/// `main` may have loaded from `./.env`), then the repo-relative defaults.
+/// The drafter defaults to a sibling of the model dir so models living outside
+/// the repo (e.g. on a second SSD) keep their drafter next to them.
+fn resolve_qwen4_dirs(
+    model_arg: Option<String>,
+    env_model: Option<String>,
+    dflash_arg: Option<String>,
+    env_dflash: Option<String>,
+    stock: bool,
+) -> (String, String) {
+    let is_other_engine = |s: &String| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("inkling") || lower.contains("glm5") || lower.contains("glm-5")
+    };
+    let env_model = env_model.filter(|s| !is_other_engine(s));
+    let env_dflash = env_dflash.filter(|s| !is_other_engine(s));
+    let model_dir = model_arg.or(env_model).unwrap_or_else(|| {
+        if stock {
+            "models/Qwen4-35B-A3B-NVFP4".to_string()
+        } else {
+            "models/Qwen4-35B-A3B-Unbound-NVFP4".to_string()
+        }
+    });
+    let dflash2_dir = dflash_arg.or(env_dflash).unwrap_or_else(|| {
+        match Path::new(&model_dir).parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent
+                .join("Qwen4-35B-A3B-Dflash2")
+                .to_string_lossy()
+                .into_owned(),
+            _ => "models/Qwen4-35B-A3B-Dflash2".to_string(),
+        }
+    });
+    (model_dir, dflash2_dir)
+}
+
 /// Detects NVIDIA GB10 / DGX Spark unified-memory systems (`sm_121`, 128 GB LPDDR5X).
 pub fn is_dgx_spark(hw: &HardwareSpec) -> bool {
     if hw.backend != BackendKind::Cuda {
@@ -818,7 +856,7 @@ pub fn run_auto_profile(args: &[String]) {
                 dflash2_dir = Some(d.clone());
             }
             "--help" | "-h" => {
-                println!("Usage: smalltide-cli auto-profile [--qwen4 | --engine inkling2|qwen4] [--out <path>] [--force] [--dry-run] [--stock] [--skip-dflash2] [--model-dir <dir>]");
+                println!("Usage: smalltide-cli auto-profile [--qwen4 | --engine inkling2|qwen4] [--out <path>] [--force] [--dry-run] [--stock] [--skip-dflash2] [--model-dir <dir>] [--dflash2-dir <dir>]");
                 println!("Probes the GPU, remaining resident VRAM, and available host RAM, then generates an optimal .env for Inkling-2-Mini or Qwen4-35B-A3B-NVFP4.");
                 return;
             }
@@ -857,15 +895,17 @@ pub fn run_auto_profile(args: &[String]) {
     }
 
     let (backend_str, tier_label, content) = if qwen4 {
-        let resolved_model_dir = model_dir.unwrap_or_else(|| {
-            if stock {
-                "models/Qwen4-35B-A3B-NVFP4".to_string()
-            } else {
-                "models/Qwen4-35B-A3B-Unbound-NVFP4".to_string()
-            }
-        });
-        let resolved_dflash2_dir =
-            dflash2_dir.unwrap_or_else(|| "models/Qwen4-35B-A3B-Dflash2".to_string());
+        let (resolved_model_dir, resolved_dflash2_dir) = resolve_qwen4_dirs(
+            model_dir,
+            std::env::var("SMALLTIDE_MODEL_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            dflash2_dir,
+            std::env::var("SMALLTIDE_DFLASH2_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            stock,
+        );
         let profile = plan_qwen4_profile(&hw, resolved_model_dir, resolved_dflash2_dir, skip_dflash2);
         let content = render_qwen4_dotenv(&hw, &profile);
         (profile.backend.as_str(), profile.tier_label, content)
@@ -1223,5 +1263,43 @@ mod tests {
         assert_eq!(p_24g.expert_vram_mb, 0);
         assert_eq!(p_24g.expert_ram_mb, 18_432);
         assert_eq!(p_24g.max_seq, 1_048_576);
+    }
+
+    #[test]
+    fn qwen4_dirs_follow_custom_model_location() {
+        let (model, df) = resolve_qwen4_dirs(
+            None,
+            Some(r"D:\strata-models\smalltide-models\Qwen4-35B-A3B-Unbound-NVFP4".to_string()),
+            None,
+            None,
+            false,
+        );
+        assert!(model.starts_with(r"D:\strata-models"));
+        assert!(df.starts_with(r"D:\strata-models\smalltide-models"));
+        assert!(df.ends_with("Qwen4-35B-A3B-Dflash2"));
+
+        // Another engine's .env (loaded into the process env by main) must not
+        // leak its model dir into a Qwen4 profile.
+        let (model2, df2) = resolve_qwen4_dirs(
+            None,
+            Some("models/Inkling-2-Mini-Unbound-noloop".to_string()),
+            None,
+            Some("models/Inkling-2-Mini-DFlash2".to_string()),
+            false,
+        );
+        assert_eq!(model2, "models/Qwen4-35B-A3B-Unbound-NVFP4");
+        assert!(df2.starts_with("models"));
+        assert!(df2.ends_with("Qwen4-35B-A3B-Dflash2"));
+
+        // Explicit CLI args win over env; custom non-"qwen" folder names still work.
+        let (model3, df3) = resolve_qwen4_dirs(
+            Some("E:/models/custom-35b".to_string()),
+            Some("D:/ignored".to_string()),
+            None,
+            Some("F:/custom-dflash2".to_string()),
+            true,
+        );
+        assert_eq!(model3, "E:/models/custom-35b");
+        assert_eq!(df3, "F:/custom-dflash2");
     }
 }

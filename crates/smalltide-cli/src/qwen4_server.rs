@@ -380,6 +380,83 @@ pub fn run_qwen4_generate(args: &[String]) {
     );
 }
 
+/// Parses `SMALLTIDE_PERF_STATS`: returns `(host_stats_enabled, kernel_timing_enabled)`.
+/// `SMALLTIDE_PERF_STATS=host` enables host counters only (no GPU event-timer overhead);
+/// any other truthy value enables both host counters and per-kernel GPU timing.
+fn parse_perf_stats_env() -> (bool, bool) {
+    match std::env::var("SMALLTIDE_PERF_STATS") {
+        Ok(v) => {
+            let s = v.trim().to_ascii_lowercase();
+            if s.is_empty() || matches!(s.as_str(), "0" | "false" | "off" | "no") {
+                (false, false)
+            } else if s == "host" {
+                (true, false)
+            } else {
+                (true, true)
+            }
+        }
+        Err(_) => (false, false),
+    }
+}
+
+/// Prints per-kernel GPU times collected since the last drain, bucketed by subsystem.
+fn print_qwen4_kernel_buckets<B: ComputeBackend>(backend: &B) {
+    let times = backend.take_kernel_times();
+    let _ = backend.set_kernel_timing(false);
+    if times.is_empty() {
+        eprintln!("[perf-kernels] (none collected - backend without kernel timer?)");
+        return;
+    }
+    let total: f64 = times.iter().map(|t| t.2).sum();
+    let bucket_of = |name: &str| -> &'static str {
+        let n = name.to_ascii_lowercase();
+        if n.contains("gdn") {
+            "GDN"
+        } else if n.contains("qsa") {
+            "QSA"
+        } else if n.contains("moe") {
+            "MoE"
+        } else if n.contains("router") || n.contains("route") {
+            "Router"
+        } else if n.contains("dflash") || n.contains("dspark") || n.contains("topk16") {
+            "Drafter"
+        } else if n.contains("argmax") || n.contains("logits") {
+            "Argmax/Logits"
+        } else if n.contains("ple") {
+            "PLE"
+        } else if n.contains("hc") || n.contains("hyper") {
+            "HC"
+        } else {
+            "other"
+        }
+    };
+    let mut buckets: Vec<(&'static str, f64)> = Vec::new();
+    for (name, _, ms) in &times {
+        let b = bucket_of(name);
+        match buckets.iter_mut().find(|(k, _)| *k == b) {
+            Some(e) => e.1 += ms,
+            None => buckets.push((b, *ms)),
+        }
+    }
+    buckets.sort_by(|a, b| b.1.total_cmp(&a.1));
+    eprintln!("[perf-kernels] total GPU kernel time {:.1} ms:", total);
+    for (b, ms) in &buckets {
+        eprintln!(
+            "[perf-kernels]   {:<14} {:>8.1} ms ({:4.1}%)",
+            b,
+            ms,
+            100.0 * ms / total.max(1e-9)
+        );
+    }
+    eprintln!("[perf-kernels] top kernels:");
+    for (name, count, ms) in times.iter().take(20) {
+        eprintln!(
+            "[perf-kernels]   {:>10.1} ms x{:<7} {}",
+            ms, count, name
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_qwen4_generate_with<B: ComputeBackend>(
     backend: Arc<B>,
@@ -426,6 +503,11 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
             let take = (target_len - long_ids.len()).min(prompt_ids.len());
             long_ids.extend_from_slice(&prompt_ids[..take]);
         }
+        let (_, pf_perf) = parse_perf_stats_env();
+        if pf_perf {
+            let _ = engine.backend.set_kernel_timing(true);
+            let _ = engine.backend.take_kernel_times();
+        }
         for pass in ["cold", "warm"] {
             engine.reset().expect("reset pf");
             if let Some(ref p) = engine.ple {
@@ -444,6 +526,10 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
                 long_ids.len() as f64 / sec.max(1e-6),
                 ple_ms,
             );
+            if pf_perf && pass == "warm" {
+                eprintln!("[perf-kernels] prefill window (cold+warm passes):");
+                print_qwen4_kernel_buckets(&*engine.backend);
+            }
         }
         return;
     }
@@ -639,6 +725,14 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
         let _ = std::io::stdout().flush();
     }
 
+    let (perf_stats, perf_kernels) = parse_perf_stats_env();
+    if perf_stats {
+        let _ = engine.backend.take_host_stats();
+        if perf_kernels {
+            let _ = engine.backend.set_kernel_timing(true);
+            let _ = engine.backend.take_kernel_times();
+        }
+    }
     let t_dec = Instant::now();
     let mut cur = first_tok;
     let use_dflash = engine.dflash2.is_some() || engine.mtp.is_some();
@@ -733,6 +827,24 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
         spec_info,
         ple_info,
     );
+    if perf_stats {
+        let (launches, launch_ms, syncs, sync_wait_ms) = engine.backend.take_host_stats();
+        let n = gen_dec.max(1) as f64;
+        eprintln!(
+            "[perf] decode window: {} tok | launches={} ({:.0}/tok, {:.1} ms, {:.1} us/launch) | syncs={} ({:.1}/tok, {:.1} ms wait)",
+            gen_dec,
+            launches,
+            launches as f64 / n,
+            launch_ms,
+            launch_ms * 1e3 / (launches.max(1) as f64),
+            syncs,
+            syncs as f64 / n,
+            sync_wait_ms,
+        );
+        if perf_kernels {
+            print_qwen4_kernel_buckets(&*engine.backend);
+        }
+    }
 }
 
 /// Teacher-forced exact full-vocabulary KL divergence, Top-1/Top-5 agreement, Perplexity, and

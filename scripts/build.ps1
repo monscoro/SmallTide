@@ -113,6 +113,19 @@ try {
     $sizeMb = if (Test-Path $exePath) { [math]::Round((Get-Item $exePath).Length / 1MB, 2) } else { 0 }
     Write-Host ("[build] Ready: {0} ({1} MB) in {2:F2}s" -f $exePath, $sizeMb, $elapsed) -ForegroundColor Green
 
+    # Keep the repo-root binary in sync: Resolve-SmallTideExe checks
+    # .\smalltide-cli.exe (release layout), so copying here avoids leaving a
+    # stale pre-built binary at the root after a rebuild.
+    if (-not $DebugBuild) {
+        $rootExe = Join-Path $Root "smalltide-cli.exe"
+        try {
+            Copy-Item $exePath $rootExe -Force
+            Write-Host "[build] Copied fresh binary to $rootExe" -ForegroundColor Cyan
+        } catch {
+            Write-Warning "Could not copy fresh binary to $rootExe (server still running and locking it?): $($_.Exception.Message) Re-run with -Stop to stop a running server first."
+        }
+    }
+
     if ($Serve) {
         Write-Host "[build] Starting smalltide-cli serve..." -ForegroundColor Cyan
         & $exePath serve

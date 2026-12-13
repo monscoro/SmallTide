@@ -431,6 +431,32 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::SmallTideError::Unsupported("graph capture".into()))
     }
 
+    /// Drains host-side launch/sync counters: `(launches, launch_ms, syncs, sync_wait_ms)`.
+    /// Default: backend does not count (returns zeros).
+    fn take_host_stats(&self) -> (u64, f64, u64, f64) {
+        (0, 0.0, 0, 0.0)
+    }
+
+    /// Enables/disables per-kernel GPU event timing.
+    fn set_kernel_timing(&self, _on: bool) -> Result<()> {
+        Ok(())
+    }
+
+    /// Drains per-kernel GPU timings as `(kernel_name, launch_count, total_ms)`.
+    fn take_kernel_times(&self) -> Vec<(&'static str, u64, f64)> {
+        Vec::new()
+    }
+
+    /// Enables/disables coarse GPU segment timing.
+    fn set_segment_timing(&self, _on: bool) -> Result<()> {
+        Ok(())
+    }
+
+    /// Drains coarse GPU segment timings as `(label, count, total_ms)`.
+    fn take_segment_times(&self) -> Vec<(&'static str, u64, f64)> {
+        Vec::new()
+    }
+
     // --- Core Neural Ops ---
     fn rms_norm(
         &self,

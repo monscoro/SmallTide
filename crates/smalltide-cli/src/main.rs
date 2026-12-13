@@ -2210,23 +2210,23 @@ mod cli_tests {
 
     #[test]
     fn parses_env_flag_before_and_after_subcommand() {
-        let (p, a) = extract_env_flag(sv(&["smalltide-cli", "--env", ".env.monitor", "serve"]));
+        let (p, _, a) = extract_env_flag(sv(&["smalltide-cli", "--env", ".env.monitor", "serve"]));
         assert_eq!(p, Some(PathBuf::from(".env.monitor")));
         assert_eq!(a, sv(&["smalltide-cli", "serve"]));
 
-        let (p, a) = extract_env_flag(sv(&["smalltide-cli", "serve", "--env=.env.headless"]));
+        let (p, _, a) = extract_env_flag(sv(&["smalltide-cli", "serve", "--env=.env.headless"]));
         assert_eq!(p, Some(PathBuf::from(".env.headless")));
         assert_eq!(a, sv(&["smalltide-cli", "serve"]));
 
-        let (p, a) = extract_env_flag(sv(&["smalltide-cli", "run", "-e", "my.env", "-p", "--env not-a-flag"]));
+        let (p, _, a) = extract_env_flag(sv(&["smalltide-cli", "run", "-e", "my.env", "-p", "--env not-a-flag"]));
         assert_eq!(p, Some(PathBuf::from("my.env")));
         assert_eq!(a, sv(&["smalltide-cli", "run", "-p", "--env not-a-flag"]));
 
-        let (p, a) = extract_env_flag(sv(&["smalltide-cli", "serve", ".env.monitor"]));
+        let (p, _, a) = extract_env_flag(sv(&["smalltide-cli", "serve", ".env.monitor"]));
         assert_eq!(p, Some(PathBuf::from(".env.monitor")));
         assert_eq!(a, sv(&["smalltide-cli", "serve"]));
 
-        let (p, a) = extract_env_flag(sv(&["smalltide-cli", "serve", "--unknown"]));
+        let (p, _, a) = extract_env_flag(sv(&["smalltide-cli", "serve", "--unknown"]));
         assert_eq!(p, None);
         assert_eq!(a, sv(&["smalltide-cli", "serve", "--unknown"]));
     }

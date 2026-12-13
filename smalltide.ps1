@@ -21,13 +21,15 @@
     .\smalltide.ps1 run -p "Explain speculative decoding in 3 bullet points." -n 256
     .\smalltide.ps1 bench --workload code --runs 2
 #>
-param(
-    [Parameter(Position = 0)]
-    [string]$Command = "help",
-
-    [Parameter(Position = 1, ValueFromRemainingArguments = $true)]
-    [string[]]$Rest = @()
-)
+# No param() block on purpose: an advanced script's parameter binder tries to
+# match forwarded flags such as bench.py's --out against the implicit common
+# parameters (-OutVariable/-OutBuffer) and fails with AmbiguousParameter
+# before ValueFromRemainingArguments ever sees them. Plain $args (like
+# smalltide.sh's "$@") forwards every token verbatim to the subcommand.
+$Command = "help"
+if ($args.Count -ge 1) { $Command = [string]$args[0] }
+[string[]]$Rest = @()
+if ($args.Count -ge 2) { $Rest = @($args[1..($args.Count - 1)]) }
 
 $ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
@@ -53,11 +55,16 @@ function Read-DotEnvValue {
 
 function Resolve-SmallTideExe {
     # 1. Pre-built release layout: smalltide-cli.exe right next to smalltide.ps1
+    # 2. Source checkout release build under target\release. When both exist
+    #    (source checkout after `build`), the newer binary wins, so a fresh
+    #    build is never shadowed by a stale copied root binary.
     $prebuilt = Join-Path $Root "smalltide-cli.exe"
-    if (Test-Path $prebuilt) { return $prebuilt }
-
-    # 2. Source checkout release build
     $cargoRelease = Join-Path $Root "target\release\smalltide-cli.exe"
+    if ((Test-Path $prebuilt) -and (Test-Path $cargoRelease)) {
+        if ((Get-Item $cargoRelease).LastWriteTime -gt (Get-Item $prebuilt).LastWriteTime) { return $cargoRelease }
+        return $prebuilt
+    }
+    if (Test-Path $prebuilt) { return $prebuilt }
     if (Test-Path $cargoRelease) { return $cargoRelease }
 
     # 3. Offer to build from source if Cargo.toml is present
@@ -224,6 +231,8 @@ try {
             $skipDFlash2 = $false
             $customRepo = ""
             $hfToken = ""
+            $customModelDir = ""
+            $customDflash2Dir = ""
             for ($i = 0; $i -lt $Rest.Count; $i++) {
                 switch ($Rest[$i].ToLowerInvariant()) {
                     "--serve"        { $serveAfter = $true }
@@ -239,6 +248,10 @@ try {
                     "--hf-token"     { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
                     "-hftoken"       { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
                     "-hf-token"      { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
+                    "--model-dir"    { if ($i + 1 -lt $Rest.Count) { $i++; $customModelDir = $Rest[$i] } }
+                    "-model-dir"     { if ($i + 1 -lt $Rest.Count) { $i++; $customModelDir = $Rest[$i] } }
+                    "--dflash2-dir"  { if ($i + 1 -lt $Rest.Count) { $i++; $customDflash2Dir = $Rest[$i] } }
+                    "-dflash2-dir"   { if ($i + 1 -lt $Rest.Count) { $i++; $customDflash2Dir = $Rest[$i] } }
                 }
             }
 
@@ -249,6 +262,8 @@ try {
             if ($forceProfile) { $apArgs += "--force" }
             if ($useStock)     { $apArgs += "--stock" }
             if ($skipDFlash2)  { $apArgs += "--skip-dflash2" }
+            if ($customModelDir -ne "")    { $apArgs += @("--model-dir", $customModelDir) }
+            if ($customDflash2Dir -ne "")  { $apArgs += @("--dflash2-dir", $customDflash2Dir) }
             & $exe @apArgs
             if ($LASTEXITCODE -ne 0) {
                 throw "GPU probe / auto-profile failed. SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, standard GeForce driver) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, Adrenalin 26.10.44+)."
@@ -262,9 +277,10 @@ try {
             }
 
             $defaultQwenModelRel = if ($useStock) { "models/Qwen4-35B-A3B-NVFP4" } else { "models/Qwen4-35B-A3B-Unbound-NVFP4" }
-            $modelDirRel = if ($env:SMALLTIDE_MODEL_DIR) { $env:SMALLTIDE_MODEL_DIR } else { Read-DotEnvValue -EnvPath $qwenEnvPath -Key "SMALLTIDE_MODEL_DIR" -Default $defaultQwenModelRel }
+            $modelDirRel = if ($customModelDir -ne "") { $customModelDir } elseif ($env:SMALLTIDE_MODEL_DIR) { $env:SMALLTIDE_MODEL_DIR } else { Read-DotEnvValue -EnvPath $qwenEnvPath -Key "SMALLTIDE_MODEL_DIR" -Default $defaultQwenModelRel }
             $modelDir = if ([System.IO.Path]::IsPathRooted($modelDirRel)) { $modelDirRel } else { Join-Path $Root $modelDirRel }
-            $dflash2DirRel = if ($env:SMALLTIDE_DFLASH2_DIR) { $env:SMALLTIDE_DFLASH2_DIR } else { Read-DotEnvValue -EnvPath $qwenEnvPath -Key "SMALLTIDE_DFLASH2_DIR" -Default "models/Qwen4-35B-A3B-Dflash2" }
+            $defaultDflash2 = Join-Path (Split-Path -Parent $modelDir) "Qwen4-35B-A3B-Dflash2"
+            $dflash2DirRel = if ($customDflash2Dir -ne "") { $customDflash2Dir } elseif ($env:SMALLTIDE_DFLASH2_DIR) { $env:SMALLTIDE_DFLASH2_DIR } else { Read-DotEnvValue -EnvPath $qwenEnvPath -Key "SMALLTIDE_DFLASH2_DIR" -Default $defaultDflash2 }
             $dflash2Dir = if ([System.IO.Path]::IsPathRooted($dflash2DirRel)) { $dflash2DirRel } else { Join-Path $Root $dflash2DirRel }
 
             $haveTok = (Test-Path (Join-Path $modelDir "tokenizer.json")) -or (Test-Path (Join-Path $modelDir "tokenizer-compat\tokenizer.json"))

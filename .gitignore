@@ -40,6 +40,7 @@ __pycache__/
 
 # Benchmark outputs & generated one-shot artifacts
 results/
+bench_logs/
 dist/
 experiments/
 .env.rtx-pro-6000
