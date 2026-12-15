@@ -129,6 +129,11 @@ dl.guide dd { margin: 0; color: var(--ink-2); }
 .setgrid label { color: var(--muted); font-variant: small-caps; letter-spacing: .06em; text-transform: lowercase; padding-top: 3px; }
 .setgrid input, .setgrid textarea, .setgrid select { background: var(--page); border: 1px solid var(--rule-2); border-radius: 4px; padding: 3px 7px; font-size: 13px; width: 100%; }
 .setgrid textarea { resize: vertical; min-height: 52px; }
+.toolopts { display: flex; flex-direction: column; gap: 3px; }
+.toolopts input { width: auto; }
+.toolline { display: inline-flex; gap: 7px; align-items: baseline; cursor: pointer; }
+.toolline b { font-weight: 600; font-style: normal; color: var(--ink-2); }
+.toolhint { color: var(--faint); font-size: 12.5px; line-height: 1.35; max-width: 75ch; }
 
 #keyform { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; color: var(--ink-2); padding: 6px 2px; }
 #keyform input { background: var(--page); border: 1px solid var(--rule-2); border-radius: 4px; padding: 2px 7px; width: 22ch; font-size: 13px; }
@@ -238,8 +243,12 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
         <option value="compact">compact (small)</option>
         <option value="hidden">hidden</option>
       </select>
-      <label for="webtools">web tools</label>
-      <span><input id="webtools" type="checkbox" style="width:auto" title="Opt-in: let the model call web_search/web_fetch, executed by this browser (CORS-enabled sources only, size-capped; not part of presets)"> <span style="color:var(--muted)">browser-executed search/fetch</span></span>
+      <label>web tools</label>
+      <div class="toolopts">
+        <label class="toolline"><input id="researchtools" type="checkbox"> <b>research_request</b> — parallel web / Hacker News / papers / archive search</label>
+        <label class="toolline"><input id="fetchtool" type="checkbox"> <b>web_fetch</b> — read a public page by URL</label>
+        <div class="toolhint">Independent opt-ins (both off by default, neither is part of a preset). The model only sees the tools you enable; this browser executes them. Queries/URLs go to the chosen provider, a CORS-blocked fetch falls back to r.jina.ai, and literal local/private IPs are refused (DNS resolution and redirects to them are not checked). Stop cancels running tools. See the guide for details.</div>
+      </div>
     </div>
   </details>
 
@@ -261,9 +270,9 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
       <div><dt>edit · regenerate · continue</dt><dd>“edit” resends the conversation from that message onward (later messages are dropped). “continue” lets the model finish an answer — edit an answer, then continue it, to steer the continuation.</dd></div>
       <div><dt>html preview</dt><dd>Runs HTML code blocks in a sandboxed iframe (scripts allowed, opaque origin — no access to this page; a CSP injected into the preview document blocks network fetches, so generated code cannot call this server's API either).</dd></div>
       <div><dt>math</dt><dd>Built-in TeX subset ($…$, $$…$$, fractions, scripts, big operators). Unsupported constructs are shown as raw source instead of broken output.</dd></div>
-      <div><dt>storage &amp; privacy</dt><dd>This page stores the conversation, settings and input draft only in this browser's localStorage (the API key lives in sessionStorage, shared with /expert-map). Nothing leaves the machine except the chat requests themselves.</dd></div>
+      <div><dt>storage &amp; privacy</dt><dd>This page stores the conversation, settings and input draft only in this browser's localStorage (the API key lives in sessionStorage, shared with /expert-map). With web tools off, the only network traffic goes to this SmallTide server; with them on, the third-party requests described below also leave the machine.</dd></div>
       <div><dt>prompts list</dt><dd>Above this guide (right column on wide screens): every prompt you sent, shortened. Click one to jump to that point in the conversation; hovering highlights the message there. The list follows your scroll position.</dd></div>
-      <div><dt>web tools (opt-in)</dt><dd>If enabled, the model may call research_request/web_fetch and this browser executes them (research_request sources: web via DuckDuckGo/Wikipedia, hn = current Hacker News front page, papers = OpenAlex scholarly metadata, archive = Internet Archive collection; fetch: pages that allow browser fetching, i.e. CORS — many sites will simply error). Results are size-capped, shown as “[tool: …]” under the answer, and the tool exchange lives only within that one turn (later turns do not re-send fetched pages). research_request's archive source additionally searches the Internet Archive collection. Archived page contents themselves cannot be fetched from the browser (archive.org sends no CORS headers on its snapshot/download hosts, and public reader proxies block that domain) — open a snapshot manually and attach its text or a screenshot instead. When a live fetch is CORS-blocked, web_fetch falls back to the Jina reader proxy (r.jina.ai), which sees the URL like any search provider. its hn/papers sections return structured current rankings and scholarly metadata (DOI/open-access links) — the structured delta over plain web snippets. This toggle is not part of presets.</dd></div>
+      <div><dt>web tools (opt-in)</dt><dd>research_request and web_fetch have separate switches: the model only gets definitions for the ones you enable (both off by default), and this browser executes them. research_request sources: web (DuckDuckGo Instant Answer with Wikipedia fallback), hn (current Hacker News front page via Firebase), papers (OpenAlex metadata with DOI/open-access links), archive (Internet Archive collection); several sources run in parallel. web_fetch reads a public http(s) page and strips markup; literal loopback, link-local and private IP addresses are blocked, but any public URL is allowed — a browser cannot check DNS resolution or redirect targets, so a hostname that resolves (or redirects) to a local address is not caught. Results are size-capped, shown as “[tool: …]” under the answer, and the exchange lives only within that turn (later turns do not re-send fetched pages). Stop, new chat or import cancels running tool fetches too. Privacy: the model chooses the queries and URLs, so those strings — and anything from your chat that they quote — go to the chosen provider (DuckDuckGo/Wikipedia, Firebase, OpenAlex, archive.org); on a CORS-blocked fetch r.jina.ai sees the URL. Fetched text is untrusted input: a page can contain instructions aimed at the model; nothing is applied automatically, but verify tool-derived claims. Archived page contents cannot be fetched from the browser (archive.org sends no CORS headers on its snapshot/download hosts, public reader proxies block that domain) — open a snapshot manually and attach its text or a screenshot instead. hn/papers add live ranking and structured DOI/OA metadata over plain web snippets. Neither toggle is part of a preset.</dd></div>
       <div><dt>keys</dt><dd>Enter sends · Shift+Enter adds a line · Ctrl/Cmd+K focuses the input · Ctrl+Shift+O starts a new chat</dd></div>
     </dl>
   </details>
@@ -313,13 +322,17 @@ function mdBlock(s) {
   const flushList = () => { if (list) { html += "<ul>" + list.map(x => "<li>" + inline(x) + "</li>").join("") + "</ul>"; list = null; } };
   const lines = esc(s).split("\n");
   const cells = ln => ln.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+  const sepCell = c => c.replace(/\s+/g, "");  // tolerate " : --- " inside separator cells
   for (let li = 0; li < lines.length; li++) {
     const ln = lines[li];
-    // GFM table: header row, ---|:--- separator row, then | body rows |
+    // GFM table: header row, ---|:--- separator row, then | body rows |.
+    // Only the finished render matters; partial tables during SSE are plain text by design.
     if (ln.includes("|") && li + 1 < lines.length && lines[li + 1].includes("-")) {
       const head = cells(ln), sep = cells(lines[li + 1]);
-      const aligns = sep.map(c =>
-        /^:-+:$/.test(c) ? "center" : /^:-+$/.test(c) ? "left" : /^-+:$/.test(c) ? "right" : /^-+$/.test(c) ? "" : null);
+      const aligns = sep.map(c => {
+        const s = sepCell(c);
+        return /^:-+:$/.test(s) ? "center" : /^:-+$/.test(s) ? "left" : /^-+:$/.test(s) ? "right" : /^-+$/.test(s) ? "" : null;
+      });
       if (head.length === sep.length && aligns.every(a => a !== null)) {
         flushPara(); flushList();
         const style = a => a ? ` style="text-align:${a}"` : "";
@@ -665,6 +678,15 @@ function payloadMessage(m) {
   }
   return { role: m.role, content: m.content };
 }
+function payloadMessages(history, system, priorReasoning) {
+  const msgs = [];
+  if (system && system.trim()) msgs.push({ role: "system", content: system });
+  for (const m of history) msgs.push(payloadMessage(m));
+  // Regenerate only: resend the replaced answer's thinking as an assistant
+  // prefill. It never lands in the new message, display or stored history.
+  if (priorReasoning) msgs.push({ role: "assistant", content: "", reasoning_content: priorReasoning });
+  return msgs;
+}
 function modelDefaults(m) {
   // First-run defaults per served model. Effort "" = omit reasoning_effort entirely:
   // both main servers then think by default (Qwen4 resolves to "high", Inkling-2 to 0.9).
@@ -746,11 +768,11 @@ function importNormalize(list) {
 }
 
 // ------------------------------------------------------------- web tools (browser-executed, opt-in)
-function webToolDefs() {
-  return [
-    { type: "function", function: { name: "research_request", description: "Search structured sources in parallel and return combined, labelled sections. Sources: web = general web search (DuckDuckGo/Wikipedia); hn = current Hacker News front page, ranked with scores (query-independent); papers = OpenAlex scholarly works (title/year/authors/DOI/open-access URL); archive = Internet Archive collection (books/audio/film/texts). Pass one source for targeted lookups or several for a broad sweep.", parameters: { type: "object", properties: { query: { type: "string", description: "Search query (ignored for the hn section)" }, sources: { type: "array", items: { type: "string", enum: ["web", "hn", "papers", "archive"] }, description: "Sources to query in parallel (default: all four)" } }, required: ["query"] } } },
-    { type: "function", function: { name: "web_fetch", description: "Fetch an http(s) page and return its readable text (scripts/styles stripped, length-capped). Only works for pages that permit browser fetching (CORS); falls back to a reader proxy when blocked.", parameters: { type: "object", properties: { url: { type: "string", description: "Absolute http(s) URL" } }, required: ["url"] } } },
-  ];
+function webToolDefs(researchOn, fetchOn) {
+  const out = [];
+  if (researchOn) out.push({ type: "function", function: { name: "research_request", description: "Search structured sources in parallel and return combined, labelled sections. Sources: web = general web search (DuckDuckGo/Wikipedia); hn = current Hacker News front page, ranked with scores (query-independent); papers = OpenAlex scholarly works (title/year/authors/DOI/open-access URL); archive = Internet Archive collection (books/audio/film/texts). Pass one source for targeted lookups or several for a broad sweep.", parameters: { type: "object", properties: { query: { type: "string", description: "Search query (ignored for the hn section)" }, sources: { type: "array", items: { type: "string", enum: ["web", "hn", "papers", "archive"] }, description: "Sources to query in parallel (default: all four)" } }, required: ["query"] } } });
+  if (fetchOn) out.push({ type: "function", function: { name: "web_fetch", description: "Fetch a public http(s) page and return its readable text (scripts/styles stripped, length-capped). Literal local/private IP addresses are blocked (DNS/redirect targets are not checked); a CORS-blocked fetch falls back to a reader proxy.", parameters: { type: "object", properties: { url: { type: "string", description: "Absolute public http(s) URL" } }, required: ["url"] } } });
+  return out;
 }
 function normSources(list) {
   const valid = ["web", "hn", "papers", "archive"];
@@ -764,9 +786,47 @@ function normSources(list) {
 function combineResearch(sections) {
   return sections.map(s => "== " + s.source + " ==\n" + s.text).join("\n\n");
 }
+function isNonPublicHost(host) {
+  // Browser-side guard for model-chosen web_fetch URLs. DNS can't be resolved here,
+  // so this covers literal IPs and the common local names, not hostnames that
+  // resolve (or redirect) to private addresses. Public URLs stay unrestricted.
+  const h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h === "::" || h === "::1") return true;
+  const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const a = +v4[1], b = +v4[2];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;        // CGNAT
+    if (a === 169 && b === 254) return true;                   // link-local
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && (b === 0 || b === 168)) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;      // benchmark range
+    return false;
+  }
+  if (h.includes(":")) {
+    if (/^f[cd]/.test(h) || /^fe[89ab]/.test(h)) return true;  // unique-local / link-local IPv6
+    // IPv4-mapped IPv6 (::ffff:a.b.c.d): URL parsers canonicalize the dotted
+    // form to hex groups (::ffff:7f00:1), so accept both spellings.
+    const dotted = h.match(/(\d+\.\d+\.\d+\.\d+)$/);
+    const hex = h.match(/:ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    let mappedIp = null;
+    if (dotted && /(?:^|:)ffff:$/.test(h.slice(0, h.length - dotted[1].length))) mappedIp = dotted[1];
+    else if (hex) {
+      const prefix = h.slice(0, h.indexOf(":ffff:"));
+      if (prefix === ":" || prefix === "" || /^0(?::0){4}$/.test(prefix)) {
+        const hi = parseInt(hex[1], 16), lo = parseInt(hex[2], 16);
+        mappedIp = (hi >> 8) + "." + (hi & 255) + "." + (lo >> 8) + "." + (lo & 255);
+      }
+    }
+    if (mappedIp) return isNonPublicHost(mappedIp);
+  }
+  return false;
+}
 function isFetchableUrl(u) {
-  try { const x = new URL(u); return x.protocol === "http:" || x.protocol === "https:"; }
-  catch (e) { return false; }
+  try {
+    const x = new URL(u);
+    return (x.protocol === "http:" || x.protocol === "https:") && !isNonPublicHost(x.hostname);
+  } catch (e) { return false; }
 }
 function stripHtmlText(html, maxLen) {
   let s = String(html || "");
@@ -821,7 +881,7 @@ function parseToolArgs(s) {
 let history = [], attachments = [], model = null, contextLimit = null, busy = false, controller = null;
 let genEpoch = 0;  // bumped by newChat/import: a superseded generate() must not finalize into the fresh history
 let untouchedDefaults = true, modelDefaultsApplied = false;
-const settings = { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto", webtools: false, v: 2 };
+const settings = { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto", research: false, fetch: false, v: 2 };
 try {
   const saved = JSON.parse(localStorage.getItem("smalltide-chat") || "null");
   if (saved) {
@@ -832,13 +892,16 @@ try {
     // count as uncustomized, so model-aware defaults may replace them exactly once;
     // anything the user actually changed is preserved verbatim.
     untouchedDefaults = s.v !== 2 && !s.system && s.temp === "0.6" && (s.topp || "0.95") === "0.95" && !s.maxtok && s.effort === "none";
+    // Old single webtools toggle: keep both independent tools on for existing users.
+    if (s.webtools && s.research === undefined && s.fetch === undefined) { s.research = true; s.fetch = true; }
     Object.assign(settings, s);
   }
 } catch (e) {}
 function save() {
   settings.v = 2;
   settings.system = $("sys").value; settings.temp = $("temp").value; settings.topp = $("topp").value;
-  settings.maxtok = $("maxtok").value; settings.effort = $("effort").value; settings.thinking = $("thinking").value; settings.webtools = $("webtools").checked;
+  settings.maxtok = $("maxtok").value; settings.effort = $("effort").value; settings.thinking = $("thinking").value;
+  settings.research = $("researchtools").checked; settings.fetch = $("fetchtool").checked;
   try { localStorage.setItem("smalltide-chat", JSON.stringify({ history, settings })); }
   catch (e) {  // quota: keep everything except image data (current session still has it)
     try {
@@ -994,9 +1057,10 @@ async function regenerate(m) {
   if (busy || m.role !== "assistant") return;
   const idx = history.indexOf(m);
   if (idx < 0) return;
+  const priorReasoning = typeof m.reasoning === "string" ? m.reasoning : "";
   truncateFrom(idx);
   const asst = { role: "assistant", content: "", reasoning: "" };
-  await generate(asst, renderMessage(asst, false), false);
+  await generate(asst, renderMessage(asst, false), false, priorReasoning);
 }
 async function continueMsg(m) {
   if (busy || m.role !== "assistant") return;
@@ -1121,7 +1185,9 @@ async function imageAttachment(f) {
     const scale = Math.min(1, MAX_DIM / Math.max(w, h), Math.sqrt(MAX_AREA / Math.max(w * h, 1)));
     w = Math.max(1, Math.round(w * scale)); h = Math.max(1, Math.round(h * scale));
     const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
-    cv.getContext("2d").drawImage(img, 0, 0, w, h);
+    const ctx = cv.getContext("2d");
+    if (!ctx) throw new Error("browser could not create a 2D canvas for this image");
+    ctx.drawImage(img, 0, 0, w, h);
     const type = f.type === "image/png" ? "image/png" : "image/jpeg";
     return { kind: "image", name: f.name, dataUrl: cv.toDataURL(type, 0.85) };
   } finally { URL.revokeObjectURL(url); }
@@ -1164,14 +1230,23 @@ function renderAttachments() {
 }
 
 // ------------------------------------------------------------- web tool execution (in this browser)
-async function fetchTimeout(url, ms, opts) {
+async function fetchTimeout(url, ms, opts, signal) {
+  // The timeout covers headers AND body: the combined signal stays attached
+  // after fetch() resolves, so stop/new-chat aborts a slow body read too
+  // (r.json()/readCappedText), not just the wait for response headers.
   const ctl = new AbortController();
   const to = setTimeout(() => ctl.abort(), ms);
-  try { return await fetch(url, { ...(opts || {}), signal: ctl.signal }); }
-  finally { clearTimeout(to); }
+  let sig = ctl.signal;
+  if (signal) {
+    if (signal.aborted) ctl.abort();
+    else if (typeof AbortSignal !== "undefined" && AbortSignal.any) sig = AbortSignal.any([ctl.signal, signal]);
+    else signal.addEventListener("abort", () => ctl.abort(), { once: true });  // kept for the body lifetime
+  }
+  try { return await fetch(url, { ...(opts || {}), signal: sig }); }
+  catch (e) { clearTimeout(to); throw e; }
 }
-async function execWebSearch(q) {
-  const r = await fetchTimeout("https://api.duckduckgo.com/?q=" + encodeURIComponent(q) + "&format=json&no_html=1&skip_disambig=1", 15000);
+async function execWebSearch(q, signal) {
+  const r = await fetchTimeout("https://api.duckduckgo.com/?q=" + encodeURIComponent(q) + "&format=json&no_html=1&skip_disambig=1", 15000, null, signal);
   if (!r.ok) throw new Error("search failed: HTTP " + r.status);
   const d = await r.json();
   const lines = [];
@@ -1183,7 +1258,7 @@ async function execWebSearch(q) {
   const out = lines.join("\n").trim();
   if (out) return stripHtmlText(out, 8000);
   const wu = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=" + encodeURIComponent(q) + "&format=json&srlimit=5&origin=*";
-  const wr = await fetchTimeout(wu, 15000);
+  const wr = await fetchTimeout(wu, 15000, null, signal);
   if (!wr.ok) throw new Error("search failed: HTTP " + wr.status);
   const wd = await wr.json();
   const rows = ((wd.query || {}).search || []).map(x => "- " + x.title + ": " + stripHtmlText(x.snippet || "", 300));
@@ -1203,20 +1278,21 @@ async function readCappedText(r) {  // read at most ~256 KiB, then cancel
   for (const p of parts) { all.set(p, off); off += p.byteLength; }
   return dec.decode(all);
 }
-async function execWebFetch(url) {
-  if (!isFetchableUrl(url)) throw new Error("invalid or non-http(s) URL");
+async function execWebFetch(url, signal) {
+  if (!isFetchableUrl(url)) throw new Error("invalid or non-public http(s) URL");
   try {
-    const r = await fetchTimeout(url, 20000);
+    const r = await fetchTimeout(url, 20000, null, signal);
     if (!r.ok) throw new Error("fetch failed: HTTP " + r.status);
     return stripHtmlText(await readCappedText(r), 12000) || "(no readable text on the page)";
   } catch (e) {
+    if (signal && signal.aborted) throw e;  // stop/new chat: no fallback work after cancellation
     // CORS/network fallback via the Jina reader proxy (returns markdown text).
     // Note: r.jina.ai refuses web.archive.org for anonymous access, so this
     // does not unlock Wayback content — see the guide.
     const fb = jinaFallbackUrl(url);
     if (fb) {
       try {
-        const jr = await fetchTimeout(fb, 25000);
+        const jr = await fetchTimeout(fb, 25000, null, signal);
         if (jr.ok) {
           const t = (await readCappedText(jr)).trim();
           if (t) return t.length > 12000 ? t.slice(0, 12000) + " …[truncated]" : t;
@@ -1226,62 +1302,66 @@ async function execWebFetch(url) {
     throw e;
   }
 }
-async function execArchiveSearch(q) {
+async function execArchiveSearch(q, signal) {
   const u = new URL("https://archive.org/advancedsearch.php");
   u.searchParams.set("q", q);
   for (const f of ["identifier", "title", "description", "date", "mediatype"]) u.searchParams.append("fl[]", f);
   u.searchParams.set("rows", "8");
   u.searchParams.set("page", "1");
   u.searchParams.set("output", "json");
-  const r = await fetchTimeout(u.toString(), 20000);
+  const r = await fetchTimeout(u.toString(), 20000, null, signal);
   if (!r.ok) throw new Error("archive.org search failed: HTTP " + r.status);
   return archiveSearchText(await r.json());
 }
-async function execHnTopStories(kind) {
+async function execHnTopStories(kind, signal) {
   const k = ["top", "new", "best"].includes(kind) ? kind : "top";
-  const r = await fetchTimeout(`https://hacker-news.firebaseio.com/v0/${k}stories.json`, 15000);
+  const r = await fetchTimeout(`https://hacker-news.firebaseio.com/v0/${k}stories.json`, 15000, null, signal);
   if (!r.ok) throw new Error("hn failed: HTTP " + r.status);
   const ids = await r.json();
   const items = await Promise.all((ids || []).slice(0, 10).map(async id => {
     try {
-      const ir = await fetchTimeout(`https://hacker-news.firebaseio.com/v0/item/${id}.json`, 15000);
+      const ir = await fetchTimeout(`https://hacker-news.firebaseio.com/v0/item/${id}.json`, 15000, null, signal);
       return ir.ok ? await ir.json() : null;
     } catch (e) { return null; }
   }));
   return hnFormat(items.filter(Boolean), k);
 }
-async function execOpenAlex(q) {
+async function execOpenAlex(q, signal) {
   const u = new URL("https://api.openalex.org/works");
   u.searchParams.set("search", q);
   u.searchParams.set("per-page", "6");
   u.searchParams.set("select", "title,publication_year,doi,open_access,authorships,primary_location");
-  const r = await fetchTimeout(u.toString(), 20000);
+  const r = await fetchTimeout(u.toString(), 20000, null, signal);
   if (!r.ok) throw new Error("openalex failed: HTTP " + r.status);
   return openAlexText(await r.json());
 }
-async function execResearchRequest(query, sources) {
+async function execResearchRequest(query, sources, signal) {
   const wanted = normSources(sources);
   const sections = await Promise.all(wanted.map(async source => {
     try {
-      if (source === "web") return { source, text: await execWebSearch(query) };
-      if (source === "hn") return { source, text: await execHnTopStories("top") };
-      if (source === "papers") return { source, text: await execOpenAlex(query) };
-      return { source, text: await execArchiveSearch(query) };
+      if (source === "web") return { source, text: await execWebSearch(query, signal) };
+      if (source === "hn") return { source, text: await execHnTopStories("top", signal) };
+      if (source === "papers") return { source, text: await execOpenAlex(query, signal) };
+      return { source, text: await execArchiveSearch(query, signal) };
     } catch (e) { return { source, text: "(" + source + " failed: " + (e.message || e) + ")" }; }
   }));
   return combineResearch(sections);
 }
-async function execToolCall(tc) {
+async function execToolCall(tc, signal, enabled) {
   const name = tc.function && tc.function.name;
   const args = parseToolArgs(tc.function && tc.function.arguments);
   if (!args) return "Error: tool arguments were not valid JSON.";
   if (name === "research_request") {
+    if (!enabled || !enabled.research) return "Error: research_request is disabled in this chat.";
     const q = String(args.query || "").trim();
     const srcs = normSources(args.sources);
     if (!q && srcs.some(s => s !== "hn")) return "Error: query is required (except for source hn).";
-    return await execResearchRequest(q, args.sources);
+    return await execResearchRequest(q, args.sources, signal);
   }
-  if (name === "web_fetch") return await execWebFetch(String(args.url || ""));
+  if (name === "web_fetch") {
+    if (!enabled || !enabled.fetch) return "Error: web_fetch is disabled in this chat.";
+    return await execWebFetch(String(args.url || ""), signal);
+  }
   return "Error: unknown tool " + name;
 }
 
@@ -1305,7 +1385,7 @@ async function send() {
   const asst = { role: "assistant", content: "", reasoning: "" };
   await generate(asst, renderMessage(asst, false), false);
 }
-async function generate(asst, view, alreadyInHistory) {
+async function generate(asst, view, alreadyInHistory, priorReasoning) {
   const epoch = ++genEpoch;
   busy = true; controller = new AbortController();
   let sealed = false, flushQueued = false;
@@ -1325,18 +1405,17 @@ async function generate(asst, view, alreadyInHistory) {
   $("send").hidden = true; $("stop").hidden = false; $("usage").textContent = "";
   status("generating…");
 
-  const basePayload = { stream: true, messages: [], temperature: parseFloat($("temp").value) || 0 };
+  const basePayload = { stream: true, messages: payloadMessages(history, settings.system, priorReasoning), temperature: parseFloat($("temp").value) || 0 };
   const tp = parseFloat($("topp").value);
   if (tp > 0 && tp <= 1) basePayload.top_p = tp;
-  if (settings.system.trim()) basePayload.messages.push({ role: "system", content: settings.system });
-  for (const m of history) basePayload.messages.push(payloadMessage(m));
   if (model) basePayload.model = model;
   const mt = parseInt($("maxtok").value, 10);
   if (mt > 0) basePayload.max_tokens = mt;
   const eff = $("effort").value;
   if (eff) basePayload.reasoning_effort = eff;  // "" = server default (thinking on for Qwen4/Inkling-2)
-  const webOn = $("webtools").checked;
-  if (webOn) basePayload.tools = webToolDefs();
+  const researchOn = $("researchtools").checked, fetchOn = $("fetchtool").checked;
+  const webOn = researchOn || fetchOn;
+  if (webOn) basePayload.tools = webToolDefs(researchOn, fetchOn);
 
   let usage = null, timings = null, errMsg = null, stopped = false, sawDone = false;
   const t0 = performance.now();
@@ -1421,17 +1500,27 @@ async function generate(asst, view, alreadyInHistory) {
     const calls = [...toolMap.entries()].sort((a, b) => a[0] - b[0]).map(e => e[1]).filter(c => c.id && c.function.name);
     if (calls.length && webOn && !errMsg && !stopped && toolRounds < 3) {
       toolRounds++;
+      const toolSignal = controller.signal;  // stop / new chat / import also cancel browser tools
       // Ephemeral within this turn: tool exchange lives only in basePayload, not in stored history.
       basePayload.messages.push({ role: "assistant", content: asst.content || "", tool_calls: calls });
       for (const c of calls) {
+        if (epoch !== genEpoch || toolSignal.aborted) { stopped = true; break; }
         const nm = c.function.name;
         view.note.hidden = false;
         view.note.textContent = "[tool: " + nm + " — running in browser…]";
         let result;
-        try { result = await execToolCall(c); }
-        catch (e) { result = "Error: " + (e.message || e); }
+        try { result = await execToolCall(c, toolSignal, { research: researchOn, fetch: fetchOn }); }
+        catch (e) {
+          if (toolSignal.aborted || e.name === "AbortError") { stopped = true; break; }
+          result = "Error: " + (e.message || e);
+        }
+        if (epoch !== genEpoch || toolSignal.aborted) { stopped = true; break; }
         basePayload.messages.push({ role: "tool", tool_call_id: c.id, content: String(result).slice(0, 14000) });
         view.note.textContent = "[tool: " + nm + " done (" + String(result).length + " chars)]";
+      }
+      if (stopped || epoch !== genEpoch) {
+        if (view.note.textContent.includes("running in browser")) view.note.textContent = "[tool cancelled]";
+        break;
       }
       status("using tool result…");
       continue;
@@ -1636,8 +1725,8 @@ buildPresetOptions("");
 // restore settings + conversation, then ask the server who it serves
 $("sys").value = settings.system; $("temp").value = settings.temp; $("topp").value = settings.topp || "0.95";
 $("maxtok").value = settings.maxtok; $("effort").value = settings.effort; $("thinking").value = settings.thinking || "auto";
-$("webtools").checked = !!settings.webtools;
-$("webtools").addEventListener("change", save);
+$("researchtools").checked = !!settings.research; $("fetchtool").checked = !!settings.fetch;
+for (const id of ["researchtools", "fetchtool"]) $(id).addEventListener("change", save);
 try { const draft = localStorage.getItem("smalltide-chat-draft"); if (draft) $("input").value = draft; } catch (e) {}
 for (const m of history) renderMessage(m, true);
 rebuildOutline();
