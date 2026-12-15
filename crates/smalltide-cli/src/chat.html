@@ -69,6 +69,8 @@ main { overflow-y: auto; padding: 14px 2px; scrollbar-width: thin; min-height: 0
 .mx-frac > .mx-den { padding: 0 .35em; }
 .mx-frac.mx-nob > .mx-num { border-bottom: 0; }
 .mx-binom { display: inline-flex; align-items: center; vertical-align: middle; }
+.mx-del { display: inline-block; vertical-align: middle; line-height: 1; }
+.mx-del1 { font-size: 1.2em; } .mx-del2 { font-size: 1.45em; } .mx-del3 { font-size: 1.75em; } .mx-del4 { font-size: 2.1em; }
 .mx-sqrt { display: inline-flex; align-items: flex-start; vertical-align: middle; }
 .mx-rad { border-top: 1px solid currentColor; padding-left: 2px; }
 .mx-rootidx { font-size: .62em; margin-left: -.5em; }
@@ -84,6 +86,7 @@ details.reason { margin-bottom: 6px; }
 details.reason summary { cursor: pointer; color: var(--faint); font-style: italic; font-size: 13px; }
 details.reason .rbody { color: var(--muted); font-style: italic; white-space: pre-wrap; overflow-wrap: anywhere;
                         border-left: 2px solid var(--rule-2); padding: 4px 0 4px 10px; margin-top: 4px; }
+details.reason.compact .rbody { max-height: 110px; overflow-y: auto; font-size: 12.5px; scrollbar-width: thin; }
 .toolnote { color: var(--faint); font-style: italic; font-size: 13px; margin-top: 4px; }
 
 details.data { padding: 4px 2px; color: var(--ink-2); }
@@ -212,6 +215,14 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
         <option value="medium">medium</option>
         <option value="high">high</option>
       </select>
+      <label for="thinking">thinking display</label>
+      <select id="thinking" title="How the thinking block is shown: auto (open while thinking, then collapse), expanded, collapsed, compact (small and scrollable), or hidden (not shown at all)">
+        <option value="auto">auto</option>
+        <option value="open">expanded</option>
+        <option value="collapsed">collapsed</option>
+        <option value="compact">compact (small)</option>
+        <option value="hidden">hidden</option>
+      </select>
     </div>
   </details>
 
@@ -220,6 +231,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
     <dl class="guide">
       <div><dt>attach · drag &amp; drop · paste</dt><dd>Text files (up to 1 MB) are embedded into your message between “--- attached file ---” markers. Images are downscaled and sent as vision parts — with vision models only (Qwen4, Inkling-2).</dd></div>
       <div><dt>reasoning effort</dt><dd>“server default” sends nothing: Qwen4 then thinks at high effort, Inkling-2 at 0.9. “none” disables thinking; low/medium/high force a level. GLM-5 ignores this setting.</dd></div>
+      <div><dt>thinking display</dt><dd>How the thinking block appears: auto (open while thinking, then collapse), expanded (always open), collapsed (summary only until you open it), compact (small, scrollable) or hidden (not shown — the reasoning is still recorded in the conversation and included in exports). Your manual toggle always wins over auto.</dd></div>
       <div><dt>temperature · top p</dt><dd>Sampling. First-run defaults are model-aware (Qwen4: 0.8 / 0.95; others: 0.6 / 0.95) and are stored in this browser only.</dd></div>
       <div><dt>presets</dt><dd>Named bundles of exactly the fields above. “default” resolves per served model; your own presets are saved in this browser. Editing any field switches back to “(custom settings)”.</dd></div>
       <div><dt>perf line · footer</dt><dd>Per answer, from the server's timings chunk: time to first token, decode tok/s, prefill tok/s, cached prompt tokens. The footer adds prompt tokens and context share when the model reports a limit.</dd></div>
@@ -415,6 +427,25 @@ function texRender(src) {
     i++;
     return isLetter(c) ? { h: "<i>" + esc(c) + "</i>" } : { h: esc(c) };
   }
+  function parseDelimiter() {  // one delimiter token (after \left/\right/\big...), escaped; "" for "."
+    skipSpaces();
+    if (i >= n) return null;
+    let d;
+    if (src[i] === "\\") {
+      i++;
+      if (i >= n) return null;
+      if (isLetter(src[i])) {
+        let k = i; while (k < n && isLetter(src[k])) k++;
+        d = { langle: "⟨", rangle: "⟩", lfloor: "⌊", rfloor: "⌋", lceil: "⌈", rceil: "⌉", vert: "|", Vert: "‖" }[src.slice(i, k)];
+        i = k;
+      } else {
+        const dc = src[i++];
+        d = { "{": "{", "}": "}", "|": "‖", "(": "(", ")": ")", "[": "[", "]": "]" }[dc];
+      }
+      if (d === undefined) return null;
+    } else d = src[i++];
+    return d === "." ? "" : esc(d);
+  }
   function parseCommand(depth) {
     i++;  // backslash
     if (i >= n) return null;
@@ -452,23 +483,14 @@ function texRender(src) {
       return { h: `<span class="mx-sqrt">√${idx}<span class="mx-rad">${a}</span></span>` };
     }
     if (name === "left" || name === "right") {
-      skipSpaces();
-      if (i >= n) return null;
-      let d;
-      if (src[i] === "\\") {
-        i++;
-        if (i >= n) return null;
-        if (isLetter(src[i])) {
-          let k = i; while (k < n && isLetter(src[k])) k++;
-          d = { langle:"⟨", rangle:"⟩", lfloor:"⌊", rfloor:"⌋", lceil:"⌈", rceil:"⌉", vert:"|", Vert:"‖" }[src.slice(i, k)];
-          i = k;
-        } else {
-          const dc = src[i++];
-          d = { "{":"{", "}":"}", "|":"‖", "(":"(", ")":")", "[":"[", "]":"]" }[dc];
-        }
-        if (d === undefined) return null;
-      } else d = src[i++];
-      return { h: d === "." ? "" : esc(d) };
+      const d = parseDelimiter();
+      return d === null ? null : { h: d };
+    }
+    if (/^(big|Big|bigg|Bigg)(l|r|m)?$/.test(name)) {
+      const d = parseDelimiter();
+      if (d === null) return null;
+      const sz = { big: "mx-del1", Big: "mx-del2", bigg: "mx-del3", Bigg: "mx-del4" }[name.replace(/(l|r|m)$/, "")];
+      return { h: `<span class="mx-del ${sz}">${d}</span>` };
     }
     if (TEX_BIGOPS[name] !== undefined) return { h: TEX_BIGOPS[name], big: true };
     if (name === "lim" || name === "limsup" || name === "liminf") return { h: `<span class="mx-fn">${name}</span>`, big: true };
@@ -599,8 +621,8 @@ function modelDefaults(m) {
   // both main servers then think by default (Qwen4 resolves to "high", Inkling-2 to 0.9).
   // Qwen4 temperature 0.8 sits in Alibaba's recommended thinking-mode corridor
   // (0.6 precise coding .. 1.0 general, top_p 0.95 throughout).
-  if (m === "qwen4-35b-a3b") return { system: "", temp: "0.8", topp: "0.95", maxtok: "", effort: "" };
-  return { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "" };
+  if (m === "qwen4-35b-a3b") return { system: "", temp: "0.8", topp: "0.95", maxtok: "", effort: "", thinking: "auto" };
+  return { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto" };
 }
 function fmtTok(n) { return n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") + "k" : String(Math.round(n)); }
 function perfText(p) {
@@ -646,7 +668,7 @@ function importNormalize(list) {
 // ------------------------------------------------------------- state
 let history = [], attachments = [], model = null, contextLimit = null, busy = false, controller = null;
 let untouchedDefaults = true, modelDefaultsApplied = false;
-const settings = { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", v: 2 };
+const settings = { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto", v: 2 };
 try {
   const saved = JSON.parse(localStorage.getItem("smalltide-chat") || "null");
   if (saved) {
@@ -663,7 +685,7 @@ try {
 function save() {
   settings.v = 2;
   settings.system = $("sys").value; settings.temp = $("temp").value; settings.topp = $("topp").value;
-  settings.maxtok = $("maxtok").value; settings.effort = $("effort").value;
+  settings.maxtok = $("maxtok").value; settings.effort = $("effort").value; settings.thinking = $("thinking").value;
   try { localStorage.setItem("smalltide-chat", JSON.stringify({ history, settings })); }
   catch (e) {  // quota: keep everything except image data (current session still has it)
     try {
@@ -672,6 +694,7 @@ function save() {
     } catch (e2) {}
   }
 }
+const thinkingMode = () => { const s = $("thinking"); return s ? s.value : (settings.thinking || "auto"); };
 function status(msg, bad) { const s = $("status"); s.textContent = msg; s.className = bad ? "bad" : ""; }
 const nearBottom = () => { const m = $("messages"); return m.scrollHeight - m.scrollTop - m.clientHeight < 140; };
 const toBottom = () => { const m = $("messages"); m.scrollTop = m.scrollHeight; };
@@ -817,8 +840,11 @@ function renderMessage(m, final) {
   }
   const body = document.createElement("div"); body.className = "body";
   let reason = null, reasonBody = null;
-  if (m.role === "assistant" && m.reasoning) {
-    reason = document.createElement("details"); reason.className = "reason";
+  const tMode = thinkingMode();
+  if (m.role === "assistant" && m.reasoning && tMode !== "hidden") {
+    reason = document.createElement("details");
+    reason.className = "reason" + (tMode === "compact" ? " compact" : "");
+    if (tMode === "open" || tMode === "compact") reason.open = true;
     const sum = document.createElement("summary"); sum.textContent = "thinking"; sum.title = "toggle thinking";
     reasonBody = document.createElement("div"); reasonBody.className = "rbody"; reasonBody.textContent = m.reasoning;
     reason.append(sum, reasonBody); body.appendChild(reason);
@@ -994,23 +1020,26 @@ async function generate(asst, view, alreadyInHistory) {
         if (d.reasoning_content) {
           if (firstAt === null) firstAt = performance.now();
           asst.reasoning += d.reasoning_content;
-          if (!view.reason) {  // first thinking chunk: build the collapsible in place
-            view.reason = document.createElement("details"); view.reason.className = "reason"; view.reason.open = true;
+          const tMode = thinkingMode();
+          if (!view.reason && tMode !== "hidden") {  // first thinking chunk: build the collapsible in place
+            view.reason = document.createElement("details");
+            view.reason.className = "reason" + (tMode === "compact" ? " compact" : "");
+            view.reason.open = tMode !== "collapsed";  // auto/open/compact start open
             const sum = document.createElement("summary"); sum.textContent = "thinking"; sum.title = "toggle thinking";
             sum.addEventListener("click", () => { view.reasonTouched = true; });
             view.reasonBody = document.createElement("div"); view.reasonBody.className = "rbody";
             view.reason.append(sum, view.reasonBody);
             view.text.before(view.reason);
           }
-          view.reasonBody.textContent = asst.reasoning;
+          if (view.reasonBody) view.reasonBody.textContent = asst.reasoning;
         }
         if (d.content) {
           if (firstAt === null) firstAt = performance.now();
           asst.content += d.content;
           view.text.textContent = asst.content;
-          // Auto-collapse thinking when the answer starts — unless the user already
-          // toggled it by hand (then their open/closed choice wins for good).
-          if (view.reason && !view.reasonTouched) view.reason.open = false;
+          // Auto mode only: collapse thinking when the answer starts — unless the
+          // user already toggled it by hand (then their choice wins for good).
+          if (view.reason && !view.reasonTouched && thinkingMode() === "auto") view.reason.open = false;
         }
         if (d.tool_calls && d.tool_calls.length) {
           const tc = d.tool_calls[0], nm = tc.function && tc.function.name;
@@ -1140,10 +1169,10 @@ $("keyform").addEventListener("submit", ev => { ev.preventDefault(); useKey($("k
 // Presets are plain bundles of the settings fields above (system/temp/top_p/max_tokens/
 // reasoning_effort) — applying one only fills those fields; tweak freely afterwards.
 const PRESET_BUILTINS = [
-  { id: "builtin:default", name: "default", system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "" },
-  { id: "builtin:code", name: "code", system: "You are a careful senior software engineer. Give complete, working solutions with only brief explanations.", temp: "0.2", topp: "0.95", maxtok: "", effort: "low" },
-  { id: "builtin:concise", name: "concise", system: "Answer concisely, in as few words as accuracy allows.", temp: "0.4", topp: "0.95", maxtok: "", effort: "none" },
-  { id: "builtin:deep", name: "deep think", system: "Think step by step, then give the final answer.", temp: "0.6", topp: "0.95", maxtok: "", effort: "medium" },
+  { id: "builtin:default", name: "default", system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto" },
+  { id: "builtin:code", name: "code", system: "You are a careful senior software engineer. Give complete, working solutions with only brief explanations.", temp: "0.2", topp: "0.95", maxtok: "", effort: "low", thinking: "auto" },
+  { id: "builtin:concise", name: "concise", system: "Answer concisely, in as few words as accuracy allows.", temp: "0.4", topp: "0.95", maxtok: "", effort: "none", thinking: "collapsed" },
+  { id: "builtin:deep", name: "deep think", system: "Think step by step, then give the final answer.", temp: "0.6", topp: "0.95", maxtok: "", effort: "medium", thinking: "open" },
 ];
 let userPresets = [];
 try {
@@ -1170,6 +1199,7 @@ function applyPreset(p) {
   $("topp").value = src.topp != null ? src.topp : "0.95";
   $("maxtok").value = src.maxtok || "";
   $("effort").value = src.effort || "";
+  $("thinking").value = src.thinking || "auto";
   applyingPreset = false;
   save();
 }
@@ -1182,7 +1212,7 @@ $("presetsave").addEventListener("click", () => {
   save();
   const name = (prompt("Preset name (captures the current settings fields):") || "").trim();
   if (!name) return;
-  const p = { id: "user:" + Date.now(), name, system: settings.system, temp: settings.temp, topp: settings.topp, maxtok: settings.maxtok, effort: settings.effort };
+  const p = { id: "user:" + Date.now(), name, system: settings.system, temp: settings.temp, topp: settings.topp, maxtok: settings.maxtok, effort: settings.effort, thinking: settings.thinking };
   userPresets = userPresets.filter(x => x.name !== name);
   userPresets.push(p);
   try { localStorage.setItem("smalltide-presets", JSON.stringify(userPresets)); } catch (e) {}
@@ -1196,7 +1226,7 @@ $("presetdel").addEventListener("click", () => {
   buildPresetOptions("");
   status("preset deleted");
 });
-for (const id of ["sys", "temp", "topp", "maxtok", "effort"]) $(id).addEventListener("change", () => {
+for (const id of ["sys", "temp", "topp", "maxtok", "effort", "thinking"]) $(id).addEventListener("change", () => {
   save();
   if (!applyingPreset) { $("preset").value = ""; $("presetdel").disabled = true; }
 });
@@ -1204,7 +1234,7 @@ buildPresetOptions("");
 
 // restore settings + conversation, then ask the server who it serves
 $("sys").value = settings.system; $("temp").value = settings.temp; $("topp").value = settings.topp || "0.95";
-$("maxtok").value = settings.maxtok; $("effort").value = settings.effort;
+$("maxtok").value = settings.maxtok; $("effort").value = settings.effort; $("thinking").value = settings.thinking || "auto";
 try { const draft = localStorage.getItem("smalltide-chat-draft"); if (draft) $("input").value = draft; } catch (e) {}
 for (const m of history) renderMessage(m, true);
 if (history.length) $("empty").hidden = true;

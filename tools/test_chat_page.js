@@ -172,9 +172,21 @@ t("perfText and contextText formatting", () => {
 });
 
 t("modelDefaults: Qwen4 temp 0.8, others 0.6; effort empty = server default (thinking on)", () => {
-  eqJson(modelDefaults("qwen4-35b-a3b"), { system: "", temp: "0.8", topp: "0.95", maxtok: "", effort: "" });
-  eqJson(modelDefaults("inkling-2-mini"), { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "" });
-  eqJson(modelDefaults(null), { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "" });
+  eqJson(modelDefaults("qwen4-35b-a3b"), { system: "", temp: "0.8", topp: "0.95", maxtok: "", effort: "", thinking: "auto" });
+  eqJson(modelDefaults("inkling-2-mini"), { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto" });
+  eqJson(modelDefaults(null), { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto" });
+});
+
+t("tex: sized delimiters \\big family (zeta functional equation)", () => {
+  const fe = "\\zeta(s) \\;=\\; 2^{s}\\,\\pi^{s-1}\\,\\sin\\!\\Big(\\frac{\\pi s}{2}\\Big)\\,\\Gamma(1-s)\\,\\zeta(1-s)";
+  const h = texRender(fe);
+  assert(h !== null, "functional equation must not fall back to raw");
+  assert(h.includes("mx-del2"), "\\Big maps to mx-del2: " + h);
+  assert(h.includes("mx-frac") && h.includes("mx-fn") && h.includes("Γ") && h.includes("ζ"), h);
+  const out = md("$$" + fe + "$$");
+  assert(out.includes('<div class="mx-display mx">') && !out.includes("mx-raw"), out);
+  assert(texRender("\\bigl\\langle x\\bigr\\rangle").includes("mx-del1"), "\\bigl");
+  assert(texRender("\\Bigg[\\frac{1}{2}\\Bigg]").includes("mx-del4"), "\\Bigg");
 });
 
 t("importNormalize: OpenAI style, system dropped, only data: images kept", () => {
