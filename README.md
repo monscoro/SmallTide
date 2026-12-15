@@ -56,7 +56,7 @@ Once running:
 <details>
 <summary><strong>Manual Setup (Release Zip / Source Checkout / Docker)</strong></summary>
 
-If you prefer to download a release zip manually from [GitHub Releases](../../releases) (`smalltide-v0.3.8-windows-x64-cuda.zip` for NVIDIA or `smalltide-v0.3.8-windows-x64-gfx1201.zip` for AMD RDNA 4) — or clone this repo — setup and launch is still one command inside the folder:
+If you prefer to download a release zip manually from [GitHub Releases](../../releases) (`smalltide-v0.3.9-windows-x64-cuda.zip` for NVIDIA or `smalltide-v0.3.9-windows-x64-gfx1201.zip` for AMD RDNA 4) — or clone this repo — setup and launch is still one command inside the folder:
 
 ```powershell
 # Windows (PowerShell or Command Prompt):
@@ -124,18 +124,18 @@ All numbers below are median decode speeds (**tok/s**, DFlash 2 speculative deco
 
 | Engine (ver) | GPU / Setup | `prose` | `code` | `edit` | `thinking` | `random` (8K) | `angry-birds` | `mario` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| ⚡ `qwen4` (`v0.3.8`) | **RTX PRO 6000** (96 GB, CUDA, Resident, 1M ctx) | **235.1** | **471.1** | **833.9** | **452.7** | **271.3** | **495.7** | **553.0** |
-| ⚡ `qwen4` (`v0.3.8`) | **16 GB Headless Emul.** (`14.98 GiB` VRAM, Doorbell, `0.00%` skip) | **232.4** | **392.7** | **561.8** | **357.3** | **246.5** | — | **407.6** |
-| ⚡ `qwen4` (`v0.3.8`) | **16 GB Monitor Emul.** (`12.98 GiB` VRAM, Doorbell, `0.00%` skip) | **221.3** | **292.3** | — | **282.9** | — | — | **366.1** |
+| ⚡ `qwen4` (`v0.3.9`) | **RTX PRO 6000** (96 GB, CUDA, Resident, 1M ctx) | **235.1** | **471.1** | **833.9** | **452.7** | **271.3** | **495.7** | **553.0** |
+| ⚡ `qwen4` (`v0.3.9`) | **16 GB Headless Emul.** (`14.98 GiB` VRAM, Doorbell, `0.00%` skip) | **232.4** | **392.7** | **561.8** | **357.3** | **246.5** | — | **407.6** |
+| ⚡ `qwen4` (`v0.3.9`) | **16 GB Monitor Emul.** (`12.98 GiB` VRAM, Doorbell, `0.00%` skip) | **221.3** | **292.3** | — | **282.9** | — | — | **366.1** |
 | ⚡ `qwen4` (`v0.3.4`) | **RTX 3090** (24 GB, CUDA `sm_86`, PCIe 4.0 x16, 1M ctx) | **122.9** | **241.2** | **385.8** | **218.4** | **356.3** | **321.4** | **308.2** |
 | ⚡ `qwen4` (`v0.3.4`) | **RTX 5070 Ti** (16 GB, CUDA `sm_120`, PCIe 4.0 x16, 32 GB RAM, 256K ctx) | **133.7** | **199.4** | **334.8** | **204.9** | **159.1** | **258.0** | **264.0** |
 | ⚡ `qwen4` (`v0.3.4`) | **RTX 4070 Ti** (12 GB, CUDA `sm_89`, PCIe 4.0 x16, 32 GB RAM, 128K ctx) | **109.6** | **138.4** | **214.9** | **147.3** | **126.4** | **176.6** | **182.7** |
 | ⚡ `qwen4` (`v0.3.4`) | **DGX Spark / GB10** (128 GB unified, CUDA `sm_121`, 1M ctx) | **60.6** | **120.1** | **219.1** | **101.6** | **79.8** | **161.7** | **228.8** |
 | `qwen4` (`v0.3.0`) | **RX 9070 XT** (16 GB, HIP, 256K ctx, 16 GB RAM, monitor) | **61.5** | **91.0** | **216.3** | — | **54.1** | **147.6** | **156.3** |
-| ⚡ `inkling2` (`v0.3.8`) | **RTX PRO 6000** (96 GB, CUDA, FP8 dense) | **173.0** | **218.3** | **330.8** | — | — | — | **342.6** |
-| ⚡ `inkling2` (`v0.3.8`) | **RTX PRO 6000** (96 GB, CUDA, BF16 dense) | **155.9** | **207.0** | **317.4** | **266.1** | **136.6** | **290.5** | **281.2** |
-| ⚡ `inkling2` (`v0.3.8`) | **16 GB Headless Emul.** (`14.43 GiB` VRAM, Doorbell, `0.00%` skip) | **159.9** | **193.0** | **259.0** | — | — | — | **274.0** |
-| ⚡ `inkling2` (`v0.3.8`) | **16 GB Monitor Emul.** (`12.93 GiB` VRAM, Doorbell, `0.00%` skip) | **144.1** | **168.3** | **211.7** | — | — | — | **212.7** |
+| ⚡ `inkling2` (`v0.3.9`) | **RTX PRO 6000** (96 GB, CUDA, FP8 dense) | **173.0** | **218.3** | **330.8** | — | — | — | **342.6** |
+| ⚡ `inkling2` (`v0.3.9`) | **RTX PRO 6000** (96 GB, CUDA, BF16 dense) | **155.9** | **207.0** | **317.4** | **266.1** | **136.6** | **290.5** | **281.2** |
+| ⚡ `inkling2` (`v0.3.9`) | **16 GB Headless Emul.** (`14.43 GiB` VRAM, Doorbell, `0.00%` skip) | **159.9** | **193.0** | **259.0** | — | — | — | **274.0** |
+| ⚡ `inkling2` (`v0.3.9`) | **16 GB Monitor Emul.** (`12.93 GiB` VRAM, Doorbell, `0.00%` skip) | **144.1** | **168.3** | **211.7** | — | — | — | **212.7** |
 | `inkling2` (`v0.3.0`) | **RTX 3090** (24 GB, CUDA, Linux) *community* | **98.6** | **136.8** | — | — | — | — | — |
 | `inkling2` (`v0.3.3`) | **DGX Spark / GB10** (128 GB unified, CUDA `sm_121`, BF16 dense) *community* | **45.8** | **59.7** | **91.5** | **72.4** | **45.9** | **78.5** | **79.0** |
 | `inkling2` (`v0.3.0`) | **RX 9070 XT** (16 GB, HIP, headless) | **87.0** | **91.0** | **109.1** | **115.2** | 68.8 / **95.0**† | **114.4** | **126.2** |
