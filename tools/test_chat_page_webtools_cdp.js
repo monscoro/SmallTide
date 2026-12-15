@@ -178,6 +178,7 @@ async function main() {
         deepEnum: (() => { const t = (p.tools || []).find(t => t.function.name === 'research_request');
           return t ? t.function.parameters.properties.sources.items.enum : null; })(),
         hasImage: (p.messages || []).some(m => Array.isArray(m.content) && m.content.some(x => x && x.type === 'image_url')),
+        dateSys: (p.messages || []).some(m => m.role === 'system' && String(m.content || '').includes('Current date:')),
         toolText: (p.messages || []).filter(m => m.role === 'tool').map(m => String(m.content || '')).join('\\n'),
         toolIds: (p.messages || []).filter(m => m.role === 'tool').map(m => m.tool_call_id)
       }));
@@ -207,6 +208,7 @@ async function main() {
     await ask("plain hello");
     s = await waitFor(x => x.idle && x.text.includes("plain-answer"));
     record("no tools defined by default", s.posts.slice(mark).every(p => !p.hasTools));
+    record("requests carry the current date as system context", s.posts.slice(mark).every(p => p.dateSys));
 
     // 2. Standard group: web_search + web_fetch + web_image_fetch; DuckDuckGo executes.
     await setToggles(true, false);

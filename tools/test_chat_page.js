@@ -51,10 +51,10 @@ const ctx = { TextDecoder, TextEncoder, URL, atob };  // vm contexts don't inher
 vm.createContext(ctx);
 vm.runInContext(
   script.slice(PURE_START, PURE_END) +
-    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, iaAbstractText, ddgHtmlMarkdownText, bingHtmlMarkdownText, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch };",
+    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, payloadMessages, dateContextLine, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, iaAbstractText, ddgHtmlMarkdownText, bingHtmlMarkdownText, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch };",
   ctx
 );
-const { md, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, iaAbstractText, ddgHtmlMarkdownText, bingHtmlMarkdownText, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch } = ctx.__api;
+const { md, texRender, withTextAttachments, payloadMessage, payloadMessages, dateContextLine, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, iaAbstractText, ddgHtmlMarkdownText, bingHtmlMarkdownText, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch } = ctx.__api;
 
 // ---------------------------------------------------------------- markdown
 t("markdown: headings, bold, lists, inline code", () => {
@@ -189,6 +189,11 @@ t("payload: plain string vs vision content parts; assistant prefix unchanged", (
     { role: "assistant", content: "", reasoning_content: "old think" },
   ]);
   assert(hist[1].reasoning === "old think" && hist[1].content === "a", "regenerate prefill is request-only");
+  assert.strictEqual(dateContextLine(new Date(2026, 11, 15)), "Current date: 2026-12-15 (Tuesday).");
+  eqJson(payloadMessages([], "sys", "", "Current date: 2026-12-15 (Tuesday)."), [
+    { role: "system", content: "sys" },
+    { role: "system", content: "Current date: 2026-12-15 (Tuesday)." },
+  ]);
 });
 
 // ---------------------------------------------------------------- perf / context / import
