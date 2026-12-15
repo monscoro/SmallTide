@@ -228,6 +228,11 @@ enum EngineCommand {
         async_hysteresis: Option<f64>,
         reply_tx: Sender<Value>,
     },
+    /// Hot-reloads the Tsuki LoRA overlay directly onto GPU once all active lanes finish (0 downtime).
+    ReloadOverlay {
+        overlay: Option<String>,
+        reply_tx: Sender<Value>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -484,7 +489,8 @@ pub fn run_serve(args: &[String]) {
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
     let tok_worker = tok.clone();
-    thread::spawn(move || engine_worker_loop(engine, tok_worker, cmd_rx));
+    let model_dir_worker = s.model_dir.clone();
+    thread::spawn(move || engine_worker_loop(engine, tok_worker, model_dir_worker, cmd_rx));
 
     println!("Listening on http://{bind_addr}");
     println!("  GET  http://127.0.0.1:{port}/expert-map");
@@ -494,6 +500,7 @@ pub fn run_serve(args: &[String]) {
     println!("  POST http://127.0.0.1:{port}/v1/chat/completions");
     println!("  GET  http://127.0.0.1:{port}/v1/tide/stats");
     println!("  POST http://127.0.0.1:{port}/v1/tide/config");
+    println!("  POST http://127.0.0.1:{port}/v1/overlay/reload");
 
     for incoming in listener.incoming() {
         match incoming {
@@ -1059,6 +1066,7 @@ fn finish_req(
 fn engine_worker_loop(
     mut engine: Inkling2Engine<GpuBackend>,
     tok: Arc<BpeTokenizer>,
+    model_dir: std::path::PathBuf,
     cmd_rx: Receiver<EngineCommand>,
 ) {
     // The fault report reads the engine through a raw pointer: on this thread only, between
@@ -1128,6 +1136,7 @@ fn engine_worker_loop(
     let mut active: Vec<Option<ActiveReq>> = (0..n_lanes).map(|_| None).collect();
     let mut lane_demand: Vec<Option<Vec<f32>>> = vec![None; n_lanes];
     let mut queue: std::collections::VecDeque<EngineCommand> = std::collections::VecDeque::new();
+    let mut pending_reload: Option<(Option<String>, Sender<Value>)> = None;
     let mut last_decode_tok_s: f64 = 0.0;
     let mut last_req_probe: Option<serde_json::Value> = None;
     let mut last_prefill_tok_s: f64 = 0.0;
@@ -1175,7 +1184,7 @@ fn engine_worker_loop(
 
     loop {
         // 1. Commands: block only when there is nothing to do.
-        let idle = queue.is_empty() && active.iter().all(|a| a.is_none());
+        let idle = queue.is_empty() && pending_reload.is_none() && active.iter().all(|a| a.is_none());
         let mut cmds = Vec::new();
         if !idle {
             idle_since = None;
@@ -1420,8 +1429,51 @@ fn engine_worker_loop(
                         "rescue": crate::expert_map::rescue_json(&s.rescue_snapshot()),
                     }));
                 }
+                EngineCommand::ReloadOverlay { overlay, reply_tx } => {
+                    if pending_reload.is_some() {
+                        let _ = reply_tx.send(json!({
+                            "ok": false,
+                            "error": "another overlay reload is already pending"
+                        }));
+                    } else {
+                        pending_reload = Some((overlay, reply_tx));
+                    }
+                }
                 g @ EngineCommand::Generate { .. } => queue.push_back(g),
             }
+        }
+
+        // 1.5. Execute pending hot overlay reload atomically once all active lanes finish (0 downtime!)
+        if pending_reload.is_some() && active.iter().all(|a| a.is_none()) {
+            let (overlay_spec, reply_tx) = pending_reload.take().unwrap();
+            let resp = match engine.reload_overlay(&model_dir, overlay_spec.as_deref()) {
+                Ok(rep) => {
+                    let stale = pc.clear_all();
+                    let _ = engine.free_snapshots(stale);
+                    if let Some(ref mut dc) = disk_cache {
+                        dc.clear();
+                    }
+                    for d in &mut drafter_pos {
+                        *d = None;
+                    }
+                    for d in &mut lane_demand {
+                        *d = None;
+                    }
+                    json!({
+                        "ok": true,
+                        "overlay_path": rep.overlay_path,
+                        "applied": rep.applied,
+                        "total_keys": rep.total_keys,
+                        "reloaded_targets": rep.reloaded_targets,
+                        "elapsed_ms": rep.elapsed_ms.round(),
+                    })
+                }
+                Err(e) => json!({
+                    "ok": false,
+                    "error": format!("{e}"),
+                }),
+            };
+            let _ = reply_tx.send(resp);
         }
 
         // Paged KV: lanes whose pages went to another lane no longer hold their sequence on the
@@ -1430,7 +1482,7 @@ fn engine_worker_loop(
             pc.invalidate(l);
         }
         // 2. Admission: at most one queued request per round (its prefill pauses the others).
-        if let Some(EngineCommand::Generate { .. }) = queue.front() {
+        if pending_reload.is_none() && matches!(queue.front(), Some(EngineCommand::Generate { .. })) {
             let free: Vec<usize> = (0..n_lanes).filter(|&l| active[l].is_none()).collect();
             if !free.is_empty() {
                 let Some(EngineCommand::Generate {
@@ -2744,6 +2796,45 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                 }
             }
             write_json_response(&mut stream, "500 Internal Server Error", &json!({"error": "engine unavailable"}));
+        }
+        ("POST", "/v1/overlay/reload") => {
+            let overlay = if body.is_empty() {
+                Some("auto".to_string())
+            } else {
+                let Ok(val) = serde_json::from_slice::<Value>(&body) else {
+                    write_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({"ok": false, "error": "invalid json"}),
+                    );
+                    return;
+                };
+                match val.get("overlay_path").or_else(|| val.get("overlay")) {
+                    None => Some("auto".to_string()),
+                    Some(Value::Null) => None,
+                    Some(v) => v.as_str().map(|s| s.to_string()),
+                }
+            };
+            let (tx, rx) = mpsc::channel();
+            if cmd_tx
+                .send(EngineCommand::ReloadOverlay { overlay, reply_tx: tx })
+                .is_err()
+            {
+                write_json_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    &json!({"ok": false, "error": "engine unavailable"}),
+                );
+                return;
+            }
+            match rx.recv_timeout(Duration::from_secs(120)) {
+                Ok(reply) => write_json_response(&mut stream, "200 OK", &reply),
+                Err(_) => write_json_response(
+                    &mut stream,
+                    "504 Gateway Timeout",
+                    &json!({"ok": false, "error": "overlay reload timeout"}),
+                ),
+            }
         }
         ("POST", "/v1/chat/completions") => {
             // Dev: SMALLTIDE_CAPTURE_DIR keeps every chat request body (replaying a failing one).

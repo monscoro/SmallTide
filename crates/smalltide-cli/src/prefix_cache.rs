@@ -353,6 +353,17 @@ impl<S> PrefixCache<S> {
     pub fn invalidate(&mut self, lane: usize) {
         self.live[lane].clear();
     }
+
+    /// Flushes every live lane and every cached snapshot (e.g. after a live weight overlay reload),
+    /// returning all snapshot payloads so the caller can release their host/GPU buffers.
+    pub fn clear_all(&mut self) -> Vec<S> {
+        for l in &mut self.live {
+            l.clear();
+        }
+        let mut out = std::mem::take(&mut self.pool);
+        out.extend(self.snaps.drain(..).map(|s| s.payload));
+        out
+    }
 }
 
 #[cfg(test)]

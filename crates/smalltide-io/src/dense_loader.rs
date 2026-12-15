@@ -29,14 +29,41 @@ pub struct DenseOverlay {
 
 impl DenseOverlay {
     pub fn from_env() -> Result<Option<Self>> {
-        let Ok(raw) = std::env::var("SMALLTIDE_OVERLAY") else {
-            return Ok(None);
+        let raw = std::env::var("SMALLTIDE_OVERLAY").ok();
+        Self::from_spec(raw.as_deref())
+    }
+
+    /// Loads an Inkling-2-Mini LoRA overlay from an explicit spec (`None` / `"none"` / `"off"` = base,
+    /// `"auto"` / `"tsuki"` = discover `overlays/inkling2/current/overlay.safetensors`, or a path to
+    /// a `.safetensors` file or Tsuki overlay store directory). Missing files gracefully fall back
+    /// to base weights with a warning (matching Qwen4).
+    pub fn from_spec(spec: Option<&str>) -> Result<Option<Self>> {
+        let raw = match spec {
+            Some(v) if !v.trim().is_empty() => v.trim(),
+            _ => return Ok(None),
         };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        let lc = raw.to_ascii_lowercase();
+        if matches!(lc.as_str(), "0" | "false" | "off" | "none") {
             return Ok(None);
         }
-        let Some(resolved) = Self::resolve_path(Path::new(trimmed))? else {
+        if matches!(lc.as_str(), "auto" | "tsuki") {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+                let h = PathBuf::from(home);
+                candidates.push(h.join(".tsuki").join("overlays").join("inkling2").join("current").join("overlay.safetensors"));
+                candidates.push(h.join("git").join("tsuki").join("overlays").join("inkling2").join("current").join("overlay.safetensors"));
+            }
+            candidates.push(PathBuf::from("tsuki/overlays/inkling2/current/overlay.safetensors"));
+            candidates.push(PathBuf::from("../tsuki/overlays/inkling2/current/overlay.safetensors"));
+            return match candidates.into_iter().find(|p| p.is_file()) {
+                Some(found) => Self::load(&found).map(Some),
+                None => {
+                    eprintln!("[inkling2-overlay] SMALLTIDE_OVERLAY=auto: no active Tsuki Inkling-2-Mini overlay found yet; running base weights.");
+                    Ok(None)
+                }
+            };
+        }
+        let Some(resolved) = Self::resolve_path(Path::new(raw))? else {
             return Ok(None);
         };
         Self::load(&resolved).map(Some)
@@ -51,13 +78,28 @@ impl DenseOverlay {
             if direct.is_file() {
                 return Ok(Some(direct));
             }
+            let current = p.join("current").join("overlay.safetensors");
+            if current.is_file() {
+                return Ok(Some(current));
+            }
             let active_json = p.join("active.json");
             if active_json.is_file() {
                 let text = std::fs::read_to_string(&active_json)?;
                 let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
                     SmallTideError::InvalidModel(format!("invalid overlay active.json: {e}"))
                 })?;
-                if let Some(id) = v.get("active").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                if let Some(cur_ov) = v.get("current_overlay").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    let cand = PathBuf::from(cur_ov);
+                    if cand.is_file() {
+                        return Ok(Some(cand));
+                    }
+                }
+                if let Some(id) = v
+                    .get("current_version")
+                    .or_else(|| v.get("active"))
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                {
                     let cand = p.join(id).join("overlay.safetensors");
                     if cand.is_file() {
                         return Ok(Some(cand));
@@ -68,14 +110,15 @@ impl DenseOverlay {
                         cand.display()
                     )));
                 }
-                // `active: null` -> cleanly fall back to base weights!
+                // `active: null` / `current_version: null` -> cleanly fall back to base weights!
                 return Ok(None);
             }
         }
-        Err(SmallTideError::InvalidModel(format!(
-            "SMALLTIDE_OVERLAY path not found: {}",
+        eprintln!(
+            "[inkling2-overlay] SMALLTIDE_OVERLAY path not found yet ({}); running base weights until first dream completes.",
             p.display()
-        )))
+        );
+        Ok(None)
     }
 
     pub fn load(path: &Path) -> Result<Self> {

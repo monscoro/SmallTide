@@ -699,12 +699,35 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         m: usize,
         s: Stream,
     ) -> Result<()> {
+        self.control_rows_with_dream(out, cur, msg, ctrl, m, s, None)
+    }
+
+    fn control_rows_with_dream(
+        &self,
+        out: DeviceBuf,
+        cur: DeviceBuf,
+        msg: DeviceBuf,
+        ctrl: &LoopControllerGpu,
+        m: usize,
+        s: Stream,
+        dream_mlp: Option<(usize, usize)>,
+    ) -> Result<()> {
         let pf = self.pf.as_ref().unwrap();
         let h = self.cfg.hidden_size;
+        let r = self.cfg.loop_gate_rank;
         self.backend.loop_control_prep_rows(pf.ctrl_prep, cur, msg, h, self.cfg.rms_norm_eps, m, s)?;
         self.mm_rows(pf.ctrl_gate, pf.ctrl_prep, &ctrl.down, m, s)?;
+        if let Some((il, ip)) = dream_mlp {
+            self.dream_lora_apply_ctrl_mlp(il, ip, 0, pf.ctrl_prep, pf.ctrl_gate, m, 2 * h, r, s)?;
+        }
         self.mm_rows(pf.ctrl_gain, pf.ctrl_gate, &ctrl.gain, m, s)?;
+        if let Some((il, ip)) = dream_mlp {
+            self.dream_lora_apply_ctrl_mlp(il, ip, 1, pf.ctrl_gate, pf.ctrl_gain, m, r, h, s)?;
+        }
         self.mm_rows(pf.ctrl_forget, pf.ctrl_gate, &ctrl.forget, m, s)?;
+        if let Some((il, ip)) = dream_mlp {
+            self.dream_lora_apply_ctrl_mlp(il, ip, 2, pf.ctrl_gate, pf.ctrl_forget, m, r, h, s)?;
+        }
         self.backend.loop_control_apply(out, cur, msg, pf.ctrl_gain, pf.ctrl_forget, m * h, s)
     }
 
@@ -1401,14 +1424,29 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         }
         let moe_x = if let Some(msgs) = messages {
             let ctrls = layer.controllers.as_ref().unwrap();
-            if self.rows_decode {
+            if self.rows_decode && self.dream_lora.is_none() && self.dream_tap.is_none() {
                 let nr = [(layer.mlp_norm, pf.moe_norm)];
                 self.control_rows_multi(&[(pf.moe_ctrl, pf.moe_in, part(msgs, 3, m, h), &ctrls[3])], fuse_mix.then_some(&nr[..]), m, s)?;
                 post_normed = fuse_mix;
             } else {
-                self.control_rows(pf.moe_ctrl, pf.moe_in, part(msgs, 3, m, h), &ctrls[3], m, s)?;
+                self.control_rows_with_dream(
+                    pf.moe_ctrl,
+                    pf.moe_in,
+                    part(msgs, 3, m, h),
+                    &ctrls[3],
+                    m,
+                    s,
+                    self.dream_lora.is_some().then_some((il, ip)),
+                )?;
+                if self.dream_tap.is_some() {
+                    let (cp, cg, r_ctrl) = {
+                        let pf = self.pf.as_ref().unwrap();
+                        (pf.ctrl_prep, pf.ctrl_gate, self.cfg.loop_gate_rank)
+                    };
+                    self.dream_tap_capture_mlp_ctrl(il, ip, cp, cg, h, r_ctrl)?;
+                }
             }
-            pf.moe_ctrl
+            self.pf.as_ref().unwrap().moe_ctrl
         } else {
             pf.moe_in
         };
@@ -2102,9 +2140,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         let n_log = self.layer_states.len();
         let (last_a, last_b) = (2 + 2 * (passes - 1), 3 + 2 * (passes - 1));
         let hb = n * h * 4;
-        let (cur, moe_in, moe_ctrl, moe_norm, router_logits, moe_tmp, ctrl_gain, ctrl_forget) = {
+        let (cur, moe_in, moe_ctrl, moe_norm, router_logits, moe_tmp, ctrl_prep, ctrl_gate, ctrl_gain, ctrl_forget) = {
             let pf = self.pf.as_ref().unwrap();
-            (pf.cur, pf.moe_in, pf.moe_ctrl, pf.moe_norm, pf.router_logits, pf.moe_tmp, pf.ctrl_gain, pf.ctrl_forget)
+            (pf.cur, pf.moe_in, pf.moe_ctrl, pf.moe_norm, pf.router_logits, pf.moe_tmp, pf.ctrl_prep, pf.ctrl_gate, pf.ctrl_gain, pf.ctrl_forget)
         };
         let sw_sl = ctx.d_row_sw.slice(seq_off * 4, n * 4);
         let dh_fin = rl.d_dh_fin.slice(seq_off * h * 4, hb);
@@ -2264,6 +2302,45 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             // RMSNorm -> controller gates -> residual mix.
             b.tsuki_rmsnorm_vjp(rl.gy, rl.t1, moe_x, mlp_norm, n, h, eps, s)?;
             if has_msg {
+                if do_acc && targets.iter().any(|t| matches!(t.role, 3..=5)) {
+                    let r_ctrl = self.cfg.loop_gate_rank;
+                    let has_down = targets.iter().any(|t| t.role == 3);
+                    let has_gain = targets.iter().any(|t| t.role == 4);
+                    let has_forget = targets.iter().any(|t| t.role == 5);
+                    if has_gain || has_down {
+                        b.tsuki_elem_prep(ctx.d_y_buf, rl.gy, Some(rl.t2), Some(ctrl_gain), Some(sw_sl), n, h, 1.0, 8, s)?;
+                    }
+                    if has_forget || has_down {
+                        b.tsuki_elem_prep(ctx.d_dh_att, rl.gy, Some(moe_in), Some(ctrl_forget), Some(sw_sl), n, h, -1.0, 8, s)?;
+                    }
+                    if has_gain || has_forget {
+                        b.tsuki_elem_prep(ctx.d_x_buf, ctrl_gate, None, None, Some(sw_sl), n, r_ctrl, 1.0, 1, s)?;
+                        for ts in targets {
+                            if ts.role == 4 {
+                                b.tsuki_gemm_ab(ctx.d_tmp_proj, ctx.d_x_buf, ts.d_q.unwrap(), n, r_ctrl, ts.rank, 0.0, s)?;
+                                b.tsuki_gemm_atb_add(ts.d_g.unwrap(), ctx.d_tmp_proj, ctx.d_tmp_proj, n, ts.rank, ts.rank, s)?;
+                                b.tsuki_gemm_atb_add(ts.d_r.unwrap(), ctx.d_tmp_proj, ctx.d_y_buf, n, ts.rank, h, s)?;
+                            } else if ts.role == 5 {
+                                b.tsuki_gemm_ab(ctx.d_tmp_proj, ctx.d_x_buf, ts.d_q.unwrap(), n, r_ctrl, ts.rank, 0.0, s)?;
+                                b.tsuki_gemm_atb_add(ts.d_g.unwrap(), ctx.d_tmp_proj, ctx.d_tmp_proj, n, ts.rank, ts.rank, s)?;
+                                b.tsuki_gemm_atb_add(ts.d_r.unwrap(), ctx.d_tmp_proj, ctx.d_dh_att, n, ts.rank, h, s)?;
+                            }
+                        }
+                    }
+                    if let Some(ts) = targets.iter().find(|t| t.role == 3) {
+                        let ctrl = &self.dense.layers[ip].controllers.as_ref().unwrap()[3];
+                        if ctrl.gain.is_bf16 && ctrl.forget.is_bf16 {
+                            b.tsuki_bf16_to_f32(ctx.d_wo_f32, ctrl.gain.data, h * r_ctrl, s)?;
+                            b.tsuki_gemm_ab(ctx.d_dy_wo, ctx.d_y_buf, ctx.d_wo_f32, n, h, r_ctrl, 0.0, s)?;
+                            b.tsuki_bf16_to_f32(ctx.d_wo_f32, ctrl.forget.data, h * r_ctrl, s)?;
+                            b.tsuki_gemm_ab(ctx.d_dy_wo, ctx.d_dh_att, ctx.d_wo_f32, n, h, r_ctrl, 1.0, s)?;
+                            b.tsuki_elem_prep(ctx.d_x_buf, ctrl_prep, None, None, Some(sw_sl), n, 2 * h, 1.0, 1, s)?;
+                            b.tsuki_gemm_ab(ctx.d_tmp_proj, ctx.d_x_buf, ts.d_q.unwrap(), n, 2 * h, ts.rank, 0.0, s)?;
+                            b.tsuki_gemm_atb_add(ts.d_g.unwrap(), ctx.d_tmp_proj, ctx.d_tmp_proj, n, ts.rank, ts.rank, s)?;
+                            b.tsuki_gemm_atb_add(ts.d_r.unwrap(), ctx.d_tmp_proj, ctx.d_dy_wo, n, ts.rank, r_ctrl, s)?;
+                        }
+                    }
+                }
                 b.tsuki_elem_prep(rl.t1, rl.gy, Some(ctrl_gain), None, None, n, h, 1.0, 5, s)?;
                 b.tsuki_mix_ptrs_vjp(
                     rl.t1,

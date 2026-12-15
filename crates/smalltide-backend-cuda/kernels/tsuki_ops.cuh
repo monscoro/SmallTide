@@ -342,9 +342,13 @@ extern "C" __global__ void smalltide_tsuki_elem_prep_f32(
         // relay: gate coefficient attn * sig(gate) * (1 - sig(gate)) * sw (stashed, multiplied by g_attn later)
         float sig = 1.0f / (1.0f + expf(-b[idx]));
         out[idx] = a[idx] * sig * (1.0f - sig) * sw;
-    } else {
+    } else if (mode == 7u) {
         // mode 7: plain elementwise product
         out[idx] = a[idx] * b[idx] * scalar * sw;
+    } else {
+        // mode 8: loop-controller gain/forget VJP: a * b * (1 - tanh(c)^2) * scalar * sw
+        float th = tanhf(c[idx]);
+        out[idx] = a[idx] * b[idx] * (1.0f - th * th) * scalar * sw;
     }
 }
 

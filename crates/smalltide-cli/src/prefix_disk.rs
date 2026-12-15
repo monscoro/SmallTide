@@ -301,6 +301,15 @@ impl DiskPrefixStore {
         self.bytes_written.load(Ordering::Relaxed)
     }
 
+    /// Removes all cached disk snapshots (e.g. after a live weight overlay reload so stale KV from
+    /// previous weights is never restored).
+    pub fn clear(&mut self) {
+        for e in self.entries.drain(..) {
+            let _ = fs::remove_file(&e.path);
+        }
+        self.total_bytes = 0;
+    }
+
     /// True if a snapshot taken with `kind` at `pos` tokens should be persisted immediately on
     /// capture (according to `self.mode` and `self.min_tokens`).
     pub fn should_save_on_capture(&self, kind: SnapKind, pos: usize) -> bool {

@@ -6,8 +6,13 @@
 
 use crate::engine::Inkling2Engine;
 use smalltide_core::{ComputeBackend, DeviceBuf, Result};
+use smalltide_io::dense_loader::{read_f32_vec, read_raw_bytes, DenseOverlay};
 use smalltide_io::quant::quantize_bf16_bytes_to_fp8_rows;
+use smalltide_io::safetensors::inspect_safetensors_header;
 use std::collections::HashMap;
+use std::fs::File;
+use std::path::Path;
+use std::time::Instant;
 
 /// Saved `L17` boundary activations (`cur` + `blocks`) for one prefill chunk so Stage 3 & Stage 4
 /// skip all 42 upstream Prelude + 3-pass Loop Core layers (87.5% of forward FLOPs -> 8x faster!).
@@ -117,7 +122,12 @@ pub struct GpuLoraSideBranch {
     pub wo: Vec<Option<GpuLoraMatrix>>,
     pub gate: Vec<Option<GpuLoraMatrix>>,
     pub router: Vec<Option<GpuLoraMatrix>>,
+    pub ctrl_mlp_down: Vec<Option<GpuLoraMatrix>>,
+    pub ctrl_mlp_gain: Vec<Option<GpuLoraMatrix>>,
+    pub ctrl_mlp_forget: Vec<Option<GpuLoraMatrix>>,
     pub scales: Vec<f32>,
+    pub router_scales: Vec<f32>,
+    pub ctrl_mlp_scales: Vec<f32>,
     pub pass_masks: Vec<u8>,
     pub d_z: DeviceBuf, // [max_chunk, max_rank] f32 scratch (~256 KB)
 }
@@ -125,7 +135,7 @@ pub struct GpuLoraSideBranch {
 /// One GPU target slot for on-GPU streaming Phase 0 / Stage 1 / Stage 2B accumulation.
 #[derive(Debug, Clone, Copy)]
 pub struct GpuTargetSlot {
-    pub role: u8, // 0 = wo_ud, 1 = gate_attn, 2 = router
+    pub role: u8, // 0 = wo_ud, 1 = gate_attn, 2 = router, 3 = ctrl_mlp_down, 4 = ctrl_mlp_gain, 5 = ctrl_mlp_forget
     pub out_f: usize,
     pub in_f: usize,
     pub r0: usize,
@@ -691,7 +701,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         let Some(ref lr) = self.dream_lora else {
             return Ok(());
         };
-        let sc = lr.scales[ip];
+        let sc = lr.router_scales[ip];
         if sc == 0.0 || (lr.pass_masks[ip] & (1u8 << pass)) == 0 {
             return Ok(());
         }
@@ -699,6 +709,40 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             return Ok(());
         };
         let s = self.tide.compute_stream;
+        self.backend
+            .tsuki_gemm_abt_scale_add(lr.d_z, x, mat.a, m, in_f, mat.rank, 1.0, 0.0, s)?;
+        self.backend
+            .tsuki_gemm_abt_scale_add(y, lr.d_z, mat.b, m, mat.rank, out_f, sc, 1.0, s)
+    }
+
+    pub(crate) fn dream_lora_apply_ctrl_mlp(
+        &self,
+        il: usize,
+        ip: usize,
+        which: u8, // 0 = down, 1 = gain, 2 = forget
+        x: DeviceBuf,
+        y: DeviceBuf,
+        m: usize,
+        in_f: usize,
+        out_f: usize,
+        s: smalltide_core::Stream,
+    ) -> Result<()> {
+        let pass = self.loop_pass_of(il, ip);
+        let Some(ref lr) = self.dream_lora else {
+            return Ok(());
+        };
+        let sc = lr.ctrl_mlp_scales[ip];
+        if sc == 0.0 || (lr.pass_masks[ip] & (1u8 << pass)) == 0 {
+            return Ok(());
+        }
+        let mat_opt = match which {
+            0 => lr.ctrl_mlp_down[ip],
+            1 => lr.ctrl_mlp_gain[ip],
+            _ => lr.ctrl_mlp_forget[ip],
+        };
+        let Some(mat) = mat_opt else {
+            return Ok(());
+        };
         self.backend
             .tsuki_gemm_abt_scale_add(lr.d_z, x, mat.a, m, in_f, mat.rank, 1.0, 0.0, s)?;
         self.backend
@@ -1151,6 +1195,96 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         }
         if let Some(tv) = tmp_v {
             dst.moe_tmp.extend_from_slice(&tv);
+        }
+        Ok(())
+    }
+
+    /// On-GPU Phase 0 (`U0`) and Stage 1 (`Q`) sketching for Loop Core MLP controllers
+    /// (`role == 3`: `controllers.mlp.down_weight`, `4`: `gain_weight`, `5`: `forget_weight`).
+    /// Stage 2B `(G, R)` accumulation runs directly inside `dream_relay_run` with zero stash VRAM.
+    pub(crate) fn dream_tap_capture_mlp_ctrl(
+        &self,
+        il: usize,
+        ip: usize,
+        ctrl_prep: DeviceBuf, // [m, 2*H]
+        ctrl_gate: DeviceBuf, // [m, R]
+        h: usize,
+        r: usize,
+    ) -> Result<()> {
+        let (lo, n_rows, seq_row_off, gpu_ptr) = {
+            let Some(tap) = self.dream_tap.as_ref() else {
+                return Ok(());
+            };
+            if !tap.logical_to_slot.contains_key(&il) {
+                return Ok(());
+            }
+            let Some((lo, hi)) = tap.chunk_overlap() else {
+                return Ok(());
+            };
+            let seq_row_off = (tap.chunk_pos0 + lo) - tap.cfg.pos_start;
+            (lo, hi - lo, seq_row_off, tap.gpu_stream)
+        };
+        let Some(ptr) = gpu_ptr else {
+            return Ok(());
+        };
+        let ctx = unsafe { &*ptr };
+        let targets = &ctx.phys_targets[ip];
+        if !targets.iter().any(|t| matches!(t.role, 3..=5)) {
+            return Ok(());
+        }
+        let s = self.tide.compute_stream;
+        let b = &*self.backend;
+        let prep_sl = ctrl_prep.slice(lo * (2 * h) * 4, n_rows * (2 * h) * 4);
+        let gate_sl = ctrl_gate.slice(lo * r * 4, n_rows * r * 4);
+        let sw_sl = ctx.d_row_sw.slice(seq_row_off * 4, n_rows * 4);
+
+        let gpu_proj_null = |x_buf: DeviceBuf, u0: DeviceBuf, in_f: usize, r0: usize| -> Result<()> {
+            if r0 == 0 {
+                return Ok(());
+            }
+            b.tsuki_gemm_ab(ctx.d_tmp_proj, x_buf, u0, n_rows, in_f, r0, 0.0, s)?;
+            b.tsuki_gemm_abt_scale_add(x_buf, ctx.d_tmp_proj, u0, n_rows, r0, in_f, -1.0, 1.0, s)
+        };
+
+        match ctx.op_for(ip >= self.cfg.loop_end_exclusive) {
+            GpuStreamOp::Phase0U0Sketch => {
+                for ts in targets {
+                    if !matches!(ts.role, 3..=5) {
+                        continue;
+                    }
+                    let g_sl = ctx.d_g_rand.slice(seq_row_off * ts.k_sk * 4, n_rows * ts.k_sk * 4);
+                    let (x_in, in_f) = if ts.role == 3 {
+                        (prep_sl, 2 * h)
+                    } else {
+                        (gate_sl, r)
+                    };
+                    b.tsuki_gemm_atb_add(ts.d_sk.unwrap(), x_in, g_sl, n_rows, in_f, ts.k_sk, s)?;
+                }
+            }
+            GpuStreamOp::Stage1QSketch | GpuStreamOp::Stage1QSketchFused => {
+                let row_sw_opt = if ctx.op == GpuStreamOp::Stage1QSketch {
+                    Some(sw_sl)
+                } else {
+                    None
+                };
+                for ts in targets {
+                    if !matches!(ts.role, 3..=5) {
+                        continue;
+                    }
+                    let g_sl = ctx.d_g_rand.slice(seq_row_off * ts.k_sk * 4, n_rows * ts.k_sk * 4);
+                    let (x_in, in_f) = if ts.role == 3 {
+                        (prep_sl, 2 * h)
+                    } else {
+                        (gate_sl, r)
+                    };
+                    b.tsuki_elem_prep(ctx.d_x_buf, x_in, None, None, row_sw_opt, n_rows, in_f, 1.0, 1, s)?;
+                    if let Some(u0) = ts.d_u0 {
+                        gpu_proj_null(ctx.d_x_buf, u0, in_f, ts.r0)?;
+                    }
+                    b.tsuki_gemm_atb_add(ts.d_sk.unwrap(), ctx.d_x_buf, g_sl, n_rows, in_f, ts.k_sk, s)?;
+                }
+            }
+            GpuStreamOp::Stage2BRelay | GpuStreamOp::Stage2BWoodbury | GpuStreamOp::RelayOnly => {}
         }
         Ok(())
     }
@@ -1728,4 +1862,245 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         }
         Ok(())
     }
+
+    /// Updates `controllers.mlp.{down,gain,forget}` of Loop Core physical layer `ip` in-place on GPU.
+    pub fn patch_layer_ctrl_mlp_weights(
+        &mut self,
+        ip: usize,
+        down_bf16: Option<&[u8]>,
+        gain_bf16: Option<&[u8]>,
+        forget_bf16: Option<&[u8]>,
+    ) -> Result<()> {
+        let Some(ref ctrls) = self.dense.layers[ip].controllers else {
+            return Ok(());
+        };
+        let ctrl = &ctrls[3];
+        let s = self.tide.compute_stream;
+        let b = self.backend.clone();
+
+        let upload_mat = |mat: &crate::weights::Fp8MatrixGpu, raw: &[u8]| -> Result<()> {
+            let upload_bytes_into = |dst: DeviceBuf, bytes: &[u8]| -> Result<()> {
+                let p = b.alloc_pinned(bytes.len().max(4))?;
+                let r = (|| -> Result<()> {
+                    unsafe {
+                        let sl = b.pinned_as_mut_slice(p)?;
+                        sl[..bytes.len()].copy_from_slice(bytes);
+                    }
+                    b.memcpy_h2d_async(dst, 0, p, 0, bytes.len(), s)?;
+                    b.sync_stream(s)
+                })();
+                let _ = b.free_pinned(p);
+                r
+            };
+            if mat.is_bf16 {
+                upload_bytes_into(mat.data, raw)
+            } else {
+                let (fp8, scales) = quantize_bf16_bytes_to_fp8_rows(raw, mat.n_rows, mat.k_cols);
+                upload_bytes_into(mat.data, &fp8)?;
+                let sb: &[u8] = unsafe {
+                    std::slice::from_raw_parts(scales.as_ptr() as *const u8, scales.len() * 4)
+                };
+                upload_bytes_into(mat.row_scales, sb)
+            }
+        };
+
+        if let Some(raw) = down_bf16 {
+            upload_mat(&ctrl.down, raw)?;
+        }
+        if let Some(raw) = gain_bf16 {
+            upload_mat(&ctrl.gain, raw)?;
+        }
+        if let Some(raw) = forget_bf16 {
+            upload_mat(&ctrl.forget, raw)?;
+        }
+        Ok(())
+    }
+
+    /// Hot-reloads all Inkling-2-Mini Tsuki target projections (`wo_ud`, `gate_attn`, and `mlp.gate`
+    /// router across all 24 physical layers) directly in-place on GPU from the base checkpoint plus
+    /// an optional LoRA overlay (`None` / `"none"` restores clean base weights).
+    /// Zero VRAM reallocation, zero MoE expert cache eviction, flushes all lane KV states.
+    pub fn reload_overlay(
+        &mut self,
+        model_dir: &Path,
+        overlay_spec: Option<&str>,
+    ) -> Result<Inkling2OverlayReloadReport> {
+        let t0 = Instant::now();
+        let sf_path = model_dir.join("model-00001-of-00001.safetensors");
+        let hdr = inspect_safetensors_header(&sf_path)?;
+        let data_base = 8u64 + hdr.header_len;
+        let mut file = File::open(&sf_path)?;
+        let overlay = DenseOverlay::from_spec(overlay_spec)?;
+
+        let s = self.tide.compute_stream;
+        let b = self.backend.clone();
+        let staging = b.alloc_pinned(32 * 1024 * 1024)?;
+
+        let mut applied = 0usize;
+        let mut reloaded_targets = 0usize;
+
+        let upload_res = (|| -> Result<()> {
+            let upload_bytes_into = |dst: DeviceBuf, bytes: &[u8]| -> Result<()> {
+                let chunk_cap = staging.size_bytes;
+                let mut off = 0usize;
+                while off < bytes.len() {
+                    let take = (bytes.len() - off).min(chunk_cap);
+                    unsafe {
+                        let sl = b.pinned_as_mut_slice(staging)?;
+                        sl[..take].copy_from_slice(&bytes[off..off + take]);
+                    }
+                    b.memcpy_h2d_async(dst, off, staging, 0, take, s)?;
+                    b.sync_stream(s)?;
+                    off += take;
+                }
+                Ok(())
+            };
+
+            for ip in 0..self.dense.layers.len() {
+                let layer = &self.dense.layers[ip];
+
+                // 1. `attn.wo_ud.weight`
+                let wo_key = format!("model.llm.layers.{ip}.attn.wo_ud.weight");
+                let mut wo_raw = read_raw_bytes(&mut file, &hdr, data_base, &wo_key)?;
+                if let Some(ref ov) = overlay {
+                    if ov.apply_bf16(&wo_key, &mut wo_raw, layer.wo.n_rows, layer.wo.k_cols) {
+                        applied += 1;
+                    }
+                }
+                if layer.wo.is_bf16 {
+                    upload_bytes_into(layer.wo.data, &wo_raw)?;
+                } else {
+                    let (fp8, scales) =
+                        quantize_bf16_bytes_to_fp8_rows(&wo_raw, layer.wo.n_rows, layer.wo.k_cols);
+                    upload_bytes_into(layer.wo.data, &fp8)?;
+                    let sb: &[u8] = unsafe {
+                        std::slice::from_raw_parts(scales.as_ptr() as *const u8, scales.len() * 4)
+                    };
+                    upload_bytes_into(layer.wo.row_scales, sb)?;
+                }
+                reloaded_targets += 1;
+
+                // 2. `attn.gate_attn.weight`
+                let ga_key = format!("model.llm.layers.{ip}.attn.gate_attn.weight");
+                let mut ga_raw = read_raw_bytes(&mut file, &hdr, data_base, &ga_key)?;
+                if let Some(ref ov) = overlay {
+                    if ov.apply_bf16(
+                        &ga_key,
+                        &mut ga_raw,
+                        layer.gate_attn.n_rows,
+                        layer.gate_attn.k_cols,
+                    ) {
+                        applied += 1;
+                    }
+                }
+                if layer.gate_attn.is_bf16 {
+                    upload_bytes_into(layer.gate_attn.data, &ga_raw)?;
+                } else {
+                    let (fp8, scales) = quantize_bf16_bytes_to_fp8_rows(
+                        &ga_raw,
+                        layer.gate_attn.n_rows,
+                        layer.gate_attn.k_cols,
+                    );
+                    upload_bytes_into(layer.gate_attn.data, &fp8)?;
+                    let sb: &[u8] = unsafe {
+                        std::slice::from_raw_parts(scales.as_ptr() as *const u8, scales.len() * 4)
+                    };
+                    upload_bytes_into(layer.gate_attn.row_scales, sb)?;
+                }
+                reloaded_targets += 1;
+
+                // 3. `mlp.gate.weight` (F32 router weight)
+                let rt_key = format!("model.llm.layers.{ip}.mlp.gate.weight");
+                let mut rt_f32 = read_f32_vec(&mut file, &hdr, data_base, &rt_key)?;
+                if let Some(ref ov) = overlay {
+                    if ov.apply_f32(&rt_key, &mut rt_f32) {
+                        applied += 1;
+                    }
+                }
+                let rb: &[u8] = unsafe {
+                    std::slice::from_raw_parts(rt_f32.as_ptr() as *const u8, rt_f32.len() * 4)
+                };
+                upload_bytes_into(layer.router_weight, rb)?;
+                reloaded_targets += 1;
+
+                // 4. Loop Core `controllers.mlp.{down,gain,forget}_weight` (physical layers 6..17)
+                if let Some(ref ctrls) = layer.controllers {
+                    let ctrl = &ctrls[3];
+                    for (suffix, mat) in [
+                        ("down_weight", &ctrl.down),
+                        ("gain_weight", &ctrl.gain),
+                        ("forget_weight", &ctrl.forget),
+                    ] {
+                        let key = format!("model.llm.layers.{ip}.controllers.mlp.{suffix}");
+                        let mut raw = read_raw_bytes(&mut file, &hdr, data_base, &key)?;
+                        if let Some(ref ov) = overlay {
+                            if ov.apply_bf16(&key, &mut raw, mat.n_rows, mat.k_cols) {
+                                applied += 1;
+                            }
+                        }
+                        if mat.is_bf16 {
+                            upload_bytes_into(mat.data, &raw)?;
+                        } else {
+                            let (fp8, scales) =
+                                quantize_bf16_bytes_to_fp8_rows(&raw, mat.n_rows, mat.k_cols);
+                            upload_bytes_into(mat.data, &fp8)?;
+                            let sb: &[u8] = unsafe {
+                                std::slice::from_raw_parts(
+                                    scales.as_ptr() as *const u8,
+                                    scales.len() * 4,
+                                )
+                            };
+                            upload_bytes_into(mat.row_scales, sb)?;
+                        }
+                        reloaded_targets += 1;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        let _ = b.free_pinned(staging);
+        upload_res?;
+
+        // Flush every lane's live KV state so no stale pre-reload activations remain.
+        let prev_lane = self.active_lane();
+        for l in 0..self.num_lanes() {
+            self.select_lane(l);
+            self.reset_sequence()?;
+        }
+        self.select_lane(prev_lane);
+
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (overlay_path, total_keys) = match &overlay {
+            Some(ov) => (Some(ov.path.display().to_string()), ov.len()),
+            None => (None, 0),
+        };
+        if let Some(ref p) = overlay_path {
+            eprintln!(
+                "[inkling2-overlay] Hot-reloaded {applied}/{total_keys} LoRA deltas ({reloaded_targets} dense targets) from {p} in {elapsed_ms:.0} ms"
+            );
+        } else {
+            eprintln!(
+                "[inkling2-overlay] Hot-reloaded clean base weights ({reloaded_targets} dense targets, overlay cleared) in {elapsed_ms:.0} ms"
+            );
+        }
+
+        Ok(Inkling2OverlayReloadReport {
+            overlay_path,
+            applied,
+            total_keys,
+            reloaded_targets,
+            elapsed_ms,
+        })
+    }
+}
+
+/// Summary returned by [`Inkling2Engine::reload_overlay`].
+#[derive(Debug, Clone)]
+pub struct Inkling2OverlayReloadReport {
+    pub overlay_path: Option<String>,
+    pub applied: usize,
+    pub total_keys: usize,
+    pub reloaded_targets: usize,
+    pub elapsed_ms: f64,
 }
