@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chat</title>
+<style>
+/* Same specimen-plate theme as expert_map.html: serif type, gray stage, ink tones.
+   A slim chat page over POST /v1/chat/completions (SSE): no build step, no external assets. */
+:root {
+  color-scheme: dark;
+  --page: #34373a; --panel: #3a3d41; --field-hi: #4a4e53; --field-lo: #2f3134; --fog: #3d4044;
+  --rule: #4f5459; --rule-2: #5e6369;
+  --ink: #f1ebdd; --ink-2: #d2cbbc; --muted: #a59f92; --faint: #7f7b72;
+  --cell: #b3ab9b; --cell-off: #27292c; --fibre: #f6eedb;
+  --miss: #e8749f; --read: #a493f5; --load: #5fd08f;
+  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", "URW Palladio L", P052, Georgia, "DejaVu Serif", serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--page); color: var(--ink); }
+body { font: 15px/1.45 var(--serif); font-variant-numeric: lining-nums tabular-nums; }
+button, input, textarea, select { font: inherit; color: inherit; }
+:focus-visible { outline: 1.5px solid var(--ink); outline-offset: 2px; }
+[hidden] { display: none !important; }
+
+.page { max-width: 980px; margin: 0 auto; padding: 18px 24px 12px; display: grid;
+        grid-template-rows: auto minmax(0, 1fr) auto auto auto; height: 100vh; }
+
+header { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 28px; padding-bottom: 10px; border-bottom: 1px solid var(--rule); }
+h1 { margin: 0; font-weight: 400; font-size: 30px; letter-spacing: .01em; line-height: 1.1; }
+.sub { margin: 3px 0 0; color: var(--ink-2); font-size: 14.5px; }
+.sub i { color: var(--muted); }
+.ctl { margin-left: auto; display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: baseline; font-size: 13.5px; color: var(--muted); }
+.opt { display: inline-flex; gap: 2px; align-items: baseline; }
+.opt button, .opt a { background: none; border: 0; padding: 0 3px; cursor: pointer; color: var(--muted); font-style: italic; text-decoration: none; }
+.opt a:hover, .opt button:hover { color: var(--ink); }
+.pill { background: none; border: 1px solid var(--rule-2); border-radius: 12px; padding: 0 10px; cursor: pointer; color: var(--ink-2); font-style: italic; }
+.pill:hover { color: var(--ink); border-color: var(--ink-2); }
+.pill:disabled { opacity: .4; cursor: default; }
+
+main { overflow-y: auto; padding: 14px 2px; scrollbar-width: thin; min-height: 0; }
+#empty { color: var(--muted); font-style: italic; text-align: center; margin: 18vh 0; }
+.msg { margin: 0 0 14px; }
+.msg .meta { display: flex; gap: 10px; align-items: baseline; font-size: 12.5px; color: var(--muted);
+             font-variant: small-caps; letter-spacing: .06em; text-transform: lowercase; margin-bottom: 3px; }
+.msg .meta .copy { margin-left: auto; background: none; border: 0; padding: 0 3px; cursor: pointer; color: var(--faint); font-style: italic; }
+.msg .meta .copy:hover { color: var(--ink); }
+.msg .body { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 9px 13px; overflow-wrap: anywhere; }
+.msg.user .body { background: var(--field-lo); }
+.msg.error .body { border-color: var(--miss); color: var(--ink-2); }
+.msg p { margin: 0 0 .7em; } .msg p:last-child { margin-bottom: 0; }
+.msg h1, .msg h2, .msg h3, .msg h4 { font-weight: 600; margin: .6em 0 .3em; }
+.msg ul { margin: .2em 0 .7em; padding-left: 22px; }
+.msg pre { background: var(--field-lo); border: 1px solid var(--rule); border-radius: 4px; padding: 8px 11px;
+           overflow-x: auto; font-size: 13px; line-height: 1.4; margin: .4em 0 .8em; }
+.msg code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: .88em; }
+.msg .body code { background: rgba(0,0,0,.18); border-radius: 3px; padding: 0 4px; }
+.msg pre code { background: none; padding: 0; }
+.msg a { color: var(--read); }
+details.reason { margin-bottom: 6px; }
+details.reason summary { cursor: pointer; color: var(--faint); font-style: italic; font-size: 13px; }
+details.reason .rbody { color: var(--muted); font-style: italic; white-space: pre-wrap; overflow-wrap: anywhere;
+                        border-left: 2px solid var(--rule-2); padding: 4px 0 4px 10px; margin-top: 4px; }
+.toolnote { color: var(--faint); font-style: italic; font-size: 13px; margin-top: 4px; }
+
+details.data { padding: 4px 2px; color: var(--ink-2); }
+details.data summary { cursor: pointer; font-variant: small-caps; letter-spacing: .06em; text-transform: lowercase; color: var(--muted); padding: 6px 0; }
+.setgrid { display: grid; grid-template-columns: 130px 1fr; gap: 7px 12px; align-items: start; padding: 4px 0 8px; font-size: 13.5px; }
+.setgrid label { color: var(--muted); font-variant: small-caps; letter-spacing: .06em; text-transform: lowercase; padding-top: 3px; }
+.setgrid input, .setgrid textarea, .setgrid select { background: var(--page); border: 1px solid var(--rule-2); border-radius: 4px; padding: 3px 7px; font-size: 13px; width: 100%; }
+.setgrid textarea { resize: vertical; min-height: 52px; }
+
+#keyform { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; color: var(--ink-2); padding: 6px 2px; }
+#keyform input { background: var(--page); border: 1px solid var(--rule-2); border-radius: 4px; padding: 2px 7px; width: 22ch; font-size: 13px; }
+#keyform button { background: none; border: 1px solid var(--rule-2); border-radius: 12px; padding: 1px 10px; cursor: pointer; font-style: italic; font-size: 13px; }
+
+#composer { display: flex; gap: 8px; align-items: flex-end; border-top: 1px solid var(--rule); padding-top: 10px; }
+#input { flex: 1; background: var(--panel); border: 1px solid var(--rule-2); border-radius: 6px; padding: 8px 11px;
+         resize: none; max-height: 38vh; line-height: 1.45; }
+#input::placeholder { color: var(--faint); font-style: italic; }
+
+footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 20px; padding: 8px 0 0; margin-top: 8px;
+         border-top: 1px solid var(--rule); font-size: 13px; color: var(--muted); font-style: italic; }
+#status.bad { color: var(--miss); font-style: normal; }
+
+@media (max-width: 700px) {
+  .page { padding: 14px 14px 10px; }
+  .setgrid { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <div>
+      <h1>Chat</h1>
+      <p class="sub"><i>smalltide ·</i> <span id="model">the served model</span></p>
+    </div>
+    <nav class="ctl" aria-label="Chat controls">
+      <span class="opt"><a href="/expert-map">expert map</a></span>
+      <button type="button" class="pill" id="newchat">new chat</button>
+      <button type="button" class="pill" id="export">export</button>
+    </nav>
+  </header>
+
+  <main id="messages" aria-live="polite">
+    <div id="empty">Ask the served model anything.<br>Enter sends, Shift+Enter adds a line.</div>
+  </main>
+
+  <details class="data" id="settings">
+    <summary>settings</summary>
+    <div class="setgrid">
+      <label for="sys">system</label>
+      <textarea id="sys" placeholder="(none)"></textarea>
+      <label for="temp">temperature</label>
+      <input id="temp" type="number" min="0" max="2" step="0.05" value="0.6">
+      <label for="maxtok">max tokens</label>
+      <input id="maxtok" type="number" min="0" step="1" placeholder="server default">
+      <label for="effort">reasoning effort</label>
+      <select id="effort">
+        <option value="none">none</option>
+        <option value="low">low</option>
+        <option value="medium">medium</option>
+        <option value="high">high</option>
+      </select>
+    </div>
+  </details>
+
+  <form id="keyform" hidden>
+    <label for="keyin">This server wants an API key:</label>
+    <input id="keyin" type="password" autocomplete="off"><button>use key</button>
+  </form>
+
+  <div id="composer">
+    <textarea id="input" rows="1" placeholder="Message the model…" aria-label="Message"></textarea>
+    <button type="button" class="pill" id="send">send</button>
+    <button type="button" class="pill" id="stop" hidden>stop</button>
+  </div>
+
+  <footer>
+    <span id="status" role="status">connecting</span>
+    <span id="usage"></span>
+  </footer>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let key = "";
+try { key = sessionStorage.getItem("smalltide-key") || ""; } catch (e) {}   // shared with /expert-map
+const headers = () => key ? { Authorization: "Bearer " + key } : {};
+const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+// ------------------------------------------------------------- tiny markdown
+function inline(s) {  // s is already HTML-escaped
+  return s
+    .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/(?<!\*)\*([^*\n]+)\*/g, "<em>$1</em>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+}
+function mdBlock(s) {
+  if (!s.trim()) return "";
+  let html = "", para = [], list = null;
+  const flushPara = () => { if (para.length) { html += "<p>" + para.map(inline).join("<br>") + "</p>"; para = []; } };
+  const flushList = () => { if (list) { html += "<ul>" + list.map(x => "<li>" + inline(x) + "</li>").join("") + "</ul>"; list = null; } };
+  for (const ln of esc(s).split("\n")) {
+    const h = ln.match(/^(#{1,4})\s+(.*)$/), li = ln.match(/^\s*[-*]\s+(.*)$/);
+    if (h) { flushPara(); flushList(); html += "<h" + h[1].length + ">" + inline(h[2]) + "</h" + h[1].length + ">"; }
+    else if (li) { flushPara(); (list = list || []).push(li[1]); }
+    else if (!ln.trim()) { flushPara(); flushList(); }
+    else { flushList(); para.push(ln); }
+  }
+  flushPara(); flushList();
+  return html;
+}
+function md(src) {  // fenced code blocks first, prose through mdBlock
+  let out = "", rest = src || "";
+  while (rest) {
+    const i = rest.indexOf("```");
+    if (i < 0) { out += mdBlock(rest); break; }
+    out += mdBlock(rest.slice(0, i));
+    const after = rest.slice(i + 3), nl = after.indexOf("\n"), start = nl >= 0 ? nl + 1 : 0;
+    const j = after.indexOf("```", start);
+    out += "<pre><code>" + esc(j < 0 ? after.slice(start) : after.slice(start, j)) + "</code></pre>";
+    if (j < 0) break;
+    rest = after.slice(j + 3);
+  }
+  return out;
+}
+
+// ------------------------------------------------------------- state
+let history = [], model = null, busy = false, controller = null;
+const settings = { system: "", temp: "0.6", maxtok: "", effort: "none" };
+try {
+  const saved = JSON.parse(localStorage.getItem("smalltide-chat") || "null");
+  if (saved) {
+    if (Array.isArray(saved.history)) history = saved.history.filter(m => m && (m.role === "user" || m.role === "assistant"));
+    Object.assign(settings, saved.settings || {});
+  }
+} catch (e) {}
+function save() {
+  settings.system = $("sys").value; settings.temp = $("temp").value;
+  settings.maxtok = $("maxtok").value; settings.effort = $("effort").value;
+  try { localStorage.setItem("smalltide-chat", JSON.stringify({ history, settings })); } catch (e) {}
+}
+function status(msg, bad) { const s = $("status"); s.textContent = msg; s.className = bad ? "bad" : ""; }
+const nearBottom = () => { const m = $("messages"); return m.scrollHeight - m.scrollTop - m.clientHeight < 140; };
+const toBottom = () => { const m = $("messages"); m.scrollTop = m.scrollHeight; };
+
+// ------------------------------------------------------------- rendering
+function renderMessage(m, final) {
+  const el = document.createElement("div");
+  el.className = "msg " + m.role;
+  const meta = document.createElement("div"); meta.className = "meta";
+  const who = document.createElement("span"); who.textContent = m.role === "user" ? "you" : (model || "assistant");
+  meta.appendChild(who);
+  if (m.content) {
+    const copy = document.createElement("button");
+    copy.type = "button"; copy.className = "copy"; copy.textContent = "copy";
+    copy.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(m.content); copy.textContent = "copied"; }
+      catch (e) { copy.textContent = "select text to copy"; }
+      setTimeout(() => copy.textContent = "copy", 1200);
+    });
+    meta.appendChild(copy);
+  }
+  const body = document.createElement("div"); body.className = "body";
+  let reason = null, reasonBody = null;
+  if (m.role === "assistant" && m.reasoning) {
+    reason = document.createElement("details"); reason.className = "reason";
+    const sum = document.createElement("summary"); sum.textContent = "thinking";
+    reasonBody = document.createElement("div"); reasonBody.className = "rbody"; reasonBody.textContent = m.reasoning;
+    reason.append(sum, reasonBody); body.appendChild(reason);
+  }
+  const text = document.createElement("div"); text.className = "text";
+  if (final && m.role === "assistant") text.innerHTML = md(m.content || "");
+  else text.textContent = m.content || "";
+  body.appendChild(text);
+  const note = document.createElement("div"); note.className = "toolnote"; note.hidden = true;
+  body.appendChild(note);
+  el.append(meta, body);
+  $("messages").appendChild(el);
+  $("empty").hidden = true;
+  return { el, text, reason, reasonBody, note };
+}
+function renderError(msg) {
+  const el = renderMessage({ role: "assistant", content: "" }, false);
+  el.el.className = "msg assistant error";
+  el.el.querySelector(".meta span").textContent = "error";
+  el.text.textContent = msg;
+  return el;
+}
+
+// ------------------------------------------------------------- sending (SSE stream)
+async function send() {
+  if (busy) return;
+  const text = $("input").value.trim();
+  if (!text) return;
+  save();
+  history.push({ role: "user", content: text });
+  renderMessage(history[history.length - 1], true);
+  $("input").value = ""; autosize(); save(); toBottom();
+
+  const asst = { role: "assistant", content: "", reasoning: "" };
+  const view = renderMessage(asst, false);
+  busy = true; controller = new AbortController();
+  $("send").hidden = true; $("stop").hidden = false; $("usage").textContent = "";
+  status("generating…");
+
+  const payload = { stream: true, messages: [], temperature: parseFloat($("temp").value) || 0 };
+  if (settings.system.trim()) payload.messages.push({ role: "system", content: settings.system });
+  for (const m of history) payload.messages.push({ role: m.role, content: m.content });
+  if (model) payload.model = model;
+  const mt = parseInt($("maxtok").value, 10);
+  if (mt > 0) payload.max_tokens = mt;
+  payload.reasoning_effort = $("effort").value;
+
+  let usage = null, errMsg = null, stopped = false, sawDone = false;
+  try {
+    const r = await fetch("/v1/chat/completions", {
+      method: "POST", signal: controller.signal,
+      headers: { "Content-Type": "application/json", ...headers() },
+      body: JSON.stringify(payload),
+    });
+    if (r.status === 401) { $("keyform").hidden = false; throw new Error("waiting for an API key (see above)"); }
+    if (!r.ok) {
+      let msg = "the server answered " + r.status;
+      try { msg = (await r.json()).error.message || msg; } catch (e) {}
+      throw new Error(msg);
+    }
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    outer:
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+        if (!line.startsWith("data:")) continue;              // skips ": keepalive" etc.
+        const data = line.slice(5).trim();
+        if (data === "[DONE]") { sawDone = true; break outer; }
+        let obj; try { obj = JSON.parse(data); } catch (e) { continue; }
+        if (obj.error) { errMsg = (obj.error && obj.error.message) || "server error"; continue; }
+        if (obj.usage) usage = obj.usage;
+        const ch = obj.choices && obj.choices[0];
+        if (!ch) continue;
+        const d = ch.delta || {};
+        if (d.reasoning_content) {
+          asst.reasoning += d.reasoning_content;
+          if (!view.reason) {  // first thinking chunk: build the collapsible in place
+            view.reason = document.createElement("details"); view.reason.className = "reason"; view.reason.open = true;
+            const sum = document.createElement("summary"); sum.textContent = "thinking";
+            view.reasonBody = document.createElement("div"); view.reasonBody.className = "rbody";
+            view.reason.append(sum, view.reasonBody);
+            view.text.before(view.reason);
+          }
+          view.reasonBody.textContent = asst.reasoning;
+        }
+        if (d.content) {
+          asst.content += d.content;
+          view.text.textContent = asst.content;
+          if (view.reason) view.reason.open = false;          // collapse thinking once the answer starts
+        }
+        if (d.tool_calls && d.tool_calls.length) {
+          const tc = d.tool_calls[0], nm = tc.function && tc.function.name;
+          if (nm) { view.note.hidden = false; view.note.textContent = "[tool call: " + nm + "]"; }
+        }
+      }
+      if (nearBottom()) toBottom();
+    }
+  } catch (e) {
+    if (e.name === "AbortError") stopped = true; else errMsg = e.message || String(e);
+  } finally {
+    busy = false; controller = null;
+    $("send").hidden = false; $("stop").hidden = true;
+  }
+
+  if (errMsg && !asst.content && !asst.reasoning) {
+    view.el.remove();
+    if (!history.length) $("empty").hidden = false;
+    renderError(errMsg);
+    status("error", true);
+  } else {
+    if (stopped) asst.content += "\n\n[stopped]";
+    history.push(asst); save();
+    view.text.innerHTML = md(asst.content);
+    if (errMsg) { view.note.hidden = false; view.note.textContent = "[error: " + errMsg + "]"; }
+    else if (!sawDone && !stopped) { view.note.hidden = false; view.note.textContent = "[stream ended early]"; }
+    if (usage) $("usage").textContent =
+      usage.prompt_tokens + " prompt · " + usage.completion_tokens + " completion tokens" +
+      (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens ? " · " + usage.prompt_tokens_details.cached_tokens + " cached" : "");
+    status(errMsg ? "error" : "ready", !!errMsg);
+  }
+  toBottom();
+  $("input").focus();
+}
+
+// ------------------------------------------------------------- wiring
+function autosize() { const t = $("input"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, window.innerHeight * 0.38) + "px"; }
+$("input").addEventListener("input", autosize);
+$("input").addEventListener("keydown", ev => {
+  if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send(); }
+});
+$("send").addEventListener("click", send);
+$("stop").addEventListener("click", () => { if (controller) controller.abort(); });
+$("newchat").addEventListener("click", () => {
+  if (controller) controller.abort();
+  history = []; save();
+  $("messages").querySelectorAll(".msg").forEach(el => el.remove());
+  $("empty").hidden = false; $("usage").textContent = "";
+  $("input").focus();
+});
+$("export").addEventListener("click", () => {
+  const blob = new Blob([JSON.stringify({ exported_at: new Date().toISOString(), model, messages: history }, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = "smalltide-chat.json"; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+});
+const useKey = v => { key = v.trim(); try { sessionStorage.setItem("smalltide-key", key); } catch (e) {} };
+$("keyform").addEventListener("submit", ev => { ev.preventDefault(); useKey($("keyin").value); loadModel(); });
+for (const id of ["sys", "temp", "maxtok", "effort"]) $(id).addEventListener("change", save);
+
+// restore settings + conversation, then ask the server who it serves
+$("sys").value = settings.system; $("temp").value = settings.temp;
+$("maxtok").value = settings.maxtok; $("effort").value = settings.effort;
+for (const m of history) renderMessage(m, true);
+if (history.length) $("empty").hidden = true;
+
+async function loadModel() {
+  try {
+    const r = await fetch("/v1/models", { headers: headers(), cache: "no-store" });
+    if (r.status === 401) { $("keyform").hidden = false; status("waiting for an API key", true); return; }
+    if (!r.ok) throw new Error("the server answered " + r.status);
+    const d = await r.json();
+    model = d.data && d.data[0] && d.data[0].id || null;
+    $("model").textContent = model || "the served model";
+    if (!busy) status("ready");
+  } catch (e) { status("server unreachable — is smalltide serve running?", true); }
+}
+loadModel();
+autosize();
+</script>
+</body>
+</html>
