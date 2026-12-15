@@ -113,6 +113,25 @@ body.dragging #composer { outline: 1.5px dashed var(--load); outline-offset: 4px
          resize: none; max-height: 38vh; line-height: 1.45; }
 #input::placeholder { color: var(--faint); font-style: italic; }
 
+.msg .meta .act { background: none; border: 0; padding: 0 3px; cursor: pointer; color: var(--faint); font-style: italic; }
+.msg .meta .act:hover { color: var(--ink); }
+.msg .meta .perf { color: var(--faint); letter-spacing: 0; text-transform: none; font-style: italic; }
+.msg .meta .copy { margin-left: 0; }
+.msg .meta > :nth-child(2) { margin-left: auto; }
+.msg pre { position: relative; }
+.codebtns { position: absolute; top: 6px; right: 6px; display: flex; gap: 4px; }
+.codebtns button { background: var(--panel); border: 1px solid var(--rule-2); border-radius: 10px; padding: 0 8px;
+                   cursor: pointer; color: var(--muted); font-style: italic; font-size: 12px; }
+.codebtns button:hover { color: var(--ink); }
+iframe.htmlprev { width: 100%; height: 340px; border: 1px solid var(--rule-2); border-radius: 6px; margin-top: 8px; background: var(--field-lo); }
+.msg .tblwrap { overflow-x: auto; margin: .3em 0 .8em; }
+.msg table { border-collapse: collapse; font-size: 13.5px; }
+.msg th, .msg td { border: 1px solid var(--rule); padding: 4px 10px; text-align: left; }
+.msg th { background: var(--field-lo); font-weight: 600; }
+.editbox { width: 100%; background: var(--field-lo); border: 1px solid var(--rule-2); border-radius: 6px; padding: 8px 11px; resize: vertical; min-height: 80px; }
+.editrow { display: flex; gap: 8px; margin-top: 6px; }
+.presetbtns { display: inline-flex; gap: 6px; margin-left: 8px; vertical-align: middle; }
+
 footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 20px; padding: 8px 0 0; margin-top: 8px;
          border-top: 1px solid var(--rule); font-size: 13px; color: var(--muted); font-style: italic; }
 #status.bad { color: var(--miss); font-style: normal; }
@@ -133,7 +152,10 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
     <nav class="ctl" aria-label="Chat controls">
       <span class="opt"><a href="/expert-map">expert map</a></span>
       <button type="button" class="pill" id="newchat">new chat</button>
+      <button type="button" class="pill" id="import">import</button>
       <button type="button" class="pill" id="export">export</button>
+      <button type="button" class="pill" id="exportmd">export .md</button>
+      <input type="file" id="importfile" accept=".json,application/json" hidden>
     </nav>
   </header>
 
@@ -144,10 +166,20 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
   <details class="data" id="settings">
     <summary>settings</summary>
     <div class="setgrid">
+      <label for="preset">preset</label>
+      <div>
+        <select id="preset" style="width:auto;max-width:60%"></select>
+        <span class="presetbtns">
+          <button type="button" class="pill" id="presetsave" title="Save the current fields as a preset">save current</button>
+          <button type="button" class="pill" id="presetdel" title="Delete the selected user preset">delete</button>
+        </span>
+      </div>
       <label for="sys">system</label>
       <textarea id="sys" placeholder="(none)"></textarea>
       <label for="temp">temperature</label>
       <input id="temp" type="number" min="0" max="2" step="0.05" value="0.6">
+      <label for="topp">top p</label>
+      <input id="topp" type="number" min="0.01" max="1" step="0.01" value="0.95">
       <label for="maxtok">max tokens</label>
       <input id="maxtok" type="number" min="0" step="1" placeholder="server default">
       <label for="effort">reasoning effort</label>
@@ -202,10 +234,34 @@ function mdBlock(s) {
   let html = "", para = [], list = null;
   const flushPara = () => { if (para.length) { html += "<p>" + para.map(inline).join("<br>") + "</p>"; para = []; } };
   const flushList = () => { if (list) { html += "<ul>" + list.map(x => "<li>" + inline(x) + "</li>").join("") + "</ul>"; list = null; } };
-  for (const ln of esc(s).split("\n")) {
-    const h = ln.match(/^(#{1,4})\s+(.*)$/), li = ln.match(/^\s*[-*]\s+(.*)$/);
+  const lines = esc(s).split("\n");
+  const cells = ln => ln.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+  for (let li = 0; li < lines.length; li++) {
+    const ln = lines[li];
+    // GFM table: header row, ---|:--- separator row, then | body rows |
+    if (ln.includes("|") && li + 1 < lines.length && lines[li + 1].includes("-")) {
+      const head = cells(ln), sep = cells(lines[li + 1]);
+      const aligns = sep.map(c =>
+        /^:-+:$/.test(c) ? "center" : /^:-+$/.test(c) ? "left" : /^-+:$/.test(c) ? "right" : /^-+$/.test(c) ? "" : null);
+      if (head.length === sep.length && aligns.every(a => a !== null)) {
+        flushPara(); flushList();
+        const style = a => a ? ` style="text-align:${a}"` : "";
+        html += `<div class="tblwrap"><table><thead><tr>` +
+          head.map((c, ci) => `<th${style(aligns[ci])}>${inline(c)}</th>`).join("") + "</tr></thead><tbody>";
+        li += 2;
+        while (li < lines.length && lines[li].includes("|") && lines[li].trim()) {
+          const row = cells(lines[li]);
+          html += "<tr>" + head.map((_, ci) => `<td${style(aligns[ci])}>${inline(row[ci] || "")}</td>`).join("") + "</tr>";
+          li++;
+        }
+        li--;
+        html += "</tbody></table></div>";
+        continue;
+      }
+    }
+    const h = ln.match(/^(#{1,4})\s+(.*)$/), li2 = ln.match(/^\s*[-*]\s+(.*)$/);
     if (h) { flushPara(); flushList(); html += "<h" + h[1].length + ">" + inline(h[2]) + "</h" + h[1].length + ">"; }
-    else if (li) { flushPara(); (list = list || []).push(li[1]); }
+    else if (li2) { flushPara(); (list = list || []).push(li2[1]); }
     else if (!ln.trim()) { flushPara(); flushList(); }
     else { flushList(); para.push(ln); }
   }
@@ -499,10 +555,50 @@ function payloadMessage(m) {
   }
   return { role: m.role, content: m.content };
 }
+function fmtTok(n) { return n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") + "k" : String(Math.round(n)); }
+function perfText(p) {
+  if (!p) return "";
+  const bits = [];
+  if (p.ttft_s != null) bits.push(p.ttft_s.toFixed(1) + "s TTFT");
+  if (p.decode_tok_s) bits.push(Math.round(p.decode_tok_s) + " tok/s");
+  if (p.prompt_tok_s) bits.push(fmtTok(p.prompt_tok_s) + "/s prefill");
+  if (p.cached) bits.push(fmtTok(p.cached) + " cached");
+  return bits.join(" · ");
+}
+function contextText(usage, limit) {
+  if (!usage || !usage.prompt_tokens) return "";
+  let t = fmtTok(usage.prompt_tokens) + " prompt tok";
+  if (limit) t += " · " + Math.round(100 * usage.prompt_tokens / limit) + "% of " + limit.toLocaleString("en-US");
+  return t;
+}
+function importNormalize(list) {
+  const out = [];
+  for (const raw of list || []) {
+    if (!raw || (raw.role !== "user" && raw.role !== "assistant")) continue;
+    let text = "", images = [];
+    if (typeof raw.content === "string") text = raw.content;
+    else if (Array.isArray(raw.content)) {
+      for (const part of raw.content) {
+        if (typeof part === "string") text += part;
+        else if (part.type === "text" || part.type === "input_text") text += part.text || "";
+        else if (part.type === "image_url" || part.type === "image" || part.type === "input_image") {
+          const u = (part.image_url && part.image_url.url) || part.url || "";
+          if (u.startsWith("data:")) images.push(u);
+        }
+      }
+    }
+    const m = { role: raw.role, content: text };
+    if (images.length) m.images = images;
+    const reasoning = raw.reasoning_content || raw.reasoning;
+    if (reasoning) m.reasoning = reasoning;
+    out.push(m);
+  }
+  return out;
+}
 
 // ------------------------------------------------------------- state
-let history = [], attachments = [], model = null, busy = false, controller = null;
-const settings = { system: "", temp: "0.6", maxtok: "", effort: "none" };
+let history = [], attachments = [], model = null, contextLimit = null, busy = false, controller = null;
+const settings = { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "none" };
 try {
   const saved = JSON.parse(localStorage.getItem("smalltide-chat") || "null");
   if (saved) {
@@ -511,7 +607,7 @@ try {
   }
 } catch (e) {}
 function save() {
-  settings.system = $("sys").value; settings.temp = $("temp").value;
+  settings.system = $("sys").value; settings.temp = $("temp").value; settings.topp = $("topp").value;
   settings.maxtok = $("maxtok").value; settings.effort = $("effort").value;
   try { localStorage.setItem("smalltide-chat", JSON.stringify({ history, settings })); }
   catch (e) {  // quota: keep everything except image data (current session still has it)
@@ -525,10 +621,110 @@ function status(msg, bad) { const s = $("status"); s.textContent = msg; s.classN
 const nearBottom = () => { const m = $("messages"); return m.scrollHeight - m.scrollTop - m.clientHeight < 140; };
 const toBottom = () => { const m = $("messages"); m.scrollTop = m.scrollHeight; };
 
+// ------------------------------------------------------------- code blocks: copy + sandboxed HTML preview
+function isHtmlDoc(raw) {
+  const t = raw.trimStart().toLowerCase();
+  return t.startsWith("<!doctype") || t.startsWith("<html") || t.startsWith("<body") || t.startsWith("<head");
+}
+function enhanceBlocks(root) {
+  root.querySelectorAll("pre").forEach(pre => {
+    if (pre.querySelector(".codebtns")) return;
+    const code = pre.querySelector("code");
+    if (!code) return;
+    const raw = code.textContent;
+    const bar = document.createElement("div"); bar.className = "codebtns";
+    const mk = label => { const b = document.createElement("button"); b.type = "button"; b.textContent = label; return b; };
+    const cp = mk("copy");
+    cp.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(raw); cp.textContent = "copied"; }
+      catch (e) { cp.textContent = "copy failed"; }
+      setTimeout(() => cp.textContent = "copy", 1200);
+    });
+    bar.appendChild(cp);
+    if (isHtmlDoc(raw)) {
+      let frame = null;
+      const pv = mk("preview");
+      pv.addEventListener("click", () => {
+        if (!frame) {
+          frame = document.createElement("iframe");
+          frame.className = "htmlprev";
+          // Sandboxed: scripts allowed, but opaque origin (no access to this page's
+          // storage/DOM). Generated code can still fetch this origin's API (CORS *).
+          frame.setAttribute("sandbox", "allow-scripts");
+          frame.srcdoc = raw;
+          frame.title = "HTML preview";
+          pre.after(frame);
+        }
+        frame.hidden = !frame.hidden;
+        pv.textContent = frame.hidden ? "preview" : "hide";
+      });
+      bar.appendChild(pv);
+    }
+    pre.appendChild(bar);
+  });
+}
+
+// ------------------------------------------------------------- message actions (linear edit/regen/continue, no branching)
+function findEl(m) { return Array.from(document.querySelectorAll("#messages .msg")).find(el => el._msg === m); }
+function truncateFrom(idx) {
+  history.length = idx;
+  document.querySelectorAll("#messages .msg").forEach(el => {
+    if (history.indexOf(el._msg) < 0) el.remove();
+  });
+}
+function editUser(m, view) {
+  if (busy) return;
+  const ed = document.createElement("div");
+  const ta = document.createElement("textarea");
+  ta.className = "editbox"; ta.value = m.content; ta.rows = Math.min(12, Math.max(2, m.content.split("\n").length));
+  const row = document.createElement("div"); row.className = "editrow";
+  const saveB = document.createElement("button"); saveB.type = "button"; saveB.className = "pill"; saveB.textContent = "save & resend";
+  const cancelB = document.createElement("button"); cancelB.type = "button"; cancelB.className = "pill"; cancelB.textContent = "cancel";
+  row.append(saveB, cancelB);
+  ed.append(ta, row);
+  view.text.style.display = "none";
+  view.text.after(ed);
+  ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+  cancelB.addEventListener("click", () => { ed.remove(); view.text.style.display = ""; });
+  saveB.addEventListener("click", () => {
+    const idx = history.indexOf(m);
+    if (idx < 0) return;
+    const hadImages = m.images && m.images.length;
+    truncateFrom(idx);
+    $("input").value = ta.value.trim();
+    attachments = []; renderAttachments();
+    if (hadImages) status("note: images from the original message are not re-sent", true);
+    save();
+    send();
+  });
+}
+async function regenerate(m) {
+  if (busy || m.role !== "assistant") return;
+  const idx = history.indexOf(m);
+  if (idx < 0) return;
+  truncateFrom(idx);
+  const asst = { role: "assistant", content: "", reasoning: "" };
+  await generate(asst, renderMessage(asst, false), false);
+}
+async function continueMsg(m) {
+  if (busy || m.role !== "assistant") return;
+  if (history[history.length - 1] !== m) { status("continue works on the last answer only", true); return; }
+  const el = findEl(m);
+  if (!el || !el._v) return;
+  const view = el._v;
+  view.rawOn = false;
+  el.querySelectorAll(".act").forEach(b => { if (b.textContent === "rendered") b.textContent = "raw"; });
+  view.text.innerHTML = "";
+  view.text.textContent = m.content;
+  if (view.reason && view.reasonBody) view.reasonBody.textContent = m.reasoning || "";
+  await generate(m, view, true);
+}
+
 // ------------------------------------------------------------- rendering
 function renderMessage(m, final) {
   const el = document.createElement("div");
   el.className = "msg " + m.role;
+  el._msg = m;
   const meta = document.createElement("div"); meta.className = "meta";
   const who = document.createElement("span"); who.textContent = m.role === "user" ? "you" : (model || "assistant");
   meta.appendChild(who);
@@ -542,6 +738,28 @@ function renderMessage(m, final) {
     });
     meta.appendChild(copy);
   }
+  const perf = document.createElement("span"); perf.className = "perf"; perf.textContent = perfText(m.perf || null);
+  meta.appendChild(perf);
+  const act = (label, title, fn) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "act"; b.textContent = label; b.title = title;
+    b.addEventListener("click", fn);
+    meta.appendChild(b);
+    return b;
+  };
+  if (m.role === "user") {
+    act("edit", "edit & resend from here (drops later messages)", () => { const v = el._v; if (v) editUser(m, v); });
+  } else {
+    act("raw", "toggle raw markdown", ev => {
+      const v = el._v; if (!v || busy || !m.content) return;
+      v.rawOn = !v.rawOn;
+      ev.currentTarget.textContent = v.rawOn ? "rendered" : "raw";
+      if (v.rawOn) v.text.textContent = m.content;
+      else { v.text.innerHTML = md(m.content || ""); enhanceBlocks(v.text); }
+    });
+    act("regenerate", "regenerate this answer (replaces it and anything after)", () => regenerate(m));
+    act("continue", "continue this answer", () => continueMsg(m));
+  }
   const body = document.createElement("div"); body.className = "body";
   let reason = null, reasonBody = null;
   if (m.role === "assistant" && m.reasoning) {
@@ -553,6 +771,7 @@ function renderMessage(m, final) {
   const text = document.createElement("div"); text.className = "text";
   if (final && m.role === "assistant") text.innerHTML = md(m.content || "");
   else text.textContent = m.content || "";
+  if (final && m.role === "assistant") enhanceBlocks(text);
   body.appendChild(text);
   if (m.images && m.images.length) {
     const wrap = document.createElement("div"); wrap.className = "imgs";
@@ -573,10 +792,13 @@ function renderMessage(m, final) {
   el.append(meta, body);
   $("messages").appendChild(el);
   $("empty").hidden = true;
-  return { el, text, reason, reasonBody, note };
+  const view = { el, text, reason, reasonBody, note, perf, rawOn: false };
+  el._v = view;
+  return view;
 }
 function renderError(msg) {
   const el = renderMessage({ role: "assistant", content: "" }, false);
+  el.el.querySelectorAll(".act").forEach(b => b.remove());
   el.el.className = "msg assistant error";
   el.el.querySelector(".meta span").textContent = "error";
   el.text.textContent = msg;
@@ -655,15 +877,21 @@ async function send() {
   attachments = []; renderAttachments();
   history.push(userMsg);
   renderMessage(userMsg, true);
-  $("input").value = ""; autosize(); save(); toBottom();
+  $("input").value = ""; autosize();
+  try { localStorage.removeItem("smalltide-chat-draft"); } catch (e) {}
+  save(); toBottom();
 
   const asst = { role: "assistant", content: "", reasoning: "" };
-  const view = renderMessage(asst, false);
+  await generate(asst, renderMessage(asst, false), false);
+}
+async function generate(asst, view, alreadyInHistory) {
   busy = true; controller = new AbortController();
   $("send").hidden = true; $("stop").hidden = false; $("usage").textContent = "";
   status("generating…");
 
   const payload = { stream: true, messages: [], temperature: parseFloat($("temp").value) || 0 };
+  const tp = parseFloat($("topp").value);
+  if (tp > 0 && tp <= 1) payload.top_p = tp;
   if (settings.system.trim()) payload.messages.push({ role: "system", content: settings.system });
   for (const m of history) payload.messages.push(payloadMessage(m));
   if (model) payload.model = model;
@@ -671,7 +899,9 @@ async function send() {
   if (mt > 0) payload.max_tokens = mt;
   payload.reasoning_effort = $("effort").value;
 
-  let usage = null, errMsg = null, stopped = false, sawDone = false;
+  let usage = null, timings = null, errMsg = null, stopped = false, sawDone = false;
+  const t0 = performance.now();
+  let firstAt = null;
   try {
     const r = await fetch("/v1/chat/completions", {
       method: "POST", signal: controller.signal,
@@ -700,10 +930,12 @@ async function send() {
         let obj; try { obj = JSON.parse(data); } catch (e) { continue; }
         if (obj.error) { errMsg = (obj.error && obj.error.message) || "server error"; continue; }
         if (obj.usage) usage = obj.usage;
+        if (obj.timings) timings = obj.timings;
         const ch = obj.choices && obj.choices[0];
         if (!ch) continue;
         const d = ch.delta || {};
         if (d.reasoning_content) {
+          if (firstAt === null) firstAt = performance.now();
           asst.reasoning += d.reasoning_content;
           if (!view.reason) {  // first thinking chunk: build the collapsible in place
             view.reason = document.createElement("details"); view.reason.className = "reason"; view.reason.open = true;
@@ -715,6 +947,7 @@ async function send() {
           view.reasonBody.textContent = asst.reasoning;
         }
         if (d.content) {
+          if (firstAt === null) firstAt = performance.now();
           asst.content += d.content;
           view.text.textContent = asst.content;
           if (view.reason) view.reason.open = false;          // collapse thinking once the answer starts
@@ -734,19 +967,29 @@ async function send() {
   }
 
   if (errMsg && !asst.content && !asst.reasoning) {
-    view.el.remove();
+    if (!alreadyInHistory) view.el.remove();
+    else { view.text.textContent = asst.content || ""; }
     if (!history.length) $("empty").hidden = false;
     renderError(errMsg);
     status("error", true);
   } else {
     if (stopped) asst.content += "\n\n[stopped]";
-    history.push(asst); save();
+    if (!alreadyInHistory) history.push(asst);
+    asst.perf = {
+      ttft_s: firstAt !== null ? (firstAt - t0) / 1000 : null,
+      decode_tok_s: timings && timings.predicted_per_second ? timings.predicted_per_second : null,
+      prompt_tok_s: timings && timings.prompt_per_second ? timings.prompt_per_second : null,
+      cached: (timings && timings.cache_n) || (usage && usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens) || 0,
+      prompt_tokens: usage ? usage.prompt_tokens : null,
+      completion_tokens: usage ? usage.completion_tokens : null,
+    };
+    save();
     view.text.innerHTML = md(asst.content);
+    enhanceBlocks(view.text);
+    if (view.perf) view.perf.textContent = perfText(asst.perf);
     if (errMsg) { view.note.hidden = false; view.note.textContent = "[error: " + errMsg + "]"; }
     else if (!sawDone && !stopped) { view.note.hidden = false; view.note.textContent = "[stream ended early]"; }
-    if (usage) $("usage").textContent =
-      usage.prompt_tokens + " prompt · " + usage.completion_tokens + " completion tokens" +
-      (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens ? " · " + usage.prompt_tokens_details.cached_tokens + " cached" : "");
+    if (usage) $("usage").textContent = contextText(usage, contextLimit) + " · " + usage.completion_tokens + " completion";
     status(errMsg ? "error" : "ready", !!errMsg);
   }
   toBottom();
@@ -773,12 +1016,23 @@ document.addEventListener("paste", ev => {
   const fs = ev.clipboardData && ev.clipboardData.files;
   if (fs && fs.length) { ev.preventDefault(); addFiles(fs); }
 });
-$("newchat").addEventListener("click", () => {
+function newChat() {
   if (controller) controller.abort();
   history = []; attachments = []; renderAttachments(); save();
+  try { localStorage.removeItem("smalltide-chat-draft"); } catch (e) {}
+  $("input").value = ""; autosize();
   $("messages").querySelectorAll(".msg").forEach(el => el.remove());
   $("empty").hidden = false; $("usage").textContent = "";
   $("input").focus();
+}
+$("newchat").addEventListener("click", newChat);
+document.addEventListener("keydown", ev => {
+  const mod = ev.ctrlKey || ev.metaKey;
+  if (mod && ev.shiftKey && ev.key.toLowerCase() === "o") { ev.preventDefault(); newChat(); }
+  else if (mod && ev.key.toLowerCase() === "k") { ev.preventDefault(); $("input").focus(); }
+});
+$("input").addEventListener("input", () => {
+  try { localStorage.setItem("smalltide-chat-draft", $("input").value); } catch (e) {}
 });
 $("export").addEventListener("click", () => {
   const blob = new Blob([JSON.stringify({ exported_at: new Date().toISOString(), model, messages: history }, null, 2)], { type: "application/json" });
@@ -786,13 +1040,110 @@ $("export").addEventListener("click", () => {
   a.href = URL.createObjectURL(blob); a.download = "smalltide-chat.json"; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 });
+function download(name, text, type) {
+  const blob = new Blob([text], { type });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+$("exportmd").addEventListener("click", () => {
+  let out = "# SmallTide chat" + (model ? " — " + model : "") + "\n\nExported " + new Date().toISOString() + "\n";
+  for (const m of history) {
+    out += "\n## " + (m.role === "user" ? "you" : "assistant") + "\n\n";
+    if (m.role === "assistant" && m.reasoning) out += "<details><summary>thinking</summary>\n\n" + m.reasoning + "\n\n</details>\n\n";
+    out += m.content + "\n";
+    if (m.images) out += "\n[" + m.images.length + " image(s) attached]\n";
+  }
+  download("smalltide-chat.md", out, "text/markdown");
+});
+$("import").addEventListener("click", () => $("importfile").click());
+$("importfile").addEventListener("change", async ev => {
+  const f = ev.target.files[0];
+  ev.target.value = "";
+  if (!f) return;
+  try {
+    const d = JSON.parse(await f.text());
+    const msgs = importNormalize(d.messages || d.history);
+    if (!msgs.length) { status("import: no user/assistant messages found", true); return; }
+    if (!confirm("Replace the current conversation with " + msgs.length + " imported messages?")) return;
+    if (controller) controller.abort();
+    history = msgs; attachments = []; renderAttachments();
+    $("messages").querySelectorAll(".msg").forEach(el => el.remove());
+    for (const m of history) renderMessage(m, true);
+    $("empty").hidden = !history.length;
+    save();
+    status("imported " + msgs.length + " messages");
+  } catch (e) { status("import failed: " + (e.message || e), true); }
+});
 const useKey = v => { key = v.trim(); try { sessionStorage.setItem("smalltide-key", key); } catch (e) {} };
 $("keyform").addEventListener("submit", ev => { ev.preventDefault(); useKey($("keyin").value); loadModel(); });
-for (const id of ["sys", "temp", "maxtok", "effort"]) $(id).addEventListener("change", save);
+// Presets are plain bundles of the settings fields above (system/temp/top_p/max_tokens/
+// reasoning_effort) — applying one only fills those fields; tweak freely afterwards.
+const PRESET_BUILTINS = [
+  { id: "builtin:default", name: "default", system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "none" },
+  { id: "builtin:code", name: "code", system: "You are a careful senior software engineer. Give complete, working solutions with only brief explanations.", temp: "0.2", topp: "0.95", maxtok: "", effort: "low" },
+  { id: "builtin:concise", name: "concise", system: "Answer concisely, in as few words as accuracy allows.", temp: "0.4", topp: "0.95", maxtok: "", effort: "none" },
+  { id: "builtin:deep", name: "deep think", system: "Think step by step, then give the final answer.", temp: "0.6", topp: "0.95", maxtok: "", effort: "medium" },
+];
+let userPresets = [];
+try {
+  const p = JSON.parse(localStorage.getItem("smalltide-presets") || "[]");
+  if (Array.isArray(p)) userPresets = p.filter(x => x && typeof x.name === "string" && typeof x.id === "string");
+} catch (e) {}
+let applyingPreset = false;
+const allPresets = () => PRESET_BUILTINS.concat(userPresets);
+function buildPresetOptions(selectId) {
+  const sel = $("preset");
+  sel.innerHTML = "";
+  const mk = (val, label) => { const o = document.createElement("option"); o.value = val; o.textContent = label; sel.appendChild(o); };
+  mk("", "(custom settings)");
+  for (const p of allPresets()) mk(p.id, p.name);
+  if (selectId) sel.value = selectId;
+  $("presetdel").disabled = !userPresets.some(p => p.id === sel.value);
+}
+function applyPreset(p) {
+  applyingPreset = true;
+  $("sys").value = p.system || "";
+  $("temp").value = p.temp != null ? p.temp : "0.6";
+  $("topp").value = p.topp != null ? p.topp : "0.95";
+  $("maxtok").value = p.maxtok || "";
+  $("effort").value = p.effort || "none";
+  applyingPreset = false;
+  save();
+}
+$("preset").addEventListener("change", ev => {
+  const p = allPresets().find(x => x.id === ev.target.value);
+  $("presetdel").disabled = !p || !userPresets.some(x => x.id === p.id);
+  if (p) applyPreset(p);
+});
+$("presetsave").addEventListener("click", () => {
+  save();
+  const name = (prompt("Preset name (captures the current settings fields):") || "").trim();
+  if (!name) return;
+  const p = { id: "user:" + Date.now(), name, system: settings.system, temp: settings.temp, topp: settings.topp, maxtok: settings.maxtok, effort: settings.effort };
+  userPresets = userPresets.filter(x => x.name !== name);
+  userPresets.push(p);
+  try { localStorage.setItem("smalltide-presets", JSON.stringify(userPresets)); } catch (e) {}
+  buildPresetOptions(p.id);
+  status("preset saved: " + name);
+});
+$("presetdel").addEventListener("click", () => {
+  const id = $("preset").value;
+  userPresets = userPresets.filter(x => x.id !== id);
+  try { localStorage.setItem("smalltide-presets", JSON.stringify(userPresets)); } catch (e) {}
+  buildPresetOptions("");
+  status("preset deleted");
+});
+for (const id of ["sys", "temp", "topp", "maxtok", "effort"]) $(id).addEventListener("change", () => {
+  save();
+  if (!applyingPreset) { $("preset").value = ""; $("presetdel").disabled = true; }
+});
+buildPresetOptions("");
 
 // restore settings + conversation, then ask the server who it serves
-$("sys").value = settings.system; $("temp").value = settings.temp;
+$("sys").value = settings.system; $("temp").value = settings.temp; $("topp").value = settings.topp || "0.95";
 $("maxtok").value = settings.maxtok; $("effort").value = settings.effort;
+try { const draft = localStorage.getItem("smalltide-chat-draft"); if (draft) $("input").value = draft; } catch (e) {}
 for (const m of history) renderMessage(m, true);
 if (history.length) $("empty").hidden = true;
 
@@ -802,7 +1153,9 @@ async function loadModel() {
     if (r.status === 401) { $("keyform").hidden = false; status("waiting for an API key", true); return; }
     if (!r.ok) throw new Error("the server answered " + r.status);
     const d = await r.json();
-    model = d.data && d.data[0] && d.data[0].id || null;
+    const first = d.data && d.data[0] || {};
+    model = first.id || null;
+    contextLimit = first.max_model_len || first.context_length || null;
     $("model").textContent = model || "the served model";
     if (!busy) status("ready");
   } catch (e) { status("server unreachable — is smalltide serve running?", true); }

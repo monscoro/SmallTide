@@ -290,6 +290,13 @@ mod tests {
         assert!(CHAT_PAGE.contains("texRender"));
         assert!(CHAT_PAGE.contains("mx-frac"));
         assert!(CHAT_PAGE.contains("mx-raw"));
+        // Tier 1/2 additions: tables, sandboxed HTML preview, import, presets, timings.
+        assert!(CHAT_PAGE.contains("tblwrap"));
+        assert!(CHAT_PAGE.contains("htmlprev"));
+        assert!(CHAT_PAGE.contains("sandbox"));
+        assert!(CHAT_PAGE.contains("importfile"));
+        assert!(CHAT_PAGE.contains("top_p"));
+        assert!(CHAT_PAGE.contains("predicted_per_second"));
         assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
     }
 }
