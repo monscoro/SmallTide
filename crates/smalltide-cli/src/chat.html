@@ -263,7 +263,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
       <div><dt>math</dt><dd>Built-in TeX subset ($…$, $$…$$, fractions, scripts, big operators). Unsupported constructs are shown as raw source instead of broken output.</dd></div>
       <div><dt>storage &amp; privacy</dt><dd>This page stores the conversation, settings and input draft only in this browser's localStorage (the API key lives in sessionStorage, shared with /expert-map). Nothing leaves the machine except the chat requests themselves.</dd></div>
       <div><dt>prompts list</dt><dd>Above this guide (right column on wide screens): every prompt you sent, shortened. Click one to jump to that point in the conversation; hovering highlights the message there. The list follows your scroll position.</dd></div>
-      <div><dt>web tools (opt-in)</dt><dd>If enabled, the model may call web_search/web_fetch and this browser executes them (search: DuckDuckGo/Wikipedia APIs; fetch: pages that allow browser fetching, i.e. CORS — many sites will simply error). Results are size-capped, shown as “[tool: …]” under the answer, and the tool exchange lives only within that one turn (later turns do not re-send fetched pages). This toggle is not part of presets.</dd></div>
+      <div><dt>web tools (opt-in)</dt><dd>If enabled, the model may call research_request/web_fetch and this browser executes them (research_request sources: web via DuckDuckGo/Wikipedia, hn = current Hacker News front page, papers = OpenAlex scholarly metadata, archive = Internet Archive collection; fetch: pages that allow browser fetching, i.e. CORS — many sites will simply error). Results are size-capped, shown as “[tool: …]” under the answer, and the tool exchange lives only within that one turn (later turns do not re-send fetched pages). research_request's archive source additionally searches the Internet Archive collection. Archived page contents themselves cannot be fetched from the browser (archive.org sends no CORS headers on its snapshot/download hosts, and public reader proxies block that domain) — open a snapshot manually and attach its text or a screenshot instead. When a live fetch is CORS-blocked, web_fetch falls back to the Jina reader proxy (r.jina.ai), which sees the URL like any search provider. its hn/papers sections return structured current rankings and scholarly metadata (DOI/open-access links) — the structured delta over plain web snippets. This toggle is not part of presets.</dd></div>
       <div><dt>keys</dt><dd>Enter sends · Shift+Enter adds a line · Ctrl/Cmd+K focuses the input · Ctrl+Shift+O starts a new chat</dd></div>
     </dl>
   </details>
@@ -748,9 +748,21 @@ function importNormalize(list) {
 // ------------------------------------------------------------- web tools (browser-executed, opt-in)
 function webToolDefs() {
   return [
-    { type: "function", function: { name: "web_search", description: "Search the web for current information. Returns a short text summary with source URLs.", parameters: { type: "object", properties: { query: { type: "string", description: "Search query" } }, required: ["query"] } } },
-    { type: "function", function: { name: "web_fetch", description: "Fetch an http(s) page and return its readable text (scripts/styles stripped, length-capped). Only works for pages that permit browser fetching (CORS).", parameters: { type: "object", properties: { url: { type: "string", description: "Absolute http(s) URL" } }, required: ["url"] } } },
+    { type: "function", function: { name: "research_request", description: "Search structured sources in parallel and return combined, labelled sections. Sources: web = general web search (DuckDuckGo/Wikipedia); hn = current Hacker News front page, ranked with scores (query-independent); papers = OpenAlex scholarly works (title/year/authors/DOI/open-access URL); archive = Internet Archive collection (books/audio/film/texts). Pass one source for targeted lookups or several for a broad sweep.", parameters: { type: "object", properties: { query: { type: "string", description: "Search query (ignored for the hn section)" }, sources: { type: "array", items: { type: "string", enum: ["web", "hn", "papers", "archive"] }, description: "Sources to query in parallel (default: all four)" } }, required: ["query"] } } },
+    { type: "function", function: { name: "web_fetch", description: "Fetch an http(s) page and return its readable text (scripts/styles stripped, length-capped). Only works for pages that permit browser fetching (CORS); falls back to a reader proxy when blocked.", parameters: { type: "object", properties: { url: { type: "string", description: "Absolute http(s) URL" } }, required: ["url"] } } },
   ];
+}
+function normSources(list) {
+  const valid = ["web", "hn", "papers", "archive"];
+  const out = [];
+  for (const s of Array.isArray(list) ? list : []) {
+    const v = String(s || "").toLowerCase();
+    if (valid.includes(v) && !out.includes(v)) out.push(v);
+  }
+  return out.length ? out : valid.slice();
+}
+function combineResearch(sections) {
+  return sections.map(s => "== " + s.source + " ==\n" + s.text).join("\n\n");
 }
 function isFetchableUrl(u) {
   try { const x = new URL(u); return x.protocol === "http:" || x.protocol === "https:"; }
@@ -765,6 +777,40 @@ function stripHtmlText(html, maxLen) {
   s = s.replace(/\s+/g, " ").trim();
   const cap = maxLen || 12000;
   return s.length > cap ? s.slice(0, cap) + " …[truncated]" : s;
+}
+function archiveSearchText(d) {
+  const docs = d && d.response && Array.isArray(d.response.docs) ? d.response.docs : [];
+  if (!docs.length) return "No archive.org results.";
+  const lines = docs.map(x => {
+    const title = x.title || x.identifier || "(untitled)";
+    const meta = [x.date, x.mediatype].filter(Boolean).join(" · ");
+    const desc = stripHtmlText(x.description || "", 220);
+    return "- " + title + (meta ? " (" + meta + ")" : "") + " — https://archive.org/details/" + x.identifier + (desc ? "\n  " + desc : "");
+  });
+  const total = d.response.numFound;
+  return "archive.org results" + (total != null ? " (" + total + " found)" : "") + ":\n" + lines.join("\n");
+}
+function jinaFallbackUrl(u) {  // reader-proxy URL for CORS-blocked live pages (returns markdown text)
+  return isFetchableUrl(u) ? "https://r.jina.ai/" + u : null;
+}
+function hnFormat(items, kind) {
+  const lines = (items || []).map((x, i) => {
+    const url = x.url || ("https://news.ycombinator.com/item?id=" + x.id);
+    const when = x.time ? new Date(x.time * 1000).toISOString().slice(0, 10) : "?";
+    return (i + 1) + ". " + (x.title || "(untitled)") + " (" + (x.score || 0) + " pts, by " + (x.by || "?") + ", " + when + ")\n   " + url;
+  });
+  return "Hacker News " + kind + " stories:\n" + lines.join("\n");
+}
+function openAlexText(d) {
+  const results = (d && d.results) || [];
+  if (!results.length) return "No OpenAlex works found.";
+  const total = d.meta && d.meta.count != null ? " (" + d.meta.count + " works found)" : "";
+  const lines = results.map(w => {
+    const authors = ((w.authorships || []).slice(0, 3).map(a => (a.author || {}).display_name)).filter(Boolean).join(", ");
+    const links = [w.doi, w.open_access && w.open_access.oa_url, w.primary_location && w.primary_location.landing_page_url].filter(Boolean);
+    return "- " + (w.title || "(untitled)") + " (" + (w.publication_year || "?") + ")" + (authors ? " — " + authors : "") + (links.length ? "\n  " + links.join(" · ") : "");
+  });
+  return "OpenAlex results" + total + ":\n" + lines.join("\n");
 }
 function parseToolArgs(s) {
   try { const o = JSON.parse(s || "{}"); return o && typeof o === "object" ? o : null; }
@@ -1143,34 +1189,97 @@ async function execWebSearch(q) {
   const rows = ((wd.query || {}).search || []).map(x => "- " + x.title + ": " + stripHtmlText(x.snippet || "", 300));
   return rows.length ? "Wikipedia search results:\n" + rows.join("\n") : "No web results for that query.";
 }
+async function readCappedText(r) {  // read at most ~256 KiB, then cancel
+  if (!r.body || !r.body.getReader) return await r.text();
+  const reader = r.body.getReader(), dec = new TextDecoder();
+  const parts = []; let len = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value); len += value.byteLength;
+    if (len > 262144) { try { await reader.cancel(); } catch (e) {} break; }
+  }
+  const all = new Uint8Array(len); let off = 0;
+  for (const p of parts) { all.set(p, off); off += p.byteLength; }
+  return dec.decode(all);
+}
 async function execWebFetch(url) {
   if (!isFetchableUrl(url)) throw new Error("invalid or non-http(s) URL");
-  const r = await fetchTimeout(url, 20000);
-  if (!r.ok) throw new Error("fetch failed: HTTP " + r.status);
-  let text = "";
-  if (r.body && r.body.getReader) {
-    const reader = r.body.getReader(), dec = new TextDecoder();
-    const parts = []; let len = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      parts.push(value); len += value.byteLength;
-      if (len > 262144) { try { await reader.cancel(); } catch (e) {} break; }
+  try {
+    const r = await fetchTimeout(url, 20000);
+    if (!r.ok) throw new Error("fetch failed: HTTP " + r.status);
+    return stripHtmlText(await readCappedText(r), 12000) || "(no readable text on the page)";
+  } catch (e) {
+    // CORS/network fallback via the Jina reader proxy (returns markdown text).
+    // Note: r.jina.ai refuses web.archive.org for anonymous access, so this
+    // does not unlock Wayback content — see the guide.
+    const fb = jinaFallbackUrl(url);
+    if (fb) {
+      try {
+        const jr = await fetchTimeout(fb, 25000);
+        if (jr.ok) {
+          const t = (await readCappedText(jr)).trim();
+          if (t) return t.length > 12000 ? t.slice(0, 12000) + " …[truncated]" : t;
+        }
+      } catch (e2) { /* fall through to the original error */ }
     }
-    const all = new Uint8Array(len); let off = 0;
-    for (const p of parts) { all.set(p, off); off += p.byteLength; }
-    text = dec.decode(all);
-  } else text = await r.text();
-  return stripHtmlText(text, 12000) || "(no readable text on the page)";
+    throw e;
+  }
+}
+async function execArchiveSearch(q) {
+  const u = new URL("https://archive.org/advancedsearch.php");
+  u.searchParams.set("q", q);
+  for (const f of ["identifier", "title", "description", "date", "mediatype"]) u.searchParams.append("fl[]", f);
+  u.searchParams.set("rows", "8");
+  u.searchParams.set("page", "1");
+  u.searchParams.set("output", "json");
+  const r = await fetchTimeout(u.toString(), 20000);
+  if (!r.ok) throw new Error("archive.org search failed: HTTP " + r.status);
+  return archiveSearchText(await r.json());
+}
+async function execHnTopStories(kind) {
+  const k = ["top", "new", "best"].includes(kind) ? kind : "top";
+  const r = await fetchTimeout(`https://hacker-news.firebaseio.com/v0/${k}stories.json`, 15000);
+  if (!r.ok) throw new Error("hn failed: HTTP " + r.status);
+  const ids = await r.json();
+  const items = await Promise.all((ids || []).slice(0, 10).map(async id => {
+    try {
+      const ir = await fetchTimeout(`https://hacker-news.firebaseio.com/v0/item/${id}.json`, 15000);
+      return ir.ok ? await ir.json() : null;
+    } catch (e) { return null; }
+  }));
+  return hnFormat(items.filter(Boolean), k);
+}
+async function execOpenAlex(q) {
+  const u = new URL("https://api.openalex.org/works");
+  u.searchParams.set("search", q);
+  u.searchParams.set("per-page", "6");
+  u.searchParams.set("select", "title,publication_year,doi,open_access,authorships,primary_location");
+  const r = await fetchTimeout(u.toString(), 20000);
+  if (!r.ok) throw new Error("openalex failed: HTTP " + r.status);
+  return openAlexText(await r.json());
+}
+async function execResearchRequest(query, sources) {
+  const wanted = normSources(sources);
+  const sections = await Promise.all(wanted.map(async source => {
+    try {
+      if (source === "web") return { source, text: await execWebSearch(query) };
+      if (source === "hn") return { source, text: await execHnTopStories("top") };
+      if (source === "papers") return { source, text: await execOpenAlex(query) };
+      return { source, text: await execArchiveSearch(query) };
+    } catch (e) { return { source, text: "(" + source + " failed: " + (e.message || e) + ")" }; }
+  }));
+  return combineResearch(sections);
 }
 async function execToolCall(tc) {
   const name = tc.function && tc.function.name;
   const args = parseToolArgs(tc.function && tc.function.arguments);
   if (!args) return "Error: tool arguments were not valid JSON.";
-  if (name === "web_search") {
+  if (name === "research_request") {
     const q = String(args.query || "").trim();
-    if (!q) return "Error: query is required.";
-    return await execWebSearch(q);
+    const srcs = normSources(args.sources);
+    if (!q && srcs.some(s => s !== "hn")) return "Error: query is required (except for source hn).";
+    return await execResearchRequest(q, args.sources);
   }
   if (name === "web_fetch") return await execWebFetch(String(args.url || ""));
   return "Error: unknown tool " + name;
