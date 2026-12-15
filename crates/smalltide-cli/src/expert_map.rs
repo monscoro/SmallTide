@@ -308,6 +308,8 @@ mod tests {
         assert!(CHAT_PAGE.contains("title=\"Send (Enter)\""));
         // Wide layout: guide docks as the right margin column next to the messages.
         assert!(CHAT_PAGE.contains("\"main guide\""));
+        // Manual thinking toggle must survive the streaming auto-collapse.
+        assert!(CHAT_PAGE.contains("reasonTouched"));
         assert!(CHAT_PAGE.contains("#guide"));
         assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
     }
