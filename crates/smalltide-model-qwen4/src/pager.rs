@@ -435,7 +435,23 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         let lru_clock: u64 = 1000;
         let mut ram_pinned_chunks: Vec<(PinnedBuf, usize)> = Vec::new();
         let mut ram_pinned_cap = 0usize;
-        let mut rem_ram = ram_cap;
+        // On Windows AMD HIP (Adrenalin), >~6 GiB total pinned memory triggers delayed GPU
+        // context loss (`hipError_t=719`). Cap Tier-1 pinned slabs on Windows HIP (default 0,
+        // max 3 GiB via `SMALLTIDE_RAM_PINNED_GB`), keeping the rest in pageable RAM which still
+        // runs Qwen4's mapped-doorbell CPU MoE at full AVX2 speed with zero risk of 719.
+        let is_windows_hip = cfg!(windows)
+            && backend.device_info().map(|d| d.backend_name.eq_ignore_ascii_case("hip")).unwrap_or(false);
+        let max_pinned_slots = if is_windows_hip {
+            let gb = std::env::var("SMALLTIDE_RAM_PINNED_GB")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(0.0)
+                .clamp(0.0, 3.0);
+            ((gb * (1u64 << 30) as f64) as usize) / slab_bytes
+        } else {
+            ram_cap
+        };
+        let mut rem_ram = ram_cap.min(max_pinned_slots);
         while rem_ram > 0 {
             let take = rem_ram.min(RAM_CHUNK_SLOTS);
             match backend.alloc_pinned(take * slab_bytes) {

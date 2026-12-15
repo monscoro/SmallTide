@@ -1710,19 +1710,19 @@ extern "C" __global__ void smalltide_inkling2_router_doorbell_group_128(
     }
     if (mc > 0u) {
         Ink2DoorbellSlot* db = reinterpret_cast<Ink2DoorbellSlot*>(doorbell_base) + logical_layer;
-        if (tid < mc) db->miss_ids[tid] = s_miss_ids[tid];
-        if (tid < 4u) db->active[tid] = s_active[tid];
-        if (tid == 0u) { db->phys_layer = phys_layer; db->miss_count = mc; }
+        if (tid < mc) __hip_atomic_store(&db->miss_ids[tid], s_miss_ids[tid], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        if (tid < 4u) __hip_atomic_store(&db->active[tid], s_active[tid], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        if (tid == 0u) {
+            __hip_atomic_store(&db->phys_layer, phys_layer, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(&db->miss_count, mc, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
     }
     __syncthreads();
     if (mc > 0u && tid == 0u) {
         Ink2DoorbellSlot* db = reinterpret_cast<Ink2DoorbellSlot*>(doorbell_base) + logical_layer;
-        __threadfence_system();
         uint32_t next_seq = d_seq_vram[logical_layer] + 1u;
         d_seq_vram[logical_layer] = next_seq;
-        volatile uint32_t* p_req = &db->req_seq;
-        *p_req = next_seq;
-        __threadfence_system();
+        __hip_atomic_store(&db->req_seq, next_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
     if (tid < 128u && s_nw[tid] > 0u) {
         uint32_t wi0 = s_wi[tid], off = s_off[tid], cnt = s_cnt[tid], nw = s_nw[tid], slot = s_slot[tid];
@@ -1775,11 +1775,9 @@ extern "C" __global__ void smalltide_inkling2_doorbell_wait_group_128(
     Ink2DoorbellSlot* db = reinterpret_cast<Ink2DoorbellSlot*>(doorbell_base) + logical_layer;
     if (tid == 0u) {
         const uint32_t target_seq = d_seq_vram[logical_layer];
-        volatile const uint32_t* p_ack = &db->ack_seq;
-        while (*p_ack != target_seq) {
-            asm volatile("s_sleep 1");
+        while (__hip_atomic_load(&db->ack_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != target_seq) {
+            __builtin_amdgcn_s_sleep(2);
         }
-        __threadfence_system();
     }
     __syncthreads();
 
@@ -1789,15 +1787,19 @@ extern "C" __global__ void smalltide_inkling2_doorbell_wait_group_128(
     __syncthreads();
 
     if (tid < mc) {
-        uint32_t e = db->miss_ids[tid], ns = db->new_slots[tid];
-        uint32_t ev_e = db->evict_ids[tid], ev_l = db->evict_layers[tid];
+        uint32_t e = __hip_atomic_load(&db->miss_ids[tid], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        uint32_t ns = __hip_atomic_load(&db->new_slots[tid], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        uint32_t ev_e = __hip_atomic_load(&db->evict_ids[tid], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        uint32_t ev_l = __hip_atomic_load(&db->evict_layers[tid], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         if (ev_e < 128u) full_slot_table[static_cast<size_t>(ev_l) * 128u + ev_e] = 0xFFFFFFFFu;
         if (e < 128u && ns != 0xFFFFFFFFu) s_new_st[e] = ns;
     }
     __syncthreads();
     if (tid < mc) {
-        uint32_t e = db->miss_ids[tid], ns = db->new_slots[tid];
-        uint32_t is_ring = (db->ring_flags[tid >> 5] >> (tid & 31u)) & 1u;
+        uint32_t e = __hip_atomic_load(&db->miss_ids[tid], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        uint32_t ns = __hip_atomic_load(&db->new_slots[tid], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        uint32_t rf = __hip_atomic_load(&db->ring_flags[tid >> 5], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        uint32_t is_ring = (rf >> (tid & 31u)) & 1u;
         if (e < 128u && ns != 0xFFFFFFFFu && is_ring == 0u) layer_st[e] = ns;
     }
     __syncthreads();
