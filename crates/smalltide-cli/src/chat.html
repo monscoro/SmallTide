@@ -819,7 +819,7 @@ function renderMessage(m, final) {
   let reason = null, reasonBody = null;
   if (m.role === "assistant" && m.reasoning) {
     reason = document.createElement("details"); reason.className = "reason";
-    const sum = document.createElement("summary"); sum.textContent = "thinking";
+    const sum = document.createElement("summary"); sum.textContent = "thinking"; sum.title = "toggle thinking";
     reasonBody = document.createElement("div"); reasonBody.className = "rbody"; reasonBody.textContent = m.reasoning;
     reason.append(sum, reasonBody); body.appendChild(reason);
   }
@@ -847,8 +847,9 @@ function renderMessage(m, final) {
   el.append(meta, body);
   $("messages").appendChild(el);
   $("empty").hidden = true;
-  const view = { el, text, reason, reasonBody, note, perf, rawOn: false };
+  const view = { el, text, reason, reasonBody, note, perf, rawOn: false, reasonTouched: false };
   el._v = view;
+  if (reason) reason.querySelector("summary").addEventListener("click", () => { view.reasonTouched = true; });
   return view;
 }
 function renderError(msg) {
@@ -995,7 +996,8 @@ async function generate(asst, view, alreadyInHistory) {
           asst.reasoning += d.reasoning_content;
           if (!view.reason) {  // first thinking chunk: build the collapsible in place
             view.reason = document.createElement("details"); view.reason.className = "reason"; view.reason.open = true;
-            const sum = document.createElement("summary"); sum.textContent = "thinking";
+            const sum = document.createElement("summary"); sum.textContent = "thinking"; sum.title = "toggle thinking";
+            sum.addEventListener("click", () => { view.reasonTouched = true; });
             view.reasonBody = document.createElement("div"); view.reasonBody.className = "rbody";
             view.reason.append(sum, view.reasonBody);
             view.text.before(view.reason);
@@ -1006,7 +1008,9 @@ async function generate(asst, view, alreadyInHistory) {
           if (firstAt === null) firstAt = performance.now();
           asst.content += d.content;
           view.text.textContent = asst.content;
-          if (view.reason) view.reason.open = false;          // collapse thinking once the answer starts
+          // Auto-collapse thinking when the answer starts — unless the user already
+          // toggled it by hand (then their open/closed choice wins for good).
+          if (view.reason && !view.reasonTouched) view.reason.open = false;
         }
         if (d.tool_calls && d.tool_calls.length) {
           const tc = d.tool_calls[0], nm = tc.function && tc.function.name;
