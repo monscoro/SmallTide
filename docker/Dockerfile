@@ -52,9 +52,10 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
 # ---------------------------------------------------------------------------------------------
 FROM rocm-repo
 ARG ROCM
+ARG BENCH_ENGINE=both
 
 LABEL org.opencontainers.image.title="SmallTide" \
-      org.opencontainers.image.description="Adaptive MoE inference for Inkling-2-Mini on AMD RDNA 4, with the ROCm ${ROCM} HIP runtime"
+      org.opencontainers.image.description="Adaptive native NVFP4/MXFP8 MoE inference & cloud benchmark runner for Qwen4-35B-A3B and Inkling-2-Mini on AMD RDNA 4, with the ROCm ${ROCM} HIP runtime"
 
 # HIP runtime only (no compiler, no math libraries); tini as init; python3 for bench.py, btrfs-progs so the
 # downloader can turn off compression on btrfs volumes (experts are read with O_DIRECT).
@@ -71,7 +72,8 @@ RUN chmod 755 /opt/smalltide/bench/cloud_bench.sh
 COPY docker/entrypoint.sh /usr/local/bin/smalltide-entrypoint
 
 # Include /usr/lib/wsl/lib so WSL2 / SaladCloud hosts exposing /dev/dxg + libdxcore.so work.
-ENV LD_LIBRARY_PATH=/opt/rocm/core-${ROCM}/lib:/usr/lib/wsl/lib
+ENV LD_LIBRARY_PATH=/opt/rocm/core-${ROCM}/lib:/usr/lib/wsl/lib \
+    BENCH_ENGINE=${BENCH_ENGINE}
 
 # /data holds .env, the model weights, experts.stide and the learned routing priors.
 WORKDIR /data

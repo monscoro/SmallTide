@@ -19,6 +19,15 @@ on:
         type: string
         default: "10.2"
         required: true
+      bench_engine:
+        description: "Default engine(s) for cloud-bench mode / SaladCloud (overridable via BENCH_ENGINE env var)"
+        type: choice
+        options:
+          - both
+          - qwen4
+          - inkling2
+        default: "both"
+        required: true
       push:
         description: "Push the image to ghcr.io (off: build only)"
         type: boolean
@@ -77,6 +86,7 @@ jobs:
           build-args: |
             ROCM=${{ env.ROCM }}
             ARCH=${{ env.ARCHS }}
+            BENCH_ENGINE=${{ inputs.bench_engine }}
             GITHUB_SHA=${{ github.sha }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: |
@@ -102,6 +112,7 @@ jobs:
             echo "| Pushed | $PUSHED |"
             echo "| ROCm HIP runtime | $ROCM |"
             echo "| Kernels | \`$ARCHS\` |"
+            echo "| Default Bench Engine | \`${{ inputs.bench_engine }}\` |"
             echo ""
             echo "Informational: this runner has no GPU, so the kernels were built but not executed. Run it with:"
             echo ""
@@ -109,4 +120,6 @@ jobs:
             echo "docker run -d --name smalltide --device /dev/kfd --device /dev/dri --group-add video \\"
             echo "  --security-opt seccomp=unconfined -p 127.0.0.1:8000:8000 -v smalltide-data:/data $IMAGE:latest"
             echo '```'
+            echo ""
+            echo "For cloud benchmarking (SaladCloud / \`BENCH_MODE=1\`), it benchmarks \`${{ inputs.bench_engine }}\` sequentially (auto-cleaning model weights between engines to fit inside 80 GB storage; override via \`BENCH_ENGINE=qwen4|inkling2|both\`)."
           } >> "$GITHUB_STEP_SUMMARY"
