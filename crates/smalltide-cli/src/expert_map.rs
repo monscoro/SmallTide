@@ -299,4 +299,31 @@ mod tests {
         assert!(CHAT_PAGE.contains("predicted_per_second"));
         assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
     }
+
+    #[test]
+    fn chat_page_script_ids_resolve_to_elements() {
+        // Every $("name") the script looks up must have a matching id="name" in the
+        // markup — catches HTML/JS typos that would otherwise only fail in a browser.
+        let mut ids: Vec<&str> = Vec::new();
+        let mut rest = CHAT_PAGE;
+        while let Some(pos) = rest.find("id=\"") {
+            let s = &rest[pos + 4..];
+            let end = s.find('"').expect("id attribute closed");
+            ids.push(&s[..end]);
+            rest = &s[end..];
+        }
+        assert!(ids.contains(&"input") && ids.contains(&"send") && ids.contains(&"messages"), "core elements present: {ids:?}");
+        let mut missing: Vec<&str> = Vec::new();
+        let mut rest = CHAT_PAGE;
+        while let Some(pos) = rest.find("$(\"") {
+            let s = &rest[pos + 3..];
+            let end = s.find('"').expect("$(\"...\" reference closed");
+            let name = &s[..end];
+            if !ids.contains(&name) {
+                missing.push(name);
+            }
+            rest = &s[end..];
+        }
+        assert!(missing.is_empty(), "script references missing element ids: {missing:?}");
+    }
 }

@@ -1,0 +1,193 @@
+#!/usr/bin/env node
+// Unit tests for the built-in chat page (crates/smalltide-cli/src/chat.html).
+//
+// No dependencies and no build step (Node >= 18): the inline <script> is extracted,
+// syntax-checked as a whole, and its DOM-free segment (markdown, the TeX-subset
+// renderer, attachment/payload builders, perf/context text, import normalization)
+// is executed in a vm context and exercised directly. DOM wiring (streaming,
+// buttons, presets) is covered by the Rust structural tests in
+// crates/smalltide-cli/src/expert_map.rs and by manual checks against a live server.
+//
+// Run:  node tools/test_chat_page.js
+"use strict";
+
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+const htmlPath = path.join(__dirname, "..", "crates", "smalltide-cli", "src", "chat.html");
+const html = fs.readFileSync(htmlPath, "utf8");
+
+let passed = 0;
+function t(name, fn) {
+  fn();
+  passed++;
+  console.log("ok - " + name);
+}
+// deepStrictEqual would fail on vm-realm prototypes; compare structurally via JSON.
+const eqJson = (a, b) => assert.strictEqual(JSON.stringify(a), JSON.stringify(b));
+
+// ---------------------------------------------------------------- extraction
+const match = html.match(/<script>([\s\S]*)<\/script>/);
+assert(match, "inline <script> block not found in chat.html");
+const script = match[1];
+
+t("script compiles (syntax)", () => {
+  new vm.Script(script);
+});
+
+t("page is self-contained (no external assets)", () => {
+  assert(!html.includes("<script src"), "no external script");
+  assert(!html.includes("<link"), "no external stylesheet");
+  assert(!html.includes("http://") && !html.includes("https://"), "no external URL references");
+  assert(html.includes('id="input"') && html.includes('id="send"'), "core elements present");
+});
+
+const PURE_START = script.indexOf("const esc =");
+const PURE_END = script.indexOf("// ------------------------------------------------------------- state");
+assert(PURE_START >= 0 && PURE_END > PURE_START, "pure-segment markers (esc .. state) not found in chat.html");
+const ctx = {};
+vm.createContext(ctx);
+vm.runInContext(
+  script.slice(PURE_START, PURE_END) +
+    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, contextText, importNormalize };",
+  ctx
+);
+const { md, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, contextText, importNormalize } = ctx.__api;
+
+// ---------------------------------------------------------------- markdown
+t("markdown: headings, bold, lists, inline code", () => {
+  const out = md("# Title\n\nHello **bold** and `x<y`.\n\n- one\n- two");
+  assert(out.includes("<h1>Title</h1>"), out);
+  assert(out.includes("<strong>bold</strong>"), out);
+  assert(out.includes("<code>x&lt;y</code>"), out);
+  assert(out.includes("<li>one</li>") && out.includes("<li>two</li>"), out);
+});
+
+t("markdown: fenced code is escaped and stays code", () => {
+  const out = md("```python\n<script>alert(1)</script>\n```");
+  assert(out.includes("<pre><code>"), out);
+  assert(out.includes("&lt;script&gt;") && !out.includes("<script>alert"), out);
+});
+
+t("markdown: GFM tables with alignment; pipe text is not a table", () => {
+  const out = md("| A | B |\n|---|:---:|\n| 1 | **x** |\n| 2 | 3 |");
+  assert(out.includes("<table>") && out.includes("<th>A</th>"), out);
+  assert(out.includes('style="text-align:center"'), out);
+  assert(out.includes("<strong>x</strong>") && out.includes("<td>2</td>"), out);
+  assert(!md("a | b\njust a paragraph").includes("<table>"), "no separator row -> no table");
+});
+
+t("markdown: raw HTML in prose is escaped", () => {
+  const out = md("plain <img src=x onerror=alert(1)> text");
+  assert(!out.includes("<img") && out.includes("&lt;img"), out);
+});
+
+// ---------------------------------------------------------------- TeX subset
+t("tex: fractions, nesting, scripts, sqrt, binom", () => {
+  const frac = texRender("\\frac{a+b}{2}");
+  assert(frac.includes("mx-frac") && frac.includes("<i>a</i>"), frac);
+  assert((texRender("\\frac{\\frac{1}{2}}{3}").match(/mx-frac/g) || []).length >= 2, "nested frac");
+  assert(texRender("x^2").includes("<sup>2</sup>"), "superscript");
+  assert(texRender("x_i").includes("<sub><i>i</i></sub>"), "subscript");
+  const both = texRender("x_{i}^{2}");
+  assert(both.includes("<sub>") && both.includes("<sup>2</sup>"), both);
+  assert(texRender("\\sqrt{x+1}").includes("mx-rad"), "sqrt");
+  assert(texRender("\\sqrt[3]{8}").includes("mx-rootidx"), "root index");
+  assert(texRender("\\binom{n}{k}").includes("mx-binom"), "binom");
+});
+
+t("tex: big operators with limits, greek, functions, fonts, accents", () => {
+  const sum = texRender("\\sum_{i=1}^{n} i");
+  assert(sum.includes("mx-bigopwrap") && sum.includes("<i>i</i>=1"), sum);
+  const lim = texRender("\\lim_{x\\to 0} f(x)");
+  assert(lim.includes("mx-bigopwrap") && lim.includes("→") && lim.includes(">lim<"), lim);
+  assert(texRender("\\alpha+\\beta=\\pi").includes("α"), "greek");
+  assert(texRender("\\sin^2\\theta=1").includes("mx-fn"), "upright function name");
+  assert(texRender("\\text{hello world}").includes("hello world"), "\\text keeps spaces");
+  assert(texRender("\\mathbb{R}").includes("ℝ"), "double-struck");
+  assert(texRender("\\hat{x}").includes("x\u0302"), "accent combining char on the letter");
+  assert(texRender("\\left(\\frac{a}{b}\\right)").includes("mx-frac"), "\\left..\\right");
+});
+
+t("tex: unsupported input returns null (raw fallback upstream)", () => {
+  for (const bad of ["\\begin{matrix}a\\end{matrix}", "\\unknowncmd{x}", "\\frac{a}", "{a", "a}", "\\sqrt", "x^^2"])
+    assert.strictEqual(texRender(bad), null, "expected null for: " + bad);
+});
+
+t("tex integration: inline/display delimiters, currency is not math, unknown falls back raw", () => {
+  const inlineMath = md("inline $x^2$ done");
+  assert(inlineMath.includes('<span class="mx">') && inlineMath.includes("<sup>2</sup>"), inlineMath);
+  assert(md("disp:\n\n$$\\frac{1}{2}$$\n\nend").includes('<div class="mx-display mx">'), "display block");
+  assert(md("\\(\\alpha\\)").includes('<span class="mx">'), "\\(...\\)");
+  assert(md("\\[y=1\\]").includes('<div class="mx-display mx">'), "\\[...\\]");
+  assert(!md("It cost $5 and $10 today").includes('class="mx"'), "currency pair stays text");
+  assert(!md("```\n$x^2$\n```").includes('class="mx"'), "no math inside code fences");
+  const raw = md("$$\\unknown{x}$$");
+  assert(raw.includes('<div class="mx-raw">') && raw.includes("\\unknown"), raw);
+});
+
+// ---------------------------------------------------------------- attachments & payloads
+t("attachments: text files embed into the prompt, images do not", () => {
+  assert.strictEqual(withTextAttachments("hi", []), "hi");
+  assert.strictEqual(
+    withTextAttachments("hi", [
+      { kind: "text", name: "a.txt", text: "DATA" },
+      { kind: "image", name: "i.png", dataUrl: "x" },
+    ]),
+    "hi\n\n--- attached file: a.txt ---\nDATA\n\n--- end attached files ---"
+  );
+});
+
+t("payload: plain string vs vision content parts; assistant prefix unchanged", () => {
+  eqJson(payloadMessage({ role: "user", content: "x" }), { role: "user", content: "x" });
+  eqJson(
+    payloadMessage({ role: "user", content: "look", images: ["data:image/png;base64,AA"] }),
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "look" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,AA" } },
+      ],
+    }
+  );
+  eqJson(
+    payloadMessage({ role: "assistant", content: "partial ans" }),
+    { role: "assistant", content: "partial ans" }
+  );
+});
+
+// ---------------------------------------------------------------- perf / context / import
+t("perfText and contextText formatting", () => {
+  assert.strictEqual(
+    perfText({ ttft_s: 0.84, decode_tok_s: 31.6, prompt_tok_s: 1234.4, cached: 512 }),
+    "0.8s TTFT · 32 tok/s · 1.2k/s prefill · 512 cached"
+  );
+  assert.strictEqual(perfText(null), "");
+  assert.strictEqual(contextText({ prompt_tokens: 26214 }, 262144), "26.2k prompt tok · 10% of 262,144");
+  assert.strictEqual(contextText({ prompt_tokens: 500 }, null), "500 prompt tok");
+  assert.strictEqual(fmtTok(999), "999");
+  assert.strictEqual(fmtTok(1000), "1k");
+});
+
+t("importNormalize: OpenAI style, system dropped, only data: images kept", () => {
+  const imp = importNormalize([
+    { role: "system", content: "s" },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "hi " },
+        { type: "image_url", image_url: { url: "data:image/png;base64,AA" } },
+        { type: "image_url", image_url: { url: "https://example.com/x.png" } },
+      ],
+    },
+    { role: "assistant", content: "yo", reasoning_content: "think" },
+  ]);
+  assert.strictEqual(imp.length, 2);
+  assert.strictEqual(imp[0].content, "hi ");
+  eqJson(imp[0].images, ["data:image/png;base64,AA"]);
+  assert.strictEqual(imp[1].reasoning, "think");
+});
+
+console.log("\n" + passed + " tests passed");
