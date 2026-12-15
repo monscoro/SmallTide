@@ -139,7 +139,8 @@ body.dragging #composer { outline: 1.5px dashed var(--load); outline-offset: 4px
 
 .msg .meta .act { background: none; border: 0; padding: 0 3px; cursor: pointer; color: var(--faint); font-style: italic; }
 .msg .meta .act:hover { color: var(--ink); }
-.msg .meta .perf { color: var(--faint); letter-spacing: 0; text-transform: none; font-style: italic; }
+.msg .perfline { margin-top: 4px; font-size: 12px; color: var(--faint); font-style: italic; }
+.msg .perfline .k { font-variant: small-caps; letter-spacing: .06em; text-transform: lowercase; }
 .msg .meta .copy { margin-left: 0; }
 .msg .meta > :nth-child(2) { margin-left: auto; }
 .msg pre { position: relative; }
@@ -234,7 +235,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
       <div><dt>thinking display</dt><dd>How the thinking block appears: auto (open while thinking, then collapse), expanded (always open), collapsed (summary only until you open it), compact (small, scrollable) or hidden (not shown — the reasoning is still recorded in the conversation and included in exports). Your manual toggle always wins over auto.</dd></div>
       <div><dt>temperature · top p</dt><dd>Sampling. First-run defaults are model-aware (Qwen4: 0.8 / 0.95; others: 0.6 / 0.95) and are stored in this browser only.</dd></div>
       <div><dt>presets</dt><dd>Named bundles of exactly the fields above. “default” resolves per served model; your own presets are saved in this browser. Editing any field switches back to “(custom settings)”.</dd></div>
-      <div><dt>perf line · footer</dt><dd>Per answer, from the server's timings chunk: time to first token, decode tok/s, prefill tok/s, cached prompt tokens. The footer adds prompt tokens and context share when the model reports a limit.</dd></div>
+      <div><dt>perf line · footer</dt><dd>Under each answer, from the server's timings chunk: time to first token, decode tok/s, completion tokens, prefill tok/s, cached prompt tokens. The footer adds prompt tokens and context share when the model reports a limit.</dd></div>
       <div><dt>edit · regenerate · continue</dt><dd>“edit” resends the conversation from that message onward (later messages are dropped). “continue” lets the model finish an answer — edit an answer, then continue it, to steer the continuation.</dd></div>
       <div><dt>html preview</dt><dd>Runs HTML code blocks in a sandboxed iframe (scripts allowed, opaque origin — no access to this page). Generated code can still call this server's API, so preview only code you trust.</dd></div>
       <div><dt>math</dt><dd>Built-in TeX subset ($…$, $$…$$, fractions, scripts, big operators). Unsupported constructs are shown as raw source instead of broken output.</dd></div>
@@ -625,11 +626,20 @@ function modelDefaults(m) {
   return { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto" };
 }
 function fmtTok(n) { return n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") + "k" : String(Math.round(n)); }
+function setPerfLine(el, p) {  // "perf · 0.8s TTFT · 32 tok/s · ..." under the message body
+  const t = perfText(p || null);
+  el.textContent = "";
+  if (!t) { el.hidden = true; return; }
+  const k = document.createElement("span"); k.className = "k"; k.textContent = "perf";
+  el.append(k, document.createTextNode(" · " + t));
+  el.hidden = false;
+}
 function perfText(p) {
   if (!p) return "";
   const bits = [];
   if (p.ttft_s != null) bits.push(p.ttft_s.toFixed(1) + "s TTFT");
   if (p.decode_tok_s) bits.push(Math.round(p.decode_tok_s) + " tok/s");
+  if (p.completion_tokens) bits.push(fmtTok(p.completion_tokens) + " tok");
   if (p.prompt_tok_s) bits.push(fmtTok(p.prompt_tok_s) + "/s prefill");
   if (p.cached) bits.push(fmtTok(p.cached) + " cached");
   return bits.join(" · ");
@@ -816,8 +826,7 @@ function renderMessage(m, final) {
     });
     meta.appendChild(copy);
   }
-  const perf = document.createElement("span"); perf.className = "perf"; perf.textContent = perfText(m.perf || null);
-  meta.appendChild(perf);
+  const perf = document.createElement("div"); perf.className = "perfline"; perf.hidden = true;
   const act = (label, title, fn) => {
     const b = document.createElement("button");
     b.type = "button"; b.className = "act"; b.textContent = label; b.title = title;
@@ -870,7 +879,8 @@ function renderMessage(m, final) {
   }
   const note = document.createElement("div"); note.className = "toolnote"; note.hidden = true;
   body.appendChild(note);
-  el.append(meta, body);
+  el.append(meta, body, perf);
+  setPerfLine(perf, m.perf);
   $("messages").appendChild(el);
   $("empty").hidden = true;
   const view = { el, text, reason, reasonBody, note, perf, rawOn: false, reasonTouched: false };
@@ -1075,7 +1085,7 @@ async function generate(asst, view, alreadyInHistory) {
     save();
     view.text.innerHTML = md(asst.content);
     enhanceBlocks(view.text);
-    if (view.perf) view.perf.textContent = perfText(asst.perf);
+    if (view.perf) setPerfLine(view.perf, asst.perf);
     if (errMsg) { view.note.hidden = false; view.note.textContent = "[error: " + errMsg + "]"; }
     else if (!sawDone && !stopped) { view.note.hidden = false; view.note.textContent = "[stream ended early]"; }
     if (usage) $("usage").textContent = contextText(usage, contextLimit) + " · " + usage.completion_tokens + " completion";

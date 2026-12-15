@@ -165,6 +165,7 @@ t("perfText and contextText formatting", () => {
     "0.8s TTFT · 32 tok/s · 1.2k/s prefill · 512 cached"
   );
   assert.strictEqual(perfText(null), "");
+  assert.strictEqual(perfText({ completion_tokens: 1234 }), "1.2k tok");
   assert.strictEqual(contextText({ prompt_tokens: 26214 }, 262144), "26.2k prompt tok · 10% of 262,144");
   assert.strictEqual(contextText({ prompt_tokens: 500 }, null), "500 prompt tok");
   assert.strictEqual(fmtTok(999), "999");
