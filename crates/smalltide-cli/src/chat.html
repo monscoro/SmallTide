@@ -23,7 +23,7 @@ button, input, textarea, select { font: inherit; color: inherit; }
 :focus-visible { outline: 1.5px solid var(--ink); outline-offset: 2px; }
 [hidden] { display: none !important; }
 
-.page { max-width: 980px; margin: 0 auto; padding: 18px 24px 12px; display: grid;
+.page { max-width: 1320px; margin: 0 auto; padding: 18px 24px 12px; display: grid;
         grid-template-rows: auto minmax(0, 1fr) auto auto auto; height: 100vh; }
 
 header { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 28px; padding-bottom: 10px; border-bottom: 1px solid var(--rule); }
@@ -92,6 +92,23 @@ dl.guide { margin: 2px 0 8px; font-size: 13px; }
 dl.guide div { display: grid; grid-template-columns: 200px 1fr; gap: 4px 16px; padding: 4px 0; border-top: 1px solid var(--rule); }
 dl.guide dt { font-variant: small-caps; letter-spacing: .06em; text-transform: lowercase; color: var(--muted); }
 dl.guide dd { margin: 0; color: var(--ink-2); }
+/* Wide screens: guide becomes the right margin column next to the messages,
+   mirroring the expert map's aside (border-left, own scroll, dt above dd). */
+@media (min-width: 981px) {
+  .page { grid-template-columns: minmax(0, 1fr) 320px; column-gap: 28px;
+          grid-template-rows: auto minmax(0, 1fr) auto auto auto auto auto;
+          grid-template-areas: "head head" "main guide" "settings settings"
+                               "keyform keyform" "attach attach" "composer composer" "foot foot"; }
+  header { grid-area: head; }
+  main { grid-area: main; }
+  #settings { grid-area: settings; }
+  #guide { grid-area: guide; border-left: 1px solid var(--rule); padding-left: 20px; overflow-y: auto; min-height: 0; scrollbar-width: thin; }
+  #keyform { grid-area: keyform; }
+  #attachTray { grid-area: attach; }
+  #composer { grid-area: composer; }
+  footer { grid-area: foot; }
+  dl.guide div { grid-template-columns: 1fr; gap: 1px; }
+}
 .setgrid { display: grid; grid-template-columns: 130px 1fr; gap: 7px 12px; align-items: start; padding: 4px 0 8px; font-size: 13.5px; }
 .setgrid label { color: var(--muted); font-variant: small-caps; letter-spacing: .06em; text-transform: lowercase; padding-top: 3px; }
 .setgrid input, .setgrid textarea, .setgrid select { background: var(--page); border: 1px solid var(--rule-2); border-radius: 4px; padding: 3px 7px; font-size: 13px; width: 100%; }
@@ -1187,6 +1204,7 @@ $("maxtok").value = settings.maxtok; $("effort").value = settings.effort;
 try { const draft = localStorage.getItem("smalltide-chat-draft"); if (draft) $("input").value = draft; } catch (e) {}
 for (const m of history) renderMessage(m, true);
 if (history.length) $("empty").hidden = true;
+if (window.matchMedia("(min-width: 981px)").matches) $("guide").open = true;  // sidebar layout: start unfolded
 
 async function loadModel() {
   try {
