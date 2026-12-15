@@ -14,6 +14,12 @@ Checks (exit 0 = all pass, 1 = any failure; browser absence is a SKIP):
      a final usage chunk and data: [DONE] -- unless --no-generate
   5. With --browser: headless Edge/Chrome renders the page, actually executes its
      script (model name + "ready" status appear in the dumped DOM)
+  6. With --browser (and node available): CDP-driven web-tool workflow against a
+     mock model inside the page — defaults off, standard group (web_search,
+     web_fetch, web_image_fetch), deep group (research_request incl. wikipedia),
+     image staging/attach, parallel batch calls, the enough button, and the
+     tool-round limit. No real generation or external network is used; the
+     mock intercepts fetch in-page.
 
 Server address resolution: --base > --port > $BENCH_BASE > $SMALLTIDE_PORT/$SMALLTIDE_HOST
 > --env-file > probe .env/.env.qwen4 candidates (identified via /health) > http://127.0.0.1:8000.
@@ -22,6 +28,7 @@ import argparse
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -33,7 +40,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 KNOWN_MODELS = {"inkling-2-mini", "qwen4-35b-a3b", "glm-5.3-flash"}
 CHAT_MARKERS = ["<title>Chat</title>", "smalltide-chat", "/v1/chat/completions",
                 'id="input"', 'id="send"', "sandbox", "importfile", "texRender",
-                "what the controls do"]
+                'id="webtools"', 'id="deeptools"', 'id="toolLogList"', "web_image_fetch",
+                "research_request", "what the controls do"]
 
 results = []
 
@@ -181,6 +189,38 @@ def browser_check(base, model):
                  f"{Path(exe).name}, {len(dom)} bytes of DOM")
 
 
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def browser_webtools_check(base):
+    exe = find_browser()
+    if not exe:
+        print("SKIP  browser web-tools workflow (no Edge/Chrome/Chromium found)")
+        results.append(True)
+        return True
+    node = shutil.which("node")
+    if not node:
+        print("SKIP  browser web-tools workflow (node not found; needed for the CDP driver)")
+        results.append(True)
+        return True
+    helper = REPO_ROOT / "tools" / "test_chat_page_webtools_cdp.js"
+    if not helper.is_file():
+        return check("browser web-tools workflow (CDP mock model)", False, f"helper missing: {helper}")
+    try:
+        proc = subprocess.run([node, str(helper), base.rstrip("/"), str(free_port()), exe],
+                              capture_output=True, timeout=300)
+        out = (proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")).strip()
+        for line in out.splitlines():
+            print("  | " + (line if len(line) <= 220 else line[:217] + "…"))
+        return check("browser web-tools workflow (CDP mock model)", proc.returncode == 0,
+                     f"node exit={proc.returncode}")
+    except Exception as e:
+        return check("browser web-tools workflow (CDP mock model)", False, f"{type(e).__name__}: {e}")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Headless-check the built-in SmallTide chat page against a running server.")
     ap.add_argument("--base", default=None, help="server base URL, e.g. http://127.0.0.1:7606")
@@ -273,9 +313,10 @@ def main():
         except Exception as e:
             check("POST /v1/chat/completions streams", False, f"{type(e).__name__}: {e}")
 
-    # 5. optional real browser render
+    # 5. optional real browser render + CDP web-tools workflow (mock model)
     if args.browser:
         browser_check(base, served)
+        browser_webtools_check(base)
 
     passed = sum(results)
     print(f"\n{passed}/{len(results)} checks passed")
