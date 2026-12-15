@@ -51,10 +51,10 @@ const ctx = {};
 vm.createContext(ctx);
 vm.runInContext(
   script.slice(PURE_START, PURE_END) +
-    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, contextText, importNormalize, modelDefaults };",
+    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel };",
   ctx
 );
-const { md, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, contextText, importNormalize, modelDefaults } = ctx.__api;
+const { md, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel } = ctx.__api;
 
 // ---------------------------------------------------------------- markdown
 t("markdown: headings, bold, lists, inline code", () => {
@@ -166,6 +166,9 @@ t("perfText and contextText formatting", () => {
   );
   assert.strictEqual(perfText(null), "");
   assert.strictEqual(perfText({ completion_tokens: 1234 }), "1.2k tok");
+  assert.strictEqual(headlineRate({ decode_tok_s: 42.7 }), "43 tok/s");
+  assert.strictEqual(headlineRate(null), "");
+  assert.strictEqual(headlineRate({ ttft_s: 1 }), "");
   assert.strictEqual(contextText({ prompt_tokens: 26214 }, 262144), "26.2k prompt tok · 10% of 262,144");
   assert.strictEqual(contextText({ prompt_tokens: 500 }, null), "500 prompt tok");
   assert.strictEqual(fmtTok(999), "999");
@@ -188,6 +191,15 @@ t("tex: sized delimiters \\big family (zeta functional equation)", () => {
   assert(out.includes('<div class="mx-display mx">') && !out.includes("mx-raw"), out);
   assert(texRender("\\bigl\\langle x\\bigr\\rangle").includes("mx-del1"), "\\bigl");
   assert(texRender("\\Bigg[\\frac{1}{2}\\Bigg]").includes("mx-del4"), "\\Bigg");
+});
+
+t("outlineLabel: whitespace, truncation, attached files, images", () => {
+  assert.strictEqual(outlineLabel({ content: "  hello\n  world " }), "hello world");
+  assert.strictEqual(outlineLabel({ content: "x".repeat(70) }).length, 57, "56 chars + ellipsis");
+  assert.strictEqual(outlineLabel({ content: "--- attached file: notes.txt ---\nDATA" }), "[file: notes.txt]");
+  assert.strictEqual(outlineLabel({ content: "question\n\n--- attached file: a.py ---\ncode" }), "question");
+  assert.strictEqual(outlineLabel({ content: "", images: ["data:x"] }), "[image]");
+  assert.strictEqual(outlineLabel({ content: "look", images: ["data:x", "data:y"] }), "look [2 image]");
 });
 
 t("importNormalize: OpenAI style, system dropped, only data: images kept", () => {

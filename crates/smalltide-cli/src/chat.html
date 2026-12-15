@@ -95,6 +95,15 @@ dl.guide { margin: 2px 0 8px; font-size: 13px; }
 dl.guide div { display: grid; grid-template-columns: 200px 1fr; gap: 4px 16px; padding: 4px 0; border-top: 1px solid var(--rule); }
 dl.guide dt { font-variant: small-caps; letter-spacing: .06em; text-transform: lowercase; color: var(--muted); }
 dl.guide dd { margin: 0; color: var(--ink-2); }
+#outlineList { list-style: none; margin: 2px 0 8px; padding: 0; }
+.ol-item { display: block; width: 100%; text-align: left; background: none; border: 0; border-left: 2px solid var(--rule);
+           padding: 4px 8px; cursor: pointer; color: var(--ink-2); font-size: 13px;
+           overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ol-item:hover { background: rgba(255,255,255,.04); color: var(--ink); }
+.ol-item.active { border-left-color: var(--read); color: var(--ink); background: rgba(164,147,245,.10); }
+.msg.hl .body { border-color: var(--read); }
+.msg.flash .body { animation: mxflash 1.3s ease-out; }
+@keyframes mxflash { 0% { border-color: var(--read); box-shadow: 0 0 0 2px rgba(164,147,245,.5); } 100% { } }
 /* Wide screens: guide becomes the right margin column next to the messages,
    mirroring the expert map's aside (border-left, own scroll, dt above dd). */
 @media (min-width: 981px) {
@@ -105,7 +114,7 @@ dl.guide dd { margin: 0; color: var(--ink-2); }
   header { grid-area: head; }
   main { grid-area: main; }
   #settings { grid-area: settings; }
-  #guide { grid-area: guide; border-left: 1px solid var(--rule); padding-left: 20px; overflow-y: auto; min-height: 0; scrollbar-width: thin; }
+  #side { grid-area: guide; border-left: 1px solid var(--rule); padding-left: 20px; overflow-y: auto; min-height: 0; scrollbar-width: thin; }
   #keyform { grid-area: keyform; }
   #attachTray { grid-area: attach; }
   #composer { grid-area: composer; }
@@ -139,6 +148,7 @@ body.dragging #composer { outline: 1.5px dashed var(--load); outline-offset: 4px
 
 .msg .meta .act { background: none; border: 0; padding: 0 3px; cursor: pointer; color: var(--faint); font-style: italic; }
 .msg .meta .act:hover { color: var(--ink); }
+.msg .meta .perf { color: var(--faint); font-style: italic; white-space: nowrap; }
 .msg .perfline { margin-top: 4px; font-size: 12px; color: var(--faint); font-style: italic; }
 .msg .perfline .k { font-variant: small-caps; letter-spacing: .06em; text-transform: lowercase; }
 .msg .meta .copy { margin-left: 0; }
@@ -227,6 +237,12 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
     </div>
   </details>
 
+  <aside id="side">
+  <details class="data" id="outlineDetails" hidden>
+    <summary title="Your prompts in this conversation — click to jump to that point in the dialogue">prompts in this chat</summary>
+    <ol id="outlineList"></ol>
+  </details>
+
   <details class="data" id="guide">
     <summary title="What every control on this page does">guide — what the controls do</summary>
     <dl class="guide">
@@ -240,9 +256,11 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
       <div><dt>html preview</dt><dd>Runs HTML code blocks in a sandboxed iframe (scripts allowed, opaque origin — no access to this page). Generated code can still call this server's API, so preview only code you trust.</dd></div>
       <div><dt>math</dt><dd>Built-in TeX subset ($…$, $$…$$, fractions, scripts, big operators). Unsupported constructs are shown as raw source instead of broken output.</dd></div>
       <div><dt>storage &amp; privacy</dt><dd>This page stores the conversation, settings and input draft only in this browser's localStorage (the API key lives in sessionStorage, shared with /expert-map). Nothing leaves the machine except the chat requests themselves.</dd></div>
+      <div><dt>prompts list</dt><dd>Above this guide (right column on wide screens): every prompt you sent, shortened. Click one to jump to that point in the conversation; hovering highlights the message there. The list follows your scroll position.</dd></div>
       <div><dt>keys</dt><dd>Enter sends · Shift+Enter adds a line · Ctrl/Cmd+K focuses the input · Ctrl+Shift+O starts a new chat</dd></div>
     </dl>
   </details>
+  </aside>
 
   <form id="keyform" hidden>
     <label for="keyin">This server wants an API key:</label>
@@ -625,6 +643,17 @@ function modelDefaults(m) {
   if (m === "qwen4-35b-a3b") return { system: "", temp: "0.8", topp: "0.95", maxtok: "", effort: "", thinking: "auto" };
   return { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto" };
 }
+function outlineLabel(m) {  // shortened prompt text for the outline list
+  const flat = (m.content || "").replace(/\s+/g, " ").trim();
+  let t = flat.split("--- attached file:")[0].trim();
+  if (!t) {
+    const fm = flat.match(/--- attached file: ([^-\n]+?) ---/);
+    t = fm ? "[file: " + fm[1].trim() + "]" : "";
+  }
+  if (!t) t = m.images && m.images.length ? "[image]" : "(empty)";
+  else if (m.images && m.images.length) t += " [" + m.images.length + " image]";
+  return t.length > 56 ? t.slice(0, 56) + "…" : t;
+}
 function fmtTok(n) { return n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") + "k" : String(Math.round(n)); }
 function setPerfLine(el, p) {  // "perf · 0.8s TTFT · 32 tok/s · ..." under the message body
   const t = perfText(p || null);
@@ -633,6 +662,9 @@ function setPerfLine(el, p) {  // "perf · 0.8s TTFT · 32 tok/s · ..." under t
   const k = document.createElement("span"); k.className = "k"; k.textContent = "perf";
   el.append(k, document.createTextNode(" · " + t));
   el.hidden = false;
+}
+function headlineRate(p) {  // meta-row headline: decode rate only (full line sits under the body)
+  return p && p.decode_tok_s ? Math.round(p.decode_tok_s) + " tok/s" : "";
 }
 function perfText(p) {
   if (!p) return "";
@@ -759,6 +791,56 @@ function truncateFrom(idx) {
   document.querySelectorAll("#messages .msg").forEach(el => {
     if (history.indexOf(el._msg) < 0) el.remove();
   });
+  rebuildOutline();
+}
+// ------------------------------------------------------------- prompt outline (right column, above the guide)
+let outlineObserver = null;
+function jumpToPrompt(m) {
+  const el = findEl(m);
+  if (!el) return;
+  el.scrollIntoView({ behavior: "smooth", block: "center" });
+  el.classList.remove("flash");
+  void el.offsetWidth;  // restart the CSS flash animation
+  el.classList.add("flash");
+  setTimeout(() => el.classList.remove("flash"), 1400);
+}
+function rebuildOutline() {
+  const list = $("outlineList");
+  if (!list) return;
+  const wasHidden = $("outlineDetails").hidden;
+  list.innerHTML = "";
+  if (outlineObserver) { outlineObserver.disconnect(); outlineObserver = null; }
+  const items = [];
+  for (const m of history) {
+    if (m.role !== "user") continue;
+    const el = findEl(m);
+    const li = document.createElement("li");
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "ol-item";
+    b.textContent = outlineLabel(m);
+    b.title = "Jump to: " + (m.content || "").slice(0, 300);
+    b.addEventListener("click", () => jumpToPrompt(m));
+    if (el) {
+      b.addEventListener("mouseenter", () => el.classList.add("hl"));
+      b.addEventListener("mouseleave", () => el.classList.remove("hl"));
+    }
+    li.appendChild(b);
+    list.appendChild(li);
+    if (el) items.push({ el, b });
+  }
+  $("outlineDetails").hidden = !items.length;
+  if (items.length && wasHidden && window.matchMedia("(min-width: 981px)").matches)
+    $("outlineDetails").open = true;  // first prompt on a wide screen: unfold
+  if (items.length && typeof IntersectionObserver !== "undefined") {
+    outlineObserver = new IntersectionObserver(entries => {
+      for (const en of entries) {
+        if (!en.isIntersecting) continue;
+        const hit = items.find(x => x.el === en.target);
+        if (hit) items.forEach(x => x.b.classList.toggle("active", x === hit));
+      }
+    }, { root: $("messages"), rootMargin: "-40% 0px -55% 0px" });
+    items.forEach(x => outlineObserver.observe(x.el));
+  }
 }
 function editUser(m, view) {
   if (busy) return;
@@ -816,6 +898,8 @@ function renderMessage(m, final) {
   const meta = document.createElement("div"); meta.className = "meta";
   const who = document.createElement("span"); who.textContent = m.role === "user" ? "you" : (model || "assistant");
   meta.appendChild(who);
+  const perfHead = document.createElement("span"); perfHead.className = "perf"; perfHead.textContent = headlineRate(m.perf || null);
+  meta.appendChild(perfHead);
   if (m.content) {
     const copy = document.createElement("button");
     copy.type = "button"; copy.className = "copy"; copy.textContent = "copy"; copy.title = "copy message text";
@@ -883,7 +967,7 @@ function renderMessage(m, final) {
   setPerfLine(perf, m.perf);
   $("messages").appendChild(el);
   $("empty").hidden = true;
-  const view = { el, text, reason, reasonBody, note, perf, rawOn: false, reasonTouched: false };
+  const view = { el, text, reason, reasonBody, note, perf, perfHead, rawOn: false, reasonTouched: false };
   el._v = view;
   if (reason) reason.querySelector("summary").addEventListener("click", () => { view.reasonTouched = true; });
   return view;
@@ -969,6 +1053,7 @@ async function send() {
   attachments = []; renderAttachments();
   history.push(userMsg);
   renderMessage(userMsg, true);
+  rebuildOutline();
   $("input").value = ""; autosize();
   try { localStorage.removeItem("smalltide-chat-draft"); } catch (e) {}
   save(); toBottom();
@@ -1086,6 +1171,7 @@ async function generate(asst, view, alreadyInHistory) {
     view.text.innerHTML = md(asst.content);
     enhanceBlocks(view.text);
     if (view.perf) setPerfLine(view.perf, asst.perf);
+    if (view.perfHead) view.perfHead.textContent = headlineRate(asst.perf);
     if (errMsg) { view.note.hidden = false; view.note.textContent = "[error: " + errMsg + "]"; }
     else if (!sawDone && !stopped) { view.note.hidden = false; view.note.textContent = "[stream ended early]"; }
     if (usage) $("usage").textContent = contextText(usage, contextLimit) + " · " + usage.completion_tokens + " completion";
@@ -1121,6 +1207,7 @@ function newChat() {
   try { localStorage.removeItem("smalltide-chat-draft"); } catch (e) {}
   $("input").value = ""; autosize();
   $("messages").querySelectorAll(".msg").forEach(el => el.remove());
+  rebuildOutline();
   $("empty").hidden = false; $("usage").textContent = "";
   $("input").focus();
 }
@@ -1169,6 +1256,7 @@ $("importfile").addEventListener("change", async ev => {
     history = msgs; attachments = []; renderAttachments();
     $("messages").querySelectorAll(".msg").forEach(el => el.remove());
     for (const m of history) renderMessage(m, true);
+    rebuildOutline();
     $("empty").hidden = !history.length;
     save();
     status("imported " + msgs.length + " messages");
@@ -1247,6 +1335,7 @@ $("sys").value = settings.system; $("temp").value = settings.temp; $("topp").val
 $("maxtok").value = settings.maxtok; $("effort").value = settings.effort; $("thinking").value = settings.thinking || "auto";
 try { const draft = localStorage.getItem("smalltide-chat-draft"); if (draft) $("input").value = draft; } catch (e) {}
 for (const m of history) renderMessage(m, true);
+rebuildOutline();
 if (history.length) $("empty").hidden = true;
 if (window.matchMedia("(min-width: 981px)").matches) $("guide").open = true;  // sidebar layout: start unfolded
 

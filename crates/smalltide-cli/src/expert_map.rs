@@ -316,7 +316,11 @@ mod tests {
         // Performance rates shown under each generated message.
         assert!(CHAT_PAGE.contains("perfline"));
         assert!(CHAT_PAGE.contains("setPerfLine"));
-        assert!(CHAT_PAGE.contains("#guide"));
+        assert!(CHAT_PAGE.contains("headlineRate"));
+        // Prompt outline in the right column above the guide.
+        assert!(CHAT_PAGE.contains("id=\"outlineList\""));
+        assert!(CHAT_PAGE.contains("rebuildOutline"));
+        assert!(CHAT_PAGE.contains("#side"));
         assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
     }
 
