@@ -88,6 +88,14 @@ jobs:
           done
           exit $status
 
+      - name: Run chat page tests
+        if: ${{ inputs.run_tests }}
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends nodejs
+          node --version
+          node tools/test_chat_page.js
+
       - name: Run tests
         if: ${{ inputs.run_tests }}
         run: cargo test --release --workspace
