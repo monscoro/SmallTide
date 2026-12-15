@@ -213,7 +213,7 @@ The RX 9070 GRE is `gfx1201` as well and loads the same kernels as the RX 9070 X
 | `POST /v1/completions` | OpenAI Legacy Completions (streaming & non-streaming) |
 | `GET  /v1/models` | Lists the active served model (`inkling-2-mini` or `qwen4-35b-a3b`) |
 | `GET  /expert-map` | Live WebGL/Grid expert residency & routing visualizer |
-| `GET  /chat` (and `/`) | Built-in slim single-file chat page (streaming, reasoning view, localStorage history/settings, text-file attachments embedded into the prompt and image attachments as vision content parts where the model supports them; no external assets) |
+| `GET  /chat` (and `/`) | Built-in slim single-file chat page (streaming, reasoning view, localStorage history/settings, text-file attachments embedded into the prompt, image attachments as vision content parts where the model supports them, and a hand-rolled TeX-subset math renderer for `$…$`/`$$…$$` with raw-source fallback; no external assets) |
 | `GET  /v1/tide/stats` | Live TideLM telemetry (tok/s, hit rates by zone, rescues, skipped weight, VRAM) |
 | `POST /v1/tide/config` | Live runtime tuning of `rescue_mode`, `rescue_threshold` and `rescue_auto_gate` |
 | `GET  /health` | Health check |

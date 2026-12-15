@@ -286,6 +286,10 @@ mod tests {
         assert!(CHAT_PAGE.contains("attached file:"));
         assert!(CHAT_PAGE.contains("image_url"));
         assert!(CHAT_PAGE.contains("dataTransfer"));
+        // Hand-rolled TeX subset renderer (fractions, scripts, big operators, raw fallback).
+        assert!(CHAT_PAGE.contains("texRender"));
+        assert!(CHAT_PAGE.contains("mx-frac"));
+        assert!(CHAT_PAGE.contains("mx-raw"));
         assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
     }
 }
