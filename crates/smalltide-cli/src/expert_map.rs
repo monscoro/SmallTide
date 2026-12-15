@@ -301,6 +301,11 @@ mod tests {
         assert!(CHAT_PAGE.contains("modelDefaults"));
         assert!(CHAT_PAGE.contains("server default"));
         assert!(CHAT_PAGE.contains("\"0.8\""));
+        // Mouse-over help (title attributes) + the collapsible guide legend.
+        assert!(CHAT_PAGE.contains("id=\"guide\""));
+        assert!(CHAT_PAGE.contains("what the controls do"));
+        assert!(CHAT_PAGE.contains("sandboxed iframe"));
+        assert!(CHAT_PAGE.contains("title=\"Send (Enter)\""));
         assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
     }
 
