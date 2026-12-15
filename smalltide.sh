@@ -8,7 +8,7 @@
 #   probe       Verify the HIP runtime library, GPU device, embedded kernels, and PCIe DMA bandwidth
 #   vram-probe  Measure VRAM allocation bandwidth chunk by chunk
 #   bench-gpu   Verify the GPU kernels and run GPU microbenchmarks
-#   bench ...   Run bench/bench.py against the running server (http://127.0.0.1:8000)
+#   bench ...   Run bench/bench.py against the running server (auto-detects the port from .env/.env.qwen4, default http://127.0.0.1:8000)
 #   pack        Pack model-00001-of-00001.safetensors into 4KB-aligned experts.stide
 #   build       Build smalltide-cli from source (requires Rust + ROCm hipcc)
 #   help        Show this help text

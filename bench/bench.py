@@ -17,6 +17,12 @@ Usage:
     python bench/bench.py --workload edit --runs 2
     python bench/bench.py --workload random --isl 8192 --osl 512 --runs 2
     python bench/bench.py --workload angry-birds --label spec --thinking --effort low
+
+Server address (--base) resolution, highest precedence first:
+    --base > $BENCH_BASE > $SMALLTIDE_HOST/$SMALLTIDE_PORT > $PORT >
+    --env-file <file> > auto-detect from ./.env and ./.env.qwen4
+    (SMALLTIDE_HOST/SMALLTIDE_PORT, verified as SmallTide via /health,
+    /v1/models or /v1/tide/stats) > http://127.0.0.1:8000
 """
 import argparse
 import hashlib
@@ -49,6 +55,170 @@ def get_json(base, path, api_key=None, timeout=30):
     req = urlrequest.Request(base.rstrip("/") + path, headers=headers)
     with urlrequest.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
+
+
+def parse_dotenv(path):
+    """Minimal .env reader mirroring smalltide-cli's load_dotenv (settings.rs):
+    skips comments/blank lines, honours an `export ` prefix, strips surrounding
+    quotes and trailing ` #...` inline comments."""
+    values = {}
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return values
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):]
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        elif " #" in value:
+            value = value.split(" #", 1)[0].rstrip()
+        if key:
+            values[key] = value
+    return values
+
+
+def _base_from_host_port(host, port):
+    """http://host:port with wildcard binds mapped to loopback for connecting."""
+    host = (host or "").strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if host in ("", "0.0.0.0", "::"):
+        host = "127.0.0.1"
+    elif ":" in host:  # bare IPv6 literal
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
+
+
+def _valid_port(raw):
+    try:
+        port = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return port if 1 <= port <= 65535 else None
+
+
+def _resolve_env_path(value):
+    """--env-file / $SMALLTIDE_ENV paths are relative to the repo root if they
+    exist there (bench is usually launched from the repo root via the wrapper)."""
+    if os.path.isabs(value):
+        return value
+    repo_path = os.path.join(REPO_ROOT, value)
+    return repo_path if os.path.exists(repo_path) else value
+
+
+def _candidate_from_env_file(path):
+    """(base, source) from SMALLTIDE_HOST/SMALLTIDE_PORT in one .env file, or None.
+    Mirrors the server defaults (settings.rs): host 127.0.0.1, port 8000."""
+    if not os.path.isfile(path):
+        return None
+    values = parse_dotenv(path)
+    port = _valid_port(values.get("SMALLTIDE_PORT") or 8000)
+    if port is None:
+        return None
+    return _base_from_host_port(values.get("SMALLTIDE_HOST"), port), path
+
+
+KNOWN_SMALLTIDE_MODELS = {"inkling-2-mini", "qwen4-35b-a3b", "glm-5.3-flash"}
+# Fingerprint keys of GET /v1/tide/stats (Inkling-2 and Qwen4 servers; the GLM-5
+# server has no such route, so this is only a fallback signature, never required).
+_SMALLTIDE_STATS_KEYS = {"routed_weight_total", "vram_hit_rate_pct", "routed_weight_skipped"}
+
+
+def is_smalltide_server(base, api_key=None, timeout=2):
+    """True only if `base` positively identifies as a SmallTide server -- a bare
+    HTTP/OpenAI-compatible answer is not enough, otherwise auto-detect could
+    pick a foreign server (e.g. something else listening on 8000) over the real
+    SmallTide one on 7606. All three server flavours (server.rs,
+    qwen4_server.rs, glm5_server.rs) serve /health {"status":"ok","model":...}
+    and /v1/models with a known model id; Inkling/GLM also set
+    owned_by="smalltide" on /v1/models (Qwen4 does not), so identity is
+    accepted on any of: known model on /health or /v1/models, owned_by, or
+    the /v1/tide/stats telemetry keys."""
+    try:
+        health = get_json(base, "/health", api_key, timeout=timeout)
+    except Exception:
+        health = None
+    if isinstance(health, dict) and health.get("status", "ok") == "ok" \
+            and health.get("model") in KNOWN_SMALLTIDE_MODELS:
+        return True
+    try:
+        models = get_json(base, "/v1/models", api_key, timeout=timeout)
+    except Exception:
+        models = None
+    if isinstance(models, dict):
+        data = models.get("data") or []
+        first = data[0] if data and isinstance(data[0], dict) else {}
+        if first.get("id") in KNOWN_SMALLTIDE_MODELS or first.get("owned_by") == "smalltide":
+            return True
+    try:
+        stats = get_json(base, "/v1/tide/stats", api_key, timeout=timeout)
+    except Exception:
+        stats = None
+    return isinstance(stats, dict) and bool(_SMALLTIDE_STATS_KEYS & stats.keys())
+
+
+def resolve_base(args):
+    """Pick the server base URL. Returns (base, source) where source describes
+    where it came from, for a `note: ...` line. Precedence (high to low):
+    --base, $BENCH_BASE, $SMALLTIDE_PORT/$SMALLTIDE_HOST, $PORT (legacy),
+    --env-file, then auto-detect: probe the candidates derived from
+    $SMALLTIDE_ENV (if set), ./.env and ./.env.qwen4, accepting only a server
+    that positively identifies as SmallTide (see is_smalltide_server) -- so
+    `serve .env.qwen4` (port 7606) is found even though ./.env says 8000 (and a
+    foreign server on 8000 does not shadow it), and vice versa. If several
+    SmallTide servers answer, the first candidate (.env, the historical
+    default) wins; pass --base/--env-file to disambiguate. The explicit paths
+    (--base/--env-file/$BENCH_BASE/...) are trusted as-is without probing."""
+    if args.base:
+        return args.base, "--base"
+    if os.environ.get("BENCH_BASE"):
+        return os.environ["BENCH_BASE"], "$BENCH_BASE"
+    smalltide_port = _valid_port(os.environ.get("SMALLTIDE_PORT"))
+    if smalltide_port is not None:
+        return _base_from_host_port(os.environ.get("SMALLTIDE_HOST"), smalltide_port), "$SMALLTIDE_PORT"
+    if os.environ.get("PORT"):
+        return f"http://127.0.0.1:{os.environ['PORT']}", "$PORT"
+    if args.env_file:
+        path = _resolve_env_path(args.env_file)
+        candidate = _candidate_from_env_file(path)
+        if candidate is None:
+            raise SystemExit(
+                f"error: --env-file {args.env_file}: no readable .env file with a valid "
+                "SMALLTIDE_PORT there (expected e.g. --env-file .env.qwen4 next to bench.py)"
+            )
+        return candidate[0], f"--env-file {path}"
+
+    names = ([os.environ["SMALLTIDE_ENV"]] if os.environ.get("SMALLTIDE_ENV") else []) + [".env", ".env.qwen4"]
+    candidates, seen = [], set()
+    for name in names:
+        candidate = _candidate_from_env_file(_resolve_env_path(name))
+        if candidate and candidate[0] not in seen:
+            seen.add(candidate[0])
+            candidates.append(candidate)
+    if not candidates:
+        return "http://127.0.0.1:8000", "default"
+    for base, source in candidates:
+        if is_smalltide_server(base, args.api_key):
+            return base, source
+    # Candidates existed but none positively identified as SmallTide: fail
+    # loudly instead of silently benching against whatever else happens to
+    # listen on the first port (or a dead address).
+    tried = ", ".join(f"{b} (from {s})" for b, s in candidates)
+    raise SystemExit(
+        f"error: auto-detect found no SmallTide server -- probed {tried} and none "
+        "identified as SmallTide via /health, /v1/models or /v1/tide/stats. "
+        "Is the server running (`smalltide.cmd serve ...`)? Or pass --base "
+        "http://127.0.0.1:<port> / --env-file <file> explicitly."
+    )
 
 
 def parse_effort(effort_str):
@@ -343,7 +513,15 @@ def main():
     )
     ap.add_argument(
         "--base",
-        default=os.environ.get("BENCH_BASE") or f"http://127.0.0.1:{os.environ.get('PORT', '8000')}",
+        default=None,
+        help="server base URL (default: $BENCH_BASE, else $SMALLTIDE_PORT, else "
+        "--env-file, else auto-detect from .env/.env.qwen4, else http://127.0.0.1:8000)",
+    )
+    ap.add_argument(
+        "--env-file",
+        default=None,
+        help="derive --base from SMALLTIDE_HOST/SMALLTIDE_PORT in this .env file "
+        "(e.g. --env-file .env.qwen4 when the server was started with that file)",
     )
     ap.add_argument("--model", default="inkling-2-mini")
     ap.add_argument("--api-key", default=None)
@@ -361,6 +539,10 @@ def main():
     ap.add_argument("--out", default=None, help="write the summary JSON here")
     ap.add_argument("--no-save-oneshot", action="store_true", help="do not write results/oneshots/<label>-<workload>.html")
     a = ap.parse_args()
+
+    a.base, base_source = resolve_base(a)
+    if base_source != "--base":
+        print(f"note: using base {a.base} (from {base_source}); pass --base to override")
 
     oneshot = a.workload in ONE_SHOTS
     if a.osl is None:

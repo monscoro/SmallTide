@@ -10,7 +10,7 @@
       probe       Verify GPU driver (CUDA / HIP), device, embedded kernels, and PCIe DMA bandwidth
       vram-probe  Measure on-card resident VRAM vs Windows system-memory spillover
       bench-gpu   Verify the GPU kernels and run GPU microbenchmarks
-      bench ...   Run bench/bench.py against the running server (http://127.0.0.1:8000)
+      bench ...   Run bench/bench.py against the running server (auto-detects the port from .env/.env.qwen4, default http://127.0.0.1:8000)
       pack        Pack model-00001-of-00001.safetensors into 4KB-aligned experts.stide
       build       Build smalltide-cli.exe from source (requires Rust + CUDA Toolkit or AMD ROCm HIP SDK)
       help        Show this help text
