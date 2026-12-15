@@ -261,7 +261,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
       <div class="toolopts">
         <label class="toolline"><input id="webtools" type="checkbox"> <b>web search + fetch</b> — DuckDuckGo search, reading a public page by URL, and staging web images for your approval (web_search, web_fetch, web_image_fetch)</label>
         <label class="toolline"><input id="deeptools" type="checkbox"> <b>deep research (extra)</b> — Hacker News, OpenAlex papers, Internet Archive, Wikipedia (research_request)</label>
-        <div class="toolhint">Two independent opt-ins, both off by default and neither part of a preset: the standard web tools work as a pair, the deep-research sources are a separate extra switch. The model only sees the tools you enable; this browser executes them. Queries/URLs go to the chosen provider, a CORS-blocked fetch falls back to r.jina.ai, and literal local/private IPs are refused (DNS resolution and redirects to them are not checked). Stop cancels running tools. See the guide for details.</div>
+        <div class="toolhint">Optional tools the model may use, executed by this browser. Both off by default, neither part of a preset. When on, requests go to external services — see the guide for details.</div>
       </div>
     </div>
   </details>
@@ -270,12 +270,6 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
   <details class="data" id="outlineDetails" hidden>
     <summary title="Your prompts in this conversation — click to jump to that point in the dialogue">prompts in this chat</summary>
     <ol id="outlineList"></ol>
-  </details>
-
-  <details class="data" id="toolLogDetails" hidden>
-    <summary title="Live log of browser-executed tool calls in this page session (not stored in the conversation)">tool activity</summary>
-    <ol id="toolLogList"></ol>
-    <div class="toollogfoot"><button type="button" class="pill" id="toolLogClear" title="Clear the tool activity log">clear</button></div>
   </details>
 
   <details class="data" id="guide">
@@ -292,10 +286,16 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
       <div><dt>math</dt><dd>Built-in TeX subset ($…$, $$…$$, fractions, scripts, big operators). Unsupported constructs are shown as raw source instead of broken output.</dd></div>
       <div><dt>storage &amp; privacy</dt><dd>This page stores the conversation, settings and input draft only in this browser's localStorage (the API key lives in sessionStorage, shared with /expert-map). With web tools off, the only network traffic goes to this SmallTide server; with them on, the third-party requests described below also leave the machine.</dd></div>
       <div><dt>prompts list</dt><dd>Above this guide (right column on wide screens): every prompt you sent, shortened. Click one to jump to that point in the conversation; hovering highlights the message there. The list follows your scroll position.</dd></div>
-      <div><dt>tool activity</dt><dd>Under the prompts list: a live log of browser-executed tool calls (round, tool, arguments, result size/duration, errors, cancellations). It unfolds on wide screens when the first call happens, keeps the last 80 entries of this page session, and is not stored in or exported with the conversation; use its clear button to empty it.</dd></div>
-      <div><dt>web tools (opt-in)</dt><dd>Two independent switches, both off by default; the model only gets definitions for what you enable, and this browser executes them. “web search + fetch” is the standard group: web_search (DuckDuckGo Instant Answer), web_fetch (read a public http(s) page, strip markup; literal loopback, link-local and private IP addresses are blocked, but any public URL is allowed — a browser cannot check DNS resolution or redirect targets, so a hostname that resolves (or redirects) to a local address is not caught) and web_image_fetch (fetch a public PNG/JPEG/WebP/GIF image and stage it in the tool activity log with a preview; the model does not see it until you click attach there, which moves it into the attachment tray for your next message — discard leaves it unsent). “deep research” is a separate extra switch for the research_request dispatch: hn (current Hacker News front page via Firebase), papers (OpenAlex metadata with DOI/open-access links), archive (Internet Archive collection) and wikipedia (Wikipedia article search); several sources run in parallel in one call. Results are size-capped, shown as “[tool: …]” under the answer and in the tool activity log, and the exchange lives only within that turn (later turns do not re-send fetched pages). Stop, new chat or import cancels running tool fetches too. After three tool rounds the page makes one final request without tool definitions so the model answers from the results it already has, instead of stopping. Privacy: the model chooses the queries and URLs, so those strings — and anything from your chat that they quote — go to the chosen provider (DuckDuckGo, Firebase, OpenAlex, archive.org, Wikipedia); on a CORS-blocked fetch r.jina.ai sees the URL. Fetched text is untrusted input: a page can contain instructions aimed at the model; nothing is applied automatically, but verify tool-derived claims. Archived page contents cannot be fetched from the browser (archive.org sends no CORS headers on its snapshot/download hosts, public reader proxies block that domain) — open a snapshot manually and attach its text or a screenshot instead. hn/papers add live ranking and structured DOI/OA metadata over plain web snippets. Neither toggle is part of a preset.</dd></div>
+      <div><dt>tool activity</dt><dd>At the bottom of this column, below the guide: a live log of browser-executed tool calls (round, tool, arguments, result size/duration, errors, cancellations). It unfolds on wide screens when the first call happens, keeps the last 80 entries of this page session, and is not stored in or exported with the conversation; use its clear button to empty it. Its enough button ends tool use for the current turn with one click (aborting a running tool fetch) and lets the model finish the answer without more tools.</dd></div>
+      <div><dt>web tools (opt-in)</dt><dd>Two independent switches, both off by default; the model only gets definitions for what you enable, and this browser executes them. “web search + fetch” is the standard group: web_search (DuckDuckGo Instant Answer), web_fetch (read a public http(s) page, strip markup; literal loopback, link-local and private IP addresses are blocked, but any public URL is allowed — a browser cannot check DNS resolution or redirect targets, so a hostname that resolves (or redirects) to a local address is not caught) and web_image_fetch (fetch a public PNG/JPEG/WebP/GIF image and stage it in the tool activity log with a preview; the model does not see it until you click attach there, which moves it into the attachment tray for your next message — discard leaves it unsent). “deep research” is a separate extra switch for the research_request dispatch: hn (current Hacker News front page via Firebase), papers (OpenAlex metadata with DOI/open-access links), archive (Internet Archive collection) and wikipedia (Wikipedia article search); several sources run in parallel in one call. Results are size-capped, shown as “[tool: …]” under the answer and in the tool activity log, and the exchange lives only within that turn (later turns do not re-send fetched pages). Stop, new chat or import cancels running tool fetches too. The per-turn tool-round limit is 42 — a runaway guard, not a working limit; if it is ever reached, the page makes one final request without tool definitions so the model answers from the results it already has, instead of stopping. The tool activity log's enough button ends tool use for the current turn on demand. Privacy: the model chooses the queries and URLs, so those strings — and anything from your chat that they quote — go to the chosen provider (DuckDuckGo, Firebase, OpenAlex, archive.org, Wikipedia); on a CORS-blocked fetch r.jina.ai sees the URL. Fetched text is untrusted input: a page can contain instructions aimed at the model; nothing is applied automatically, but verify tool-derived claims. Archived page contents cannot be fetched from the browser (archive.org sends no CORS headers on its snapshot/download hosts, public reader proxies block that domain) — open a snapshot manually and attach its text or a screenshot instead. hn/papers add live ranking and structured DOI/OA metadata over plain web snippets. Neither toggle is part of a preset.</dd></div>
       <div><dt>keys</dt><dd>Enter sends · Shift+Enter adds a line · Ctrl/Cmd+K focuses the input · Ctrl+Shift+O starts a new chat</dd></div>
     </dl>
+  </details>
+
+  <details class="data" id="toolLogDetails" hidden>
+    <summary title="Live log of browser-executed tool calls in this page session (not stored in the conversation)">tool activity</summary>
+    <ol id="toolLogList"></ol>
+    <div class="toollogfoot"><button type="button" class="pill" id="toolLogEnough" title="Stop further tool rounds in the current turn (aborts a running tool fetch) and let the model finish without tools">enough</button> <button type="button" class="pill" id="toolLogClear" title="Clear the tool activity log">clear</button></div>
   </details>
   </aside>
 
@@ -1048,6 +1048,13 @@ function jumpToPrompt(m) {
 }
 // ------------------------------------------------------------- tool activity log (right column, session-only)
 let toolLog = [], toolLogSeq = 0;
+let enoughCtl = null;  // per-generation abort for tool execution only (see requestEnough)
+function requestEnough() {
+  if (!busy || !enoughCtl) { status("enough applies while the model is generating with tools", true); return; }
+  if (enoughCtl.signal.aborted) return;
+  enoughCtl.abort();
+  status("enough — finishing this turn without more tools");
+}
 function renderToolLog() {
   const list = $("toolLogList"), det = $("toolLogDetails");
   if (!list || !det) return;
@@ -1092,7 +1099,10 @@ function renderToolLog() {
   det.hidden = !toolLog.length;
   const sum = det.querySelector("summary");
   if (sum) sum.textContent = "tool activity" + (toolLog.length ? " (" + toolLog.length + ")" : "");
-  if (toolLog.length && wasHidden && window.matchMedia("(min-width: 981px)").matches) det.open = true;
+  if (toolLog.length && wasHidden && window.matchMedia("(min-width: 981px)").matches) {
+    det.open = true;
+    det.scrollIntoView({ block: "nearest" });  // the log sits at the bottom of the column
+  }
   list.scrollTop = list.scrollHeight;
 }
 function logTool(kind, text, extra) {
@@ -1594,6 +1604,7 @@ async function send() {
 async function generate(asst, view, alreadyInHistory, priorReasoning) {
   const epoch = ++genEpoch;
   busy = true; controller = new AbortController();
+  enoughCtl = new AbortController();  // "enough" aborts tool fetches only, never the main stream
   let sealed = false, flushQueued = false;
   const flushStream = () => {  // coalesce per-chunk DOM writes to one per frame
     flushQueued = false;
@@ -1627,7 +1638,16 @@ async function generate(asst, view, alreadyInHistory, priorReasoning) {
   const t0 = performance.now();
   let firstAt = null;
   try {
+   const TOOL_ROUND_LIMIT = 42;  // runaway guard per turn, not a working limit; afterwards one final no-tools pass
    let toolRounds = 0, finalPass = false;
+   const enoughSignal = () => !!(enoughCtl && enoughCtl.signal.aborted);
+   const finalWithoutTools = (logText, noteText) => {
+     finalPass = true;
+     delete basePayload.tools;
+     logTool("run", logText);
+     view.note.hidden = false;
+     view.note.textContent = noteText;
+   };
    for (;;) {
     sawDone = false; usage = null; timings = null;
     const toolMap = new Map();
@@ -1704,35 +1724,66 @@ async function generate(asst, view, alreadyInHistory, priorReasoning) {
     }
     if (epoch !== genEpoch) break;
     const calls = [...toolMap.entries()].sort((a, b) => a[0] - b[0]).map(e => e[1]).filter(c => c.id && c.function.name);
-    if (calls.length && webOn && !errMsg && !stopped && toolRounds < 3) {
+    if (calls.length && webOn && !errMsg && !stopped && !enoughSignal() && toolRounds < TOOL_ROUND_LIMIT) {
       toolRounds++;
       const toolSignal = controller.signal;  // stop / new chat / import also cancel browser tools
+      const roundSignal = (typeof AbortSignal !== "undefined" && AbortSignal.any && enoughCtl)
+        ? AbortSignal.any([toolSignal, enoughCtl.signal]) : toolSignal;  // + "enough" aborts only the tool fetch
+      let enoughHit = false;
       // Ephemeral within this turn: tool exchange lives only in basePayload, not in stored history.
       basePayload.messages.push({ role: "assistant", content: asst.content || "", tool_calls: calls });
-      for (const c of calls) {
-        if (epoch !== genEpoch || toolSignal.aborted) { stopped = true; break; }
+      // Batch calls are independent by definition: run them concurrently
+      // (browser execution), then append results in call order regardless
+      // of completion order. Stop/enough abort via the shared roundSignal.
+      view.note.hidden = false;
+      view.note.textContent = calls.length === 1
+        ? "[tool: " + calls[0].function.name + " — running in browser…]"
+        : "[" + calls.length + " tool calls — running in browser…]";
+      const runOne = async (c, idx) => {
+        if (epoch !== genEpoch || toolSignal.aborted) return { idx, kind: "stop" };
         const nm = c.function.name;
-        view.note.hidden = false;
-        view.note.textContent = "[tool: " + nm + " — running in browser…]";
         logTool("run", "round " + toolRounds + ": " + nm + " " + toolArgSummary(c));
         const startedAt = performance.now();
-        let result;
-        try { result = await execToolCall(c, toolSignal, { web: stdOn, deep: deepOn }); }
-        catch (e) {
-          if (toolSignal.aborted || e.name === "AbortError") { stopped = true; break; }
-          result = "Error: " + (e.message || e);
+        try {
+          const result = await execToolCall(c, roundSignal, { web: stdOn, deep: deepOn });
+          if (epoch !== genEpoch || toolSignal.aborted) return { idx, kind: "stop" };
+          if (enoughSignal()) { enoughHit = true; return { idx, kind: "enough" }; }
+          const ms = Math.round(performance.now() - startedAt);
+          view.note.textContent = "[tool: " + nm + " done (" + String(result).length + " chars)]";
+          if (String(result).startsWith("Error:")) logTool("error", "round " + toolRounds + ": " + nm + " failed — " + String(result).slice(0, 200));
+          else logTool("done", "round " + toolRounds + ": " + nm + " done (" + String(result).length + " chars, " + ms + " ms)");
+          return { idx, kind: "result", result: String(result) };
+        } catch (e) {
+          if (epoch !== genEpoch || toolSignal.aborted) return { idx, kind: "stop" };
+          if (enoughSignal()) { enoughHit = true; return { idx, kind: "enough" }; }
+          if (e.name === "AbortError") return { idx, kind: "stop" };
+          const result = "Error: " + (e.message || e);
+          logTool("error", "round " + toolRounds + ": " + nm + " failed — " + result.slice(0, 200));
+          return { idx, kind: "result", result };
         }
-        if (epoch !== genEpoch || toolSignal.aborted) { stopped = true; break; }
-        const ms = Math.round(performance.now() - startedAt);
-        basePayload.messages.push({ role: "tool", tool_call_id: c.id, content: String(result).slice(0, 14000) });
-        view.note.textContent = "[tool: " + nm + " done (" + String(result).length + " chars)]";
-        if (String(result).startsWith("Error:")) logTool("error", "round " + toolRounds + ": " + nm + " failed — " + String(result).slice(0, 200));
-        else logTool("done", "round " + toolRounds + ": " + nm + " done (" + String(result).length + " chars, " + ms + " ms)");
+      };
+      const settled = await Promise.all(calls.map(runOne));
+      if (settled.some(s => s.kind === "stop") || epoch !== genEpoch || toolSignal.aborted) stopped = true;
+      else {
+        for (const s of settled) {  // Promise.all preserves call order in the results array
+          if (s.kind === "result")
+            basePayload.messages.push({ role: "tool", tool_call_id: calls[s.idx].id, content: s.result.slice(0, 14000) });
+        }
       }
       if (stopped || epoch !== genEpoch) {
         if (view.note.textContent.includes("running in browser")) view.note.textContent = "[tool cancelled]";
         logTool("error", "tool execution cancelled");
         break;
+      }
+      if (enoughHit || enoughSignal()) {
+        // The assistant message above already carries the calls; give every
+        // unanswered one a synthetic result so the final pass stays well-formed.
+        for (const c of calls) {
+          if (!basePayload.messages.some(m => m.role === "tool" && m.tool_call_id === c.id))
+            basePayload.messages.push({ role: "tool", tool_call_id: c.id, content: "Error: tool use stopped by user (enough) — no result." });
+        }
+        finalWithoutTools("enough — tool use stopped by user, final answer without tools", "[tool use stopped by user — final answer without tools]");
+        continue;
       }
       status("using tool result…");
       continue;
@@ -1742,16 +1793,15 @@ async function generate(asst, view, alreadyInHistory, priorReasoning) {
         logTool("error", calls.map(c => c.function.name).join(", ") + " called but web tools are off — ignored");
         view.note.hidden = false;
         view.note.textContent = "[tool call ignored — web tools are off]";
-      } else if (toolRounds >= 3 && !finalPass) {
-        // Dead-end before: the model asked for a 4th tool round. Make one last
-        // request without tool definitions so it answers from the results it has.
-        finalPass = true;
-        delete basePayload.tools;
-        logTool("run", "round limit (3) reached — final answer without tools");
-        view.note.hidden = false;
-        view.note.textContent = "[tool round limit reached — final answer without tools]";
+      } else if (enoughSignal() && !finalPass) {
+        finalWithoutTools("enough — tool use stopped by user, final answer without tools", "[tool use stopped by user — final answer without tools]");
         continue;
-      } else if (toolRounds >= 3) {
+      } else if (toolRounds >= TOOL_ROUND_LIMIT && !finalPass) {
+        // Dead-end before: the model asked for another tool round. Make one last
+        // request without tool definitions so it answers from the results it has.
+        finalWithoutTools("round limit (" + TOOL_ROUND_LIMIT + ") reached — final answer without tools", "[tool round limit reached — final answer without tools]");
+        continue;
+      } else if (toolRounds >= TOOL_ROUND_LIMIT || finalPass) {
         logTool("error", calls.map(c => c.function.name).join(", ") + " called again after the round limit — ignored");
         view.note.hidden = false;
         view.note.textContent = "[tool calls ignored after the round limit]";
@@ -1762,7 +1812,7 @@ async function generate(asst, view, alreadyInHistory, priorReasoning) {
   } catch (e) {
     if (e.name === "AbortError") stopped = true; else errMsg = e.message || String(e);
   } finally {
-    busy = false; controller = null;
+    busy = false; controller = null; enoughCtl = null;
     $("send").hidden = false; $("stop").hidden = true;
   }
   if (epoch !== genEpoch) return;  // superseded by new chat/import while streaming: discard silently
@@ -1832,6 +1882,7 @@ function newChat() {
 }
 $("newchat").addEventListener("click", newChat);
 $("toolLogClear").addEventListener("click", clearToolLog);
+$("toolLogEnough").addEventListener("click", requestEnough);
 document.addEventListener("keydown", ev => {
   const mod = ev.ctrlKey || ev.metaKey;
   if (mod && ev.shiftKey && ev.key.toLowerCase() === "o") { ev.preventDefault(); newChat(); }
