@@ -51,10 +51,10 @@ const ctx = {};
 vm.createContext(ctx);
 vm.runInContext(
   script.slice(PURE_START, PURE_END) +
-    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, contextText, importNormalize };",
+    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, contextText, importNormalize, modelDefaults };",
   ctx
 );
-const { md, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, contextText, importNormalize } = ctx.__api;
+const { md, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, contextText, importNormalize, modelDefaults } = ctx.__api;
 
 // ---------------------------------------------------------------- markdown
 t("markdown: headings, bold, lists, inline code", () => {
@@ -169,6 +169,12 @@ t("perfText and contextText formatting", () => {
   assert.strictEqual(contextText({ prompt_tokens: 500 }, null), "500 prompt tok");
   assert.strictEqual(fmtTok(999), "999");
   assert.strictEqual(fmtTok(1000), "1k");
+});
+
+t("modelDefaults: Qwen4 temp 0.8, others 0.6; effort empty = server default (thinking on)", () => {
+  eqJson(modelDefaults("qwen4-35b-a3b"), { system: "", temp: "0.8", topp: "0.95", maxtok: "", effort: "" });
+  eqJson(modelDefaults("inkling-2-mini"), { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "" });
+  eqJson(modelDefaults(null), { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "" });
 });
 
 t("importNormalize: OpenAI style, system dropped, only data: images kept", () => {
