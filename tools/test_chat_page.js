@@ -47,14 +47,14 @@ t("page is self-contained (no external assets)", () => {
 const PURE_START = script.indexOf("const esc =");
 const PURE_END = script.indexOf("// ------------------------------------------------------------- state");
 assert(PURE_START >= 0 && PURE_END > PURE_START, "pure-segment markers (esc .. state) not found in chat.html");
-const ctx = {};
+const ctx = { TextDecoder, TextEncoder };  // vm contexts don't inherit Node globals
 vm.createContext(ctx);
 vm.runInContext(
   script.slice(PURE_START, PURE_END) +
-    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel };",
+    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes };",
   ctx
 );
-const { md, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel } = ctx.__api;
+const { md, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes } = ctx.__api;
 
 // ---------------------------------------------------------------- markdown
 t("markdown: headings, bold, lists, inline code", () => {
@@ -63,6 +63,7 @@ t("markdown: headings, bold, lists, inline code", () => {
   assert(out.includes("<strong>bold</strong>"), out);
   assert(out.includes("<code>x&lt;y</code>"), out);
   assert(out.includes("<li>one</li>") && out.includes("<li>two</li>"), out);
+  assert(md("this is *italic* done").includes("<em>italic</em>"), "italic without lookbehind");
 });
 
 t("markdown: fenced code is escaped and stays code", () => {
@@ -112,11 +113,26 @@ t("tex: big operators with limits, greek, functions, fonts, accents", () => {
 });
 
 t("tex: unsupported input returns null (raw fallback upstream)", () => {
-  for (const bad of ["\\begin{matrix}a\\end{matrix}", "\\unknowncmd{x}", "\\frac{a}", "{a", "a}", "\\sqrt", "x^^2"])
+  for (const bad of ["\\begin{matrix}a\\end{matrix}", "\\frac{a}", "{a", "a}", "\\sqrt", "x^^2"])
     assert.strictEqual(texRender(bad), null, "expected null for: " + bad);
 });
 
-t("tex integration: inline/display delimiters, currency is not math, unknown falls back raw", () => {
+t("tex: boxed/braces/arrows/stacks + unknown command literal passthrough", () => {
+  assert(texRender("\\boxed{x+1}").includes("mx-box"), "boxed");
+  assert(texRender("\\underbrace{a+b}_{i}").includes("mx-underbrace"), "underbrace (script attaches)");
+  assert(texRender("\\xrightarrow{f}").includes("mx-xarrow"), "xrightarrow");
+  assert(texRender("\\overset{\\alpha}{x}").includes("mx-stack"), "overset");
+  const unk = texRender("\\badcmd x+1");
+  assert(unk !== null && unk.includes("\\badcmd") && unk.includes("<i>x</i>"), "unknown literal, rest renders: " + unk);
+});
+
+t("decodeTextBytes: utf-16 BOM, utf-8, binary probe", () => {
+  assert.strictEqual(decodeTextBytes(new Uint8Array([0xff, 0xfe, 0x68, 0, 0x69, 0])).text, "hi");
+  assert.strictEqual(decodeTextBytes(new Uint8Array([0x41, 0, 0x42, 0])).binary, true);
+  assert.strictEqual(decodeTextBytes(new TextEncoder().encode("héllo")).text, "héllo");
+});
+
+t("tex integration: inline/display delimiters, currency is not math, structural errors fall back raw", () => {
   const inlineMath = md("inline $x^2$ done");
   assert(inlineMath.includes('<span class="mx">') && inlineMath.includes("<sup>2</sup>"), inlineMath);
   assert(md("disp:\n\n$$\\frac{1}{2}$$\n\nend").includes('<div class="mx-display mx">'), "display block");
@@ -125,7 +141,8 @@ t("tex integration: inline/display delimiters, currency is not math, unknown fal
   assert(!md("It cost $5 and $10 today").includes('class="mx"'), "currency pair stays text");
   assert(!md("```\n$x^2$\n```").includes('class="mx"'), "no math inside code fences");
   const raw = md("$$\\unknown{x}$$");
-  assert(raw.includes('<div class="mx-raw">') && raw.includes("\\unknown"), raw);
+  assert(raw.includes('<div class="mx-display mx">') && raw.includes("\\unknown"), raw);
+  assert(md("$$\\frac{a}$$").includes('<div class="mx-raw">'), "structural error still falls back raw");
 });
 
 // ---------------------------------------------------------------- attachments & payloads

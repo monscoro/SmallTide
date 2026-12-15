@@ -277,50 +277,13 @@ mod tests {
         assert!(!CHAT_PAGE.contains("<script src"), "chat page must inline its script");
         assert!(!CHAT_PAGE.contains("<link"), "chat page must inline its styles");
         assert!(!CHAT_PAGE.contains("http://") && !CHAT_PAGE.contains("https://"), "chat page must not reference external URLs");
-        // Core behaviour: SSE streaming against the server's own endpoint, history in localStorage.
+        // Core invariants only — feature behaviour lives in tools/test_chat_page.js:
+        // SSE streaming against the server's own endpoint with reasoning deltas,
+        // browser-local history, and the sandboxed HTML preview.
         assert!(CHAT_PAGE.contains("/v1/chat/completions"));
         assert!(CHAT_PAGE.contains("reasoning_content"));
         assert!(CHAT_PAGE.contains("localStorage"));
-        // Attachments: text files embedded into the prompt, images as vision content parts.
-        assert!(CHAT_PAGE.contains("type=\"file\""));
-        assert!(CHAT_PAGE.contains("attached file:"));
-        assert!(CHAT_PAGE.contains("image_url"));
-        assert!(CHAT_PAGE.contains("dataTransfer"));
-        // Hand-rolled TeX subset renderer (fractions, scripts, big operators, raw fallback).
-        assert!(CHAT_PAGE.contains("texRender"));
-        assert!(CHAT_PAGE.contains("mx-frac"));
-        assert!(CHAT_PAGE.contains("mx-raw"));
-        // Tier 1/2 additions: tables, sandboxed HTML preview, import, presets, timings.
-        assert!(CHAT_PAGE.contains("tblwrap"));
-        assert!(CHAT_PAGE.contains("htmlprev"));
         assert!(CHAT_PAGE.contains("sandbox"));
-        assert!(CHAT_PAGE.contains("importfile"));
-        assert!(CHAT_PAGE.contains("top_p"));
-        assert!(CHAT_PAGE.contains("predicted_per_second"));
-        // Model-aware first-run defaults: Qwen4 temp 0.8, effort = server default (thinking on).
-        assert!(CHAT_PAGE.contains("modelDefaults"));
-        assert!(CHAT_PAGE.contains("server default"));
-        assert!(CHAT_PAGE.contains("\"0.8\""));
-        // Mouse-over help (title attributes) + the collapsible guide legend.
-        assert!(CHAT_PAGE.contains("id=\"guide\""));
-        assert!(CHAT_PAGE.contains("what the controls do"));
-        assert!(CHAT_PAGE.contains("sandboxed iframe"));
-        assert!(CHAT_PAGE.contains("title=\"Send (Enter)\""));
-        // Wide layout: guide docks as the right margin column next to the messages.
-        assert!(CHAT_PAGE.contains("\"main guide\""));
-        // Manual thinking toggle must survive the streaming auto-collapse.
-        assert!(CHAT_PAGE.contains("reasonTouched"));
-        // Thinking display setting + sized TeX delimiters (\big family).
-        assert!(CHAT_PAGE.contains("id=\"thinking\""));
-        assert!(CHAT_PAGE.contains("mx-del2"));
-        // Performance rates shown under each generated message.
-        assert!(CHAT_PAGE.contains("perfline"));
-        assert!(CHAT_PAGE.contains("setPerfLine"));
-        assert!(CHAT_PAGE.contains("headlineRate"));
-        // Prompt outline in the right column above the guide.
-        assert!(CHAT_PAGE.contains("id=\"outlineList\""));
-        assert!(CHAT_PAGE.contains("rebuildOutline"));
-        assert!(CHAT_PAGE.contains("#side"));
         assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
     }
 

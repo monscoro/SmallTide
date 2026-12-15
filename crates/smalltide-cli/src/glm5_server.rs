@@ -1569,7 +1569,7 @@ fn write_http_json(stream: &mut TcpStream, status: &str, body: &Value) {
 
 fn write_http_html(stream: &mut TcpStream, html: &str) {
     let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
         html.len()
     );
     let _ = stream.write_all(resp.as_bytes());

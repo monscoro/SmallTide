@@ -86,6 +86,8 @@ def http_get(base, path, api_key=None, timeout=10):
             return r.status, r.headers, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.headers, e.read()
+    except urllib.error.URLError:
+        return 0, None, b""  # unreachable: checks report FAIL instead of a traceback
 
 
 def get_json(base, path, api_key=None, timeout=10):
