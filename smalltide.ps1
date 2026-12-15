@@ -11,6 +11,7 @@
       vram-probe  Measure on-card resident VRAM vs Windows system-memory spillover
       bench-gpu   Verify the GPU kernels and run GPU microbenchmarks
       bench ...   Run bench/bench.py against the running server (http://127.0.0.1:8000)
+      test ...    Headless-check the built-in chat page against the running server (tools/test_chat_page_headless.py)
       pack        Pack model-00001-of-00001.safetensors into 4KB-aligned experts.stide
       build       Build smalltide-cli.exe from source (requires Rust + CUDA Toolkit or AMD ROCm HIP SDK)
       help        Show this help text
@@ -113,6 +114,7 @@ function Show-Help {
     Write-Host "  vram-probe  Measure on-card resident VRAM vs Windows system-memory spillover"
     Write-Host "  bench-gpu   Run GPU kernel verification and GPU microbenchmarks"
     Write-Host "  bench ...   Run bench/bench.py against the running server"
+    Write-Host "  test ...    Headless-check the built-in chat page against the running server"
     Write-Host "  pack        Build 4KB-aligned experts.stide from model-00001-of-00001.safetensors"
     Write-Host "  build       Compile smalltide-cli.exe from source (requires Rust + CUDA Toolkit or AMD ROCm HIP SDK)"
     Write-Host ""
@@ -459,6 +461,14 @@ try {
             $benchPy = Join-Path $Root "bench\bench.py"
             if (-not (Test-Path $benchPy)) { throw "bench/bench.py not found." }
             & $py $benchPy @Rest
+            exit $LASTEXITCODE
+        }
+
+        "test" {
+            $py = Find-Python
+            $testPy = Join-Path $Root "tools\test_chat_page_headless.py"
+            if (-not (Test-Path $testPy)) { throw "tools/test_chat_page_headless.py not found." }
+            & $py $testPy @Rest
             exit $LASTEXITCODE
         }
 
