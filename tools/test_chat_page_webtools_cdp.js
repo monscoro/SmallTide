@@ -72,7 +72,9 @@ function installMocks() {
       else if (toolMsgs.length) {
         const c = String(toolMsgs[toolMsgs.length - 1].content || "");
         if (c.includes("== wikipedia ==") && c.includes("== papers ==")) body = sse("done-deep");
+        else if (c.includes("Bing Paper")) body = sse("done-bing");
         else if (c.includes("Duck canned abstract")) body = sse("done-websearch");
+        else if (c.includes("Fallback Paper")) body = sse("done-fallback");
         else if (c.includes("NOT been sent")) body = sse("staged-answer");
         else if (c.includes("delayed")) body = sse("done-parallel");
         else if (c.includes("quick page text")) body = toolSse("web_fetch", { url: "https://quick.example/page" }, "call_loop_" + window.__posts.length);
@@ -85,12 +87,32 @@ function installMocks() {
       else if (user.includes("loop please")) body = toolSse("web_fetch", { url: "https://quick.example/page" }, "call_loop0");
       else if (user.includes("fetch image")) body = toolSse("web_image_fetch", { url: "https://img.example/pic.png" }, "call_img");
       else if (user.includes("deep please")) body = toolSse("research_request", { query: "llm serving", sources: ["wikipedia", "papers"] }, "call_deep");
+      else if (user.includes("bing search")) body = toolSse("web_search", { query: "bingterm" }, "call_bing");
+      else if (user.includes("fallback search")) body = toolSse("web_search", { query: "fallbackterm" }, "call_fb");
       else if (user.includes("std search")) body = toolSse("web_search", { query: "cats" }, "call_std");
       else body = sse("plain-answer");
       return Promise.resolve(new Response(body, { headers: { "Content-Type": "text/event-stream" } }));
     }
     const json = o => Promise.resolve(new Response(JSON.stringify(o), { headers: { "Content-Type": "application/json" } }));
-    if (url.includes("api.duckduckgo.com")) return json({ AbstractText: "Duck canned abstract", AbstractURL: "https://example.com/a", RelatedTopics: [] });
+    if (url.includes("r.jina.ai/https://www.bing.com/search")) {
+      const md = "1.   ## [**Bing** Paper](https://www.bing.com/ck/a?!&&p=abc&u=a1aHR0cHM6Ly9leGFtcGxlLm9yZy9wYXBlcg&ntb=1)\n\nBing snippet here.";
+      return Promise.resolve(new Response(md, { headers: { "Content-Type": "text/plain" } }));
+    }
+    if (url.includes("r.jina.ai/https://html.duckduckgo.com/html/")) {
+      if (url.includes("bingterm")) return Promise.resolve(new Response("No results found.", { headers: { "Content-Type": "text/plain" } }));
+      const md = [
+        "Title: q at DuckDuckGo", "", "Markdown Content:", "",
+        "## [[2505.09388] Fallback Paper - arXiv.org](https://duckduckgo.com/l/?uddg=https%3A%2F%2Farxiv.org%2Fabs%2F2505.09388&rut=abc)", "",
+        "[![Image 1](https://external-content.duckduckgo.com/ip3/arxiv.org.ico)](https://duckduckgo.com/l/?uddg=https%3A%2F%2Farxiv.org%2Fabs%2F2505.09388&rut=abc)", "",
+        "[**Fallback** snippet text here.](https://duckduckgo.com/l/?uddg=https%3A%2F%2Farxiv.org%2Fabs%2F2505.09388&rut=abc)"
+      ].join("\n");
+      return Promise.resolve(new Response(md, { headers: { "Content-Type": "text/plain" } }));
+    }
+    if (url.includes("api.duckduckgo.com")) {
+      const q = new URL(url).searchParams.get("q") || "";
+      if (q.includes("fallbackterm") || q.includes("bingterm")) return json({ AbstractText: "", AbstractURL: "", RelatedTopics: [] });  // empty Instant Answer
+      return json({ AbstractText: "Duck canned abstract", AbstractURL: "https://example.com/a", RelatedTopics: [] });
+    }
     if (url.includes("en.wikipedia.org")) return json({ query: { search: [{ title: "Serving (computing)", snippet: "<span>Wiki snippet</span>" }] } });
     if (url.includes("api.openalex.org")) return json({ meta: { count: 1 }, results: [{ title: "Deep Paper", publication_year: 2025, doi: "https://doi.org/10.1/x", open_access: { oa_url: null }, authorships: [{ author: { display_name: "Ada Lovelace" } }], primary_location: null }] });
     if (url.includes("img.example/pic.png")) {
@@ -195,6 +217,8 @@ async function main() {
       s.posts.slice(mark).every(p => JSON.stringify(p.names) === JSON.stringify(["web_search", "web_fetch", "web_image_fetch"])));
     record("web_search executes (DuckDuckGo result reaches the model)",
       s.posts.slice(mark).some(p => p.toolText.includes("Duck canned abstract")));
+    record("web_search always fetches DDG HTML and combines it with the IA abstract",
+      s.posts.slice(mark).some(p => p.toolText.includes("Duck canned abstract") && p.toolText.includes("Fallback Paper")));
 
     // 3. Deep group alone: research_request with the deep enum (incl. wikipedia, excl. web).
     await setToggles(false, true);
@@ -272,6 +296,27 @@ async function main() {
       "done ms order=" + doneMs.join(","));
     record("parallel results are appended in call order",
       parPosts.length === 2 && JSON.stringify(parPosts[1].toolIds) === JSON.stringify(["call_p1", "call_p2"]));
+
+    // 8. DDG fallback: empty Instant Answer -> HTML results via the reader proxy, redirects decoded.
+    await setToggles(true, false);
+    mark = (await snap()).posts.length;
+    await ask("fallback search");
+    s = await waitFor(x => x.idle && x.text.includes("done-fallback"));
+    const fbText = s.posts.slice(mark).map(p => p.toolText).join("\n");
+    record("web_search falls back to DDG HTML via reader when Instant Answer is empty",
+      fbText.includes("Fallback Paper") && fbText.includes("https://arxiv.org/abs/2505.09388") && !fbText.includes("duckduckgo.com/l/"),
+      "toolText head=" + JSON.stringify(fbText.slice(0, 120)));
+
+    // 9. Bing last resort: Instant Answer and DDG HTML both empty -> Bing via reader.
+    await setToggles(true, false);
+    mark = (await snap()).posts.length;
+    await ask("bing search");
+    s = await waitFor(x => x.idle && x.text.includes("done-bing"));
+    const bingText = s.posts.slice(mark).map(p => p.toolText).join("\n");
+    record("web_search falls back to Bing via reader when DuckDuckGo returns nothing",
+      bingText.includes("Bing web results") && bingText.includes("Bing Paper") &&
+      bingText.includes("https://example.org/paper") && !bingText.includes("bing.com/ck/"),
+      "toolText head=" + JSON.stringify(bingText.slice(0, 120)));
 
     console.log(results.filter(Boolean).length + "/" + results.length + " web-tool checks passed");
     ws.close();

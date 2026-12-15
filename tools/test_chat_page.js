@@ -47,14 +47,14 @@ t("page is self-contained (no external assets)", () => {
 const PURE_START = script.indexOf("const esc =");
 const PURE_END = script.indexOf("// ------------------------------------------------------------- state");
 assert(PURE_START >= 0 && PURE_END > PURE_START, "pure-segment markers (esc .. state) not found in chat.html");
-const ctx = { TextDecoder, TextEncoder, URL };  // vm contexts don't inherit Node globals
+const ctx = { TextDecoder, TextEncoder, URL, atob };  // vm contexts don't inherit Node globals
 vm.createContext(ctx);
 vm.runInContext(
   script.slice(PURE_START, PURE_END) +
-    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch };",
+    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, iaAbstractText, ddgHtmlMarkdownText, bingHtmlMarkdownText, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch };",
   ctx
 );
-const { md, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch } = ctx.__api;
+const { md, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, iaAbstractText, ddgHtmlMarkdownText, bingHtmlMarkdownText, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch } = ctx.__api;
 
 // ---------------------------------------------------------------- markdown
 t("markdown: headings, bold, lists, inline code", () => {
@@ -266,6 +266,33 @@ t("web tool helpers: URL validation, HTML stripping, args parsing, definitions",
   assert.strictEqual(webImageName("https://example.com/"), "web-image");
   assert.strictEqual(webSourceHost("https://img.example/a/pic.png"), "img.example");
   assert.strictEqual(webSourceHost("not a url"), "web");
+  const ddgMd = [
+    "Title: q at DuckDuckGo", "", "Markdown Content:", "",
+    "## [[2505.09388] Fallback Paper - arXiv.org](https://duckduckgo.com/l/?uddg=https%3A%2F%2Farxiv.org%2Fabs%2F2505.09388&rut=abc)", "",
+    "[![Image 1](https://external-content.duckduckgo.com/ip3/arxiv.org.ico)](https://duckduckgo.com/l/?uddg=https%3A%2F%2Farxiv.org%2Fabs%2F2505.09388&rut=abc)", "",
+    "[**Fallback** snippet text here.](https://duckduckgo.com/l/?uddg=https%3A%2F%2Farxiv.org%2Fabs%2F2505.09388&rut=abc)", "",
+    "## [Second Result](https://example.org/second)", "",
+    "Second snippet."
+  ].join("\n");
+  const ddgOut = ddgHtmlMarkdownText(ddgMd);
+  assert(ddgOut.includes("[2505.09388] Fallback Paper - arXiv.org — https://arxiv.org/abs/2505.09388"), ddgOut);
+  assert(ddgOut.includes("Fallback snippet text here."), ddgOut);
+  assert(ddgOut.includes("https://example.org/second"), ddgOut);
+  assert(!ddgOut.includes("duckduckgo.com/l/"), "redirect URLs decoded: " + ddgOut);
+  assert.strictEqual(ddgHtmlMarkdownText("no results here"), "");
+  assert.strictEqual(iaAbstractText({ AbstractText: "Long text", AbstractURL: "https://en.wikipedia.org/wiki/X", RelatedTopics: [{ Text: "noise" }] }), "Long text (https://en.wikipedia.org/wiki/X)");
+  assert.strictEqual(iaAbstractText({ Answer: "42" }), "42");
+  assert.strictEqual(iaAbstractText({ RelatedTopics: [{ Text: "only noise" }] }), "", "related topics alone yield nothing");
+  assert.strictEqual(iaAbstractText(null), "");
+  const bingMd = [
+    "1.   ## [**Bing** Paper](https://www.bing.com/ck/a?!&&p=abc&u=a1aHR0cHM6Ly9leGFtcGxlLm9yZy9wYXBlcg&ntb=1)", "",
+    "Bing snippet here."
+  ].join("\n");
+  const bingOut = bingHtmlMarkdownText(bingMd);
+  assert(bingOut.includes("Bing web results (via reader fallback)"), bingOut);
+  assert(bingOut.includes("Bing Paper — https://example.org/paper"), bingOut);
+  assert(bingOut.includes("Bing snippet here."), bingOut);
+  assert(!bingOut.includes("bing.com/ck/"), "bing redirect decoded: " + bingOut);
   eqJson(webToolDefs(false, true)[0].function.parameters.properties.sources.items.enum, ["hn", "papers", "archive", "wikipedia"]);
   eqJson(normSources(["papers", "hn", "papers", "bogus", "web"]), ["papers", "hn"]);
   eqJson(normSources([]), ["hn", "papers", "archive", "wikipedia"]);
