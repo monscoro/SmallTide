@@ -313,6 +313,9 @@ mod tests {
         // Thinking display setting + sized TeX delimiters (\big family).
         assert!(CHAT_PAGE.contains("id=\"thinking\""));
         assert!(CHAT_PAGE.contains("mx-del2"));
+        // Performance rates shown under each generated message.
+        assert!(CHAT_PAGE.contains("perfline"));
+        assert!(CHAT_PAGE.contains("setPerfLine"));
         assert!(CHAT_PAGE.contains("#guide"));
         assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
     }
