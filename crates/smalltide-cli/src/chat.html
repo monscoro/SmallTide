@@ -57,6 +57,29 @@ main { overflow-y: auto; padding: 14px 2px; scrollbar-width: thin; min-height: 0
 .msg .body code { background: rgba(0,0,0,.18); border-radius: 3px; padding: 0 4px; }
 .msg pre code { background: none; padding: 0; }
 .msg a { color: var(--read); }
+/* hand-rolled TeX subset: fractions, roots, big operators, accents */
+.mx { white-space: nowrap; }
+.mx-display { display: block; text-align: center; margin: .45em 0; font-size: 1.1em; white-space: normal; }
+.mx sup, .mx sub { font-size: .72em; line-height: 0; }
+.mx-fn, .mx-text { font-style: normal; }
+.mx-bf { font-weight: 700; } .mx-bf i { font-style: normal; }
+.mx-rm i { font-style: normal; }
+.mx-frac { display: inline-flex; flex-direction: column; align-items: center; vertical-align: middle; margin: 0 .18em; }
+.mx-frac > .mx-num { border-bottom: 1px solid currentColor; padding: 0 .35em; }
+.mx-frac > .mx-den { padding: 0 .35em; }
+.mx-frac.mx-nob > .mx-num { border-bottom: 0; }
+.mx-binom { display: inline-flex; align-items: center; vertical-align: middle; }
+.mx-sqrt { display: inline-flex; align-items: flex-start; vertical-align: middle; }
+.mx-rad { border-top: 1px solid currentColor; padding-left: 2px; }
+.mx-rootidx { font-size: .62em; margin-left: -.5em; }
+.mx-over { border-top: 1px solid currentColor; }
+.mx-under { border-bottom: 1px solid currentColor; }
+.mx-bigopwrap { position: relative; display: inline-block; vertical-align: middle; padding: .62em .42em; margin: 0 .18em; }
+.mx-bigopwrap sub, .mx-bigopwrap sup { position: absolute; left: 50%; transform: translateX(-50%); font-size: .72em; line-height: 1.2; white-space: nowrap; }
+.mx-bigopwrap sub { top: 100%; margin-top: -.85em; }
+.mx-bigopwrap sup { bottom: 100%; margin-bottom: -.85em; }
+.mx-raw { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: .92em; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+div.mx-raw { border: 1px solid var(--rule); border-radius: 4px; padding: 7px 10px; margin: .4em 0; }
 details.reason { margin-bottom: 6px; }
 details.reason summary { cursor: pointer; color: var(--faint); font-style: italic; font-size: 13px; }
 details.reason .rbody { color: var(--muted); font-style: italic; white-space: pre-wrap; overflow-wrap: anywhere;
@@ -189,12 +212,269 @@ function mdBlock(s) {
   flushPara(); flushList();
   return html;
 }
-function md(src) {  // fenced code blocks first, prose through mdBlock
+// ------------------------------------------------------------- TeX subset renderer
+// Hand-rolled for the math dialect LLMs actually emit ($...$, $$...$$, \(...\), \[...\]):
+// groups, ^/_ scripts, \frac/\binom/\sqrt, \left..\right delimiters, Greek letters and
+// common symbols/operators, \text and font commands, accents (\hat, \vec, \dot, ...).
+// Recursive descent over the source; anything unsupported returns null so the caller can
+// show the raw source styled — never a half-broken render. All literal text is escaped.
+const TEX_SYMBOLS = {
+  alpha:"α",beta:"β",gamma:"γ",delta:"δ",epsilon:"ε",varepsilon:"ϵ",zeta:"ζ",eta:"η",theta:"θ",vartheta:"ϑ",
+  iota:"ι",kappa:"κ",lambda:"λ",mu:"μ",nu:"ν",xi:"ξ",omicron:"ο",pi:"π",varpi:"ϖ",rho:"ρ",varrho:"ϱ",
+  sigma:"σ",varsigma:"ς",tau:"τ",upsilon:"υ",phi:"φ",varphi:"φ",chi:"χ",psi:"ψ",omega:"ω",
+  Gamma:"Γ",Delta:"Δ",Theta:"Θ",Lambda:"Λ",Xi:"Ξ",Pi:"Π",Sigma:"Σ",Upsilon:"Υ",Phi:"Φ",Psi:"Ψ",Omega:"Ω",
+  pm:"±",mp:"∓",times:"×",div:"÷",cdot:"·",ast:"∗",star:"⋆",circ:"∘",bullet:"•",oplus:"⊕",otimes:"⊗",
+  leq:"≤",le:"≤",geq:"≥",ge:"≥",neq:"≠",ne:"≠",approx:"≈",equiv:"≡",sim:"∼",simeq:"≃",cong:"≅",propto:"∝",
+  simeq:"≃",ll:"≪",gg:"≫",prec:"≺",succ:"≻",preceq:"≼",succeq:"≽",land:"∧",lor:"∨",lnot:"¬",
+  infty:"∞",partial:"∂",nabla:"∇",forall:"∀",exists:"∃",nexists:"∄",in:"∈",notin:"∉",ni:"∋",
+  subset:"⊂",supset:"⊃",subseteq:"⊆",supseteq:"⊇",emptyset:"∅",varnothing:"∅",cup:"∪",cap:"∩",setminus:"∖",backslash:"∖",
+  angle:"∠",perp:"⊥",parallel:"∥",nparallel:"∦",mid:"∣",triangle:"△",square:"□",diamond:"◇",
+  hbar:"ℏ",ell:"ℓ",Re:"ℜ",Im:"ℑ",aleph:"ℵ",wp:"℘",prime:"′",dagger:"†",ddagger:"‡",checkmark:"✓",
+  to:"→",rightarrow:"→",leftarrow:"←",gets:"←",Rightarrow:"⇒",Leftarrow:"⇐",Leftrightarrow:"⇔",iff:"⇔",implies:"⇒",
+  mapsto:"↦",hookrightarrow:"↪",uparrow:"↑",downarrow:"↓",updownarrow:"↕",Uparrow:"⇑",
+  therefore:"∴",because:"∵",ldots:"…",cdots:"⋯",dots:"…",langle:"⟨",rangle:"⟩",lfloor:"⌊",rfloor:"⌋",lceil:"⌈",rceil:"⌉",
+};
+const TEX_BIGOPS = { sum:"∑", prod:"∏", int:"∫", oint:"∮", bigcup:"⋃", bigcap:"⋂", bigoplus:"⨁", bigotimes:"⨂" };
+const TEX_FUNCS = new Set(["sin","cos","tan","sec","csc","cot","sinh","cosh","tanh","coth","arcsin","arccos","arctan","arg","log","ln","lg","exp","det","dim","gcd","lcm","min","max","sup","inf","Pr"]);
+const TEX_ACCENTS = { hat:"\u0302", widehat:"\u0302", vec:"\u20d7", dot:"\u0307", ddot:"\u0308", bar:"\u0304", overline:"\u0305", tilde:"\u0303", widetilde:"\u0303", check:"\u030c", breve:"\u0306", acute:"\u0301", grave:"\u0300" };
+function texRender(src) {
+  if (!src || src.length > 4000) return null;
+  let i = 0; const n = src.length;
+  const isLetter = c => (c >= "a" && c <= "z") || (c >= "A" && c <= "Z");
+  const skipSpaces = () => { while (i < n && src[i] === " ") i++; };
+  function parseSeq(stop, depth) {
+    if (depth > 60) return null;
+    let out = "";
+    while (i < n) {
+      skipSpaces();
+      if (i >= n) break;
+      if (stop && src[i] === stop) break;
+      if (src[i] === "}") return null;
+      const atom = parseAtom(depth);
+      if (atom === null) return null;
+      let h = atom.h, sup = null, sub = null;
+      for (;;) {  // \limits/\nolimits may sit between a big operator and its scripts
+        if (src[i] === "\\") {
+          let j = i + 1; while (j < n && isLetter(src[j])) j++;
+          const nm = src.slice(i + 1, j);
+          if (nm === "limits" || nm === "nolimits") { i = j; continue; }
+        }
+        if (src[i] !== "^" && src[i] !== "_") break;
+        const kind = src[i++];
+        const arg = parseArg(depth);
+        if (arg === null) return null;
+        if (kind === "^") { if (sup !== null) return null; sup = arg; }
+        else { if (sub !== null) return null; sub = arg; }
+      }
+      if (sup !== null || sub !== null) {
+        const scripts = (sub !== null ? "<sub>" + sub + "</sub>" : "") + (sup !== null ? "<sup>" + sup + "</sup>" : "");
+        h = atom.big ? `<span class="mx-bigopwrap">${h}${scripts}</span>` : h + scripts;
+      }
+      out += h;
+    }
+    return out;
+  }
+  function parseArg(depth) {  // one TeX token: a {group} or a single atom
+    skipSpaces();
+    if (i >= n) return null;
+    if (src[i] === "{") {
+      i++;
+      const inner = parseSeq("}", depth + 1);
+      if (inner === null || src[i] !== "}") return null;
+      i++;
+      return inner;
+    }
+    const a = parseAtom(depth);
+    return a === null ? null : a.h;
+  }
+  function parseRawArg() {  // balanced {...} contents, unparsed (for \text, \mathbb, \mathcal)
+    skipSpaces();
+    if (i >= n) return null;
+    if (src[i] !== "{") return src[i++];
+    i++;
+    const start = i; let nest = 1;
+    while (i < n && nest > 0) {
+      if (src[i] === "\\") { i += 2; continue; }
+      if (src[i] === "{") nest++;
+      else if (src[i] === "}") { nest--; if (nest === 0) break; }
+      i++;
+    }
+    if (nest !== 0) return null;
+    const raw = src.slice(start, i);
+    i++;
+    return raw;
+  }
+  function parseAtom(depth) {
+    skipSpaces();
+    if (i >= n) return null;
+    const c = src[i];
+    if (c === "{") {
+      i++;
+      const inner = parseSeq("}", depth + 1);
+      if (inner === null || src[i] !== "}") return null;
+      i++;
+      return { h: inner };
+    }
+    if (c === "}" || c === "^" || c === "_") return null;
+    if (c === "\\") return parseCommand(depth);
+    i++;
+    return isLetter(c) ? { h: "<i>" + esc(c) + "</i>" } : { h: esc(c) };
+  }
+  function parseCommand(depth) {
+    i++;  // backslash
+    if (i >= n) return null;
+    if (!isLetter(src[i])) {  // single-char command
+      const c = src[i++];
+      const single = { ",":"&#8202;", ";":"&#8198;", ":":"&#8195;", " ":" ", "!":"\u200b",
+        "%":"%", "{":"{", "}":"}", "$":"$", "&":"&amp;", "#":"#", "_":"_", "|":"‖" };
+      if (c in single) return { h: single[c] };
+      if ("()[]<>".includes(c)) return { h: esc(c) };
+      return null;
+    }
+    let j = i; while (j < n && isLetter(src[j])) j++;
+    const name = src.slice(i, j); i = j;
+    if (name === "frac" || name === "dfrac" || name === "tfrac") {
+      const a = parseArg(depth), b = parseArg(depth);
+      if (a === null || b === null) return null;
+      return { h: `<span class="mx-frac"><span class="mx-num">${a}</span><span class="mx-den">${b}</span></span>` };
+    }
+    if (name === "binom") {
+      const a = parseArg(depth), b = parseArg(depth);
+      if (a === null || b === null) return null;
+      return { h: `<span class="mx-binom">(<span class="mx-frac mx-nob"><span class="mx-num">${a}</span><span class="mx-den">${b}</span></span>)</span>` };
+    }
+    if (name === "sqrt") {
+      skipSpaces(); let idx = "";
+      if (src[i] === "[") {
+        i++;
+        const inner = parseSeq("]", depth + 1);
+        if (inner === null || src[i] !== "]") return null;
+        i++;
+        idx = `<sup class="mx-rootidx">${inner}</sup>`;
+      }
+      const a = parseArg(depth);
+      if (a === null) return null;
+      return { h: `<span class="mx-sqrt">√${idx}<span class="mx-rad">${a}</span></span>` };
+    }
+    if (name === "left" || name === "right") {
+      skipSpaces();
+      if (i >= n) return null;
+      let d;
+      if (src[i] === "\\") {
+        i++;
+        if (i >= n) return null;
+        if (isLetter(src[i])) {
+          let k = i; while (k < n && isLetter(src[k])) k++;
+          d = { langle:"⟨", rangle:"⟩", lfloor:"⌊", rfloor:"⌋", lceil:"⌈", rceil:"⌉", vert:"|", Vert:"‖" }[src.slice(i, k)];
+          i = k;
+        } else {
+          const dc = src[i++];
+          d = { "{":"{", "}":"}", "|":"‖", "(":"(", ")":")", "[":"[", "]":"]" }[dc];
+        }
+        if (d === undefined) return null;
+      } else d = src[i++];
+      return { h: d === "." ? "" : esc(d) };
+    }
+    if (TEX_BIGOPS[name] !== undefined) return { h: TEX_BIGOPS[name], big: true };
+    if (name === "lim" || name === "limsup" || name === "liminf") return { h: `<span class="mx-fn">${name}</span>`, big: true };
+    if (TEX_FUNCS.has(name)) return { h: `<span class="mx-fn">${name}</span>` };
+    if (TEX_ACCENTS[name] !== undefined) {
+      const a = parseArg(depth);
+      if (a === null) return null;
+      const comb = TEX_ACCENTS[name];
+      const accented = a.endsWith("</i>") ? a.slice(0, -4) + comb + "</i>" : a + comb;
+      return { h: `<span class="mx-acc">${accented}</span>` };
+    }
+    if (name === "overline" || name === "underline") {
+      const a = parseArg(depth);
+      return a === null ? null : { h: `<span class="${name === "overline" ? "mx-over" : "mx-under"}">${a}</span>` };
+    }
+    if (name === "text" || name === "textrm" || name === "operatorname") {
+      const raw = parseRawArg();
+      return raw === null ? null : { h: `<span class="mx-text">${esc(raw)}</span>` };
+    }
+    if (name === "mathbf" || name === "bm" || name === "boldsymbol") {
+      const a = parseArg(depth);
+      return a === null ? null : { h: `<span class="mx-bf">${a}</span>` };
+    }
+    if (name === "mathrm" || name === "mathit") {
+      const a = parseArg(depth);
+      return a === null ? null : { h: `<span class="${name === "mathrm" ? "mx-rm" : ""}">${a}</span>` };
+    }
+    if (name === "mathbb") {
+      const raw = parseRawArg();
+      if (raw === null) return null;
+      let out = "";
+      const dbl = { C:"\u2102", H:"\u210D", N:"\u2115", P:"\u2119", Q:"\u211A", R:"\u211D", Z:"\u2124" };
+      for (const ch of raw) {
+        if (ch === " ") { out += " "; continue; }
+        if (ch >= "0" && ch <= "9") out += "&#" + (0x1D7CE + ch.charCodeAt(0) - 48) + ";";
+        else if (ch >= "A" && ch <= "Z") out += dbl[ch] || "&#" + (0x1D538 + ch.charCodeAt(0) - 65) + ";";
+        else if (ch >= "a" && ch <= "z") out += "&#" + (0x1D552 + ch.charCodeAt(0) - 97) + ";";
+        else return null;
+      }
+      return { h: out };
+    }
+    if (name === "mathcal") {
+      const raw = parseRawArg();
+      if (raw === null) return null;
+      const exc = { B:"\u212C", E:"\u2130", F:"\u2131", H:"\u210B", I:"\u2110", M:"\u2133", R:"\u211B" };
+      let out = "";
+      for (const ch of raw.trim()) {
+        if (ch === " ") continue;
+        if (ch < "A" || ch > "Z") return null;
+        out += exc[ch] || "&#" + (0x1D49C + ch.charCodeAt(0) - 65) + ";";
+      }
+      return { h: out };
+    }
+    if (name === "displaystyle" || name === "textstyle" || name === "limits" || name === "nolimits") return { h: "" };
+    if (name === "quad") return { h: "&#8195;&#8195;" };
+    if (name === "qquad") return { h: "&#8195;&#8195;&#8195;&#8195;" };
+    if (TEX_SYMBOLS[name] !== undefined) return { h: TEX_SYMBOLS[name] };
+    return null;  // unsupported command -> whole formula falls back to raw source
+  }
+  const html = parseSeq(null, 0);
+  if (html === null) return null;
+  skipSpaces();
+  return i >= n ? html : null;
+}
+function renderProse(s) {  // prose with math spans extracted before any inline markdown
+  let out = "", i = 0;
+  while (i < s.length) {
+    let start = -1, innerStart = 0, close = "", closeLen = 0, display = false;
+    for (let j = i; j < s.length; j++) {
+      if (s[j] === "\\" && s[j + 1] === "$") { j++; continue; }
+      if (s.startsWith("$$", j)) { start = j; innerStart = j + 2; close = "$$"; closeLen = 2; display = true; break; }
+      if (s.startsWith("\\[", j)) { start = j; innerStart = j + 2; close = "\\]"; closeLen = 2; display = true; break; }
+      if (s.startsWith("\\(", j)) { start = j; innerStart = j + 2; close = "\\)"; closeLen = 2; break; }
+      if (s[j] === "$") {
+        const end = s.indexOf("$", j + 1);
+        if (end < 0) { j = s.length; break; }
+        const inner = s.slice(j + 1, end);
+        if (inner && inner.length <= 300 && !inner.includes("\n") && !/^\s/.test(inner) && !/\s$/.test(inner)) {
+          start = j; innerStart = j + 1; close = "$"; closeLen = 1; break;
+        }
+      }
+    }
+    if (start < 0) { out += mdBlock(s.slice(i)); break; }
+    out += mdBlock(s.slice(i, start));
+    const end = s.indexOf(close, innerStart);
+    if (end < 0) { out += mdBlock(s.slice(start, innerStart)); i = innerStart; continue; }
+    const html = texRender(s.slice(innerStart, end));
+    const raw = esc(s.slice(start, end + closeLen));
+    out += display
+      ? (html !== null ? `<div class="mx-display mx">${html}</div>` : `<div class="mx-raw">${raw}</div>`)
+      : (html !== null ? `<span class="mx">${html}</span>` : `<span class="mx-raw">${raw}</span>`);
+    i = end + closeLen;
+  }
+  return out;
+}
+function md(src) {  // fenced code blocks first (math stays untouched inside), prose through renderProse
   let out = "", rest = src || "";
   while (rest) {
     const i = rest.indexOf("```");
-    if (i < 0) { out += mdBlock(rest); break; }
-    out += mdBlock(rest.slice(0, i));
+    if (i < 0) { out += renderProse(rest); break; }
+    out += renderProse(rest.slice(0, i));
     const after = rest.slice(i + 3), nl = after.indexOf("\n"), start = nl >= 0 ? nl + 1 : 0;
     const j = after.indexOf("```", start);
     out += "<pre><code>" + esc(j < 0 ? after.slice(start) : after.slice(start, j)) + "</code></pre>";
