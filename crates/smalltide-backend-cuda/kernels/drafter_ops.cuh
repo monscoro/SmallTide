@@ -742,64 +742,111 @@ extern "C" __global__ void smalltide_dflash2_attn_fp8_split(
     uint32_t c_start = sp * per;
     uint32_t c_end = min(nctx, c_start + per);
 
-    __shared__ uint32_t s_k8[16][32];
+    __shared__ uint2 s_kh[16][32];
+    __shared__ uint2 s_vh[16][32];
     __shared__ uint32_t s_v8[16][32];
     __shared__ float s_ks[16], s_vs[16];
 
     uint32_t lt = threadIdx.x >> 4;
     uint32_t lw = threadIdx.x & 15u;
-    for (uint32_t j0 = c_start; j0 < c_end; j0 += 16u) {
-        uint32_t tlen = min(16u, c_end - j0);
-        if (lt < tlen) {
-            uint32_t pos = lo + j0 + lt;
-            uint32_t slot = kv_phys(page_table, (ring != 0u) ? (pos % ring) : pos);
-            size_t head_idx = static_cast<size_t>(slot) * nkv + kvh;
-            uint2 kw = reinterpret_cast<const uint2*>(kc + head_idx * 128u)[lw];
-            s_k8[lt][lw * 2u + 0u] = kw.x; s_k8[lt][lw * 2u + 1u] = kw.y;
-            if (v_q4 != 0u) {
+    if (v_q4 == 0u) {
+        // Fast FP8 KV path (Qwen4 DFlash2): decode FP8 -> FP16 ONCE cooperatively across 256 threads
+        // instead of 8x redundantly across the 8 draft warps!
+        for (uint32_t j0 = c_start; j0 < c_end; j0 += 16u) {
+            uint32_t tlen = min(16u, c_end - j0);
+            if (lt < tlen) {
+                uint32_t pos = lo + j0 + lt;
+                uint32_t slot = kv_phys(page_table, (ring != 0u) ? (pos % ring) : pos);
+                size_t head_idx = static_cast<size_t>(slot) * nkv + kvh;
+                uint2 kw = reinterpret_cast<const uint2*>(kc + head_idx * 128u)[lw];
+                s_kh[lt][lw * 2u + 0u] = make_uint2(
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(kw.x & 0xFFFFu)),
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(kw.x >> 16)));
+                s_kh[lt][lw * 2u + 1u] = make_uint2(
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(kw.y & 0xFFFFu)),
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(kw.y >> 16)));
+                uint2 vw = reinterpret_cast<const uint2*>(vc + head_idx * 128u)[lw];
+                s_vh[lt][lw * 2u + 0u] = make_uint2(
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(vw.x & 0xFFFFu)),
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(vw.x >> 16)));
+                s_vh[lt][lw * 2u + 1u] = make_uint2(
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(vw.y & 0xFFFFu)),
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(vw.y >> 16)));
+                if (lw == 0u) { s_ks[lt] = ks[head_idx] * scale; s_vs[lt] = vs[head_idx]; }
+            }
+            __syncthreads();
+            for (uint32_t t = 0u; t < tlen; ++t) {
+                uint32_t pos = lo + j0 + t;
+                if (pos + window <= q_pos) continue;
+                uint2 kh = s_kh[t][lane];
+                uint2 vh = s_vh[t][lane];
+                float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kh.x));
+                float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kh.y));
+                float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&vh.x));
+                float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&vh.y));
+                float ksc = s_ks[t], vsc = s_vs[t];
+                #pragma unroll
+                for (uint32_t g = 0u; g < 4u; ++g) {
+                    float sc = wave32_sum(fmaf(qv[g].x, k0.x, fmaf(qv[g].y, k0.y, fmaf(qv[g].z, k1.x, qv[g].w * k1.y)))) * ksc;
+                    float mn = fmaxf(m[g], sc);
+                    float al = __expf(m[g] - mn), pr = __expf(sc - mn);
+                    l[g] = l[g] * al + pr; m[g] = mn;
+                    float pv = pr * vsc;
+                    o[g].x = fmaf(v0.x, pv, o[g].x * al); o[g].y = fmaf(v0.y, pv, o[g].y * al);
+                    o[g].z = fmaf(v1.x, pv, o[g].z * al); o[g].w = fmaf(v1.y, pv, o[g].w * al);
+                }
+            }
+            __syncthreads();
+        }
+    } else {
+        for (uint32_t j0 = c_start; j0 < c_end; j0 += 16u) {
+            uint32_t tlen = min(16u, c_end - j0);
+            if (lt < tlen) {
+                uint32_t pos = lo + j0 + lt;
+                uint32_t slot = kv_phys(page_table, (ring != 0u) ? (pos % ring) : pos);
+                size_t head_idx = static_cast<size_t>(slot) * nkv + kvh;
+                uint2 kw = reinterpret_cast<const uint2*>(kc + head_idx * 128u)[lw];
+                s_kh[lt][lw * 2u + 0u] = make_uint2(
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(kw.x & 0xFFFFu)),
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(kw.x >> 16)));
+                s_kh[lt][lw * 2u + 1u] = make_uint2(
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(kw.y & 0xFFFFu)),
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(kw.y >> 16)));
                 s_v8[lt][lw] = reinterpret_cast<const uint32_t*>(vc + head_idx * 64u)[lw];
                 if (lw < 4u) s_v8[lt][16u + lw] = reinterpret_cast<const uint32_t*>(vs)[head_idx * 4u + lw];
                 if (lw == 0u) { s_ks[lt] = ks[head_idx] * scale; s_vs[lt] = 1.0f; }
-            } else {
-                uint2 vw = reinterpret_cast<const uint2*>(vc + head_idx * 128u)[lw];
-                s_v8[lt][lw * 2u + 0u] = vw.x; s_v8[lt][lw * 2u + 1u] = vw.y;
-                if (lw == 0u) { s_ks[lt] = ks[head_idx] * scale; s_vs[lt] = vs[head_idx]; }
             }
-        }
-        __syncthreads();
-        for (uint32_t t = 0u; t < tlen; ++t) {
-            uint32_t pos = lo + j0 + t;
-            if (pos + window <= q_pos) continue;
-            float4 kv4 = decode_fp8x4(s_k8[t][lane]);
-            float4 vv4;
-            if (v_q4 != 0u) {
+            __syncthreads();
+            for (uint32_t t = 0u; t < tlen; ++t) {
+                uint32_t pos = lo + j0 + t;
+                if (pos + window <= q_pos) continue;
+                uint2 kh = s_kh[t][lane];
+                float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kh.x));
+                float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kh.y));
                 uint32_t w = s_v8[t][lane >> 1];
                 uint32_t v2 = (lane & 1u) ? (w >> 16) : (w & 0xFFFFu);
                 uint32_t pku = s_v8[t][16u + (lane >> 3)];
                 KvV4Scale pk = *reinterpret_cast<const KvV4Scale*>(&pku);
                 float vlo = __half2float(pk.lo), vsc_g = __half2float(pk.sc);
-                vv4 = make_float4(
+                float4 vv4 = make_float4(
                     fmaf(static_cast<float>(v2 & 0xFu), vsc_g, vlo),
                     fmaf(static_cast<float>((v2 >> 4) & 0xFu), vsc_g, vlo),
                     fmaf(static_cast<float>((v2 >> 8) & 0xFu), vsc_g, vlo),
                     fmaf(static_cast<float>((v2 >> 12) & 0xFu), vsc_g, vlo)
                 );
-            } else {
-                vv4 = decode_fp8x4(s_v8[t][lane]);
+                float ksc = s_ks[t];
+                #pragma unroll
+                for (uint32_t g = 0u; g < 4u; ++g) {
+                    float sc = wave32_sum(fmaf(qv[g].x, k0.x, fmaf(qv[g].y, k0.y, fmaf(qv[g].z, k1.x, qv[g].w * k1.y)))) * ksc;
+                    float mn = fmaxf(m[g], sc);
+                    float al = __expf(m[g] - mn), pr = __expf(sc - mn);
+                    l[g] = l[g] * al + pr; m[g] = mn;
+                    o[g].x = fmaf(vv4.x, pr, o[g].x * al); o[g].y = fmaf(vv4.y, pr, o[g].y * al);
+                    o[g].z = fmaf(vv4.z, pr, o[g].z * al); o[g].w = fmaf(vv4.w, pr, o[g].w * al);
+                }
             }
-            float ksc = s_ks[t], vsc = s_vs[t];
-            #pragma unroll
-            for (uint32_t g = 0u; g < 4u; ++g) {
-                float sc = wave32_sum(qv[g].x * kv4.x + qv[g].y * kv4.y + qv[g].z * kv4.z + qv[g].w * kv4.w) * ksc;
-                float mn = fmaxf(m[g], sc);
-                float al = __expf(m[g] - mn), pr = __expf(sc - mn);
-                l[g] = l[g] * al + pr; m[g] = mn;
-                float pv = pr * vsc;
-                o[g].x = fmaf(vv4.x, pv, o[g].x * al); o[g].y = fmaf(vv4.y, pv, o[g].y * al);
-                o[g].z = fmaf(vv4.z, pv, o[g].z * al); o[g].w = fmaf(vv4.w, pv, o[g].w * al);
-            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     if (sp == num_splits - 1u) {

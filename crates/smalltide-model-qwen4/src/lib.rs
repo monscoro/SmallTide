@@ -9,6 +9,7 @@
 //! - 100% backend-agnostic over `B: ComputeBackend` (runs on both CUDA and ROCm HIP!).
 
 pub mod config;
+pub mod cpu_moe;
 pub mod dflash2;
 pub mod dream_tap;
 pub mod engine;

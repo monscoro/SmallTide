@@ -1311,13 +1311,16 @@ extern "C" __global__ void smalltide_qwen4_moe_group_rows_256(
     uint32_t n_x
 ) {
     const uint32_t tid = threadIdx.x;
-    for (uint32_t i = tid; i < n_x; i += 256u) {
-        x16[i] = static_cast<_Float16>(x[i]);
+    if (n_x > 0u) {
+        for (uint32_t i = tid; i < n_x; i += 256u) {
+            x16[i] = static_cast<_Float16>(x[i]);
+        }
     }
 
     __shared__ uint16_t s_pe[512];
     __shared__ uint32_t s_wsum[8], s_osum[8];
     __shared__ uint32_t s_tot_nw;
+
     const uint32_t np_total = rows * 8u;
     if (tid < np_total) s_pe[tid] = static_cast<uint16_t>(route[(tid >> 3) * 16u + (tid & 7u)]);
     if (tid + 256u < np_total) s_pe[tid + 256u] = static_cast<uint16_t>(route[((tid + 256u) >> 3) * 16u + ((tid + 256u) & 7u)]);
@@ -1511,6 +1514,7 @@ extern "C" __global__ void smalltide_qwen4_moe_group_prefill_256(
 
 extern "C" __global__ void smalltide_qwen4_hc_up_mix_reduce_fp8_f32(
     float* __restrict__ x_mixed,
+    _Float16* __restrict__ x16_out,
     const float* __restrict__ hc_down,
     const uint8_t* __restrict__ w_fp8,
     const float* __restrict__ row_scales,
@@ -1564,7 +1568,10 @@ extern "C" __global__ void smalltide_qwen4_hc_up_mix_reduce_fp8_f32(
 
     if (lane == 0u) {
         for (uint32_t r = 0u; r < rows; ++r) {
-            x_mixed[static_cast<size_t>(r) * hidden + d] = mix[r] * inv_c;
+            float xm = mix[r] * inv_c;
+            size_t idx = static_cast<size_t>(r) * hidden + d;
+            x_mixed[idx] = xm;
+            if (x16_out != nullptr) x16_out[idx] = static_cast<_Float16>(xm);
         }
     }
 }
@@ -1730,6 +1737,7 @@ extern "C" __global__ void smalltide_qwen4_hc_down_inj_fp8_f32(
 // =================================================================================================
 extern "C" __global__ void smalltide_qwen4_hc_up_mix_reduce_fp8_wmma(
     float* __restrict__ x_mixed,
+    _Float16* __restrict__ x16_out,
     const float* __restrict__ hc_down,
     const uint8_t* __restrict__ w_fp8,
     const float* __restrict__ row_scales,
@@ -1801,7 +1809,10 @@ extern "C" __global__ void smalltide_qwen4_hc_up_mix_reduce_fp8_wmma(
         uint32_t col = idx & 15u;
         float sum = (s_mix[0][mm][col] + s_mix[1][mm][col])
                   + (s_mix[2][mm][col] + s_mix[3][mm][col]);
-        x_mixed[static_cast<size_t>(mm) * hidden + d0 + col] = sum * inv_c;
+        float xm = sum * inv_c;
+        size_t oidx = static_cast<size_t>(mm) * hidden + d0 + col;
+        x_mixed[oidx] = xm;
+        if (x16_out != nullptr) x16_out[oidx] = static_cast<_Float16>(xm);
     }
 }
 
@@ -2066,13 +2077,23 @@ extern "C" __global__ void smalltide_qwen4_router_topk8_group_256(
     const uint32_t lane = tid & 31u;
     const uint32_t wid = tid >> 5;
 
-    for (uint32_t i = tid; i < n_x; i += 256u) {
-        x16[i] = static_cast<_Float16>(x[i]);
+    if (n_x > 0u) {
+        for (uint32_t i = tid; i < n_x; i += 256u) {
+            x16[i] = static_cast<_Float16>(x[i]);
+        }
     }
 
     __shared__ uint16_t s_pe[512];
+    __shared__ uint32_t s_mask_lo[256], s_mask_hi[256];
     __shared__ uint32_t s_wsum[8], s_osum[8];
     __shared__ uint32_t s_tot_nw;
+
+    const uint32_t np_total = rows * 8u;
+    if (np_total <= 64u) {
+        s_mask_lo[tid] = 0u;
+        s_mask_hi[tid] = 0u;
+    }
+    __syncthreads();
 
     for (uint32_t r = wid; r < rows; r += 8u) {
         const float* rl = router_logits + static_cast<size_t>(r) * num_experts;
@@ -2144,20 +2165,23 @@ extern "C" __global__ void smalltide_qwen4_router_topk8_group_256(
             uint32_t* dst = route + static_cast<size_t>(r) * 16u;
             dst[lane] = id;
             reinterpret_cast<float*>(dst + 8u)[lane] = w;
-            s_pe[r * 8u + lane] = static_cast<uint16_t>(id);
+            uint32_t q = r * 8u + lane;
+            if (np_total <= 64u) {
+                if (q < 32u) atomicOr(&s_mask_lo[id], 1u << q);
+                else         atomicOr(&s_mask_hi[id], 1u << (q - 32u));
+            } else {
+                s_pe[q] = static_cast<uint16_t>(id);
+            }
         }
     }
     __syncthreads();
 
-    const uint32_t np_total = rows * 8u;
     uint32_t slot = slot_table[tid];
     uint32_t cnt = 0u, nw = 0u;
     uint64_t hit_mask = 0ull;
     if (slot != 0xFFFFFFFFu) {
         if (np_total <= 64u) {
-            for (uint32_t q = 0u; q < np_total; ++q) {
-                if (s_pe[q] == tid) hit_mask |= (1ull << q);
-            }
+            hit_mask = static_cast<uint64_t>(s_mask_lo[tid]) | (static_cast<uint64_t>(s_mask_hi[tid]) << 32);
             cnt = static_cast<uint32_t>(__popcll(hit_mask));
         } else {
             for (uint32_t q = 0u; q < np_total; ++q) {
@@ -2513,4 +2537,472 @@ extern "C" __global__ void smalltide_qwen4_token_publish_f32(
     __threadfence_system();
     *reinterpret_cast<volatile uint64_t*>(mapped_final + 64u) = seq;
     __threadfence_system();
+}
+
+// =================================================================================================
+// Device-side Mapped Doorbell Ring for Graph-Captured CPU-Overlapped MoE Misses (ROCm HIP).
+// Identical 64 B header + 545,344 B/layer coherent mapped layout as CUDA qwen4_ops.cuh.
+// =================================================================================================
+extern "C" __global__ void smalltide_qwen4_doorbell_publish_f32(
+    uint8_t* __restrict__ mapped_ring,
+    const uint32_t* __restrict__ route,
+    const uint32_t* __restrict__ slot_table,
+    const float* __restrict__ x_mixed,
+    uint32_t layer,
+    uint32_t rows,
+    uint32_t hidden,
+    uint64_t step_seq
+) {
+    if (rows == 0u || rows > 8u || hidden > 2048u) return;
+    uint32_t tid = threadIdx.x;
+    uint8_t* slot = mapped_ring + 64ull + static_cast<size_t>(layer) * 545344ull;
+    uint32_t np = rows * 8u;
+
+    __shared__ uint32_t s_miss_cnt;
+    __shared__ uint32_t s_n_act;
+    __shared__ uint8_t s_act_rows[8];
+    __shared__ uint8_t s_is_miss[64];
+    __shared__ uint16_t s_miss_pairs[64];
+    __shared__ uint64_t s_seq;
+
+    if (tid < np) {
+        uint32_t r = tid >> 3;
+        uint32_t k = tid & 7u;
+        uint32_t e = route[r * 16u + k];
+        float wt = __uint_as_float(route[r * 16u + 8u + k]);
+        reinterpret_cast<uint16_t*>(slot + 64u)[tid] = static_cast<uint16_t>(e);
+        reinterpret_cast<float*>(slot + 192u)[tid] = wt;
+        s_is_miss[tid] = (e < 256u && slot_table[e] == 0xFFFFFFFFu) ? 1u : 0u;
+    } else if (tid == 64u) {
+        s_seq = (step_seq != 0ull)
+            ? step_seq
+            : __hip_atomic_load(reinterpret_cast<uint64_t*>(mapped_ring), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint32_t mc = 0u;
+        uint32_t rmask = 0u;
+        for (uint32_t idx = 0u; idx < np; ++idx) {
+            if (s_is_miss[idx]) {
+                s_miss_pairs[mc++] = static_cast<uint16_t>(idx);
+                rmask |= (1u << (idx >> 3));
+            }
+        }
+        uint32_t n_act = 0u;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            if (rmask & (1u << r)) {
+                s_act_rows[n_act++] = static_cast<uint8_t>(r);
+            }
+        }
+        *reinterpret_cast<uint32_t*>(slot + 16u) = mc;
+        *reinterpret_cast<uint32_t*>(slot + 20u) = rows;
+        s_miss_cnt = mc;
+        s_n_act = n_act;
+    }
+    __syncthreads();
+
+    uint32_t mc = s_miss_cnt;
+    if (mc > 0u) {
+        if (tid < mc) {
+            reinterpret_cast<uint16_t*>(slot + 448u)[tid] = s_miss_pairs[tid];
+        }
+        uint32_t n_act = s_n_act;
+        uint32_t n_blk_row = hidden >> 4;
+        uint32_t total_blks = n_act * n_blk_row;
+        int8_t* q8_dst = reinterpret_cast<int8_t*>(slot + 576u);
+        float* sc_dst = reinterpret_cast<float*>(slot + 16960u);
+        for (uint32_t idx = tid; idx < total_blks; idx += blockDim.x) {
+            uint32_t ar = idx / n_blk_row;
+            uint32_t lb = idx - ar * n_blk_row;
+            uint32_t r = static_cast<uint32_t>(s_act_rows[ar]);
+            uint32_t b = r * n_blk_row + lb;
+            const float4* x4 = reinterpret_cast<const float4*>(x_mixed + static_cast<size_t>(b) * 16u);
+            float4 v0 = x4[0], v1 = x4[1], v2 = x4[2], v3 = x4[3];
+            float amax = fmaxf(
+                fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w))),
+                fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w)))
+            );
+            amax = fmaxf(
+                amax,
+                fmaxf(
+                    fmaxf(fmaxf(fabsf(v2.x), fabsf(v2.y)), fmaxf(fabsf(v2.z), fabsf(v2.w))),
+                    fmaxf(fmaxf(fabsf(v3.x), fabsf(v3.y)), fmaxf(fabsf(v3.z), fabsf(v3.w)))
+                )
+            );
+            uint4* dst16 = reinterpret_cast<uint4*>(q8_dst + static_cast<size_t>(b) * 16u);
+            if (amax > 0.0f) {
+                float inv = 127.0f / amax;
+                sc_dst[b] = 0.5f * (amax / 127.0f);
+                auto pack4 = [&](float a, float bb, float c, float d) -> uint32_t {
+                    int i0 = max(-127, min(127, __float2int_rn(a * inv)));
+                    int i1 = max(-127, min(127, __float2int_rn(bb * inv)));
+                    int i2 = max(-127, min(127, __float2int_rn(c * inv)));
+                    int i3 = max(-127, min(127, __float2int_rn(d * inv)));
+                    return (static_cast<uint32_t>(i0 & 0xFF))
+                        | (static_cast<uint32_t>(i1 & 0xFF) << 8)
+                        | (static_cast<uint32_t>(i2 & 0xFF) << 16)
+                        | (static_cast<uint32_t>(i3 & 0xFF) << 24);
+                };
+                *dst16 = make_uint4(
+                    pack4(v0.x, v0.y, v0.z, v0.w),
+                    pack4(v1.x, v1.y, v1.z, v1.w),
+                    pack4(v2.x, v2.y, v2.z, v2.w),
+                    pack4(v3.x, v3.y, v3.z, v3.w)
+                );
+            } else {
+                sc_dst[b] = 0.0f;
+                *dst16 = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        __hip_atomic_store(reinterpret_cast<uint64_t*>(slot + 0u), s_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+// Grid: (1, 1, 1), Block: 256.
+// Fuses 256-expert `router_softmax_topk8` + `doorbell_publish` + `moe_group_rows_256` + `x->x16`
+// into ONE launch for `rows <= 8` (1:1 with CUDA qwen4_ops.cuh).
+extern "C" __global__ void smalltide_qwen4_router_doorbell_group_256(
+    uint32_t* __restrict__ work,
+    uint32_t* __restrict__ pairs,
+    uint32_t* __restrict__ route,
+    const float* __restrict__ router_logits,
+    const uint32_t* __restrict__ slot_table,
+    _Float16* __restrict__ x16,
+    const float* __restrict__ x,
+    uint8_t* __restrict__ mapped_ring,
+    uint32_t num_experts,
+    uint32_t rows,
+    uint32_t hidden,
+    uint32_t norm_topk_prob,
+    uint32_t layer,
+    uint64_t step_seq
+) {
+    if (rows == 0u || rows > 8u || hidden > 2048u) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wid = tid >> 5;
+    const uint32_t np_total = rows * 8u;
+    uint8_t* slot_ring = mapped_ring + 64ull + static_cast<size_t>(layer) * 545344ull;
+
+    uint32_t slot = (tid < num_experts) ? slot_table[tid] : 0xFFFFFFFFu;
+    const bool do_norm = (norm_topk_prob & 1u) != 0u;
+    const bool skip_x16 = (norm_topk_prob & 2u) != 0u;
+
+    __shared__ uint16_t s_pe[64];
+    __shared__ float s_pw[64];
+    __shared__ uint8_t s_is_miss[64];
+    __shared__ uint16_t s_miss_pairs[64];
+    __shared__ uint8_t s_act_rows[8];
+    __shared__ uint32_t s_mask_lo[256], s_mask_hi[256];
+    __shared__ uint32_t s_wsum[8], s_osum[8];
+    __shared__ uint32_t s_tot_nw;
+    __shared__ uint32_t s_miss_cnt;
+    __shared__ uint32_t s_n_act;
+    __shared__ uint64_t s_seq;
+
+    s_mask_lo[tid] = 0u;
+    s_mask_hi[tid] = 0u;
+    __syncthreads();
+
+    if (wid < rows) {
+        const uint32_t r = wid;
+        const float* rl = router_logits + static_cast<size_t>(r) * num_experts;
+        float vals[8];
+        float rmax = -1e30f;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            uint32_t e = j * 32u + lane;
+            float v = (e < num_experts) ? rl[e] : -1e30f;
+            vals[j] = v;
+            rmax = fmaxf(rmax, v);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) rmax = fmaxf(rmax, __shfl_xor(rmax, off, 32));
+
+        float psum = 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            uint32_t e = j * 32u + lane;
+            float ev = (e < num_experts) ? expf(vals[j] - rmax) : 0.0f;
+            vals[j] = ev;
+            psum += ev;
+        }
+        float inv_s = wave32_sum(psum);
+        inv_s = (inv_s > 0.0f) ? (1.0f / inv_s) : 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            uint32_t e = j * 32u + lane;
+            vals[j] = (e < num_experts) ? (vals[j] * inv_s) : -1.0f;
+        }
+
+        uint32_t top_i[8];
+        float top_w[8];
+        float w_tot = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            float bv = -2.0f;
+            uint32_t bi = 0xFFFFFFFFu;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                uint32_t e = j * 32u + lane;
+                float v = vals[j];
+                if (v > bv || (v == bv && e < bi)) {
+                    bv = v;
+                    bi = e;
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor(bv, off, 32);
+                uint32_t oi = __shfl_xor(bi, off, 32);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            top_i[k] = bi;
+            top_w[k] = bv;
+            w_tot += bv;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                if (j * 32u + lane == bi) vals[j] = -1.0f;
+            }
+        }
+        if (lane < 8u) {
+            uint32_t id = top_i[lane];
+            float w = top_w[lane];
+            if (do_norm && w_tot > 1e-12f) w /= w_tot;
+            uint32_t* dst = route + static_cast<size_t>(r) * 16u;
+            dst[lane] = id;
+            reinterpret_cast<float*>(dst + 8u)[lane] = w;
+            uint32_t q = r * 8u + lane;
+            s_pe[q] = static_cast<uint16_t>(id);
+            s_pw[q] = w;
+            if (q < 32u) atomicOr(&s_mask_lo[id], 1u << q);
+            else         atomicOr(&s_mask_hi[id], 1u << (q - 32u));
+        }
+    }
+    __syncthreads();
+
+    if (tid < np_total) {
+        uint16_t e = s_pe[tid];
+        reinterpret_cast<uint16_t*>(slot_ring + 64u)[tid] = e;
+        reinterpret_cast<float*>(slot_ring + 192u)[tid] = s_pw[tid];
+        s_is_miss[tid] = (e < num_experts && slot_table[e] == 0xFFFFFFFFu) ? 1u : 0u;
+    }
+
+    uint32_t cnt = 0u, nw = 0u;
+    uint64_t hit_mask = 0ull;
+    if (slot != 0xFFFFFFFFu) {
+        hit_mask = static_cast<uint64_t>(s_mask_lo[tid]) | (static_cast<uint64_t>(s_mask_hi[tid]) << 32);
+        cnt = static_cast<uint32_t>(__popcll(hit_mask));
+        nw = (cnt + 15u) >> 4;
+    }
+
+    uint32_t w_inc = nw, o_inc = cnt;
+    #pragma unroll
+    for (uint32_t d = 1u; d < 32u; d <<= 1u) {
+        uint32_t w_up = __shfl_up(w_inc, d, 32);
+        uint32_t o_up = __shfl_up(o_inc, d, 32);
+        if (lane >= d) { w_inc += w_up; o_inc += o_up; }
+    }
+    if (lane == 31u) { s_wsum[wid] = w_inc; s_osum[wid] = o_inc; }
+    uint32_t wi0 = w_inc - nw;
+    uint32_t off = o_inc - cnt;
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint32_t wt = 0u, ot = 0u;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            uint32_t wn = s_wsum[w], on = s_osum[w];
+            s_wsum[w] = wt;
+            s_osum[w] = ot;
+            wt += wn;
+            ot += on;
+        }
+        s_tot_nw = wt;
+
+        uint32_t mc = 0u;
+        uint32_t rmask = 0u;
+        for (uint32_t idx = 0u; idx < np_total; ++idx) {
+            if (s_is_miss[idx]) {
+                s_miss_pairs[mc++] = static_cast<uint16_t>(idx);
+                rmask |= (1u << (idx >> 3));
+            }
+        }
+        uint32_t n_act = 0u;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            if (rmask & (1u << r)) {
+                s_act_rows[n_act++] = static_cast<uint8_t>(r);
+            }
+        }
+        *reinterpret_cast<uint32_t*>(slot_ring + 16u) = mc;
+        *reinterpret_cast<uint32_t*>(slot_ring + 20u) = rows;
+        work[1023u] = mc;
+        s_miss_cnt = mc;
+        s_n_act = n_act;
+    } else if (tid == 32u) {
+        s_seq = (step_seq != 0ull)
+            ? step_seq
+            : __hip_atomic_load(reinterpret_cast<uint64_t*>(mapped_ring), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    __syncthreads();
+
+    uint32_t mc = s_miss_cnt;
+    if (mc > 0u) {
+        if (tid < mc) {
+            reinterpret_cast<uint16_t*>(slot_ring + 448u)[tid] = s_miss_pairs[tid];
+        }
+        uint32_t n_act = s_n_act;
+        uint32_t n_blk_row = hidden >> 4;
+        uint32_t total_blks = n_act * n_blk_row;
+        int8_t* q8_dst = reinterpret_cast<int8_t*>(slot_ring + 576u);
+        float* sc_dst = reinterpret_cast<float*>(slot_ring + 16960u);
+        for (uint32_t idx = tid; idx < total_blks; idx += 256u) {
+            uint32_t ar = idx / n_blk_row;
+            uint32_t lb = idx - ar * n_blk_row;
+            uint32_t r = static_cast<uint32_t>(s_act_rows[ar]);
+            uint32_t b = r * n_blk_row + lb;
+            const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(b) * 16u);
+            float4 v0 = x4[0], v1 = x4[1], v2 = x4[2], v3 = x4[3];
+            float amax = fmaxf(
+                fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w))),
+                fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w)))
+            );
+            amax = fmaxf(
+                amax,
+                fmaxf(
+                    fmaxf(fmaxf(fabsf(v2.x), fabsf(v2.y)), fmaxf(fabsf(v2.z), fabsf(v2.w))),
+                    fmaxf(fmaxf(fabsf(v3.x), fabsf(v3.y)), fmaxf(fabsf(v3.z), fabsf(v3.w)))
+                )
+            );
+            uint4* dst16 = reinterpret_cast<uint4*>(q8_dst + static_cast<size_t>(b) * 16u);
+            if (amax > 0.0f) {
+                float inv = 127.0f / amax;
+                sc_dst[b] = 0.5f * (amax / 127.0f);
+                auto pack4 = [&](float a, float bb, float c, float d) -> uint32_t {
+                    int i0 = max(-127, min(127, __float2int_rn(a * inv)));
+                    int i1 = max(-127, min(127, __float2int_rn(bb * inv)));
+                    int i2 = max(-127, min(127, __float2int_rn(c * inv)));
+                    int i3 = max(-127, min(127, __float2int_rn(d * inv)));
+                    return (static_cast<uint32_t>(i0 & 0xFF))
+                        | (static_cast<uint32_t>(i1 & 0xFF) << 8)
+                        | (static_cast<uint32_t>(i2 & 0xFF) << 16)
+                        | (static_cast<uint32_t>(i3 & 0xFF) << 24);
+                };
+                *dst16 = make_uint4(
+                    pack4(v0.x, v0.y, v0.z, v0.w),
+                    pack4(v1.x, v1.y, v1.z, v1.w),
+                    pack4(v2.x, v2.y, v2.z, v2.w),
+                    pack4(v3.x, v3.y, v3.z, v3.w)
+                );
+            } else {
+                sc_dst[b] = 0.0f;
+                *dst16 = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        __hip_atomic_store(reinterpret_cast<uint64_t*>(slot_ring + 0u), s_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+
+    wi0 += s_wsum[wid];
+    off += s_osum[wid];
+    if (cnt > 0u) {
+        uint32_t dst = off;
+        uint64_t m = hit_mask;
+        while (m != 0ull) {
+            uint32_t q = static_cast<uint32_t>(__ffsll(static_cast<long long>(m)) - 1);
+            pairs[dst++] = q;
+            m &= m - 1ull;
+        }
+        for (uint32_t p = 0u; p < cnt; p += 16u) {
+            uint32_t k = wi0 + (p >> 4);
+            work[k * 4u + 0u] = slot;
+            work[k * 4u + 1u] = off + p;
+            work[k * 4u + 2u] = min(16u, cnt - p);
+            work[k * 4u + 3u] = 0u;
+        }
+    }
+    uint32_t tot_nw = s_tot_nw;
+    for (uint32_t k = tot_nw + tid; k < np_total; k += 256u) {
+        work[k * 4u + 0u] = 0u;
+        work[k * 4u + 1u] = 0u;
+        work[k * 4u + 2u] = 0u;
+        work[k * 4u + 3u] = 0u;
+    }
+
+    if (!skip_x16) {
+        const uint32_t n_x = rows * hidden;
+        for (uint32_t i = tid; i < n_x; i += 256u) {
+            x16[i] = static_cast<_Float16>(x[i]);
+        }
+    }
+}
+
+extern "C" __global__ void smalltide_qwen4_doorbell_wait_scatter_f32(
+    float* __restrict__ moe_tmp,
+    const uint8_t* __restrict__ mapped_ring,
+    const uint32_t* __restrict__ d_mc_vram,
+    uint32_t layer,
+    uint32_t hidden,
+    uint64_t step_seq
+) {
+    if (d_mc_vram != nullptr && *d_mc_vram == 0u) return;
+    uint32_t tid = threadIdx.x;
+    const uint8_t* slot = mapped_ring + 64ull + static_cast<size_t>(layer) * 545344ull;
+
+    __shared__ uint32_t s_mc;
+    __shared__ uint16_t s_pairs[64];
+    if (tid == 0u) {
+        uint32_t mc = (d_mc_vram != nullptr)
+            ? *d_mc_vram
+            : *reinterpret_cast<const volatile uint32_t*>(slot + 16u);
+        s_mc = mc;
+        if (mc > 0u) {
+            uint64_t seq = (step_seq != 0ull)
+                ? step_seq
+                : __hip_atomic_load(const_cast<uint64_t*>(reinterpret_cast<const uint64_t*>(mapped_ring)), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            const uint64_t* done_ptr = reinterpret_cast<const uint64_t*>(slot + 8u);
+            const uint32_t* abort_ptr = reinterpret_cast<const uint32_t*>(slot + 24u);
+            uint32_t spins = 0u;
+            while (__hip_atomic_load(const_cast<uint64_t*>(done_ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq) {
+                __builtin_amdgcn_s_sleep(2);
+                if ((++spins & 255u) == 0u) {
+                    if (__hip_atomic_load(const_cast<uint32_t*>(abort_ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u || spins > 20000000u) {
+                        s_mc = 0u;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    uint32_t mc = s_mc;
+    if (mc == 0u) return;
+    if (tid < mc) {
+        s_pairs[tid] = *reinterpret_cast<const volatile uint16_t*>(slot + 448u + tid * 2u);
+    }
+    __syncthreads();
+
+    uint32_t h4 = hidden >> 2;
+    const volatile float4* src_base = reinterpret_cast<const volatile float4*>(slot + 21056u);
+    float4* dst_base = reinterpret_cast<float4*>(moe_tmp);
+    for (uint32_t m = 0u; m < mc; ++m) {
+        uint32_t dst_slot = static_cast<uint32_t>(s_pairs[m]);
+        const volatile float4* src = src_base + static_cast<size_t>(m) * h4;
+        float4* dst = dst_base + static_cast<size_t>(dst_slot) * h4;
+        for (uint32_t i = tid; i < h4; i += blockDim.x) {
+            float4 v;
+            v.x = src[i].x; v.y = src[i].y; v.z = src[i].z; v.w = src[i].w;
+            dst[i] = v;
+        }
+    }
 }

@@ -418,7 +418,7 @@ impl HipBackend {
         macro_rules! names {
             ($($field:ident),*) => {{ $( if f == k.$field { return stringify!($field); } )* "unknown" }};
         }
-        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_rope_neox, vit_attn, vit_attn_hd72, qwen4_hc_up_mix_reduce_fp8_wmma, gemv_fp8_swiglu_wmma, qwen4_gdn_conv1d_silu_gate_f32, qwen4_hc_inject_moe_f32, qwen4_router_topk8_group_256, vec_copy_batch_f32, qwen4_gdn_recurrent_rollback_batch_f32, argmax_rows_reduce_max, logits_filter_rows, gemv_bf16_f32, gemv_bf16_rows, gemm_bf16_rows_wmma_small, gemm_bf16_rows_wmma_m32, gemm_bf16_rows_wmma_m64, gemv_multi_wmma_bf16, gemv_multi_wmma_bf16_m32, gemv_multi_wmma_bf16_m64, qwen4_rmsnorm_1plus_f32, qwen4_repeat_hc_f32, qwen4_scale_silu_f32, qwen4_hc_mix_reduce_f32, qwen4_hc_inject_f32, qwen4_ple_gate_f32, qwen4_ple_conv_add_f32, qwen4_gdn_conv1d_silu_f32, qwen4_gdn_gate_f32, qwen4_gdn_recurrent_f32, qwen4_rmsnorm_gated_f32, qwen4_qsa_prep_f32, qwen4_qsa_indexer_q_f32, qwen4_qsa_indexer_k_f32, qwen4_qsa_indexer_score_f32, qwen4_qsa_topk_groups_f32, qwen4_qsa_attn_split_f32, qwen4_qsa_attn_reduce_f32, qwen4_router_softmax_topk8_f32, qwen4_moe_group_rows_256, qwen4_shared_gate_add_f32, qwen4_moe_group_prefill_256, qwen4_hc_up_mix_reduce_fp8_f32, qwen4_gdn_conv1d_silu_prefill_f32, qwen4_hc_down_inj_fp8_f32, qwen4_lmhead_argmax_f32, qwen4_argmax_reduce_f32, qwen4_route_publish_f32, qwen4_token_publish_f32)
+        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_rope_neox, vit_attn, vit_attn_hd72, qwen4_hc_up_mix_reduce_fp8_wmma, gemv_fp8_swiglu_wmma, qwen4_gdn_conv1d_silu_gate_f32, qwen4_hc_inject_moe_f32, qwen4_router_topk8_group_256, vec_copy_batch_f32, qwen4_gdn_recurrent_rollback_batch_f32, argmax_rows_reduce_max, logits_filter_rows, gemv_bf16_f32, gemv_bf16_rows, gemm_bf16_rows_wmma_small, gemm_bf16_rows_wmma_m32, gemm_bf16_rows_wmma_m64, gemv_multi_wmma_bf16, gemv_multi_wmma_bf16_m32, gemv_multi_wmma_bf16_m64, qwen4_rmsnorm_1plus_f32, qwen4_repeat_hc_f32, qwen4_scale_silu_f32, qwen4_hc_mix_reduce_f32, qwen4_hc_inject_f32, qwen4_ple_gate_f32, qwen4_ple_conv_add_f32, qwen4_gdn_conv1d_silu_f32, qwen4_gdn_gate_f32, qwen4_gdn_recurrent_f32, qwen4_rmsnorm_gated_f32, qwen4_qsa_prep_f32, qwen4_qsa_indexer_q_f32, qwen4_qsa_indexer_k_f32, qwen4_qsa_indexer_score_f32, qwen4_qsa_topk_groups_f32, qwen4_qsa_attn_split_f32, qwen4_qsa_attn_reduce_f32, qwen4_router_softmax_topk8_f32, qwen4_moe_group_rows_256, qwen4_shared_gate_add_f32, qwen4_moe_group_prefill_256, qwen4_hc_up_mix_reduce_fp8_f32, qwen4_gdn_conv1d_silu_prefill_f32, qwen4_hc_down_inj_fp8_f32, qwen4_lmhead_argmax_f32, qwen4_argmax_reduce_f32, qwen4_route_publish_f32, qwen4_token_publish_f32, qwen4_doorbell_publish_f32, qwen4_router_doorbell_group_256, qwen4_doorbell_wait_scatter_f32)
     }
 
     /// Enables/disables per-kernel GPU timing (adds 2 timing events per launch).
@@ -1388,6 +1388,166 @@ impl ComputeBackend for HipBackend {
             stream,
             "launch(qwen4_token_publish)",
         )
+    }
+
+    fn qwen4_doorbell_publish(
+        &self,
+        mapped_ring: DeviceBuf,
+        route: DeviceBuf,
+        slot_table: DeviceBuf,
+        x_mixed: DeviceBuf,
+        layer: usize,
+        rows: usize,
+        hidden: usize,
+        step_seq: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || rows > 8 || hidden > 2048 {
+            return Err(SmallTideError::Unsupported(format!(
+                "qwen4_doorbell_publish supports rows 1..=8, hidden <= 2048 (got {rows}, {hidden})"
+            )));
+        }
+        let (mut pm, mut pr, mut ps, mut px) = (
+            self.dev_ptr(mapped_ring)?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(slot_table)?,
+            self.dev_ptr(x_mixed)?,
+        );
+        let (mut lay, mut nr, mut h, mut sq) = (layer as u32, rows as u32, hidden as u32, step_seq);
+        let mut args = [
+            p(&mut pm),
+            p(&mut pr),
+            p(&mut ps),
+            p(&mut px),
+            p(&mut lay),
+            p(&mut nr),
+            p(&mut h),
+            p(&mut sq),
+        ];
+        self.launch(
+            self.kernels.qwen4_doorbell_publish_f32,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(qwen4_doorbell_publish)",
+        )
+    }
+
+    fn qwen4_doorbell_wait_scatter(
+        &self,
+        moe_tmp: DeviceBuf,
+        mapped_ring: DeviceBuf,
+        d_mc_vram: Option<DeviceBuf>,
+        layer: usize,
+        hidden: usize,
+        step_seq: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if hidden > 2048 {
+            return Err(SmallTideError::Unsupported(format!(
+                "qwen4_doorbell_wait_scatter supports hidden <= 2048 (got {hidden})"
+            )));
+        }
+        let (mut pt, mut pm, mut pmc) = (
+            self.dev_ptr(moe_tmp)?,
+            self.dev_ptr(mapped_ring)?,
+            self.opt_dev_ptr(d_mc_vram)?,
+        );
+        let (mut lay, mut h, mut sq) = (layer as u32, hidden as u32, step_seq);
+        let mut args = [p(&mut pt), p(&mut pm), p(&mut pmc), p(&mut lay), p(&mut h), p(&mut sq)];
+        self.launch(
+            self.kernels.qwen4_doorbell_wait_scatter_f32,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(qwen4_doorbell_wait_scatter)",
+        )
+    }
+
+    fn qwen4_router_doorbell_group_256(
+        &self,
+        desc: DeviceBuf,
+        route: DeviceBuf,
+        router_logits: DeviceBuf,
+        slot_table: DeviceBuf,
+        xscratch: DeviceBuf,
+        x: DeviceBuf,
+        mapped_ring: DeviceBuf,
+        num_experts: usize,
+        rows: usize,
+        hidden: usize,
+        norm_topk_prob: bool,
+        skip_x16: bool,
+        layer: usize,
+        step_seq: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || rows > 8 || hidden > 2048 || num_experts > 256 {
+            return Err(SmallTideError::Unsupported(format!(
+                "qwen4_router_doorbell_group_256 unsupported (rows={rows}, hidden={hidden}, ne={num_experts})"
+            )));
+        }
+        let (mut w, mut pr, mut rt, mut rl, mut stb) = (
+            self.dev_ptr(desc)?,
+            self.dev_ptr(desc.slice(4096, desc.size_bytes - 4096))?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(router_logits)?,
+            self.dev_ptr(slot_table)?,
+        );
+        let (mut xo, mut xi, mut pm) = (
+            self.dev_ptr(xscratch)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(mapped_ring)?,
+        );
+        let (mut ne, mut nr, mut h, mut ntp, mut lay, mut sq) = (
+            num_experts as u32,
+            rows as u32,
+            hidden as u32,
+            (if norm_topk_prob { 1u32 } else { 0u32 }) | (if skip_x16 { 2u32 } else { 0u32 }),
+            layer as u32,
+            step_seq,
+        );
+        let mut args = [
+            p(&mut w), p(&mut pr), p(&mut rt), p(&mut rl), p(&mut stb),
+            p(&mut xo), p(&mut xi), p(&mut pm),
+            p(&mut ne), p(&mut nr), p(&mut h), p(&mut ntp), p(&mut lay), p(&mut sq),
+        ];
+        self.launch(
+            self.kernels.qwen4_router_doorbell_group_256,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(qwen4_router_doorbell_group_256)",
+        )
+    }
+
+    fn qwen4_moe_dispatch_grouped_256(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        xscratch: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        rows: usize,
+        mp: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || rows > 16 {
+            return Err(SmallTideError::Backend { backend: "hip", message: format!("qwen4_moe_dispatch_grouped_256: {rows} rows") });
+        }
+        let w = self.dev_ptr(desc)?;
+        let pr = self.dev_ptr(desc.slice(4096, desc.size_bytes - 4096))?;
+        let n_work = (rows * 8) as u32;
+        let (mut a, mut x16, mut c, mut d, mut e) = (self.dev_ptr(mid)?, self.dev_ptr(xscratch)?, self.dev_ptr(pool)?, w, pr);
+        let (mut st, mut h, mut i, mut gc, mut uc) = (mp.expert_stride_bytes as u64, mp.hidden_size as u32, mp.intermediate_size as u32, 0.0f32, 0.0f32);
+        let mut args = [p(&mut a), p(&mut x16), p(&mut c), p(&mut d), p(&mut e), p(&mut st), p(&mut h), p(&mut i), p(&mut gc), p(&mut uc)];
+        self.launch(self.kernels.moe_w13_grouped_wmma2, (n_work, (2 * i).div_ceil(128), 1), 256, &mut args, stream, "launch(moe_w13_grouped_wmma2)")?;
+        let (mut a2, mut bm, mut c2, mut d2, mut e2, mut f2) = (self.dev_ptr(tmp)?, self.dev_ptr(mid)?, self.dev_ptr(pool)?, w, pr, 0u64);
+        let mut args2 = [p(&mut a2), p(&mut bm), p(&mut c2), p(&mut d2), p(&mut e2), p(&mut f2), p(&mut st), p(&mut h), p(&mut i)];
+        self.launch(self.kernels.moe_w2_grouped_wmma2, (n_work, h.div_ceil(128), 1), 256, &mut args2, stream, "launch(moe_w2_grouped_wmma2)")
     }
 
     fn destroy_graph(&self, graph: Graph) -> Result<()> {
@@ -3919,6 +4079,7 @@ impl ComputeBackend for HipBackend {
     fn qwen4_hc_up_mix_reduce_fp8(
         &self,
         x_mixed: DeviceBuf,
+        x16_out: Option<DeviceBuf>,
         hc_down: DeviceBuf,
         w_fp8: DeviceBuf,
         row_scales: DeviceBuf,
@@ -3931,15 +4092,16 @@ impl ComputeBackend for HipBackend {
         if rows == 0 {
             return Ok(());
         }
-        let (mut pxm, mut phd, mut pw, mut psc, mut phn) = (
+        let (mut pxm, mut px16, mut phd, mut pw, mut psc, mut phn) = (
             self.dev_ptr(x_mixed)?,
+            self.opt_dev_ptr(x16_out)?,
             self.dev_ptr(hc_down)?,
             self.dev_ptr(w_fp8)?,
             self.dev_ptr(row_scales)?,
             self.dev_ptr(h_norm)?,
         );
         let (mut r, mut c, mut h) = (rows as u32, hc_count as u32, hidden as u32);
-        let mut args = [p(&mut pxm), p(&mut phd), p(&mut pw), p(&mut psc), p(&mut phn), p(&mut r), p(&mut c), p(&mut h)];
+        let mut args = [p(&mut pxm), p(&mut px16), p(&mut phd), p(&mut pw), p(&mut psc), p(&mut phn), p(&mut r), p(&mut c), p(&mut h)];
         if rows >= 2 && rows <= 16 && hc_count == 4 && hidden % 16 == 0 {
             return self.launch(
                 self.kernels.qwen4_hc_up_mix_reduce_fp8_wmma,
@@ -4109,6 +4271,7 @@ impl ComputeBackend for HipBackend {
         num_experts: usize,
         rows: usize,
         norm_topk_prob: bool,
+        skip_x16: bool,
         mp: MoeDispatchParams,
         stream: Stream,
     ) -> Result<()> {
@@ -4131,7 +4294,7 @@ impl ComputeBackend for HipBackend {
             let (mut xo, mut xi, mut nn) = (
                 self.dev_ptr(xscratch)?,
                 self.dev_ptr(x)?,
-                (rows * mp.hidden_size) as u32,
+                if skip_x16 { 0u32 } else { (rows * mp.hidden_size) as u32 },
             );
             let mut gargs = [
                 p(&mut w), p(&mut pr), p(&mut rt), p(&mut rl), p(&mut stb),

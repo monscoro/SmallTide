@@ -627,7 +627,7 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
             .vec_add(sc.hyper, sc.hyper, sc.hc_up, rows * hc_h, stream)?;
 
         // 3. `mtp.layers.0`: Attn HC + QSA + HC inject + MLP HC + Shared/MoE + HC inject
-        run_hc_pre(&*self.backend, cfg, &self.attn_hc, sc, rows, false, stream)?;
+        let _ = run_hc_pre(&*self.backend, cfg, &self.attn_hc, sc, rows, false, None, stream)?;
 
         let ls = &self.lanes[lane];
         let kc = self.kv_pool.k_cache[0];
@@ -741,7 +741,8 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
         )?;
 
         // Sub-block 2: MLP HC + Shared Expert + 256-expert NVFP4 MoE
-        run_hc_pre(&*self.backend, cfg, &self.mlp_hc, sc, rows, true, stream)?;
+        let moe_x16_opt = if rows >= 2 && rows <= 8 { Some(sc.moe_x16) } else { None };
+        let moe_x16_ready = run_hc_pre(&*self.backend, cfg, &self.mlp_hc, sc, rows, true, moe_x16_opt, stream)?;
         matmul_multi_rows(
             &*self.backend,
             &[
@@ -800,6 +801,7 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
                 cfg.num_experts,
                 rows,
                 cfg.norm_topk_prob,
+                moe_x16_ready,
                 moe_params,
                 stream,
             )?;
@@ -888,7 +890,7 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
         }
 
         if compute_logits_last {
-            run_hc_pre(&*self.backend, cfg, &self.final_hc_mixer, sc, rows, true, stream)?;
+            let _ = run_hc_pre(&*self.backend, cfg, &self.final_hc_mixer, sc, rows, true, None, stream)?;
             let x_last = sc.x_mixed.slice((rows - 1) * h * 4, h * 4);
             weights
                 .lm_head

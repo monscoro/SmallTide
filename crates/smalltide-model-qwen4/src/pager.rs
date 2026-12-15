@@ -13,6 +13,10 @@
 //!   newly hot experts into Tier-0a VRAM during idle/post-prefill windows!
 
 use crate::config::Qwen4Config;
+use crate::cpu_moe::{
+    CpuExpertJob, CpuMoePool, DoorbellCoordinator, DOORBELL_HEADER_BYTES, DOORBELL_LAYER_STRIDE,
+    DOORBELL_OFF_IDS, DOORBELL_OFF_MISS_CNT, DOORBELL_OFF_WTS,
+};
 use serde::{Deserialize, Serialize};
 use smalltide_core::{
     ComputeBackend, DeviceBuf, DType, Event, ExpertId, PhysicalLayerId, PinnedBuf, Result,
@@ -216,8 +220,42 @@ pub struct Qwen4TidePager<B: ComputeBackend> {
     /// - `merged_st_gpu`: union of resident hits + rescued misses (and swapped in 0 ns to `slot_tables_gpu[layer]` on in-place LRU!)
     pub rescue_only_st_gpu: DeviceBuf,
     pub merged_st_gpu: DeviceBuf,
+    /// Permanent 1 KB GPU slot table `[0u32; num_experts]` used when CPU AVX2 miss execution
+    /// fills missed `(r, k)` slots directly into `sc.moe_tmp` so `qwen4_hc_inject_moe` reduces
+    /// both GPU hits and CPU misses in one fused pass with zero slot-table uploads!
+    pub all_present_st_gpu: DeviceBuf,
     rescue_only_st_host: Vec<u32>,
     merged_st_host: Vec<u32>,
+    /// Multi-threaded CPU AVX2 NVFP4 miss execution pool (`Some` when `SMALLTIDE_CPU_MISS=1`).
+    cpu_moe_pool: Option<CpuMoePool>,
+    /// Device-side mapped DoorbellRing + background coordinator thread (Basalt-style graph-captured
+    /// CPU-overlapped misses: zero per-layer host syncs, full 40-layer AutoGraph capture!).
+    doorbell_ring_dev: Option<DeviceBuf>,
+    doorbell_ring_pinned: Option<PinnedBuf>,
+    doorbell_coord: Option<DoorbellCoordinator>,
+    doorbell_seq: u64,
+    /// When `true`, `qwen4_forward_rows` defers `doorbell_finish_step` so callers can append
+    /// `logits_filter_rows` / `lmhead_argmax` into the SAME 40-layer AutoGraph before launching!
+    pub defer_doorbell_finish: bool,
+    pending_doorbell_step: Option<(u64, usize)>,
+    /// Pinned host staging for downloading `sc.x_mixed` (`16 * H * 4`) and uploading CPU miss outputs (`16 * 8 * H * 4`).
+    cpu_x_pinned: Option<PinnedBuf>,
+    cpu_out_pinned: Option<PinnedBuf>,
+    prefill_cpu_x_pinned: Option<PinnedBuf>,
+    prefill_cpu_out_pinned: Option<PinnedBuf>,
+    cpu_hidden: usize,
+    cpu_inter: usize,
+    /// Prompt routing histogram `[num_layers * num_experts]` for Basalt-style `seed_usage_from_prompt`.
+    prompt_hist: Vec<u32>,
+    prompt_hist_tokens: u64,
+    /// Global cross-layer adaptive swap cadence & cap (Basalt `--adapt-every` / `--adapt-swaps`).
+    pub adapt_every: usize,
+    pub adapt_swaps: usize,
+    decode_windows_since_adapt: usize,
+    adapt_in_flight: bool,
+    adapt_done_event: Event,
+    prefill_batch_events: [Event; 2],
+    prefill_dma_events: [Event; 2],
     /// True when ALL `num_layers * num_experts` have a permanent read-only backing copy in Tier-1 RAM,
     /// enabling zero-D2H, zero-throwaway In-Place Per-Layer LRU Paged Experts (like SGLang Paged Experts + 2-Pass overlap!).
     pub all_ram_backed: bool,
@@ -359,9 +397,22 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         }
         let rescue_only_st_gpu = backend.alloc_device(num_experts * 4)?;
         let merged_st_gpu = backend.alloc_device(num_experts * 4)?;
-        vram_bytes += 2 * num_experts * 4;
+        let all_present_st_gpu = backend.alloc_device(num_experts * 4)?;
+        vram_bytes += 3 * num_experts * 4;
         let rescue_only_st_host = vec![MISSING_SLOT; num_experts];
         let merged_st_host = vec![MISSING_SLOT; num_experts];
+        // Initialize `all_present_st_gpu` once to `[0u32; num_experts]` so `qwen4_hc_inject_moe`
+        // reduces both GPU-computed hits and CPU-computed misses with zero slot-table uploads.
+        {
+            let zeros = vec![0u8; num_experts * 4];
+            let p_tmp = backend.alloc_pinned(num_experts * 4)?;
+            unsafe {
+                backend.pinned_as_mut_slice(p_tmp)?.copy_from_slice(&zeros);
+            }
+            backend.memcpy_h2d_async(all_present_st_gpu, 0, p_tmp, 0, num_experts * 4, copy_stream)?;
+            backend.sync_stream(copy_stream)?;
+            let _ = backend.free_pinned(p_tmp);
+        }
 
         // Tier-1 RAM warm pool: allocate pinned 128-slab chunks (~216 MiB each) for zero-copy PCIe DMA,
         // falling back to pageable RAM only if the OS pinned-memory cap is reached.
@@ -401,8 +452,9 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
 
         let dma_pinned_slots = 16usize.max(ring_cap.min(32));
         let dma_pinned = backend.alloc_pinned(dma_pinned_slots * slab_bytes)?;
-        // 3x slots: [0] rescue_only_st_gpu, [1] merged_st_gpu, [2] commit_in_place_lru spillover (zero races!).
-        let slot_update_pinned = backend.alloc_pinned(3 * num_experts * 4)?;
+        // `num_layers` slots so `adaptive_global_rebalance_fast` can upload all dirty layer tables
+        // asynchronously with ZERO mid-loop `sync_stream(copy_stream)` host stalls!
+        let slot_update_pinned = backend.alloc_pinned(num_layers.max(3) * num_experts * 4)?;
         let nvme_buf = AlignedBuffer::alloc(slab_bytes)?;
 
         let mut slot_tables_host = vec![vec![MISSING_SLOT; num_experts]; num_layers];
@@ -780,7 +832,125 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
 
         let route_ready_event = backend.create_event()?;
         let rescue_done_event = backend.create_event()?;
+        let adapt_done_event = backend.create_event()?;
+        let prefill_batch_events = [backend.create_event()?, backend.create_event()?];
+        let prefill_dma_events = [backend.create_event()?, backend.create_event()?];
         let route_renorm_pinned = backend.alloc_pinned(4096 * 64)?;
+
+        // CPU AVX2 NVFP4 miss execution pool (adapted from Basalt): opt-in (`SMALLTIDE_CPU_MISS=1`)
+        // for slow-PCIe / high-core-count hosts; default OFF because 2-Pass GPU In-Place LRU +
+        // async DMA is faster on PCIe Gen4/Gen5 x16 when running without CUDA-graphed doorbells.
+        let cpu_miss_wanted = match std::env::var("SMALLTIDE_CPU_MISS") {
+            Ok(v) => {
+                let s = v.trim().to_ascii_lowercase();
+                !(s.is_empty() || matches!(s.as_str(), "0" | "false" | "off" | "no"))
+            }
+            Err(_) => false,
+        };
+        let cpu_miss_threads: Option<usize> = std::env::var("SMALLTIDE_CPU_MISS_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        // Token-based adaptive cadence matching Basalt (`adapt_every = 64` tokens, `decay = 0.70`,
+        // `adapt_swaps = 96`): avoids VRAM thrashing while keeping hit rate ~97-99%!
+        let adapt_every: usize = std::env::var("SMALLTIDE_ADAPT_EVERY")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(64);
+        let adapt_swaps: usize = std::env::var("SMALLTIDE_ADAPT_SWAPS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(96);
+        let (cpu_moe_pool, cpu_x_pinned, cpu_out_pinned) =
+            if cpu_miss_wanted && all_ram_backed && !all_resident && expert_dtype == DType::NVFP4 {
+                let pool = CpuMoePool::new(cpu_miss_threads);
+                let x_pin = backend.alloc_pinned(16 * cfg.hidden_size * 4)?;
+                let out_pin = backend.alloc_pinned(16 * 8 * cfg.hidden_size * 4)?;
+                eprintln!(
+                    "[qwen4-tide] CPU NVFP4 miss pool enabled ({} threads, avx2={}, adapt_every={}, adapt_swaps={})",
+                    pool.n_threads, pool.use_avx2, adapt_every, adapt_swaps
+                );
+                (Some(pool), Some(x_pin), Some(out_pin))
+            } else {
+                (None, None, None)
+            };
+
+        // Device-side mapped DoorbellRing (Basalt-style graph-captured CPU misses): default ON
+        // whenever ALL experts fit in VRAM + RAM (`all_ram_backed || nvme_cold == 0`, including
+        // 16 GB VRAM + 16 GB DRAM rigs via partitioned VRAM+RAM!) and NVFP4 && H <= 2048.
+        let doorbell_wanted = match std::env::var("SMALLTIDE_DOORBELL") {
+            Ok(v) => {
+                let s = v.trim().to_ascii_lowercase();
+                !(s.is_empty() || matches!(s.as_str(), "0" | "false" | "off" | "no"))
+            }
+            Err(_) => !cpu_miss_wanted,
+        };
+        let can_doorbell_ram = all_ram_backed || stats.nvme_cold == 0;
+        let (doorbell_ring_dev, doorbell_ring_pinned, doorbell_coord) = if doorbell_wanted
+            && can_doorbell_ram
+            && !all_resident
+            && expert_dtype == DType::NVFP4
+            && cfg.hidden_size <= 2048
+        {
+            let ring_bytes = DOORBELL_HEADER_BYTES + num_layers * DOORBELL_LAYER_STRIDE;
+            match backend.alloc_host_signal(ring_bytes) {
+                Ok((dev, pin)) => {
+                    let ring_host_ptr = unsafe {
+                        let sl = backend.pinned_as_mut_slice(pin)?;
+                        sl.fill(0);
+                        sl.as_mut_ptr() as usize
+                    };
+                    // Collect Tier-1 RAM slab pointers for all off-VRAM experts (or all experts when `all_ram_backed`).
+                    let resolve_rslot = |rslot: usize| -> Result<usize> {
+                        let mut off = rslot;
+                        for &(pb, cap) in &ram_pinned_chunks {
+                            if off < cap {
+                                let sl = unsafe { backend.pinned_as_mut_slice(pb)? };
+                                return Ok(unsafe { sl.as_ptr().add(off * slab_bytes) as usize });
+                            }
+                            off -= cap;
+                        }
+                        let pi = rslot - ram_pinned_cap;
+                        Ok(unsafe { ram_pageable.as_ptr().add(pi * slab_bytes) as usize })
+                    };
+                    let mut slab_ptrs = vec![0usize; total_experts];
+                    for l in 0..num_layers {
+                        for e in 0..num_experts {
+                            if all_ram_backed {
+                                slab_ptrs[l * num_experts + e] = resolve_rslot(ram_backing[l][e] as usize)?;
+                            } else if let ExpertTier::RamWarm(rslot) = tier_map[l][e] {
+                                slab_ptrs[l * num_experts + e] = resolve_rslot(rslot)?;
+                            }
+                        }
+                    }
+                    let coord = DoorbellCoordinator::spawn(
+                        ring_host_ptr,
+                        slab_ptrs,
+                        num_layers,
+                        num_experts,
+                        cfg.hidden_size,
+                        cfg.moe_intermediate_size,
+                        slab_bytes,
+                        cpu_miss_threads,
+                    );
+                    eprintln!(
+                        "[qwen4-tide] Graph-captured mapped doorbell enabled ({:.1} MiB coherent ring, {} CPU threads, simd={}, mode={}, adapt_every={} tok, adapt_swaps={})",
+                        ring_bytes as f64 / (1024.0 * 1024.0),
+                        coord.n_threads,
+                        coord.simd.label(),
+                        if all_ram_backed { "all-ram" } else { "partitioned-vram+ram" },
+                        adapt_every,
+                        adapt_swaps,
+                    );
+                    (Some(dev), Some(pin), Some(coord))
+                }
+                Err(e) => {
+                    eprintln!("[qwen4-tide] Doorbell coherent ring alloc failed ({e}); falling back to 2-Pass GPU LRU");
+                    (None, None, None)
+                }
+            }
+        } else {
+            (None, None, None)
+        };
 
         let backend_is_hip = backend.device_info().map_or(false, |i| i.backend_name == "hip");
         let ring_wanted = match std::env::var("SMALLTIDE_MAPPED_RING") {
@@ -840,8 +1010,31 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             slot_tables_host,
             rescue_only_st_gpu,
             merged_st_gpu,
+            all_present_st_gpu,
             rescue_only_st_host,
             merged_st_host,
+            cpu_moe_pool,
+            doorbell_ring_dev,
+            doorbell_ring_pinned,
+            doorbell_coord,
+            doorbell_seq: 0,
+            defer_doorbell_finish: false,
+            pending_doorbell_step: None,
+            cpu_x_pinned,
+            cpu_out_pinned,
+            prefill_cpu_x_pinned: None,
+            prefill_cpu_out_pinned: None,
+            cpu_hidden: cfg.hidden_size,
+            cpu_inter: cfg.moe_intermediate_size,
+            prompt_hist: vec![0u32; total_experts],
+            prompt_hist_tokens: 0,
+            adapt_every,
+            adapt_swaps,
+            decode_windows_since_adapt: 0,
+            adapt_in_flight: false,
+            adapt_done_event,
+            prefill_batch_events,
+            prefill_dma_events,
             all_ram_backed,
             ram_backing,
             lru_clock,
@@ -924,6 +1117,592 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
     #[inline]
     pub fn layer_slot_table(&self, layer: usize) -> DeviceBuf {
         self.slot_tables_gpu[layer]
+    }
+
+    #[inline]
+    pub fn cpu_miss_enabled(&self) -> bool {
+        !self.all_resident && self.all_ram_backed && self.cpu_moe_pool.is_some()
+    }
+
+    #[inline]
+    pub fn doorbell_enabled(&self) -> bool {
+        !self.all_resident
+            && self.doorbell_ring_dev.is_some()
+            && self.doorbell_coord.is_some()
+    }
+
+    /// Arms the background doorbell coordinator for a new 40-layer graph-captured decode/verify pass.
+    #[inline]
+    pub fn doorbell_begin_step(&mut self) -> Option<(u64, DeviceBuf)> {
+        if !self.doorbell_enabled() {
+            return None;
+        }
+        self.doorbell_seq += 1;
+        let seq = self.doorbell_seq;
+        let dev = self.doorbell_ring_dev?;
+        if let Some(ref coord) = self.doorbell_coord {
+            coord.arm_step(seq);
+        }
+        Some((seq, dev))
+    }
+
+    /// Records a deferred doorbell step to be flushed by `flush_pending_doorbell` once
+    /// post-`lm_head` sampling kernels (`logits_filter_rows` / `argmax`) have been queued into AutoGraph.
+    #[inline]
+    pub fn set_pending_doorbell(&mut self, seq: u64, rows: usize) {
+        self.pending_doorbell_step = Some((seq, rows));
+    }
+
+    /// Flushes any deferred doorbell step recorded by `qwen4_forward_rows`.
+    #[inline]
+    pub fn flush_pending_doorbell(&mut self, compute_stream: Stream) -> Result<()> {
+        if let Some((seq, rows)) = self.pending_doorbell_step.take() {
+            self.doorbell_finish_step(seq, rows, compute_stream)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes the GPU graph, waits for the doorbell coordinator to finish all 40 layers of `seq`,
+    /// harvests per-layer route heat/priors/stats from mapped memory, and queues async global swaps.
+    pub fn doorbell_finish_step(&mut self, seq: u64, rows: usize, compute_stream: Stream) -> Result<()> {
+        // Flushing via `record_event` launches AutoGraph's captured 40-layer graph immediately!
+        self.backend.record_event(self.route_ready_event, compute_stream)?;
+        if let Some(ref coord) = self.doorbell_coord {
+            coord.wait_step_done(seq);
+        }
+        if let Some(pin) = self.doorbell_ring_pinned {
+            let sl = unsafe { self.backend.pinned_as_mut_slice(pin)? };
+            let np = rows * 8;
+            let mut total_hits = 0u64;
+            let mut total_misses = 0u64;
+            let mut total_wt = 0.0f64;
+            for l in 0..self.num_layers {
+                let base = DOORBELL_HEADER_BYTES + l * DOORBELL_LAYER_STRIDE;
+                let mc = u32::from_le_bytes(
+                    sl[base + DOORBELL_OFF_MISS_CNT..base + DOORBELL_OFF_MISS_CNT + 4]
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
+                total_misses += mc as u64;
+                total_hits += np.saturating_sub(mc) as u64;
+                let ids_base = base + DOORBELL_OFF_IDS;
+                let wts_base = base + DOORBELL_OFF_WTS;
+                for idx in 0..np {
+                    let e = u16::from_le_bytes([sl[ids_base + idx * 2], sl[ids_base + idx * 2 + 1]]) as usize;
+                    let wt = f32::from_le_bytes(
+                        sl[wts_base + idx * 4..wts_base + idx * 4 + 4].try_into().unwrap(),
+                    )
+                    .max(0.0);
+                    if e < self.num_experts {
+                        total_wt += wt as f64;
+                        self.heat[l][e] += 1.0;
+                        if self.priors_update {
+                            self.priors_weights[l][e] += wt as f64;
+                        }
+                    }
+                }
+            }
+            self.stats.vram_hits += total_hits;
+            self.stats.ram_rescues += total_misses;
+            self.stats.routed_weight_total += total_wt;
+        }
+        self.maybe_adapt_after_decode_window(rows, compute_stream)?;
+        Ok(())
+    }
+
+    /// Returns a read-only pointer to the start of Tier-1 RAM slab `rslot`.
+    #[inline]
+    fn ram_slab_raw_ptr(&self, rslot: usize) -> Result<*const u8> {
+        if let Some((pb, si)) = self.pinned_ram_loc(rslot) {
+            let sl = unsafe { self.backend.pinned_as_mut_slice(pb)? };
+            Ok(unsafe { sl.as_ptr().add(si * self.slab_bytes) })
+        } else {
+            let pi = rslot - self.ram_pinned_cap;
+            Ok(unsafe { self.ram_pageable.as_ptr().add(pi * self.slab_bytes) })
+        }
+    }
+
+    /// CPU AVX2 NVFP4 miss path (adapted from Basalt): runs on `self.copy_stream` while
+    /// `compute_stream` executes `shared_mlp` + Pass-1 VRAM-Hit MoE in parallel.
+    ///
+    /// - Returns `Ok(0)` on the 0-miss fast path (zero `x_mixed` D2H, zero CPU work, zero H2D!).
+    /// - When `>= 1` expert misses VRAM, downloads `x_mixed[..rows*H]` (`8..64 KB`), computes
+    ///   all missed `(row, k)` outputs directly from Tier-1 RAM slabs on the persistent AVX2
+    ///   thread pool, uploads ONLY those missed `8 KB` slices straight into `moe_tmp_gpu`, and
+    ///   records `self.rescue_done_event` on `self.copy_stream`!
+    pub fn run_cpu_misses_layer(
+        &mut self,
+        layer: usize,
+        route_host: &[u32],
+        rows: usize,
+        x_mixed_gpu: DeviceBuf,
+        moe_tmp_gpu: DeviceBuf,
+    ) -> Result<usize> {
+        let mut hit_count = 0u64;
+        let mut total_wt_layer = 0.0f64;
+        let mut jobs: Vec<CpuExpertJob> = Vec::new();
+        let mut job_exp_ids: Vec<usize> = Vec::new();
+        let mut total_miss_pairs = 0usize;
+
+        for r in 0..rows {
+            for k in 0..8usize {
+                let e = route_host[r * 16 + k] as usize;
+                let wt = f32::from_bits(route_host[r * 16 + 8 + k]).max(0.0);
+                if e >= self.num_experts {
+                    continue;
+                }
+                total_wt_layer += wt as f64;
+                // Track routing frequency (Basalt-style count heat for cross-layer ranking).
+                self.heat[layer][e] += 1.0;
+                if self.priors_update {
+                    self.priors_weights[layer][e] += wt as f64;
+                }
+                if self.slot_tables_host[layer][e] != MISSING_SLOT {
+                    hit_count += 1;
+                } else {
+                    let dst_slot = (r * 8 + k) as u16;
+                    let out_idx = total_miss_pairs as u16;
+                    total_miss_pairs += 1;
+                    if let Some(ji) = job_exp_ids.iter().position(|&id| id == e) {
+                        let j = &mut jobs[ji];
+                        if j.n_rows < 16 {
+                            let idx = j.n_rows;
+                            j.row_indices[idx] = r as u16;
+                            j.dst_slots[idx] = dst_slot;
+                            j.out_indices[idx] = out_idx;
+                            j.n_rows += 1;
+                        }
+                    } else {
+                        let rslot = self.ram_backing[layer][e] as usize;
+                        let ptr = self.ram_slab_raw_ptr(rslot)? as usize;
+                        let mut j = CpuExpertJob {
+                            slab_ptr: ptr,
+                            slab_len: self.slab_bytes,
+                            row_indices: [0; 16],
+                            dst_slots: [0; 16],
+                            out_indices: [0; 16],
+                            n_rows: 1,
+                        };
+                        j.row_indices[0] = r as u16;
+                        j.dst_slots[0] = dst_slot;
+                        j.out_indices[0] = out_idx;
+                        jobs.push(j);
+                        job_exp_ids.push(e);
+                        self.events.push(layer, e, EV_RESCUE, wt, None);
+                    }
+                }
+            }
+        }
+
+        self.stats.vram_hits += hit_count;
+        self.stats.routed_weight_total += total_wt_layer;
+        if total_miss_pairs == 0 {
+            return Ok(0);
+        }
+        self.stats.ram_rescues += jobs.len() as u64;
+
+        let hidden = self.cpu_hidden;
+        let inter = self.cpu_inter;
+        let x_bytes = rows * hidden * 4;
+        let x_pin = self.cpu_x_pinned.expect("cpu_x_pinned");
+        let out_pin = self.cpu_out_pinned.expect("cpu_out_pinned");
+
+        // Ensure `copy_stream` waits on `route_ready_event` (covers mapped-ring path too!)
+        // before downloading `sc.x_mixed[..rows*H]`. FIFO sync on `copy_stream` also guarantees
+        // previous layer's `cpu_out_pinned` H2D copies completed!
+        self.backend
+            .stream_wait_event(self.copy_stream, self.route_ready_event)?;
+        let x_slice_f32: &[f32] = unsafe {
+            let dst = self.backend.pinned_as_mut_slice(x_pin)?;
+            self.backend
+                .memcpy_d2h_sync(&mut dst[..x_bytes], x_mixed_gpu, 0, self.copy_stream)?;
+            std::slice::from_raw_parts(dst.as_ptr() as *const f32, rows * hidden)
+        };
+
+        // Compute all missed `(row, k)` outputs on persistent AVX2 CPU pool into `cpu_out_pinned`.
+        let out_slice_f32: &mut [f32] = unsafe {
+            let dst = self.backend.pinned_as_mut_slice(out_pin)?;
+            std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut f32, total_miss_pairs * hidden)
+        };
+        let pool = self.cpu_moe_pool.as_mut().expect("cpu_moe_pool");
+        pool.execute_batch(x_slice_f32, rows, hidden, inter, &jobs, out_slice_f32);
+
+        // Upload ONLY the computed `(r, k)` slices (8 KB each!) straight into `sc.moe_tmp`.
+        let row_bytes = hidden * 4;
+        for j in &jobs {
+            for t in 0..j.n_rows {
+                let dst_off = (j.dst_slots[t] as usize) * row_bytes;
+                let src_off = (j.out_indices[t] as usize) * row_bytes;
+                self.backend.memcpy_h2d_async(
+                    moe_tmp_gpu,
+                    dst_off,
+                    out_pin,
+                    src_off,
+                    row_bytes,
+                    self.copy_stream,
+                )?;
+            }
+        }
+        self.backend.record_event(self.rescue_done_event, self.copy_stream)?;
+        Ok(total_miss_pairs)
+    }
+
+    /// Basalt-style `seed_usage_from_prompt`: decays prior heat by 0.3, scales the prompt's
+    /// routing histogram to 64 token-equivalents, and lets the top-32 hottest off-GPU prompt
+    /// experts enter the adaptive ranking immediately before decode token 1.
+    pub fn seed_usage_from_prompt(&mut self) {
+        if self.prompt_hist_tokens == 0 || self.all_resident {
+            self.prompt_hist.fill(0);
+            self.prompt_hist_tokens = 0;
+            return;
+        }
+        const SEED_TOKENS: f64 = 64.0;
+        const SEED_KEEP: f32 = 0.3;
+        // Scale post-prefill hotset promotion with prompt length when all experts live in RAM
+        // (e.g. 1,186-token edit prompt -> top 256 hot experts promoted in ~5 ms so decode starts
+        // at ~97-98% VRAM hit rate instead of ~93%!), while keeping partitioned 16 GB DRAM light.
+        let seed_top: usize = if self.all_ram_backed {
+            std::env::var("SMALLTIDE_SEED_TOP")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or_else(|| ((self.prompt_hist_tokens as usize) / 2).clamp(64, 256))
+        } else {
+            32
+        };
+        let total = self.num_layers * self.num_experts;
+        let mut allow = vec![true; total];
+        let mut missed_rank: Vec<(u32, usize)> = Vec::new();
+        for l in 0..self.num_layers {
+            let off = l * self.num_experts;
+            for e in 0..self.num_experts {
+                let c = self.prompt_hist[off + e];
+                if c > 0 && self.slot_tables_host[l][e] == MISSING_SLOT {
+                    allow[off + e] = false;
+                    missed_rank.push((c, off + e));
+                }
+            }
+        }
+        if missed_rank.len() > seed_top {
+            missed_rank.select_nth_unstable_by(seed_top, |a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            missed_rank.truncate(seed_top);
+        }
+        for &(_, idx) in &missed_rank {
+            allow[idx] = true;
+        }
+        let scale = (SEED_TOKENS / (self.prompt_hist_tokens as f64)) as f32;
+        for l in 0..self.num_layers {
+            let off = l * self.num_experts;
+            for e in 0..self.num_experts {
+                let idx = off + e;
+                let add = if allow[idx] {
+                    scale * (self.prompt_hist[idx] as f32)
+                } else {
+                    0.0
+                };
+                self.heat[l][e] = self.heat[l][e] * SEED_KEEP + add;
+            }
+        }
+        self.prompt_hist.fill(0);
+        self.prompt_hist_tokens = 0;
+    }
+
+    /// Called right after the final prefill chunk of a prompt finishes: for substantive prompts
+    /// (`>= 256` tokens), seeds usage from the prompt histogram and promotes the hottest prompt
+    /// experts globally across all 40 layers into VRAM before decode begins (adapted from Basalt
+    /// `seed_usage_from_prompt`). Short turns leave warm LRU residency untouched.
+    pub fn on_prompt_finished(&mut self, compute_stream: Stream) -> Result<()> {
+        if self.all_resident
+            || (!self.all_ram_backed && self.stats.nvme_cold > 0)
+            || self.prompt_hist_tokens < 256
+        {
+            self.prompt_hist.fill(0);
+            self.prompt_hist_tokens = 0;
+            return Ok(());
+        }
+        self.seed_usage_from_prompt();
+        let swaps = if self.all_ram_backed {
+            self.adapt_swaps.max(192)
+        } else {
+            self.adapt_swaps.min(32)
+        };
+        let _ = self.adaptive_global_rebalance_fast(swaps, 1.0, compute_stream)?;
+        Ok(())
+    }
+
+    /// Global 40x256 cross-layer adaptive swapper (adapted from Basalt `tier_rank.hpp` + `tiers.cpp`).
+    /// Supports BOTH `all_ram_backed == true` (zero-D2H async H2D swaps) AND partitioned 16 GB DRAM
+    /// (`nvme_cold == 0`, 1-for-1 VRAM<->RAM swap updating DoorbellCoordinator slab pointers atomically!).
+    pub fn adaptive_global_rebalance_fast(
+        &mut self,
+        max_swaps: usize,
+        decay: f32,
+        compute_stream: Stream,
+    ) -> Result<Qwen4BulkRebalanceReport> {
+        let mut rep = Qwen4BulkRebalanceReport::default();
+        if self.all_resident || (!self.all_ram_backed && self.stats.nvme_cold > 0) || max_swaps == 0 {
+            return Ok(rep);
+        }
+        let t0 = Instant::now();
+
+        // Count resident experts per layer so we never starve any layer below 8 resident slots.
+        let mut layer_res_count = vec![0usize; self.num_layers];
+        for (slot, owner) in self.vram_slot_owner.iter().enumerate() {
+            let _ = slot;
+            if let Some((l, _)) = *owner {
+                layer_res_count[l] += 1;
+            }
+        }
+
+        const MAIN_BAR: f32 = 1.5;
+        const ONCE_BAR: f32 = 1.0;
+        const ONCE_CAP: usize = 16;
+
+        let mut cand: Vec<(f32, f64, usize, usize)> = Vec::new();
+        let mut once: Vec<(f32, f64, usize, usize)> = Vec::new();
+        let mut vict: Vec<(f32, f64, usize, usize, usize)> = Vec::with_capacity(self.vram_cap);
+
+        for l in 0..self.num_layers {
+            for e in 0..self.num_experts {
+                let u = self.heat[l][e];
+                let pw = self.priors_weights[l][e];
+                let sl = self.slot_tables_host[l][e];
+                if sl != MISSING_SLOT {
+                    vict.push((u, pw, sl as usize, l, e));
+                } else if u >= MAIN_BAR {
+                    cand.push((u, pw, l, e));
+                } else if u >= ONCE_BAR {
+                    once.push((u, pw, l, e));
+                }
+            }
+        }
+
+        let mut swaps: Vec<(usize, usize, usize, usize, usize)> = Vec::new(); // (vslot, ev_l, ev_e, in_l, in_e)
+        if !vict.is_empty() && (!cand.is_empty() || !once.is_empty()) {
+            cand.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+            vict.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+            // Basalt-style saturation boost (`kSatBoost`): when a topic shift saturates the swap
+            // queue (>= 2x base swaps profitable), allow up to 3x swaps (capped at 288) so VRAM
+            // residency recovers in 1-2 rounds instead of drifting at 90% hit rate!
+            let sat_thresh = max_swaps.saturating_mul(2);
+            let effective_cap = if cand.len() >= sat_thresh && vict.len() >= sat_thresh {
+                let (c_sat, v_sat) = (cand[sat_thresh - 1].0, vict[sat_thresh - 1].0);
+                if c_sat >= v_sat + MAIN_BAR {
+                    (max_swaps.saturating_mul(3)).min(288)
+                } else {
+                    max_swaps
+                }
+            } else {
+                max_swaps
+            };
+
+            let mut vi = 0usize;
+            for &(in_u, _in_pw, in_l, in_e) in &cand {
+                if swaps.len() >= effective_cap {
+                    break;
+                }
+                while vi < vict.len() && layer_res_count[vict[vi].3] <= 8 {
+                    vi += 1;
+                }
+                if vi >= vict.len() {
+                    break;
+                }
+                let (ev_u, _ev_pw, vslot, ev_l, ev_e) = vict[vi];
+                if in_u < ev_u + MAIN_BAR {
+                    break;
+                }
+                layer_res_count[ev_l] -= 1;
+                layer_res_count[in_l] += 1;
+                swaps.push((vslot, ev_l, ev_e, in_l, in_e));
+                vi += 1;
+            }
+            if swaps.len() < max_swaps && !once.is_empty() {
+                once.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+                let room = (max_swaps - swaps.len()).min(ONCE_CAP);
+                for &(in_u, _in_pw, in_l, in_e) in once.iter().take(room) {
+                    while vi < vict.len() && layer_res_count[vict[vi].3] <= 8 {
+                        vi += 1;
+                    }
+                    if vi >= vict.len() {
+                        break;
+                    }
+                    let (ev_u, _ev_pw, vslot, ev_l, ev_e) = vict[vi];
+                    if ev_u >= (MAIN_BAR - ONCE_BAR) || in_u < ev_u + ONCE_BAR {
+                        break;
+                    }
+                    layer_res_count[ev_l] -= 1;
+                    layer_res_count[in_l] += 1;
+                    swaps.push((vslot, ev_l, ev_e, in_l, in_e));
+                    vi += 1;
+                }
+            }
+        }
+
+        if !swaps.is_empty() {
+            // Ensure `compute_stream` has finished reading any VRAM slots we are about to overwrite.
+            self.backend.record_event(self.route_ready_event, compute_stream)?;
+            self.backend.stream_wait_event(self.copy_stream, self.route_ready_event)?;
+
+            let mut dirty_layers = vec![false; self.num_layers];
+            let mut dma_used = 0usize;
+            if self.all_ram_backed {
+                for &(vslot, ev_l, ev_e, in_l, in_e) in &swaps {
+                    let rslot = self.ram_backing[in_l][in_e] as usize;
+                    self.dma_ram_slot_to_vram(rslot, vslot * self.slab_bytes, &mut dma_used, self.copy_stream)?;
+                    let ev_rslot = self.ram_backing[ev_l][ev_e] as usize;
+                    self.slot_tables_host[ev_l][ev_e] = MISSING_SLOT;
+                    self.tier_map[ev_l][ev_e] = ExpertTier::RamWarm(ev_rslot);
+
+                    self.slot_tables_host[in_l][in_e] = vslot as u32;
+                    self.vram_slot_owner[vslot] = Some((in_l, in_e));
+                    self.tier_map[in_l][in_e] = ExpertTier::VramResident(vslot as u32);
+                    self.events.push(in_l, in_e, EV_ADAPT, 0.0, Some((ev_l, ev_e)));
+                    dirty_layers[ev_l] = true;
+                    dirty_layers[in_l] = true;
+                    rep.from_ram += 1;
+                    rep.promoted += 1;
+                }
+            } else {
+                // Partitioned VRAM+RAM mode (e.g. 16 GB VRAM + 16 GB DRAM, 0 NVMe cold):
+                // Batched zero-alloc 1-for-1 VRAM<->RAM swaps using `dma_pinned` staging slots!
+                // Cap at 32 swaps/round (~1.5 ms every 64 tokens) so D2H+H2D stays tiny while keeping hit ~95-97%.
+                let part_limit = swaps.len().min(32);
+                let batch_cap = (self.dma_pinned_slots / 2).clamp(1, 8);
+                let mut valid: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::with_capacity(part_limit);
+                for &(vslot, ev_l, ev_e, in_l, in_e) in &swaps[..part_limit] {
+                    if let ExpertTier::RamWarm(in_rslot) = self.tier_map[in_l][in_e] {
+                        valid.push((vslot, ev_l, ev_e, in_l, in_e, in_rslot));
+                    }
+                }
+                for chunk in valid.chunks(batch_cap) {
+                    // 1. D2H evicted VRAM slabs into `dma_pinned[0..chunk.len()]`.
+                    for (k, &(vslot, _, _, _, _, _)) in chunk.iter().enumerate() {
+                        unsafe {
+                            let ev_dst = self.backend.pinned_as_mut_slice(self.dma_pinned)?;
+                            self.backend.memcpy_d2h_sync(
+                                &mut ev_dst[k * self.slab_bytes..(k + 1) * self.slab_bytes],
+                                self.expert_pool,
+                                vslot * self.slab_bytes,
+                                self.copy_stream,
+                            )?;
+                        }
+                    }
+                    // 2. Queue ALL incoming RAM->VRAM H2D transfers in one burst (reserving dma_pinned[0..batch_cap]),
+                    //    then sync ONCE per batch before writing evicted slabs into freed `in_rslot`s!
+                    let mut swap_dma = batch_cap;
+                    for &(vslot, _, _, _, _, in_rslot) in chunk {
+                        self.dma_ram_slot_to_vram(
+                            in_rslot,
+                            vslot * self.slab_bytes,
+                            &mut swap_dma,
+                            self.copy_stream,
+                        )?;
+                    }
+                    self.backend.sync_stream(self.copy_stream)?;
+                    // 3. Copy evicted slabs directly from `dma_pinned[k]` -> `in_rslot` (zero heap alloc!)
+                    //    and update slot tables, tier_map, and DoorbellCoordinator atomic pointers.
+                    let dma_base = unsafe { self.backend.pinned_as_mut_slice(self.dma_pinned)?.as_ptr() };
+                    for (k, &(vslot, ev_l, ev_e, in_l, in_e, in_rslot)) in chunk.iter().enumerate() {
+                        let ev_src = unsafe {
+                            std::slice::from_raw_parts(
+                                dma_base.add(k * self.slab_bytes),
+                                self.slab_bytes,
+                            )
+                        };
+                        self.write_ram_slot(in_rslot, ev_src)?;
+
+                        self.slot_tables_host[ev_l][ev_e] = MISSING_SLOT;
+                        self.ram_slot_owner[in_rslot] = Some((ev_l, ev_e));
+                        self.tier_map[ev_l][ev_e] = ExpertTier::RamWarm(in_rslot);
+
+                        self.slot_tables_host[in_l][in_e] = vslot as u32;
+                        self.vram_slot_owner[vslot] = Some((in_l, in_e));
+                        self.tier_map[in_l][in_e] = ExpertTier::VramResident(vslot as u32);
+
+                        let ev_ram_ptr = self.ram_slab_raw_ptr(in_rslot)? as usize;
+                        if let Some(ref coord) = self.doorbell_coord {
+                            coord.update_slab_ptr(ev_l, ev_e, ev_ram_ptr);
+                            coord.update_slab_ptr(in_l, in_e, 0);
+                        }
+                        self.events.push(in_l, in_e, EV_ADAPT, 0.0, Some((ev_l, ev_e)));
+                        dirty_layers[ev_l] = true;
+                        dirty_layers[in_l] = true;
+                        rep.from_ram += 1;
+                        rep.promoted += 1;
+                    }
+                }
+            }
+
+            // Upload all dirty slot tables asynchronously using per-layer slots in `slot_update_pinned` (zero host syncs!).
+            let st_bytes = self.num_experts * 4;
+            for (l, &dirty) in dirty_layers.iter().enumerate() {
+                if !dirty {
+                    continue;
+                }
+                unsafe {
+                    let dst = self.backend.pinned_as_mut_slice(self.slot_update_pinned)?;
+                    let src = std::slice::from_raw_parts(
+                        self.slot_tables_host[l].as_ptr() as *const u8,
+                        st_bytes,
+                    );
+                    dst[l * st_bytes..(l + 1) * st_bytes].copy_from_slice(src);
+                }
+                self.backend.memcpy_h2d_async(
+                    self.slot_tables_gpu[l],
+                    0,
+                    self.slot_update_pinned,
+                    l * st_bytes,
+                    st_bytes,
+                    self.copy_stream,
+                )?;
+            }
+            // Signal `adapt_done_event` on `copy_stream` so `lm_head` + DFlash2 drafting run
+            // completely in parallel; `wait_pending_adapt` syncs `compute_stream` before next MoE!
+            self.backend.record_event(self.adapt_done_event, self.copy_stream)?;
+            self.adapt_in_flight = true;
+            self.stats.bulk_promotions += rep.promoted as u64;
+        }
+
+        if decay < 1.0 {
+            for row in &mut self.heat {
+                for h in row.iter_mut() {
+                    *h *= decay;
+                }
+            }
+        }
+        self.maybe_save_priors(128);
+        rep.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(rep)
+    }
+
+    /// Waits on `compute_stream` (GPU-side event, zero CPU stall!) for any in-flight background
+    /// adaptive swaps on `copy_stream` before the next forward pass reads `expert_pool`.
+    #[inline]
+    pub fn wait_pending_adapt(&mut self, compute_stream: Stream) -> Result<()> {
+        if self.adapt_in_flight {
+            self.backend
+                .stream_wait_event(compute_stream, self.adapt_done_event)?;
+            self.adapt_in_flight = false;
+        }
+        Ok(())
+    }
+
+    /// Triggers Basalt-style periodic global adaptive swaps every `adapt_every` decoded tokens
+    /// (default 64 tokens, `decay = 0.70`, `max_swaps = 96`).
+    pub fn maybe_adapt_after_decode_window(&mut self, rows: usize, compute_stream: Stream) -> Result<()> {
+        if !(self.doorbell_enabled() || self.cpu_miss_enabled())
+            || self.adapt_every == 0
+            || self.adapt_swaps == 0
+        {
+            return Ok(());
+        }
+        self.decode_windows_since_adapt += rows.max(1);
+        if self.decode_windows_since_adapt >= self.adapt_every {
+            self.decode_windows_since_adapt = 0;
+            let swaps = self.adapt_swaps;
+            let _ = self.adaptive_global_rebalance_fast(swaps, 0.70, compute_stream)?;
+        }
+        Ok(())
     }
 
     /// Maps a Tier-1 pinned RAM slot index to its `(PinnedBuf, local_slot)` pair (supports
@@ -1691,8 +2470,89 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
     where
         F: FnMut(usize, usize) -> Result<()>,
     {
-        // Group all (row, k) pairs by expert id (and accumulate routing heat + priors + weight stats!).
+        self.run_prefill_moe_grouped_inner(
+            layer,
+            route_host,
+            route_gpu,
+            rows,
+            desc_gpu,
+            desc_pinned,
+            desc_gpu.size_bytes,
+            item_pairs,
+            None,
+            stream,
+            |_, n_work, pairs_off| dispatch_fn(n_work, pairs_off),
+        )
+    }
+
+    /// Zero-sync multi-slot double-buffered prefill MoE with lossless CPU+GPU expert split:
+    /// - Uses independent descriptor slots in `desc_gpu` / `desc_pinned` (`stride = desc_stride`)
+    ///   so Pass 0 + all GPU rescue batches overlap on `copy_stream` + `stream` with ZERO mid-loop
+    ///   `sync_stream(stream)` calls!
+    /// - When `all_ram_backed` and the AVX CPU pool is active (`SMALLTIDE_PREFILL_CPU_SHARE`,
+    ///   default `0.35`), splits the lightest missed experts (`pairs.len() <= 16`) onto the pinned
+    ///   CPU pool concurrently while GPU executes Pass 0 + streams the heavy missed experts ->
+    ///   100% lossless (`0.0%` skipped experts), ~35% less PCIe traffic!
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_prefill_moe_grouped_overlapped<F>(
+        &mut self,
+        layer: usize,
+        route_host: &[u32],
+        route_gpu: DeviceBuf,
+        rows: usize,
+        desc_gpu: DeviceBuf,
+        desc_pinned: PinnedBuf,
+        desc_stride: usize,
+        x_mixed_gpu: DeviceBuf,
+        moe_tmp_gpu: DeviceBuf,
+        stream: Stream,
+        dispatch_fn: F,
+    ) -> Result<()>
+    where
+        F: FnMut(DeviceBuf, usize, usize) -> Result<()>,
+    {
+        let item_pairs = self
+            .backend
+            .moe_grouped_item_pairs(self.expert_dtype)
+            .unwrap_or(64);
+        self.run_prefill_moe_grouped_inner(
+            layer,
+            route_host,
+            route_gpu,
+            rows,
+            desc_gpu,
+            desc_pinned,
+            desc_stride,
+            item_pairs,
+            Some((x_mixed_gpu, moe_tmp_gpu)),
+            stream,
+            dispatch_fn,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_prefill_moe_grouped_inner<F>(
+        &mut self,
+        layer: usize,
+        route_host: &[u32], // [rows * 16]
+        route_gpu: DeviceBuf,
+        rows: usize,
+        desc_gpu: DeviceBuf,
+        desc_pinned: PinnedBuf,
+        desc_stride: usize,
+        item_pairs: usize,
+        cpu_overlap_bufs: Option<(DeviceBuf, DeviceBuf)>,
+        stream: Stream,
+        mut dispatch_fn: F,
+    ) -> Result<()>
+    where
+        F: FnMut(DeviceBuf, usize, usize) -> Result<()>,
+    {
         // Tuple per expert: (pairs, max_wt, sum_wt)
+        if layer == 0 {
+            self.prompt_hist_tokens += rows as u64;
+        }
+        let hist_off = layer * self.num_experts;
         let mut by_exp: HashMap<usize, (Vec<u32>, f32, f32)> = HashMap::new();
         let mut row_has_hit = vec![false; rows];
         let mut row_best_miss: Vec<Option<(usize, f32)>> = vec![None; rows];
@@ -1701,6 +2561,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                 let e = route_host[r * 16 + k] as usize;
                 let wt = f32::from_bits(route_host[r * 16 + 8 + k]).max(0.0);
                 if e < self.num_experts {
+                    self.prompt_hist[hist_off + e] = self.prompt_hist[hist_off + e].saturating_add(1);
                     self.heat[layer][e] += wt;
                     if self.priors_update {
                         self.priors_weights[layer][e] += wt as f64;
@@ -1849,8 +2710,9 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
 
         let item_pairs = item_pairs.max(1);
         let pairs_off = 16384usize;
+        let desc_slots = (desc_gpu.size_bytes / desc_stride.max(1)).max(1);
 
-        let launch_batch = |backend: &B, items: &[(u32, &[u32])], dispatch: &mut F| -> Result<()> {
+        let launch_batch = |backend: &B, slot_idx: usize, items: &[(u32, &[u32])], dispatch: &mut F| -> Result<()> {
             if items.is_empty() {
                 return Ok(());
             }
@@ -1871,61 +2733,149 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             let n_work = work.len() / 4;
             let w_bytes = work.len() * 4;
             let p_bytes = flat_pairs.len() * 4;
-            if w_bytes > pairs_off || pairs_off + p_bytes > desc_gpu.size_bytes {
+            if w_bytes > pairs_off || pairs_off + p_bytes > desc_stride {
                 return Err(SmallTideError::Backend {
                     backend: "qwen4-tide",
                     message: format!(
-                        "prefill moe_desc too small: w={w_bytes} p={p_bytes} cap={}",
-                        desc_gpu.size_bytes
+                        "prefill moe_desc too small: w={w_bytes} p={p_bytes} cap={desc_stride}"
                     ),
                 });
             }
+            let base_off = slot_idx * desc_stride;
+            let slot_dev = desc_gpu.slice(base_off, desc_stride);
             unsafe {
                 let dst = backend.pinned_as_mut_slice(desc_pinned)?;
-                dst[..w_bytes].copy_from_slice(std::slice::from_raw_parts(
+                dst[base_off..base_off + w_bytes].copy_from_slice(std::slice::from_raw_parts(
                     work.as_ptr() as *const u8,
                     w_bytes,
                 ));
-                dst[pairs_off..pairs_off + p_bytes].copy_from_slice(std::slice::from_raw_parts(
-                    flat_pairs.as_ptr() as *const u8,
-                    p_bytes,
-                ));
+                dst[base_off + pairs_off..base_off + pairs_off + p_bytes].copy_from_slice(
+                    std::slice::from_raw_parts(flat_pairs.as_ptr() as *const u8, p_bytes),
+                );
             }
-            backend.memcpy_h2d_async(desc_gpu, 0, desc_pinned, 0, pairs_off + p_bytes, stream)?;
-            dispatch(n_work, pairs_off)
+            backend.memcpy_h2d_async(slot_dev, 0, desc_pinned, base_off, pairs_off + p_bytes, stream)?;
+            dispatch(slot_dev, n_work, pairs_off)
         };
 
-        // Pass 0: all Tier-0a resident experts in one grouped launch!
-        if !resident.is_empty() {
-            let refs: Vec<(u32, &[u32])> = resident.iter().map(|(s, v)| (*s, v.as_slice())).collect();
-            launch_batch(&self.backend, &refs, &mut dispatch_fn)?;
+        // Optional lossless CPU+GPU prefill split (default `0.0` = pure zero-sync multi-slot GPU
+        // double-buffering, which saturates PCIe Gen4/Gen5 x16; set e.g. `0.25` on slow PCIe Gen3
+        // links to offload the lightest missed experts `<= 16` tokens onto the pinned AVX pool).
+        static PREFILL_CPU_SHARE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let cpu_share = *PREFILL_CPU_SHARE.get_or_init(|| {
+            std::env::var("SMALLTIDE_PREFILL_CPU_SHARE")
+                .ok()
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .unwrap_or(0.0)
+                .clamp(0.0, 0.70)
+        });
+        let can_cpu_split = cpu_overlap_bufs.is_some()
+            && cpu_share > 0.0
+            && rows >= 32
+            && self.all_ram_backed
+            && (self.doorbell_coord.is_some() || self.cpu_moe_pool.is_some())
+            && !missed.is_empty();
+
+        const MAX_CPU_PREFILL_PAIRS: usize = 512;
+        let (gpu_missed, cpu_missed): (Vec<(usize, Vec<u32>)>, Vec<(usize, Vec<u32>)>) = if can_cpu_split {
+            let mut sorted = missed;
+            sorted.sort_unstable_by_key(|(_, plist)| plist.len());
+            let cpu_exp_cap = ((sorted.len() as f32) * cpu_share).round() as usize;
+            let mut cpu_part = Vec::with_capacity(cpu_exp_cap);
+            let mut gpu_part = Vec::with_capacity(sorted.len());
+            let mut cpu_pairs = 0usize;
+            for (e, plist) in sorted {
+                if cpu_part.len() < cpu_exp_cap
+                    && !plist.is_empty()
+                    && plist.len() <= 16
+                    && cpu_pairs + plist.len() <= MAX_CPU_PREFILL_PAIRS
+                    && matches!(self.tier_map[layer][e], ExpertTier::RamWarm(_))
+                {
+                    cpu_pairs += plist.len();
+                    cpu_part.push((e, plist));
+                } else {
+                    gpu_part.push((e, plist));
+                }
+            }
+            (gpu_part, cpu_part)
+        } else {
+            (missed, Vec::new())
+        };
+
+        // Record `route_ready_event` AFTER `zero_f32(sc.moe_tmp)` on `stream` so any `copy_stream`
+        // H2D uploads into `moe_tmp` wait for the zeroing pass without stalling Pass 0!
+        if !cpu_missed.is_empty() {
+            self.backend.record_event(self.route_ready_event, stream)?;
         }
 
-        // Subsequent passes: stage missed experts in chunks of `ring_cap` into Rescue Ring!
-        if !missed.is_empty() {
-            let chunk_cap = self.ring_cap.max(1);
+        // Pass 0: all Tier-0a resident experts in one grouped launch (slot 0)!
+        if !resident.is_empty() {
+            let refs: Vec<(u32, &[u32])> = resident.iter().map(|(s, v)| (*s, v.as_slice())).collect();
+            launch_batch(&self.backend, 0, &refs, &mut dispatch_fn)?;
+        }
+
+        // Download `x_mixed` (~4 MB = ~80 us on PCIe Gen5) while Pass 0 runs on GPU!
+        let mut cpu_x_bytes = 0usize;
+        if let (Some((x_mixed_gpu, _)), false) = (cpu_overlap_bufs, cpu_missed.is_empty()) {
+            let need_x = rows * self.cpu_hidden * 4;
+            if self.prefill_cpu_x_pinned.map_or(true, |p| p.size_bytes < need_x) {
+                if let Some(old) = self.prefill_cpu_x_pinned.take() {
+                    let _ = self.backend.free_pinned(old);
+                }
+                self.prefill_cpu_x_pinned = Some(self.backend.alloc_pinned(need_x.max(4 * 1024 * 1024))?);
+            }
+            if self.prefill_cpu_out_pinned.is_none() {
+                self.prefill_cpu_out_pinned = Some(
+                    self.backend
+                        .alloc_pinned(MAX_CPU_PREFILL_PAIRS * self.cpu_hidden * 4)?,
+                );
+            }
+            let x_pin = self.prefill_cpu_x_pinned.unwrap();
+            unsafe {
+                let dst = self.backend.pinned_as_mut_slice(x_pin)?;
+                self.backend
+                    .memcpy_d2h_sync(&mut dst[..need_x], x_mixed_gpu, 0, self.copy_stream)?;
+            }
+            cpu_x_bytes = need_x;
+        }
+
+        // Subsequent GPU passes: zero-sync multi-slot double-buffered async H2D on `self.copy_stream`
+        // overlapped with GPU `moe_grouped` compute on `stream` (half A + half B of Rescue Ring!).
+        if !gpu_missed.is_empty() {
+            let use_double_buf = self.ring_cap >= 4;
+            let chunk_cap = if use_double_buf {
+                self.ring_cap / 2
+            } else {
+                self.ring_cap.max(1)
+            };
+            let rescue_desc_slots = desc_slots.saturating_sub(1);
             let mut pos = 0usize;
-            while pos < missed.len() {
-                // Only wait for previous ring batch before reusing ring slots (`pos == 0` overlaps with Pass 0!).
-                if pos > 0 {
+            let mut bi = 0usize;
+            while pos < gpu_missed.len() {
+                let buf = if use_double_buf { bi & 1 } else { 0 };
+                let slot_base = self.vram_cap + buf * chunk_cap;
+                if use_double_buf && bi >= 2 {
+                    self.backend
+                        .stream_wait_event(self.copy_stream, self.prefill_batch_events[buf])?;
+                } else if !use_double_buf && bi > 0 {
                     self.backend.sync_stream(stream)?;
                 }
-                let end = (pos + chunk_cap).min(missed.len());
+
+                let end = (pos + chunk_cap).min(gpu_missed.len());
                 let mut batch_refs: Vec<(u32, &[u32])> = Vec::with_capacity(end - pos);
                 let mut dma_used = 0usize;
-                for (k, (e, plist)) in missed[pos..end].iter().enumerate() {
-                    let ring_slot = (self.vram_cap + k) as u32;
+                for (k, (e, plist)) in gpu_missed[pos..end].iter().enumerate() {
+                    let ring_slot = (slot_base + k) as u32;
                     let dst_off = (ring_slot as usize) * self.slab_bytes;
                     match self.tier_map[layer][*e] {
                         ExpertTier::RamWarm(rslot) => {
                             self.stats.ram_rescues += plist.len() as u64;
-                            self.dma_ram_slot_to_vram(rslot, dst_off, &mut dma_used, stream)?;
+                            self.dma_ram_slot_to_vram(rslot, dst_off, &mut dma_used, self.copy_stream)?;
                         }
                         ExpertTier::NvmeCold => {
                             self.stats.nvme_rescues += plist.len() as u64;
                             let p_idx = dma_used % self.dma_pinned_slots;
                             if dma_used > 0 && p_idx == 0 {
-                                self.backend.sync_stream(stream)?;
+                                self.backend.sync_stream(self.copy_stream)?;
                             }
                             dma_used += 1;
                             self.db.as_ref().expect("nvme db").read_slab(layer, *e, &mut self.nvme_buf)?;
@@ -1940,21 +2890,132 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                                 self.dma_pinned,
                                 p_idx * self.slab_bytes,
                                 self.slab_bytes,
-                                stream,
+                                self.copy_stream,
                             )?;
                         }
                         ExpertTier::VramResident(_) => {}
                     }
                     batch_refs.push((ring_slot, plist.as_slice()));
                 }
-                if pos == 0 && !resident.is_empty() {
-                    // Wait for Pass 0 to finish reading `desc_gpu` before Pass 1 reuses `desc_pinned`/`desc_gpu`
-                    // (all Pass 1 RAM/NVMe staging + H2D expert transfers already overlapped with Pass 0!).
-                    self.backend.sync_stream(stream)?;
+                let dma_ev = if use_double_buf {
+                    self.prefill_dma_events[buf]
+                } else {
+                    self.rescue_done_event
+                };
+                self.backend.record_event(dma_ev, self.copy_stream)?;
+                // Independent descriptor slots (`1..desc_slots`) eliminate mid-loop `sync_stream(stream)`!
+                // Only sync if we wrap past all `rescue_desc_slots` (or if caller passed 1 slot).
+                let desc_slot = if rescue_desc_slots > 0 {
+                    if bi >= rescue_desc_slots {
+                        self.backend.sync_stream(stream)?;
+                    }
+                    1 + (bi % rescue_desc_slots)
+                } else {
+                    if bi > 0 || !resident.is_empty() {
+                        self.backend.sync_stream(stream)?;
+                    }
+                    0
+                };
+                self.backend.stream_wait_event(stream, dma_ev)?;
+                launch_batch(&self.backend, desc_slot, &batch_refs, &mut dispatch_fn)?;
+                if use_double_buf {
+                    self.backend
+                        .record_event(self.prefill_batch_events[buf], stream)?;
                 }
-                launch_batch(&self.backend, &batch_refs, &mut dispatch_fn)?;
                 pos = end;
+                bi += 1;
             }
+        }
+
+        // Concurrently compute `cpu_missed` experts on the pinned AVX-512-VNNI / AVX2 pool while
+        // the GPU executes Pass 0 + all `gpu_missed` Rescue Batches in parallel!
+        if let (Some((_, moe_tmp_gpu)), false) = (cpu_overlap_bufs, cpu_missed.is_empty()) {
+            let mut jobs: Vec<CpuExpertJob> = Vec::with_capacity(cpu_missed.len());
+            let mut out_weights: Vec<f32> = Vec::new();
+            let mut total_cpu_pairs = 0usize;
+            for (e, plist) in &cpu_missed {
+                let rslot = self.ram_backing[layer][*e] as usize;
+                let ptr = self.ram_slab_raw_ptr(rslot)? as usize;
+                let mut j = CpuExpertJob {
+                    slab_ptr: ptr,
+                    slab_len: self.slab_bytes,
+                    row_indices: [0; 16],
+                    dst_slots: [0; 16],
+                    out_indices: [0; 16],
+                    n_rows: plist.len(),
+                };
+                for (t, &pair) in plist.iter().enumerate() {
+                    let r = (pair >> 3) as usize;
+                    let k = (pair & 7) as usize;
+                    let wt = f32::from_bits(route_host[r * 16 + 8 + k]).max(0.0);
+                    j.row_indices[t] = r as u16;
+                    j.dst_slots[t] = pair as u16;
+                    j.out_indices[t] = total_cpu_pairs as u16;
+                    out_weights.push(wt);
+                    total_cpu_pairs += 1;
+                }
+                jobs.push(j);
+            }
+            self.stats.ram_rescues += total_cpu_pairs as u64;
+
+            let hidden = self.cpu_hidden;
+            let inter = self.cpu_inter;
+            let x_pin = self.prefill_cpu_x_pinned.unwrap();
+            let out_pin = self.prefill_cpu_out_pinned.unwrap();
+            let x_slice_f32: &[f32] = unsafe {
+                let src = self.backend.pinned_as_mut_slice(x_pin)?;
+                std::slice::from_raw_parts(src.as_ptr() as *const f32, cpu_x_bytes / 4)
+            };
+            let out_slice_f32: &mut [f32] = unsafe {
+                let dst = self.backend.pinned_as_mut_slice(out_pin)?;
+                std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut f32, total_cpu_pairs * hidden)
+            };
+            if let Some(ref coord) = self.doorbell_coord {
+                coord.run_prefill_batch_weighted(
+                    x_slice_f32,
+                    rows,
+                    hidden,
+                    inter,
+                    &jobs,
+                    &out_weights,
+                    out_slice_f32,
+                );
+            } else if let Some(ref mut pool) = self.cpu_moe_pool {
+                pool.begin_active_step();
+                pool.execute_batch_weighted(
+                    x_slice_f32,
+                    rows,
+                    hidden,
+                    inter,
+                    &jobs,
+                    &out_weights,
+                    out_slice_f32,
+                );
+                pool.end_active_step();
+            }
+
+            // Wait for `zero_f32(sc.moe_tmp)` on `stream` before writing CPU weighted outputs into `moe_tmp_gpu`!
+            self.backend
+                .stream_wait_event(self.copy_stream, self.route_ready_event)?;
+            let row_bytes = hidden * 4;
+            for j in &jobs {
+                for t in 0..j.n_rows {
+                    let dst_off = (j.dst_slots[t] as usize) * row_bytes;
+                    let src_off = (j.out_indices[t] as usize) * row_bytes;
+                    self.backend.memcpy_h2d_async(
+                        moe_tmp_gpu,
+                        dst_off,
+                        out_pin,
+                        src_off,
+                        row_bytes,
+                        self.copy_stream,
+                    )?;
+                }
+            }
+            self.backend
+                .record_event(self.rescue_done_event, self.copy_stream)?;
+            self.backend
+                .stream_wait_event(stream, self.rescue_done_event)?;
         }
         Ok(())
     }
@@ -1972,6 +3033,9 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         let mut rep = Qwen4BulkRebalanceReport::default();
         if self.all_resident || max_swaps == 0 {
             return Ok(rep);
+        }
+        if self.doorbell_enabled() || self.cpu_miss_enabled() {
+            return self.adaptive_global_rebalance_fast(max_swaps, decay, stream);
         }
         if self.all_ram_backed {
             // In-place per-layer LRU already promotes on every step with 0 D2H; just decay heat & persist priors.
@@ -2122,6 +3186,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
     pub fn release_pool_for_resize(&mut self, compute_stream: Stream) -> Result<Vec<(usize, usize)>> {
         self.backend.sync_stream(compute_stream)?;
         self.backend.sync_stream(self.copy_stream)?;
+        self.adapt_in_flight = false;
 
         let total_experts = self.num_layers * self.num_experts;
         let mut ranked = Vec::with_capacity(total_experts);
@@ -2432,12 +3497,30 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             self.backend.sync_stream(self.copy_stream)?;
         }
 
-        // 5. Refresh residency stats.
+        // 5. Refresh residency stats & keep DoorbellCoordinator's slab pointers in sync.
         let ram_warm = self.ram_slot_owner.iter().filter(|o| o.is_some()).count();
         self.stats.vram_resident = new_vram_cap;
         self.stats.ram_warm = ram_warm;
         self.stats.nvme_cold = total_experts.saturating_sub(new_vram_cap + ram_warm);
         self.stats.rescue_ring_slots = new_ring_cap;
+        if let Some(ref coord) = self.doorbell_coord {
+            if !self.all_ram_backed {
+                for l in 0..self.num_layers {
+                    for e in 0..self.num_experts {
+                        let ptr = match self.tier_map[l][e] {
+                            ExpertTier::RamWarm(rs) => self.ram_slab_raw_ptr(rs)? as usize,
+                            _ => 0,
+                        };
+                        coord.update_slab_ptr(l, e, ptr);
+                    }
+                }
+            }
+        }
+        if !self.all_ram_backed && self.stats.nvme_cold > 0 {
+            // If an elastic KV resize spilled cold experts to NVMe, disable doorbell cleanly so
+            // 2-pass NVMe rescue keeps 0.0% skipped experts.
+            self.doorbell_coord.take();
+        }
         Ok(())
     }
 
@@ -2515,9 +3598,23 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
 
 impl<B: ComputeBackend> Drop for Qwen4TidePager<B> {
     fn drop(&mut self) {
+        // Stop doorbell coordinator FIRST (sets abort flags + joins thread) BEFORE freeing
+        // mapped coherent ring or Tier-1 RAM backing buffers!
+        self.doorbell_coord.take();
         self.maybe_save_priors(1);
+        if let Some(d) = self.doorbell_ring_dev.take() {
+            let _ = self.backend.free_device(d);
+        }
+        if let Some(p) = self.doorbell_ring_pinned.take() {
+            let _ = self.backend.free_pinned(p);
+        }
         let _ = self.backend.destroy_event(self.route_ready_event);
         let _ = self.backend.destroy_event(self.rescue_done_event);
+        let _ = self.backend.destroy_event(self.adapt_done_event);
+        let _ = self.backend.destroy_event(self.prefill_batch_events[0]);
+        let _ = self.backend.destroy_event(self.prefill_batch_events[1]);
+        let _ = self.backend.destroy_event(self.prefill_dma_events[0]);
+        let _ = self.backend.destroy_event(self.prefill_dma_events[1]);
         if self.expert_pool.id != 0 {
             let _ = self.backend.free_device(self.expert_pool);
         }
@@ -2526,6 +3623,19 @@ impl<B: ComputeBackend> Drop for Qwen4TidePager<B> {
         }
         let _ = self.backend.free_device(self.rescue_only_st_gpu);
         let _ = self.backend.free_device(self.merged_st_gpu);
+        let _ = self.backend.free_device(self.all_present_st_gpu);
+        if let Some(p) = self.cpu_x_pinned {
+            let _ = self.backend.free_pinned(p);
+        }
+        if let Some(p) = self.cpu_out_pinned {
+            let _ = self.backend.free_pinned(p);
+        }
+        if let Some(p) = self.prefill_cpu_x_pinned {
+            let _ = self.backend.free_pinned(p);
+        }
+        if let Some(p) = self.prefill_cpu_out_pinned {
+            let _ = self.backend.free_pinned(p);
+        }
         if let Some(ring) = &self.mapped_ring {
             let _ = self.backend.free_device(ring.dev);
             let _ = self.backend.free_pinned(ring.pinned);

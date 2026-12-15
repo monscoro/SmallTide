@@ -17,9 +17,10 @@ use crate::ple::PleNgramStore;
 use crate::state::{Qwen4KvSnapshot, Qwen4PrefixCheckpoint, Qwen4Scratch, Qwen4SeqState};
 use crate::vision::{Qwen4ImageSpan, Qwen4VisionEncodeStats, Qwen4VisionTower};
 use crate::weights::{DensePrecision, Qwen4DenseWeights, Qwen4OverlayReloadReport};
-use smalltide_core::{ComputeBackend, DeviceBuf, QueueKind, Result, Stream};
+use smalltide_core::{ComputeBackend, DeviceBuf, Event, QueueKind, Result, Stream};
 use smalltide_tide::expert_map::ExpertMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -229,6 +230,13 @@ pub struct Qwen4Engine<B: ComputeBackend> {
     pub tap_mode: DFlashTapMode,
     pub compute_stream: Stream,
     pub copy_stream: Stream,
+    /// Side compute stream for overlapping target GDN/QSA/PLE rollback concurrently with DFlash2
+    /// `commit_context` + `draft_tokens` (adapted from Basalt `session_decode.cpp` side stream!).
+    rollback_stream: Stream,
+    rollback_fork_ev: Event,
+    rollback_done_ev: Event,
+    dflash_commit_ev: Event,
+    rollback_pending: AtomicBool,
     pub prefill_chunk: usize,
     pub spec_stats: Qwen4SpecStats,
     /// Host logits buffer reused across decode/sample calls.
@@ -251,6 +259,10 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         let cfg = Qwen4Config::from_model_dir(&ecfg.model_dir)?;
         let compute_stream = backend.create_stream(QueueKind::Compute)?;
         let copy_stream = backend.create_stream(QueueKind::AsyncCopyH2D)?;
+        let rollback_stream = backend.create_stream(QueueKind::Compute)?;
+        let rollback_fork_ev = backend.create_event()?;
+        let rollback_done_ev = backend.create_event()?;
+        let dflash_commit_ev = backend.create_event()?;
         let num_lanes = ecfg.lanes.max(1);
 
         // Auto-detect routed expert format (`FP8B128` vs `NVFP4`) and pack `.stide` if missing.
@@ -461,6 +473,11 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             tap_mode: DFlashTapMode::from_env(),
             compute_stream,
             copy_stream,
+            rollback_stream,
+            rollback_fork_ev,
+            rollback_done_ev,
+            dflash_commit_ev,
+            rollback_pending: AtomicBool::new(false),
             prefill_chunk: ecfg.prefill_chunk.max(16),
             spec_stats: Qwen4SpecStats::default(),
             logits_host: vec![0.0f32; 0],
@@ -504,7 +521,19 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         self.reset_lane(0)
     }
 
+    /// GPU-side join (0 ns CPU stall!) for any asynchronous target GDN/QSA/PLE rollback running
+    /// on `self.rollback_stream` concurrently with DFlash2 context commit & drafting.
+    #[inline]
+    fn join_pending_rollback(&self) -> Result<()> {
+        if self.rollback_pending.swap(false, Ordering::AcqRel) {
+            self.backend
+                .stream_wait_event(self.compute_stream, self.rollback_done_ev)?;
+        }
+        Ok(())
+    }
+
     pub fn reset_lane(&mut self, lane: usize) -> Result<()> {
+        self.join_pending_rollback()?;
         self.lanes[lane].reset(&self.cfg, &mut self.kv_pool, self.compute_stream)?;
         if let Some(ref mut mtp) = self.mtp {
             mtp.reset_lane(&self.cfg, lane, self.compute_stream)?;
@@ -969,6 +998,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         tokens: Vec<u32>,
         logits: Option<Vec<f32>>,
     ) -> Result<Qwen4PrefixCheckpoint> {
+        self.join_pending_rollback()?;
         self.sc.wait_pinned_uploads()?;
         let df_snap = match &self.dflash2 {
             Some(df) => Some(df.capture_kv_lane(lane, self.sc.pinned_in, self.compute_stream)?),
@@ -989,6 +1019,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         lane: usize,
         cp: &Qwen4PrefixCheckpoint,
     ) -> Result<()> {
+        self.join_pending_rollback()?;
         self.sc.wait_pinned_uploads()?;
         self.lanes[lane].restore_checkpoint(
             cp,
@@ -1008,6 +1039,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
 
     /// Captures `lane`'s active paged FP8 KV cache + QSA compressed indexer keys to Host RAM (`~11 KiB/tok`).
     pub fn capture_kv_snapshot_lane(&self, lane: usize) -> Result<Qwen4KvSnapshot> {
+        self.join_pending_rollback()?;
         self.sc.wait_pinned_uploads()?;
         self.lanes[lane].capture_kv_snapshot(
             &self.cfg,
@@ -1023,6 +1055,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         lane: usize,
         snap: &Qwen4KvSnapshot,
     ) -> Result<()> {
+        self.join_pending_rollback()?;
         self.sc.wait_pinned_uploads()?;
         let target_len = snap.pages_snap.num_pages * QWEN4_KV_PAGE_POS;
         self.ensure_kv_pages_for(lane, target_len)?;
@@ -1046,6 +1079,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             return Ok(if need_logits { Some(&self.logits_host) } else { None });
         }
         let pos0 = self.lanes[lane].pos;
+        self.join_pending_rollback()?;
         self.ensure_kv_pages_for(lane, pos0 + chunk_tokens.len())?;
         let tap_layers = if self.dflash2.is_some() {
             Some(&QWEN4_DFLASH_TAP_LAYERS)
@@ -1096,6 +1130,8 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             };
             self.backend
                 .memcpy_d2h_sync(dst, self.sc.logits, 0, self.compute_stream)?;
+            // Seed adaptive usage counts from prompt routing histogram and promote hottest prompt experts.
+            let _ = self.pager.on_prompt_finished(self.compute_stream);
             Ok(Some(&self.logits_host))
         } else {
             Ok(None)
@@ -1132,6 +1168,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
     /// Single-token autoregressive decode step on `lane`. Returns `[vocab_size]` logits for `token`.
     pub fn decode_step_lane(&mut self, lane: usize, token: u32) -> Result<&[f32]> {
         let pos0 = self.lanes[lane].pos;
+        self.join_pending_rollback()?;
         self.ensure_kv_pages_for(lane, pos0 + 1)?;
         let tap_layers = if self.dflash2.is_some() {
             Some(&QWEN4_DFLASH_TAP_LAYERS)
@@ -1234,6 +1271,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
     /// Fast GPU-side greedy argmax decode step on `lane` (reads back ONLY 4 bytes!).
     pub fn decode_step_greedy_lane(&mut self, lane: usize, token: u32) -> Result<u32> {
         let pos0 = self.lanes[lane].pos;
+        self.join_pending_rollback()?;
         self.ensure_kv_pages_for(lane, pos0 + 1)?;
         let tap_layers = if self.dflash2.is_some() {
             Some(&QWEN4_DFLASH_TAP_LAYERS)
@@ -1320,19 +1358,75 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
     }
 
     /// DFlash2 block-diffusion speculative step (greedy lossless verification) on lane `0`.
+    /// Calibrated cumulative draft-length rule for DFlash2 (adapted from Basalt `draft_cum.hpp`):
+    /// keeps draft `j` while `prod_{i <= j} acc(conf[i]) >= th` (always keeping at least 1 draft).
+    /// 100% lossless: only trims low-probability tail drafts before target verification!
+    #[inline]
+    fn draft_cum_keep_len(&self, confs: &[f32]) -> usize {
+        if self.dflash_draft_override.is_some() || confs.is_empty() {
+            return confs.len().max(1);
+        }
+        static TH_OVERRIDE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+        let th = TH_OVERRIDE
+            .get_or_init(|| {
+                std::env::var("SMALLTIDE_DRAFT_CUM_TH")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+            })
+            .unwrap_or_else(|| {
+                if self.pager.all_resident {
+                    0.30
+                } else {
+                    let frac = self.pager.stats.vram_resident as f32
+                        / self.pager.stats.total_experts.max(1) as f32;
+                    if frac >= 0.60 {
+                        0.35
+                    } else {
+                        0.42
+                    }
+                }
+            });
+        if th <= 0.0 {
+            return confs.len();
+        }
+        let mut prod = 1.0f32;
+        let mut keep = 1usize;
+        for (j, &p) in confs.iter().enumerate() {
+            let acc = if p < 0.30 {
+                0.12
+            } else if p < 0.50 {
+                0.32
+            } else if p < 0.70 {
+                0.50
+            } else if p < 0.80 {
+                0.64
+            } else if p < 0.90 {
+                0.75
+            } else if p < 0.95 {
+                0.85
+            } else if p < 0.99 {
+                0.93
+            } else {
+                0.99
+            };
+            prod *= acc;
+            if prod >= th {
+                keep = j + 1;
+            } else {
+                break;
+            }
+        }
+        keep.clamp(1, confs.len())
+    }
+
     #[inline]
     fn effective_dflash_draft_len(&self) -> usize {
         if let Some(k) = self.dflash_draft_override {
             return k;
         }
-        if self.pager.all_resident {
-            QWEN4_DFLASH_BLOCK - 1
-        } else {
-            // On paged 16 GB GPUs, extra speculative rows multiply unique off-card expert misses;
-            // trim draft width dynamically to `ceil(al_ema) + 1` in `[3..=7]` so low-acceptance prose
-            // saves ~45% PCIe DMA while high-acceptance code still verifies the full 7-token block!
-            (self.dflash_al_ema.ceil() as usize + 1).clamp(3, QWEN4_DFLASH_BLOCK - 1)
-        }
+        // Always draft all 7 positions (5-layer DFlash2 runs all 8 rows regardless!) and let
+        // per-step `draft_cum_keep_len` prune low-confidence tails dynamically!
+        QWEN4_DFLASH_BLOCK - 1
     }
 
     pub fn speculative_step_greedy(&mut self, anchor: u32) -> Result<Vec<u32>> {
@@ -1361,18 +1455,20 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         }
 
         let pos0 = self.lanes[lane].pos;
-        let n_draft = self.effective_dflash_draft_len();
-        let m = n_draft + 1;
-        self.ensure_kv_pages_for(lane, pos0 + m)?;
+        let max_draft = self.effective_dflash_draft_len();
         let t_draft = std::time::Instant::now();
-        let drafts = self.dflash2.as_mut().unwrap().draft_tokens_lane(
+        let (mut drafts, confs) = self.dflash2.as_mut().unwrap().draft_tokens_lane(
             lane,
             &self.weights,
             anchor,
             pos0,
-            n_draft,
+            max_draft,
             self.compute_stream,
         )?;
+        let n_draft = self.draft_cum_keep_len(&confs);
+        drafts.truncate(n_draft);
+        let m = n_draft + 1;
+        self.ensure_kv_pages_for(lane, pos0 + m)?;
         self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
 
         let t_ver = std::time::Instant::now();
@@ -1381,7 +1477,9 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         block.extend_from_slice(&drafts);
 
         let fused_lm = self.lmhead_fused_usable(m);
-        qwen4_forward_rows(
+        self.join_pending_rollback()?;
+        self.pager.defer_doorbell_finish = true;
+        let fwd_res = qwen4_forward_rows(
             &*self.backend,
             &self.cfg,
             &self.weights,
@@ -1396,7 +1494,9 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             self.tap_mode,
             true,
             self.compute_stream,
-        )?;
+        );
+        self.pager.defer_doorbell_finish = false;
+        fwd_res?;
         self.pager.commit_watched_route(lane, pos0, anchor);
 
         let mut mapped_ids: Option<Vec<u32>> = None;
@@ -1415,10 +1515,15 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                     )
                     .is_ok()
                 {
+                    self.pager.flush_pending_doorbell(self.compute_stream)?;
                     if self.backend.record_event(self.pager.route_ready_event, self.compute_stream).is_ok() {
                         mapped_ids = self.pager.ring_poll_tokens(m, seq).map(|(ids, _)| ids);
                     }
+                } else {
+                    self.pager.flush_pending_doorbell(self.compute_stream)?;
                 }
+            } else {
+                self.pager.flush_pending_doorbell(self.compute_stream)?;
             }
         } else {
             self.backend.argmax_rows_fast(
@@ -1429,6 +1534,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 self.cfg.vocab_size,
                 self.compute_stream,
             )?;
+            self.pager.flush_pending_doorbell(self.compute_stream)?;
         }
         let mut target_preds = [0u32; QWEN4_DFLASH_BLOCK];
         if let Some(ids) = mapped_ids {
@@ -1555,28 +1661,26 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         }
 
         let pos0 = self.lanes[lane].pos;
-        let n_draft = self.effective_dflash_draft_len();
-        let m = n_draft + 1;
-        self.ensure_kv_pages_for(lane, pos0 + m)?;
+        let max_draft = self.effective_dflash_draft_len();
         let t_draft = std::time::Instant::now();
-        let (drafts, q_dists) = if draft_temp <= 1e-4 {
-            let d = self.dflash2.as_mut().unwrap().draft_tokens_lane(
+        let (mut drafts, mut q_dists, confs) = if draft_temp <= 1e-4 {
+            let (d, c) = self.dflash2.as_mut().unwrap().draft_tokens_lane(
                 lane,
                 &self.weights,
                 anchor,
                 pos0,
-                n_draft,
+                max_draft,
                 self.compute_stream,
             )?;
             let q = d.iter().map(|&tok| vec![(tok, 1.0f32)]).collect();
-            (d, q)
+            (d, q, c)
         } else {
             self.dflash2.as_mut().unwrap().draft_tokens_sampled_lane(
                 lane,
                 &self.weights,
                 anchor,
                 pos0,
-                n_draft,
+                max_draft,
                 draft_temp,
                 top_p,
                 top_k,
@@ -1584,6 +1688,11 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 self.compute_stream,
             )?
         };
+        let n_draft = self.draft_cum_keep_len(&confs);
+        drafts.truncate(n_draft);
+        q_dists.truncate(n_draft);
+        let m = n_draft + 1;
+        self.ensure_kv_pages_for(lane, pos0 + m)?;
         self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
 
         let t_ver = std::time::Instant::now();
@@ -1591,7 +1700,9 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         block.push(anchor);
         block.extend_from_slice(&drafts);
 
-        qwen4_forward_rows(
+        self.join_pending_rollback()?;
+        self.pager.defer_doorbell_finish = true;
+        let fwd_res = qwen4_forward_rows(
             &*self.backend,
             &self.cfg,
             &self.weights,
@@ -1606,12 +1717,13 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             self.tap_mode,
             true,
             self.compute_stream,
-        )?;
+        );
+        self.pager.defer_doorbell_finish = false;
+        fwd_res?;
         self.pager.commit_watched_route(lane, pos0, anchor);
 
-        // GPU `logits_filter_rows`: extracts logits within `20 * filter_temp` of row_max (~16.5 KiB D2H
-        // instead of 8 MiB D2H + 2M-float CPU softmax scan -> cuts verify_ms by ~3.5 ms/step!).
-        // Use `max_temp` across phases so a single GPU pass covers both thinking and answer rows.
+        // GPU `logits_filter_rows`: captured inside the SAME 40-layer AutoGraph as `lm_head`!
+        // Extracts logits within `20 * filter_temp` of row_max (~16.5 KiB D2H instead of 8 MiB D2H).
         const FILTER_CAP: usize = 256;
         let vocab = self.cfg.vocab_size;
         let fbuf = self.sc.logits_filter_buf;
@@ -1640,6 +1752,9 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             FILTER_CAP,
             self.compute_stream,
         )?;
+        // Launch the unified 40-layer + lm_head + logits_filter_rows AutoGraph, wait for Layer 39
+        // CPU misses, and overlap heat harvesting + async swaps with GPU `lm_head + logits_filter`!
+        self.pager.flush_pending_doorbell(self.compute_stream)?;
         let d2h_bytes = (m + 2 * m * FILTER_CAP) * 4;
         let mut raw_filter = [0u8; (QWEN4_DFLASH_BLOCK + 2 * QWEN4_DFLASH_BLOCK * FILTER_CAP) * 4];
         self.backend.memcpy_d2h_sync(
@@ -1765,6 +1880,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             None
         };
 
+        self.join_pending_rollback()?;
         qwen4_forward_decode_batch(
             &*self.backend,
             &self.cfg,
@@ -1939,6 +2055,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
     ) -> Result<Vec<u32>> {
         let pos0 = self.lanes[lane].pos;
         let hc_h = self.cfg.hc_hidden_size();
+        self.join_pending_rollback()?;
         self.ensure_kv_pages_for(lane, pos0 + max_draft + 1)?;
 
         let t_draft = std::time::Instant::now();
@@ -2054,6 +2171,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         let hc_h = self.cfg.hc_hidden_size();
         let vocab = self.cfg.vocab_size;
         let draft_temp = phase.effective_temp();
+        self.join_pending_rollback()?;
         self.ensure_kv_pages_for(lane, pos0 + max_draft + 1)?;
 
         let t_draft = std::time::Instant::now();
@@ -2235,8 +2353,9 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         block: &[u32],
         keep: usize,
     ) -> Result<()> {
+        let did_rb = keep < block.len();
         let st = &mut self.lanes[lane];
-        if keep < block.len() {
+        if did_rb {
             let mut prev = st.ple.prev_tokens_snap;
             for &tok in &block[..keep] {
                 prev[0] = prev[1];
@@ -2244,6 +2363,19 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             }
             st.ple.prev_tokens = prev;
             if let Some(ref v) = self.sc.verify {
+                // Fork target PLE/GDN/QSA rollback onto `self.rollback_stream` so it executes
+                // 100% concurrently with DFlash2 `commit_context` + next step's `draft_tokens`!
+                // Joined GPU-side (0 CPU stall) by `join_pending_rollback()` right before next verify.
+                let rb_stream = self.rollback_stream;
+                self.backend
+                    .record_event(self.rollback_fork_ev, self.compute_stream)?;
+                self.backend
+                    .stream_wait_event(rb_stream, self.rollback_fork_ev)?;
+                self.backend.tag_auto_graph(
+                    rb_stream,
+                    0x5157_5242_0000_0000u64 | ((lane as u64) << 16) | ((keep as u64) << 8) | 1u64,
+                );
+
                 // Batch ALL 41 rollback buffer copies (1 PLE + 30 GDN conv + 10 QSA ik_tail) into 1 launch!
                 let mut copies = Vec::with_capacity(1 + st.gdn.len() + st.qsa.len());
                 let row_bytes = self.cfg.hc_hidden_size() * 4;
@@ -2273,7 +2405,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 for (qi, qs) in st.qsa.iter().enumerate() {
                     copies.push((qs.ik_tail, v.qsa_ik_tail_snap[qi], qs.ik_tail.size_bytes / 4));
                 }
-                self.backend.vec_copy_batch(&copies, self.compute_stream)?;
+                self.backend.vec_copy_batch(&copies, rb_stream)?;
 
                 // Batch ALL 30 GDN recurrent rollback replays into 1 launch (skips q norm + out store)!
                 self.backend.qwen4_gdn_recurrent_rollback_batch(
@@ -2282,7 +2414,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                     self.cfg.linear_num_key_heads,
                     self.cfg.linear_num_value_heads,
                     keep,
-                    self.compute_stream,
+                    rb_stream,
                 )?;
 
                 let mut qi = 0usize;
@@ -2306,11 +2438,15 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                             self.cfg.rms_norm_eps,
                             None,
                             st.rope_delta,
-                            self.compute_stream,
+                            rb_stream,
                         )?;
                         qi += 1;
                     }
                 }
+                // Recording `rollback_done_ev` flushes `rb_stream`'s AutoGraph so rollback starts immediately!
+                self.backend
+                    .record_event(self.rollback_done_ev, rb_stream)?;
+                self.rollback_pending.store(true, Ordering::Release);
             }
             st.pos = pos0 + keep;
         } else if let Some(ref mut v) = self.sc.verify {
@@ -2321,7 +2457,15 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         }
 
         if let Some(ref mut df) = self.dflash2 {
+            self.backend.tag_auto_graph(
+                self.compute_stream,
+                0x4446_4354_0000_0000u64 | ((lane as u64) << 16) | (keep as u64),
+            );
             df.commit_context_lane(lane, &self.sc.dflash_taps, pos0, keep, self.compute_stream)?;
+            // Flush `commit_context_lane`'s AutoGraph IMMEDIATELY so it executes on GPU concurrently
+            // with `rollback_stream` AND CPU SSE/tokenizer work between steps!
+            self.backend
+                .record_event(self.dflash_commit_ev, self.compute_stream)?;
             self.dflash_ctx_pos[lane] = self.lanes[lane].pos;
         }
         Ok(())
@@ -2338,6 +2482,16 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
 
     pub fn model_dir_exists(dir: &Path) -> bool {
         dir.join("config.json").exists()
+    }
+}
+
+impl<B: ComputeBackend> Drop for Qwen4Engine<B> {
+    fn drop(&mut self) {
+        let _ = self.join_pending_rollback();
+        let _ = self.backend.sync_stream(self.rollback_stream);
+        let _ = self.backend.destroy_event(self.rollback_fork_ev);
+        let _ = self.backend.destroy_event(self.rollback_done_ev);
+        let _ = self.backend.destroy_event(self.dflash_commit_ev);
     }
 }
 

@@ -5,6 +5,7 @@ SmallTide brings adaptive MoE expert residency and speculative decoding to consu
 ## Adaptive Expert Loading & TideLM
 
 - **[TideLM](https://github.com/raspy135/tideLM)** (MIT License, Khaled Bakeer / 0xBakeer and Ryan Kojima) — The core insight behind SmallTide: keeping the experts your traffic actually uses resident in GPU memory, learning routing demand online into persistent priors, overlapping hot-miss promotions with decoding, and rescuing high-weight misses inline. SmallTide's live `/expert-map` visualizer and `bench/bench.py` benchmark harness are adapted from TideLM so results and diagnostics follow the same conventions.
+- **[Basalt](https://github.com/jesdga95/basalt)** (MIT License, Copyright (c) 2026 Jesús Gulfo) — Inspired SmallTide's graph-captured mapped coherent doorbell ring for CPU-overlapped MoE misses (AVX-512-VNNI / AVX2 NVFP4 execution from Tier-1 RAM), token-cadence global cross-layer adaptive residency with saturation burst and prompt-seeded warm-up, and calibrated lossless DFlash2 proposal temperature (`draw_scale`) + cumulative draft-length pruning (`draft_cum`).
 
 ## Model & Drafter
 

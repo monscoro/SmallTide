@@ -67,8 +67,9 @@ pub(crate) fn run_hc_pre<B: ComputeBackend>(
     sc: &Qwen4Scratch<B>,
     rows: usize,
     h_norm_ready: bool,
+    x16_out: Option<smalltide_core::DeviceBuf>,
     stream: Stream,
-) -> Result<()> {
+) -> Result<bool> {
     let h = cfg.hidden_size;
     let c = cfg.hc_count;
     if !h_norm_ready {
@@ -118,10 +119,11 @@ pub(crate) fn run_hc_pre<B: ComputeBackend>(
     }
     if rows <= 8 {
         if let crate::weights::Qwen4LinearWeight::Fp8 { w, scales, .. } = hc.up {
-            // Fused `scale_silu(hc_down / 4)` + FP8 `hc.up [8192, 256]` + `hc_mix_reduce -> x_mixed`:
-            // kills 162 kernel launches/step + 21 MB `hc_up` DRAM traffic + 50% dead lanes on K=256!
-            return backend.qwen4_hc_up_mix_reduce_fp8(
+            // Fused `scale_silu(hc_down / 4)` + FP8 `hc.up [8192, 256]` + `hc_mix_reduce -> x_mixed`
+            // (+ optional free piggyback `x16_out` across 256 blocks so router kernels skip x->x16!).
+            backend.qwen4_hc_up_mix_reduce_fp8(
                 sc.x_mixed,
+                x16_out,
                 sc.hc_down,
                 w,
                 scales,
@@ -130,7 +132,8 @@ pub(crate) fn run_hc_pre<B: ComputeBackend>(
                 c,
                 h,
                 stream,
-            );
+            )?;
+            return Ok(x16_out.is_some());
         }
     }
     backend.qwen4_scale_silu(
@@ -141,7 +144,7 @@ pub(crate) fn run_hc_pre<B: ComputeBackend>(
     )?;
     hc.up.matmul_rows(backend, sc.hc_up, sc.hc_down, rows, stream)?;
     backend.qwen4_hc_mix_reduce(sc.x_mixed, sc.hc_up, sc.h_norm, rows, c, h, stream)?;
-    Ok(())
+    Ok(false)
 }
 
 /// Executes Qwen4 forward pass over `tokens` (`1 <= tokens.len() <= sc.max_rows`) starting at `state.pos`.
@@ -288,8 +291,17 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
     } else {
         (None, state.rope_delta, state.rope_delta)
     };
+    let watch_this = pager.watch_routes && rows <= 8;
     pager.begin_step_rescues(rows);
-    pager.ring_begin_step();
+    pager.wait_pending_adapt(stream)?;
+    let doorbell_step = if rows <= 8 && !watch_this && dream_hooks.is_none() && pager.doorbell_enabled() {
+        pager.doorbell_begin_step()
+    } else {
+        None
+    };
+    if doorbell_step.is_none() {
+        pager.ring_begin_step();
+    }
     backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
     if ple_ready {
         backend.memcpy_h2d_async(sc.ple_emb, 0, sc.pinned_ple, 0, ple_bytes, stream)?;
@@ -337,7 +349,6 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
         std::time::Instant::now()
     };
 
-    let watch_this = pager.watch_routes && rows <= 8;
     if watch_this {
         pager.begin_watched_route();
     }
@@ -380,7 +391,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
 
         // ---- Sub-block 1: Attention Hyper-Connection + GDN / QSA ----
         let tp0 = sync_mark(prof);
-        run_hc_pre(backend, cfg, &lw.attn_hc, sc, rows, h_norm_ready, stream)?;
+        let _ = run_hc_pre(backend, cfg, &lw.attn_hc, sc, rows, h_norm_ready, None, stream)?;
         if prof { let _ = backend.sync_stream(stream); t_hc += tp0.elapsed().as_secs_f64() * 1000.0; }
 
         if let Some(taps) = tap_layers {
@@ -754,7 +765,8 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
         if prof { t_inject += tp_i0.elapsed().as_secs_f64() * 1000.0; }
 
         // ---- Sub-block 2: MLP Hyper-Connection + Sparse MoE + Shared Expert ----
-        run_hc_pre(backend, cfg, &lw.mlp_hc, sc, rows, true, stream)?;
+        let moe_x16_opt = if rows >= 2 && rows <= 8 { Some(sc.moe_x16) } else { None };
+        let moe_x16_ready = run_hc_pre(backend, cfg, &lw.mlp_hc, sc, rows, true, moe_x16_opt, stream)?;
         if prof { let _ = backend.sync_stream(stream); t_hc += tp_i1.elapsed().as_secs_f64() * 1000.0; }
 
         // Optional Dream hook 2: Stage 2B MLP hyper-connection stash (`hyper_mid`, `mlp_hc_up`, `x_mixed_m`, `inj_m`)
@@ -836,8 +848,16 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                     .map(|v| v.trim().eq_ignore_ascii_case("rows"))
                     .unwrap_or(false)
             });
+        let use_doorbell = doorbell_step.is_some();
+        let fuse_router_doorbell = use_doorbell
+            && rows >= 2
+            && rows <= 8
+            && !use_scalar_rows
+            && cfg.num_experts <= 256
+            && !watch_this
+            && dream_hooks.is_none();
         let fuse_router_moe = pager.all_resident && rows >= 2 && rows <= 16 && !use_scalar_rows && !watch_this && dream_hooks.is_none();
-        if !fuse_router_moe {
+        if !fuse_router_moe && !fuse_router_doorbell {
             let mut replayed_route = false;
             if let Some(ref dh) = dream_hooks {
                 if let Some(tr) = dh.route_replay {
@@ -953,10 +973,200 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
         //    + upload `rescue_only_st_gpu` & `merged_st_gpu`.
         // 4. Sync `rescue_done_event` and run Pass-2 Rescue-Only MoE (if any misses were staged), then
         //    combine all slots in one `moe_post_rows(..., merged_st_gpu)` with ZERO `clear_rescues`!
-        let use_split_overlap = !pager.all_resident && rows >= 2 && rows <= 16 && !use_scalar_rows;
+        let use_cpu_miss = !use_doorbell && pager.cpu_miss_enabled() && rows <= 16;
+        let use_split_overlap =
+            !pager.all_resident && !use_doorbell && !use_cpu_miss && rows >= 2 && rows <= 16 && !use_scalar_rows;
         let mut overlapped_rescued: Option<crate::pager::StagedRescues> = None;
         let mut overlapped_overflow: Option<Vec<u32>> = None;
-        if !pager.all_resident && rows <= 16 {
+        let mut cpu_miss_pairs: usize = 0;
+        if let Some((_db_seq, db_ring)) = doorbell_step {
+            // GPU-side mapped DoorbellRing path (adapted from Basalt):
+            // ZERO host syncs, ZERO events, ZERO copy_stream waits, ZERO changing kernel args
+            // (step_seq=0 reads active_step_seq from the 64 B mapped ring header!) ->
+            // AutoGraph captures ALL 40 layers + final_hc_mixer + lm_head into ONE CUDA/HIP Graph!
+            let st_gpu = pager.layer_slot_table(layer_idx);
+            if fuse_router_doorbell {
+                // Fused 1-launch router + doorbell publish + 256-expert grouper + x->x16!
+                // Rings CPU doorbell BEFORE `work`/`pairs`/`x16` stores and mirrors `mc` to VRAM
+                // `sc.moe_desc + 4092` so `wait_scatter` exits with 0 PCIe reads on zero-miss layers!
+                backend.qwen4_router_doorbell_group_256(
+                    sc.moe_desc,
+                    sc.route,
+                    sc.router_logits,
+                    st_gpu,
+                    sc.moe_x16,
+                    sc.x_mixed,
+                    db_ring,
+                    cfg.num_experts,
+                    rows,
+                    h,
+                    cfg.norm_topk_prob,
+                    moe_x16_ready,
+                    layer_idx,
+                    0,
+                    stream,
+                )?;
+                run_shared_down_dream(&mut dream_hooks)?;
+                backend.qwen4_moe_dispatch_grouped_256(
+                    sc.moe_mid,
+                    sc.moe_tmp,
+                    sc.moe_x16,
+                    pager.expert_pool,
+                    sc.moe_desc,
+                    rows,
+                    moe_params,
+                    stream,
+                )?;
+                backend.qwen4_doorbell_wait_scatter(
+                    sc.moe_tmp,
+                    db_ring,
+                    Some(sc.moe_desc.slice(4092, 4)),
+                    layer_idx,
+                    h,
+                    0,
+                    stream,
+                )?;
+            } else {
+                backend.qwen4_doorbell_publish(
+                    db_ring,
+                    sc.route,
+                    st_gpu,
+                    sc.x_mixed,
+                    layer_idx,
+                    rows,
+                    h,
+                    0,
+                    stream,
+                )?;
+                run_shared_down_dream(&mut dream_hooks)?;
+                if rows == 1 {
+                    backend.moe_decode_experts(
+                        sc.moe_mid,
+                        sc.moe_tmp,
+                        sc.x_mixed,
+                        pager.expert_pool,
+                        st_gpu,
+                        sc.route.slice(0, 32),
+                        moe_params,
+                        stream,
+                    )?;
+                } else if use_scalar_rows {
+                    backend.moe_decode_rows(
+                        sc.moe_mid,
+                        sc.moe_tmp,
+                        sc.x_mixed,
+                        pager.expert_pool,
+                        st_gpu,
+                        sc.route,
+                        rows,
+                        moe_params,
+                        stream,
+                    )?;
+                } else {
+                    backend.qwen4_moe_rows_grouped_256(
+                        sc.moe_mid,
+                        sc.moe_tmp,
+                        sc.x_mixed,
+                        sc.moe_x16,
+                        sc.route,
+                        st_gpu,
+                        pager.expert_pool,
+                        sc.moe_desc,
+                        rows,
+                        moe_params,
+                        stream,
+                    )?;
+                }
+                backend.qwen4_doorbell_wait_scatter(sc.moe_tmp, db_ring, None, layer_idx, h, 0, stream)?;
+            }
+        } else if use_cpu_miss {
+            // CPU AVX2 NVFP4 miss path (adapted from Basalt):
+            // 1. Record `route_ready_event` after router (`sc.route` & `sc.x_mixed` are ready).
+            // 2. Launch `shared_mlp` + Pass-1 VRAM-Hit MoE on `compute_stream` (ZERO wait on `copy_stream`!).
+            // 3. Concurrently on host + `copy_stream`: read `sc.route`, and if any experts missed VRAM,
+            //    download `sc.x_mixed` (8..64 KB), compute missed `(r, k)` on the CPU AVX2 pool directly
+            //    from Tier-1 RAM slabs, and upload ONLY those 8 KB slices straight into `sc.moe_tmp`.
+            // 4. Skip Pass-2 GPU MoE & slot-table uploads completely!
+            let mut ring_published = false;
+            if rows <= 8 {
+                if let Some((seq, step_dev)) = pager.ring_current() {
+                    ring_published = backend
+                        .qwen4_publish_route_mapped(sc.route, step_dev, layer_idx, rows, seq, stream)
+                        .is_ok();
+                }
+            }
+            backend.record_event(pager.route_ready_event, stream)?;
+            run_shared_down_dream(&mut dream_hooks)?;
+            let st_gpu = pager.layer_slot_table(layer_idx);
+            if rows == 1 {
+                backend.moe_decode_experts(
+                    sc.moe_mid,
+                    sc.moe_tmp,
+                    sc.x_mixed,
+                    pager.expert_pool,
+                    st_gpu,
+                    sc.route.slice(0, 32),
+                    moe_params,
+                    stream,
+                )?;
+            } else if use_scalar_rows {
+                backend.moe_decode_rows(
+                    sc.moe_mid,
+                    sc.moe_tmp,
+                    sc.x_mixed,
+                    pager.expert_pool,
+                    st_gpu,
+                    sc.route,
+                    rows,
+                    moe_params,
+                    stream,
+                )?;
+            } else {
+                backend.qwen4_moe_rows_grouped_256(
+                    sc.moe_mid,
+                    sc.moe_tmp,
+                    sc.x_mixed,
+                    sc.moe_x16,
+                    sc.route,
+                    st_gpu,
+                    pager.expert_pool,
+                    sc.moe_desc,
+                    rows,
+                    moe_params,
+                    stream,
+                )?;
+            }
+
+            let mut r_host = vec![0u32; rows * 16];
+            let mut got_route = false;
+            if ring_published {
+                if let Some((seq, _)) = pager.ring_current() {
+                    if let Some(v) = pager.ring_poll_route(layer_idx, rows, seq) {
+                        r_host = v;
+                        got_route = true;
+                    }
+                }
+            }
+            if !got_route {
+                backend.stream_wait_event(pager.copy_stream, pager.route_ready_event)?;
+                backend.memcpy_d2h_sync(
+                    unsafe { std::slice::from_raw_parts_mut(r_host.as_mut_ptr() as *mut u8, rows * 64) },
+                    sc.route,
+                    0,
+                    pager.copy_stream,
+                )?;
+            }
+            if watch_this {
+                let mut r0 = [0u32; 16];
+                r0.copy_from_slice(&r_host[..16]);
+                pager.record_layer_route(layer_idx, &r0);
+            }
+            cpu_miss_pairs =
+                pager.run_cpu_misses_layer(layer_idx, &r_host, rows, sc.x_mixed, sc.moe_tmp)?;
+            if cpu_miss_pairs > 0 {
+                backend.stream_wait_event(stream, pager.rescue_done_event)?;
+            }
+        } else if !pager.all_resident && rows <= 16 {
             let mut ring_published = false;
             if rows <= 8 {
                 if let Some((seq, step_dev)) = pager.ring_current() {
@@ -1040,7 +1250,35 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
         let need_mlp_out_buf = tap_layers.is_some() && tap_mode == DFlashTapMode::MlpOut;
         let mut fused_moe_st: Option<smalltide_core::DeviceBuf> = None;
 
-        if rows == 1 {
+        if use_doorbell || use_cpu_miss {
+            // Pass-1 GPU hits + CPU AVX2 misses are already in `sc.moe_tmp`!
+            let st_post = if use_doorbell || cpu_miss_pairs > 0 {
+                pager.all_present_st_gpu
+            } else {
+                pager.layer_slot_table(layer_idx)
+            };
+            if need_mlp_out_buf {
+                if rows == 1 {
+                    let ids_buf = sc.route.slice(0, 32);
+                    let wts_buf = sc.route.slice(32, 32);
+                    backend.moe_decode_post(
+                        sc.block_out,
+                        sc.moe_tmp,
+                        st_post,
+                        ids_buf,
+                        wts_buf,
+                        cfg.num_experts_per_tok,
+                        None,
+                        h,
+                        stream,
+                    )?;
+                } else {
+                    backend.moe_post_rows(sc.block_out, sc.moe_tmp, st_post, sc.route, rows, h, stream)?;
+                }
+            } else {
+                fused_moe_st = Some(st_post);
+            }
+        } else if rows == 1 {
             // Single-token decode path: zero-overhead when 100% resident; zero `clear_rescues` on paged GPUs!
             let staged = if pager.all_resident {
                 pager.stats.vram_hits += 8;
@@ -1149,6 +1387,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                             cfg.num_experts,
                             rows,
                             cfg.norm_topk_prob,
+                            moe_x16_ready,
                             moe_params,
                             stream,
                         )?;
@@ -1271,15 +1510,18 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
             let pool = pager.expert_pool;
             let stride = pager.slab_bytes;
             let inter = cfg.moe_intermediate_size;
-            pager.run_prefill_moe_grouped(
+            pager.run_prefill_moe_grouped_overlapped(
                 layer_idx,
                 &r_host,
                 sc.route,
                 rows,
                 sc.moe_desc,
                 sc.pinned_desc,
+                sc.moe_desc_stride,
+                sc.x_mixed,
+                sc.moe_tmp,
                 stream,
-                |n_work, pairs_off| {
+                |desc_slot, n_work, pairs_off| {
                     let gp = GroupedMoeParams {
                         rows,
                         n_work,
@@ -1296,7 +1538,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                         sc.x_mixed,
                         sc.route,
                         pool,
-                        sc.moe_desc,
+                        desc_slot,
                         gp,
                         do_fused_reduce,
                         stream,
@@ -1341,7 +1583,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
             if let Some(slot) = taps.iter().position(|&id| id == layer_idx) {
                 match tap_mode {
                     DFlashTapMode::FinalMixer => {
-                        run_hc_pre(backend, cfg, &weights.final_hc_mixer, sc, rows, false, stream)?;
+                        let _ = run_hc_pre(backend, cfg, &weights.final_hc_mixer, sc, rows, false, None, stream)?;
                         backend.vec_copy(sc.dflash_taps[slot], sc.x_mixed, rows * h, stream)?;
                         h_norm_ready = false;
                     }
@@ -1379,6 +1621,12 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
         }
     }
 
+    // Queue background global cross-layer adaptive swaps on `copy_stream` right after Layer 39
+    // so H2D transfers overlap with `final_hc_mixer`, `lm_head`, sampling, and DFlash2 drafting!
+    if doorbell_step.is_none() && rows <= 16 && pager.cpu_miss_enabled() {
+        pager.maybe_adapt_after_decode_window(rows, stream)?;
+    }
+
     // ---- Final Hyper-Connection Mixer (`use_combine = false`, `h_norm` already fused!) ----
     if let Some(ref mut dh) = dream_hooks {
         let (local_r0, _resp_r0, nr) = dh.cur_slice;
@@ -1392,7 +1640,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
             dh.cap_final_hyper.extend_from_slice(&hyp);
         }
     }
-    run_hc_pre(backend, cfg, &weights.final_hc_mixer, sc, rows, h_norm_ready, stream)?;
+    let _ = run_hc_pre(backend, cfg, &weights.final_hc_mixer, sc, rows, h_norm_ready, None, stream)?;
     if let Some(ref mut dh) = dream_hooks {
         let (local_r0, _resp_r0, nr) = dh.cur_slice;
         if nr > 0 {
@@ -1428,6 +1676,16 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
         let start_row = rows - lr;
         let x_tail = sc.x_mixed.slice(start_row * h * 4, lr * h * 4);
         weights.lm_head.matmul_rows(backend, sc.logits, x_tail, lr, stream)?;
+    }
+
+    // Flush AutoGraph's captured 40-layer + lm_head graph immediately (or defer so speculative
+    // verify can append `logits_filter_rows` / `argmax` into the exact same CUDA/HIP Graph!).
+    if let Some((db_seq, _)) = doorbell_step {
+        if pager.defer_doorbell_finish {
+            pager.set_pending_doorbell(db_seq, rows);
+        } else {
+            pager.doorbell_finish_step(db_seq, rows, stream)?;
+        }
     }
 
     if prof {
@@ -1528,6 +1786,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
         }
     }
     pager.begin_step_rescues(rows);
+    pager.wait_pending_adapt(stream)?;
     pager.ring_begin_step();
     backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
     if ple_ready {
@@ -1582,7 +1841,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
         }
 
         // ---- Sub-block 1: Attention HC + Batched GDN / QSA ----
-        run_hc_pre(backend, cfg, &lw.attn_hc, sc, rows, h_norm_ready, stream)?;
+        let _ = run_hc_pre(backend, cfg, &lw.attn_hc, sc, rows, h_norm_ready, None, stream)?;
 
         if let Some(taps) = tap_layers {
             if tap_mode == DFlashTapMode::AttnMix {
@@ -1820,7 +2079,8 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
         )?;
 
         // ---- Sub-block 2: Batched MLP HC + Shared Expert + Sparse MoE ----
-        run_hc_pre(backend, cfg, &lw.mlp_hc, sc, rows, true, stream)?;
+        let moe_x16_opt = if rows >= 2 && rows <= 8 { Some(sc.moe_x16) } else { None };
+        let moe_x16_ready = run_hc_pre(backend, cfg, &lw.mlp_hc, sc, rows, true, moe_x16_opt, stream)?;
         if let Some(taps) = tap_layers {
             if tap_mode == DFlashTapMode::MlpMix {
                 if let Some(slot) = taps.iter().position(|&id| id == layer_idx) {
@@ -1965,6 +2225,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
                         cfg.num_experts,
                         rows,
                         cfg.norm_topk_prob,
+                        moe_x16_ready,
                         moe_params,
                         stream,
                     )?;
@@ -2090,7 +2351,7 @@ pub fn qwen4_forward_decode_batch<B: ComputeBackend>(
     }
 
     // ---- Final HC Mixer + Batched LM Head (`[rows, vocab_size]`) ----
-    run_hc_pre(backend, cfg, &weights.final_hc_mixer, sc, rows, h_norm_ready, stream)?;
+    let _ = run_hc_pre(backend, cfg, &weights.final_hc_mixer, sc, rows, h_norm_ready, None, stream)?;
     weights
         .lm_head
         .matmul_rows(backend, sc.logits, sc.x_mixed, rows, stream)?;

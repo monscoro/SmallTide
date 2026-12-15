@@ -192,6 +192,22 @@ impl ComputeBackend for GpuBackend {
     fn qwen4_publish_route_mapped(&self, route: DeviceBuf, mapped_step: DeviceBuf, layer: usize, rows: usize, seq: u64, stream: Stream) -> Result<()> {
         fwd!(self, qwen4_publish_route_mapped(route, mapped_step, layer, rows, seq, stream))
     }
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_doorbell_publish(&self, mapped_ring: DeviceBuf, route: DeviceBuf, slot_table: DeviceBuf, x_mixed: DeviceBuf, layer: usize, rows: usize, hidden: usize, step_seq: u64, stream: Stream) -> Result<()> {
+        fwd!(self, qwen4_doorbell_publish(mapped_ring, route, slot_table, x_mixed, layer, rows, hidden, step_seq, stream))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_doorbell_wait_scatter(&self, moe_tmp: DeviceBuf, mapped_ring: DeviceBuf, d_mc_vram: Option<DeviceBuf>, layer: usize, hidden: usize, step_seq: u64, stream: Stream) -> Result<()> {
+        fwd!(self, qwen4_doorbell_wait_scatter(moe_tmp, mapped_ring, d_mc_vram, layer, hidden, step_seq, stream))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_router_doorbell_group_256(&self, desc: DeviceBuf, route: DeviceBuf, router_logits: DeviceBuf, slot_table: DeviceBuf, xscratch: DeviceBuf, x: DeviceBuf, mapped_ring: DeviceBuf, num_experts: usize, rows: usize, hidden: usize, norm_topk_prob: bool, skip_x16: bool, layer: usize, step_seq: u64, stream: Stream) -> Result<()> {
+        fwd!(self, qwen4_router_doorbell_group_256(desc, route, router_logits, slot_table, xscratch, x, mapped_ring, num_experts, rows, hidden, norm_topk_prob, skip_x16, layer, step_seq, stream))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_moe_dispatch_grouped_256(&self, mid: DeviceBuf, tmp: DeviceBuf, xscratch: DeviceBuf, pool: DeviceBuf, desc: DeviceBuf, rows: usize, params: MoeDispatchParams, stream: Stream) -> Result<()> {
+        fwd!(self, qwen4_moe_dispatch_grouped_256(mid, tmp, xscratch, pool, desc, rows, params, stream))
+    }
     fn qwen4_publish_tokens_mapped(&self, argmax_ids: DeviceBuf, argmax_vals: DeviceBuf, mapped_final: DeviceBuf, rows: usize, seq: u64, stream: Stream) -> Result<()> {
         fwd!(self, qwen4_publish_tokens_mapped(argmax_ids, argmax_vals, mapped_final, rows, seq, stream))
     }
@@ -343,10 +359,10 @@ impl ComputeBackend for GpuBackend {
     fn set_small_rows_split_warps(&self, warps: u32) { fwd!(self, set_small_rows_split_warps(warps)) }
     fn tag_auto_graph(&self, stream: Stream, tag: u64) { fwd!(self, tag_auto_graph(stream, tag)) }
     fn qwen4_moe_group_prefill_256(&self, desc: DeviceBuf, route: DeviceBuf, slot_table: DeviceBuf, rows: usize, item_pairs: usize, pairs_off_bytes: usize, max_work: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_moe_group_prefill_256(desc, route, slot_table, rows, item_pairs, pairs_off_bytes, max_work, stream)) }
-    fn qwen4_hc_up_mix_reduce_fp8(&self, x_mixed: DeviceBuf, hc_down: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf, h_norm: DeviceBuf, rows: usize, hc_count: usize, hidden: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_hc_up_mix_reduce_fp8(x_mixed, hc_down, w_fp8, row_scales, h_norm, rows, hc_count, hidden, stream)) }
+    fn qwen4_hc_up_mix_reduce_fp8(&self, x_mixed: DeviceBuf, x16_out: Option<DeviceBuf>, hc_down: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf, h_norm: DeviceBuf, rows: usize, hc_count: usize, hidden: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_hc_up_mix_reduce_fp8(x_mixed, x16_out, hc_down, w_fp8, row_scales, h_norm, rows, hc_count, hidden, stream)) }
     fn qwen4_hc_down_inj_fp8(&self, y_down: DeviceBuf, y_inj: DeviceBuf, x: DeviceBuf, w_down: DeviceBuf, sc_down: DeviceBuf, w_inj: DeviceBuf, sc_inj: DeviceBuf, rows: usize, n_down: usize, n_inj: usize, k_cols: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_hc_down_inj_fp8(y_down, y_inj, x, w_down, sc_down, w_inj, sc_inj, rows, n_down, n_inj, k_cols, stream)) }
     fn gemm_fp8_multi_rows(&self, x: DeviceBuf, outs: &[(DeviceBuf, DeviceBuf, DeviceBuf, usize)], rows: usize, k_cols: usize, stream: Stream) -> Result<()> { fwd!(self, gemm_fp8_multi_rows(x, outs, rows, k_cols, stream)) }
-    fn qwen4_router_moe_rows_grouped_256(&self, mid: DeviceBuf, tmp: DeviceBuf, x: DeviceBuf, xscratch: DeviceBuf, route: DeviceBuf, router_logits: DeviceBuf, slot_table: DeviceBuf, pool: DeviceBuf, desc: DeviceBuf, num_experts: usize, rows: usize, norm_topk_prob: bool, params: MoeDispatchParams, stream: Stream) -> Result<()> { fwd!(self, qwen4_router_moe_rows_grouped_256(mid, tmp, x, xscratch, route, router_logits, slot_table, pool, desc, num_experts, rows, norm_topk_prob, params, stream)) }
+    fn qwen4_router_moe_rows_grouped_256(&self, mid: DeviceBuf, tmp: DeviceBuf, x: DeviceBuf, xscratch: DeviceBuf, route: DeviceBuf, router_logits: DeviceBuf, slot_table: DeviceBuf, pool: DeviceBuf, desc: DeviceBuf, num_experts: usize, rows: usize, norm_topk_prob: bool, skip_x16: bool, params: MoeDispatchParams, stream: Stream) -> Result<()> { fwd!(self, qwen4_router_moe_rows_grouped_256(mid, tmp, x, xscratch, route, router_logits, slot_table, pool, desc, num_experts, rows, norm_topk_prob, skip_x16, params, stream)) }
     fn qwen4_hc_inject_moe(&self, hyper: DeviceBuf, moe_tmp: DeviceBuf, slot_table: DeviceBuf, route: DeviceBuf, inj_raw: DeviceBuf, next_norm: Option<(DeviceBuf, DeviceBuf, f32)>, shared_add: Option<(DeviceBuf, DeviceBuf)>, scratch_block_out: DeviceBuf, rows: usize, hc_count: usize, hidden: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_hc_inject_moe(hyper, moe_tmp, slot_table, route, inj_raw, next_norm, shared_add, scratch_block_out, rows, hc_count, hidden, stream)) }
     fn vec_copy_batch(&self, items: &[(DeviceBuf, DeviceBuf, usize)], stream: Stream) -> Result<()> { fwd!(self, vec_copy_batch(items, stream)) }
     fn qwen4_gdn_recurrent_rollback_batch(&self, scratch_out: DeviceBuf, layers: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)], num_k_heads: usize, num_v_heads: usize, rows: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_gdn_recurrent_rollback_batch(scratch_out, layers, num_k_heads, num_v_heads, rows, stream)) }

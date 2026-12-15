@@ -113,28 +113,50 @@ impl Qwen4LinearWeight {
         rows: usize,
         stream: Stream,
     ) -> Result<()> {
+        self.matmul_rows_prefix(backend, y, x, rows, self.n_rows(), stream)
+    }
+
+    /// Computes `y = W[0..nv, :] @ x^T` for a contiguous row prefix `nv <= n_rows` (zero copy!).
+    /// Used by DFlash2's lossless `draft_vocab` optimization to score only the leading BPE rows
+    /// while target verification still scores the full vocabulary!
+    pub fn matmul_rows_prefix<B: ComputeBackend>(
+        &self,
+        backend: &B,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        rows: usize,
+        prefix_n_rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
         match *self {
             Self::Fp8 { w, scales, n_rows, k_cols } => {
+                let nv = prefix_n_rows.min(n_rows);
+                let w_sub = w.slice(0, nv * k_cols);
+                let s_sub = scales.slice(0, nv * 4);
                 if rows == 1 {
-                    backend.gemv_fp8(y, x, w, scales, n_rows, k_cols, stream)
+                    backend.gemv_fp8(y, x, w_sub, s_sub, nv, k_cols, stream)
                 } else if rows <= 8 {
-                    backend.gemm_fp8_rows_decode(y, x, w, scales, rows, n_rows, k_cols, stream)
+                    backend.gemm_fp8_rows_decode(y, x, w_sub, s_sub, rows, nv, k_cols, stream)
                 } else {
-                    backend.gemm_fp8_rows(y, x, w, scales, rows, n_rows, k_cols, stream)
+                    backend.gemm_fp8_rows(y, x, w_sub, s_sub, rows, nv, k_cols, stream)
                 }
             }
             Self::Bf16 { w, n_rows, k_cols } => {
+                let nv = prefix_n_rows.min(n_rows);
+                let w_sub = w.slice(0, nv * k_cols * 2);
                 if rows == 1 {
-                    backend.gemv_bf16(y, x, w, n_rows, k_cols, stream)
+                    backend.gemv_bf16(y, x, w_sub, nv, k_cols, stream)
                 } else {
-                    backend.gemm_bf16_rows(y, x, w, rows, n_rows, k_cols, stream)
+                    backend.gemm_bf16_rows(y, x, w_sub, rows, nv, k_cols, stream)
                 }
             }
             Self::F32 { w, n_rows, k_cols } => {
+                let nv = prefix_n_rows.min(n_rows);
+                let w_sub = w.slice(0, nv * k_cols * 4);
                 if rows == 1 {
-                    backend.gemv_f32(y, x, w, n_rows, k_cols, stream)
+                    backend.gemv_f32(y, x, w_sub, nv, k_cols, stream)
                 } else {
-                    backend.gemm_f32_rows(y, x, w, rows, n_rows, k_cols, stream)
+                    backend.gemm_f32_rows(y, x, w_sub, rows, nv, k_cols, stream)
                 }
             }
         }

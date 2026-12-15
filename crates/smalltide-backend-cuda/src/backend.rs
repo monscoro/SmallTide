@@ -415,6 +415,9 @@ struct KernelTable {
     qwen4_argmax_reduce_f32: Option<CuFunction>,
     qwen4_route_publish_f32: Option<CuFunction>,
     qwen4_token_publish_f32: Option<CuFunction>,
+    qwen4_doorbell_publish_f32: Option<CuFunction>,
+    qwen4_router_doorbell_group_256: Option<CuFunction>,
+    qwen4_doorbell_wait_scatter_f32: Option<CuFunction>,
     tsuki_logits_logp_ent_top64_f32: Option<CuFunction>,
     tsuki_gemm_ab_f32: Option<CuFunction>,
     tsuki_gemm_atb_add_f32: Option<CuFunction>,
@@ -702,6 +705,9 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_qwen4_argmax_reduce_f32",
     "smalltide_qwen4_route_publish_f32",
     "smalltide_qwen4_token_publish_f32",
+    "smalltide_qwen4_doorbell_publish_f32",
+    "smalltide_qwen4_router_doorbell_group_256",
+    "smalltide_qwen4_doorbell_wait_scatter_f32",
     "smalltide_tsuki_logits_logp_ent_top64_f32",
     "smalltide_tsuki_gemm_ab_f32",
     "smalltide_tsuki_gemm_atb_add_f32",
@@ -1328,6 +1334,9 @@ impl CudaBackend {
             qwen4_argmax_reduce_f32: load_fn("smalltide_qwen4_argmax_reduce_f32"),
             qwen4_route_publish_f32: load_fn("smalltide_qwen4_route_publish_f32"),
             qwen4_token_publish_f32: load_fn("smalltide_qwen4_token_publish_f32"),
+            qwen4_doorbell_publish_f32: load_fn("smalltide_qwen4_doorbell_publish_f32"),
+            qwen4_router_doorbell_group_256: load_fn("smalltide_qwen4_router_doorbell_group_256"),
+            qwen4_doorbell_wait_scatter_f32: load_fn("smalltide_qwen4_doorbell_wait_scatter_f32"),
             tsuki_logits_logp_ent_top64_f32: load_fn("smalltide_tsuki_logits_logp_ent_top64_f32"),
             tsuki_gemm_ab_f32: load_fn("smalltide_tsuki_gemm_ab_f32"),
             tsuki_gemm_atb_add_f32: load_fn("smalltide_tsuki_gemm_atb_add_f32"),
@@ -2255,7 +2264,7 @@ impl CudaBackend {
                         let n_tiles8 = a.total_rows.div_ceil(8);
                         let min_k = chunk.iter().map(|sg| sg.k_cols as u32).min().unwrap_or(64);
                         let target = 2 * self.summary.sm_count.max(1) as u32;
-                        if n_tiles8 >= 4 * target
+                        if n_tiles8 >= 16 * target
                             && self.kernels.gemv_multi_wmma_n8_nw4.is_some()
                             && env_cached("SMALLTIDE_WMMA_N8_NW4").map_or(true, |v| v.trim() != "0")
                         {
@@ -3463,6 +3472,166 @@ impl ComputeBackend for CudaBackend {
             stream,
             "qwen4_token_publish_f32",
         )
+    }
+
+    fn qwen4_doorbell_publish(
+        &self,
+        mapped_ring: DeviceBuf,
+        route: DeviceBuf,
+        slot_table: DeviceBuf,
+        x_mixed: DeviceBuf,
+        layer: usize,
+        rows: usize,
+        hidden: usize,
+        step_seq: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || rows > 8 || hidden > 2048 || self.kernels.qwen4_doorbell_publish_f32.is_none() {
+            return Err(SmallTideError::Unsupported(format!(
+                "qwen4_doorbell_publish unavailable (rows={rows}, hidden={hidden})"
+            )));
+        }
+        let (mut pm, mut pr, mut ps, mut px) = (
+            self.dev_ptr(mapped_ring)?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(slot_table)?,
+            self.dev_ptr(x_mixed)?,
+        );
+        let (mut lay, mut nr, mut h, mut sq) = (layer as u32, rows as u32, hidden as u32, step_seq);
+        let mut args = [
+            arg(&mut pm),
+            arg(&mut pr),
+            arg(&mut ps),
+            arg(&mut px),
+            arg(&mut lay),
+            arg(&mut nr),
+            arg(&mut h),
+            arg(&mut sq),
+        ];
+        self.launch(
+            self.kernels.qwen4_doorbell_publish_f32,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "qwen4_doorbell_publish_f32",
+        )
+    }
+
+    fn qwen4_doorbell_wait_scatter(
+        &self,
+        moe_tmp: DeviceBuf,
+        mapped_ring: DeviceBuf,
+        d_mc_vram: Option<DeviceBuf>,
+        layer: usize,
+        hidden: usize,
+        step_seq: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if hidden > 2048 || self.kernels.qwen4_doorbell_wait_scatter_f32.is_none() {
+            return Err(SmallTideError::Unsupported(format!(
+                "qwen4_doorbell_wait_scatter unavailable (hidden={hidden})"
+            )));
+        }
+        let (mut pt, mut pm, mut pmc) = (
+            self.dev_ptr(moe_tmp)?,
+            self.dev_ptr(mapped_ring)?,
+            self.opt_dev_ptr(d_mc_vram)?,
+        );
+        let (mut lay, mut h, mut sq) = (layer as u32, hidden as u32, step_seq);
+        let mut args = [arg(&mut pt), arg(&mut pm), arg(&mut pmc), arg(&mut lay), arg(&mut h), arg(&mut sq)];
+        self.launch(
+            self.kernels.qwen4_doorbell_wait_scatter_f32,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "qwen4_doorbell_wait_scatter_f32",
+        )
+    }
+
+    fn qwen4_router_doorbell_group_256(
+        &self,
+        desc: DeviceBuf,
+        route: DeviceBuf,
+        router_logits: DeviceBuf,
+        slot_table: DeviceBuf,
+        xscratch: DeviceBuf,
+        x: DeviceBuf,
+        mapped_ring: DeviceBuf,
+        num_experts: usize,
+        rows: usize,
+        hidden: usize,
+        norm_topk_prob: bool,
+        skip_x16: bool,
+        layer: usize,
+        step_seq: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || rows > 8 || hidden > 2048 || num_experts > 256 || self.kernels.qwen4_router_doorbell_group_256.is_none() {
+            return Err(SmallTideError::Unsupported(format!(
+                "qwen4_router_doorbell_group_256 unavailable (rows={rows}, hidden={hidden}, ne={num_experts})"
+            )));
+        }
+        let (mut w, mut pr, mut rt, mut rl, mut stb) = (
+            self.dev_ptr(desc)?,
+            self.dev_ptr(desc.slice(4096, desc.size_bytes - 4096))?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(router_logits)?,
+            self.dev_ptr(slot_table)?,
+        );
+        let (mut xo, mut xi, mut pm) = (
+            self.dev_ptr(xscratch)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(mapped_ring)?,
+        );
+        let (mut ne, mut nr, mut h, mut norm_flag, mut lay, mut sq) = (
+            num_experts as u32,
+            rows as u32,
+            hidden as u32,
+            (norm_topk_prob as u32) | ((skip_x16 as u32) << 1),
+            layer as u32,
+            step_seq,
+        );
+        let mut args = [
+            arg(&mut w), arg(&mut pr), arg(&mut rt), arg(&mut rl), arg(&mut stb),
+            arg(&mut xo), arg(&mut xi), arg(&mut pm),
+            arg(&mut ne), arg(&mut nr), arg(&mut h), arg(&mut norm_flag), arg(&mut lay), arg(&mut sq),
+        ];
+        self.launch(
+            self.kernels.qwen4_router_doorbell_group_256,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "qwen4_router_doorbell_group_256",
+        )
+    }
+
+    fn qwen4_moe_dispatch_grouped_256(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        xscratch: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        rows: usize,
+        mp: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || rows > 16 {
+            return Err(SmallTideError::Backend { backend: "cuda", message: format!("qwen4_moe_dispatch_grouped_256: {rows} rows") });
+        }
+        let w = self.dev_ptr(desc)?;
+        let pr = self.dev_ptr(desc.slice(4096, desc.size_bytes - 4096))?;
+        let n_work = (rows * 8) as u32;
+        let (mut a, mut x16, mut c, mut d, mut e) = (self.dev_ptr(mid)?, self.dev_ptr(xscratch)?, self.dev_ptr(pool)?, w, pr);
+        let (mut st, mut h, mut i, mut gc, mut uc) = (mp.expert_stride_bytes as u64, mp.hidden_size as u32, mp.intermediate_size as u32, 0.0f32, 0.0f32);
+        let mut args = [arg(&mut a), arg(&mut x16), arg(&mut c), arg(&mut d), arg(&mut e), arg(&mut st), arg(&mut h), arg(&mut i), arg(&mut gc), arg(&mut uc)];
+        self.launch(self.kernels.moe_w13_grouped_wmma2, (n_work, (2 * i).div_ceil(64), 1), 128, &mut args, stream, "moe_w13_grouped_wmma2")?;
+        let (mut a2, mut bm, mut c2, mut d2, mut e2, mut f2) = (self.dev_ptr(tmp)?, self.dev_ptr(mid)?, self.dev_ptr(pool)?, w, pr, 0u64);
+        let mut args2 = [arg(&mut a2), arg(&mut bm), arg(&mut c2), arg(&mut d2), arg(&mut e2), arg(&mut f2), arg(&mut st), arg(&mut h), arg(&mut i)];
+        self.launch(self.kernels.moe_w2_grouped_wmma2, (n_work, h.div_ceil(64), 1), 128, &mut args2, stream, "moe_w2_grouped_wmma2")
     }
 
     fn device_address(&self, buf: DeviceBuf) -> Result<u64> {
@@ -5371,6 +5540,7 @@ impl ComputeBackend for CudaBackend {
     fn qwen4_hc_up_mix_reduce_fp8(
         &self,
         x_mixed: DeviceBuf,
+        x16_out: Option<DeviceBuf>,
         hc_down: DeviceBuf,
         w_fp8: DeviceBuf,
         row_scales: DeviceBuf,
@@ -5383,15 +5553,16 @@ impl ComputeBackend for CudaBackend {
         if rows == 0 {
             return Ok(());
         }
-        let (mut pxm, mut phd, mut pw, mut psc, mut phn) = (
+        let (mut pxm, mut px16, mut phd, mut pw, mut psc, mut phn) = (
             self.dev_ptr(x_mixed)?,
+            self.opt_dev_ptr(x16_out)?,
             self.dev_ptr(hc_down)?,
             self.dev_ptr(w_fp8)?,
             self.dev_ptr(row_scales)?,
             self.dev_ptr(h_norm)?,
         );
         let (mut r, mut c, mut h) = (rows as u32, hc_count as u32, hidden as u32);
-        let mut args = [arg(&mut pxm), arg(&mut phd), arg(&mut pw), arg(&mut psc), arg(&mut phn), arg(&mut r), arg(&mut c), arg(&mut h)];
+        let mut args = [arg(&mut pxm), arg(&mut px16), arg(&mut phd), arg(&mut pw), arg(&mut psc), arg(&mut phn), arg(&mut r), arg(&mut c), arg(&mut h)];
         let (gx, blk) = if rows >= 2 && rows <= 8 && hc_count == 4 {
             (h.div_ceil(8), 128u32)
         } else {
@@ -5433,23 +5604,28 @@ impl ComputeBackend for CudaBackend {
             arg(&mut pwd), arg(&mut psd), arg(&mut pwi), arg(&mut psi),
             arg(&mut r), arg(&mut nd), arg(&mut ni), arg(&mut k),
         ];
-        if rows >= 4
+        let gy_cfg = env_cached("SMALLTIDE_HC_DOWN_GY")
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        if gy_cfg != Some(0)
+            && rows >= 4
             && rows <= 8
             && k_cols % 64 == 0
             && n_down % 8 == 0
             && n_inj % 8 == 0
         {
             let kw = (k / 64).clamp(1, 16);
+            // Split rows across gridDim.y (default rows.div_ceil(2): 2..4x more SMs active, zero extra x L2 reads!)
+            let gy = gy_cfg.unwrap_or_else(|| (r + 1) / 2).clamp(1, r);
             return self.launch(
                 self.kernels.qwen4_hc_down_inj_fp8_f32,
-                ((nd + ni) / 8, 1, 1),
+                ((nd + ni) / 8, gy, 1),
                 kw * 32,
                 &mut args,
                 stream,
                 "qwen4_hc_down_inj_fp8_f32",
             );
         }
-        // rows 1..3: 1 output row per block (272 blocks on 188 SMs -> 100% SM saturation, 512B coalesced loads!)
+        // rows 1..3 (or fallback): 1 output row per block (272 blocks, 256 threads).
         self.launch(self.kernels.qwen4_hc_down_inj_fp8_f32, (nd + ni, 1, 1), 256, &mut args, stream, "qwen4_hc_down_inj_fp8_f32")
     }
 
@@ -5539,6 +5715,7 @@ impl ComputeBackend for CudaBackend {
         num_experts: usize,
         rows: usize,
         norm_topk_prob: bool,
+        skip_x16: bool,
         mp: MoeDispatchParams,
         stream: Stream,
     ) -> Result<()> {
@@ -5554,7 +5731,11 @@ impl ComputeBackend for CudaBackend {
             self.dev_ptr(slot_table)?,
         );
         let (mut ne, mut nr, mut norm_flag) = (num_experts as u32, rows as u32, norm_topk_prob as u32);
-        let (mut xo, mut xi, mut nn) = (self.dev_ptr(xscratch)?, self.dev_ptr(x)?, (rows * mp.hidden_size) as u32);
+        let (mut xo, mut xi, mut nn) = (
+            self.dev_ptr(xscratch)?,
+            self.dev_ptr(x)?,
+            if skip_x16 { 0u32 } else { (rows * mp.hidden_size) as u32 },
+        );
         let mut gargs = [
             arg(&mut w), arg(&mut pr), arg(&mut rt), arg(&mut rl), arg(&mut stb),
             arg(&mut ne), arg(&mut nr), arg(&mut norm_flag), arg(&mut xo), arg(&mut xi), arg(&mut nn),
@@ -6368,7 +6549,7 @@ impl ComputeBackend for CudaBackend {
     fn dflash2_attn_fp8(&self, out: DeviceBuf, part_o: DeviceBuf, part_m: DeviceBuf, part_l: DeviceBuf, q: DeviceBuf, kb: DeviceBuf, vb: DeviceBuf, kc: DeviceBuf, ks: DeviceBuf, vc: DeviceBuf, vs: DeviceBuf, rows: usize, pp: usize, window: usize, ring: usize, nh: usize, nkv: usize, nblk: usize, scale: f32, v_q4: bool, page_table: Option<DeviceBuf>, stream: Stream) -> Result<()> {
         let lo = pp.saturating_sub(window.saturating_sub(1));
         let nctx = pp.saturating_sub(lo);
-        let num_splits = nctx.div_ceil(32).clamp(1, 16) as u32;
+        let num_splits = nctx.div_ceil(16).clamp(1, 16) as u32;
         let (mut o, mut po, mut pm, mut pl) = (self.dev_ptr(out)?, self.dev_ptr(part_o)?, self.dev_ptr(part_m)?, self.dev_ptr(part_l)?);
         let (mut qq, mut a, mut b, mut c, mut cs, mut d, mut ds, mut pt) = (
             self.dev_ptr(q)?, self.dev_ptr(kb)?, self.dev_ptr(vb)?, self.dev_ptr(kc)?,

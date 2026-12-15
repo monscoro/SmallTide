@@ -572,7 +572,8 @@ pub struct Qwen4Scratch<B: ComputeBackend> {
     pub moe_mid: DeviceBuf,       // [max_rows * 8, 512] f32 (or f16)
     pub moe_tmp: DeviceBuf,       // [max_rows * 8, 2048] f32
     pub moe_x16: DeviceBuf,       // [max_rows, 2048] f16 (4 B/elem safe)
-    pub moe_desc: DeviceBuf,      // [4096 + max_rows * 8 * 4] bytes (work + pairs)
+    pub moe_desc: DeviceBuf,      // [PREFILL_DESC_SLOTS * moe_desc_stride] bytes (work + pairs)
+    pub moe_desc_stride: usize,   // Single descriptor slot stride in bytes (aligned to 256 B)
     pub shared_g: DeviceBuf,      // [max_rows, 512]
     pub shared_u: DeviceBuf,      // [max_rows, 512]
     pub shared_out: DeviceBuf,    // [max_rows, 2048]
@@ -617,7 +618,9 @@ impl<B: ComputeBackend> Qwen4Scratch<B> {
         let max_groups = max_seq.div_ceil(cfg.indexer_compress_ratio).max(64);
         let max_splits = 16usize;
         let verify_rows = 8usize;
-        let desc_bytes = 16384 + (max_rows * 8 * 4).max(4096);
+        const PREFILL_DESC_SLOTS: usize = 8;
+        let moe_desc_stride = (16384 + (max_rows * 8 * 4).max(4096)).next_multiple_of(256);
+        let desc_bytes = moe_desc_stride * PREFILL_DESC_SLOTS;
 
         let mut vram = 0usize;
         let mut alloc = |bytes: usize| -> Result<DeviceBuf> {
@@ -749,6 +752,7 @@ impl<B: ComputeBackend> Qwen4Scratch<B> {
             moe_tmp,
             moe_x16,
             moe_desc,
+            moe_desc_stride,
             shared_g,
             shared_u,
             shared_out,

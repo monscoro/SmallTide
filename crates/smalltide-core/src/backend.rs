@@ -508,6 +508,85 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::SmallTideError::Unsupported("qwen4_publish_tokens_mapped".into()))
     }
 
+    /// Device-side mapped doorbell publish (Basalt-style graph-captured CPU miss ring):
+    /// writes routes + missed `(r, k)` pairs + GPU-quantized `Q8Row16` `x_mixed` into mapped
+    /// host memory and release-stores `req_seq = step_seq` (or `done_seq` directly if 0 misses).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_doorbell_publish(
+        &self,
+        _mapped_ring: DeviceBuf,
+        _route: DeviceBuf,
+        _slot_table: DeviceBuf,
+        _x_mixed: DeviceBuf,
+        _layer: usize,
+        _rows: usize,
+        _hidden: usize,
+        _step_seq: u64,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_doorbell_publish".into()))
+    }
+
+    /// Device-side mapped doorbell wait + scatter: spins coherently until CPU writes
+    /// `done_seq >= step_seq` (0 ns exit on 0 misses) and scatters computed 8 KB rows into `moe_tmp`.
+    /// When `d_mc_vram` is provided (mirrored from `qwen4_router_doorbell_group_256` at `desc+4092`),
+    /// zero-miss layers exit immediately from L2/VRAM with ZERO PCIe reads.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_doorbell_wait_scatter(
+        &self,
+        _moe_tmp: DeviceBuf,
+        _mapped_ring: DeviceBuf,
+        _d_mc_vram: Option<DeviceBuf>,
+        _layer: usize,
+        _hidden: usize,
+        _step_seq: u64,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_doorbell_wait_scatter".into()))
+    }
+
+    /// Fused 256-expert `router_softmax_topk8` + `doorbell_publish` + `moe_group_rows_256` + `x->x16`
+    /// in ONE 256-thread launch for `rows <= 8`. Rings the mapped CPU doorbell BEFORE `work`/`pairs`
+    /// and `x->x16` writes, and mirrors `miss_count` to `desc + 4092` for zero-PCIe `wait_scatter`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_router_doorbell_group_256(
+        &self,
+        _desc: DeviceBuf,
+        _route: DeviceBuf,
+        _router_logits: DeviceBuf,
+        _slot_table: DeviceBuf,
+        _xscratch: DeviceBuf,
+        _x: DeviceBuf,
+        _mapped_ring: DeviceBuf,
+        _num_experts: usize,
+        _rows: usize,
+        _hidden: usize,
+        _norm_topk_prob: bool,
+        _skip_x16: bool,
+        _layer: usize,
+        _step_seq: u64,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_router_doorbell_group_256".into()))
+    }
+
+    /// Dispatches ONLY `moe_w13_grouped_wmma2` + `moe_w2_grouped_wmma2` using pre-built `desc` and
+    /// `xscratch` (populated by `qwen4_router_doorbell_group_256`).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_moe_dispatch_grouped_256(
+        &self,
+        _mid: DeviceBuf,
+        _tmp: DeviceBuf,
+        _xscratch: DeviceBuf,
+        _pool: DeviceBuf,
+        _desc: DeviceBuf,
+        _rows: usize,
+        _params: MoeDispatchParams,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_moe_dispatch_grouped_256".into()))
+    }
+
     // --- Core Neural Ops ---
     fn rms_norm(
         &self,
@@ -1617,6 +1696,7 @@ pub trait ComputeBackend: Send + Sync {
     fn qwen4_hc_up_mix_reduce_fp8(
         &self,
         _x_mixed: DeviceBuf,
+        _x16_out: Option<DeviceBuf>,
         _hc_down: DeviceBuf,
         _w_fp8: DeviceBuf,
         _row_scales: DeviceBuf,
@@ -1682,6 +1762,7 @@ pub trait ComputeBackend: Send + Sync {
         num_experts: usize,
         rows: usize,
         norm_topk_prob: bool,
+        _skip_x16: bool,
         params: MoeDispatchParams,
         stream: Stream,
     ) -> Result<()> {
