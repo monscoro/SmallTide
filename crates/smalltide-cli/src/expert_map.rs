@@ -297,6 +297,10 @@ mod tests {
         assert!(CHAT_PAGE.contains("importfile"));
         assert!(CHAT_PAGE.contains("top_p"));
         assert!(CHAT_PAGE.contains("predicted_per_second"));
+        // Model-aware first-run defaults: Qwen4 temp 0.8, effort = server default (thinking on).
+        assert!(CHAT_PAGE.contains("modelDefaults"));
+        assert!(CHAT_PAGE.contains("server default"));
+        assert!(CHAT_PAGE.contains("\"0.8\""));
         assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
     }
 

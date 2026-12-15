@@ -184,6 +184,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
       <input id="maxtok" type="number" min="0" step="1" placeholder="server default">
       <label for="effort">reasoning effort</label>
       <select id="effort">
+        <option value="">server default</option>
         <option value="none">none</option>
         <option value="low">low</option>
         <option value="medium">medium</option>
@@ -555,6 +556,14 @@ function payloadMessage(m) {
   }
   return { role: m.role, content: m.content };
 }
+function modelDefaults(m) {
+  // First-run defaults per served model. Effort "" = omit reasoning_effort entirely:
+  // both main servers then think by default (Qwen4 resolves to "high", Inkling-2 to 0.9).
+  // Qwen4 temperature 0.8 sits in Alibaba's recommended thinking-mode corridor
+  // (0.6 precise coding .. 1.0 general, top_p 0.95 throughout).
+  if (m === "qwen4-35b-a3b") return { system: "", temp: "0.8", topp: "0.95", maxtok: "", effort: "" };
+  return { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "" };
+}
 function fmtTok(n) { return n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") + "k" : String(Math.round(n)); }
 function perfText(p) {
   if (!p) return "";
@@ -598,15 +607,23 @@ function importNormalize(list) {
 
 // ------------------------------------------------------------- state
 let history = [], attachments = [], model = null, contextLimit = null, busy = false, controller = null;
-const settings = { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "none" };
+let untouchedDefaults = true, modelDefaultsApplied = false;
+const settings = { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", v: 2 };
 try {
   const saved = JSON.parse(localStorage.getItem("smalltide-chat") || "null");
   if (saved) {
     if (Array.isArray(saved.history)) history = saved.history.filter(m => m && (m.role === "user" || m.role === "assistant"));
-    Object.assign(settings, saved.settings || {});
+    const s = saved.settings || {};
+    // Migration: settings saved by older page versions carry no v marker. Only the
+    // untouched shipped defaults (temp 0.6 / top_p 0.95 / effort none / no system/max)
+    // count as uncustomized, so model-aware defaults may replace them exactly once;
+    // anything the user actually changed is preserved verbatim.
+    untouchedDefaults = s.v !== 2 && !s.system && s.temp === "0.6" && (s.topp || "0.95") === "0.95" && !s.maxtok && s.effort === "none";
+    Object.assign(settings, s);
   }
 } catch (e) {}
 function save() {
+  settings.v = 2;
   settings.system = $("sys").value; settings.temp = $("temp").value; settings.topp = $("topp").value;
   settings.maxtok = $("maxtok").value; settings.effort = $("effort").value;
   try { localStorage.setItem("smalltide-chat", JSON.stringify({ history, settings })); }
@@ -897,7 +914,8 @@ async function generate(asst, view, alreadyInHistory) {
   if (model) payload.model = model;
   const mt = parseInt($("maxtok").value, 10);
   if (mt > 0) payload.max_tokens = mt;
-  payload.reasoning_effort = $("effort").value;
+  const eff = $("effort").value;
+  if (eff) payload.reasoning_effort = eff;  // "" = server default (thinking on for Qwen4/Inkling-2)
 
   let usage = null, timings = null, errMsg = null, stopped = false, sawDone = false;
   const t0 = performance.now();
@@ -1080,7 +1098,7 @@ $("keyform").addEventListener("submit", ev => { ev.preventDefault(); useKey($("k
 // Presets are plain bundles of the settings fields above (system/temp/top_p/max_tokens/
 // reasoning_effort) — applying one only fills those fields; tweak freely afterwards.
 const PRESET_BUILTINS = [
-  { id: "builtin:default", name: "default", system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "none" },
+  { id: "builtin:default", name: "default", system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "" },
   { id: "builtin:code", name: "code", system: "You are a careful senior software engineer. Give complete, working solutions with only brief explanations.", temp: "0.2", topp: "0.95", maxtok: "", effort: "low" },
   { id: "builtin:concise", name: "concise", system: "Answer concisely, in as few words as accuracy allows.", temp: "0.4", topp: "0.95", maxtok: "", effort: "none" },
   { id: "builtin:deep", name: "deep think", system: "Think step by step, then give the final answer.", temp: "0.6", topp: "0.95", maxtok: "", effort: "medium" },
@@ -1102,12 +1120,14 @@ function buildPresetOptions(selectId) {
   $("presetdel").disabled = !userPresets.some(p => p.id === sel.value);
 }
 function applyPreset(p) {
+  // The built-in "default" preset is model-aware (e.g. Qwen4 temperature); others are static.
+  const src = p.id === "builtin:default" ? Object.assign({}, p, modelDefaults(model)) : p;
   applyingPreset = true;
-  $("sys").value = p.system || "";
-  $("temp").value = p.temp != null ? p.temp : "0.6";
-  $("topp").value = p.topp != null ? p.topp : "0.95";
-  $("maxtok").value = p.maxtok || "";
-  $("effort").value = p.effort || "none";
+  $("sys").value = src.system || "";
+  $("temp").value = src.temp != null ? src.temp : "0.6";
+  $("topp").value = src.topp != null ? src.topp : "0.95";
+  $("maxtok").value = src.maxtok || "";
+  $("effort").value = src.effort || "";
   applyingPreset = false;
   save();
 }
@@ -1156,6 +1176,12 @@ async function loadModel() {
     const first = d.data && d.data[0] || {};
     model = first.id || null;
     contextLimit = first.max_model_len || first.context_length || null;
+    if (untouchedDefaults && !modelDefaultsApplied) {
+      modelDefaultsApplied = true;
+      const effNow = $("effort").value;
+      if ($("temp").value === "0.6" && (effNow === "" || effNow === "none") && !$("sys").value && !$("maxtok").value)
+        applyPreset(allPresets().find(x => x.id === "builtin:default"));
+    }
     $("model").textContent = model || "the served model";
     if (!busy) status("ready");
   } catch (e) { status("server unreachable — is smalltide serve running?", true); }
