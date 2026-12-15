@@ -310,6 +310,9 @@ mod tests {
         assert!(CHAT_PAGE.contains("\"main guide\""));
         // Manual thinking toggle must survive the streaming auto-collapse.
         assert!(CHAT_PAGE.contains("reasonTouched"));
+        // Thinking display setting + sized TeX delimiters (\big family).
+        assert!(CHAT_PAGE.contains("id=\"thinking\""));
+        assert!(CHAT_PAGE.contains("mx-del2"));
         assert!(CHAT_PAGE.contains("#guide"));
         assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
     }
