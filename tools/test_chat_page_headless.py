@@ -32,7 +32,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 KNOWN_MODELS = {"inkling-2-mini", "qwen4-35b-a3b", "glm-5.3-flash"}
 CHAT_MARKERS = ["<title>Chat</title>", "smalltide-chat", "/v1/chat/completions",
-                'id="input"', 'id="send"', "sandbox", "importfile", "texRender"]
+                'id="input"', 'id="send"', "sandbox", "importfile", "texRender",
+                "what the controls do"]
 
 results = []
 

@@ -88,6 +88,10 @@ details.reason .rbody { color: var(--muted); font-style: italic; white-space: pr
 
 details.data { padding: 4px 2px; color: var(--ink-2); }
 details.data summary { cursor: pointer; font-variant: small-caps; letter-spacing: .06em; text-transform: lowercase; color: var(--muted); padding: 6px 0; }
+dl.guide { margin: 2px 0 8px; font-size: 13px; }
+dl.guide div { display: grid; grid-template-columns: 200px 1fr; gap: 4px 16px; padding: 4px 0; border-top: 1px solid var(--rule); }
+dl.guide dt { font-variant: small-caps; letter-spacing: .06em; text-transform: lowercase; color: var(--muted); }
+dl.guide dd { margin: 0; color: var(--ink-2); }
 .setgrid { display: grid; grid-template-columns: 130px 1fr; gap: 7px 12px; align-items: start; padding: 4px 0 8px; font-size: 13.5px; }
 .setgrid label { color: var(--muted); font-variant: small-caps; letter-spacing: .06em; text-transform: lowercase; padding-top: 3px; }
 .setgrid input, .setgrid textarea, .setgrid select { background: var(--page); border: 1px solid var(--rule-2); border-radius: 4px; padding: 3px 7px; font-size: 13px; width: 100%; }
@@ -139,6 +143,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
 @media (max-width: 700px) {
   .page { padding: 14px 14px 10px; }
   .setgrid { grid-template-columns: 1fr; }
+  dl.guide div { grid-template-columns: 1fr; }
 }
 </style>
 </head>
@@ -147,14 +152,14 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
   <header>
     <div>
       <h1>Chat</h1>
-      <p class="sub"><i>smalltide ·</i> <span id="model">the served model</span></p>
+      <p class="sub"><i>smalltide ·</i> <span id="model" title="Model reported by the server at GET /v1/models">the served model</span></p>
     </div>
     <nav class="ctl" aria-label="Chat controls">
-      <span class="opt"><a href="/expert-map">expert map</a></span>
-      <button type="button" class="pill" id="newchat">new chat</button>
-      <button type="button" class="pill" id="import">import</button>
-      <button type="button" class="pill" id="export">export</button>
-      <button type="button" class="pill" id="exportmd">export .md</button>
+      <span class="opt"><a href="/expert-map" title="Live expert residency & routing dashboard">expert map</a></span>
+      <button type="button" class="pill" id="newchat" title="Start a new conversation (Ctrl+Shift+O)">new chat</button>
+      <button type="button" class="pill" id="import" title="Import a conversation JSON (asks before replacing the current one)">import</button>
+      <button type="button" class="pill" id="export" title="Download this conversation as JSON">export</button>
+      <button type="button" class="pill" id="exportmd" title="Download this conversation as a Markdown transcript">export .md</button>
       <input type="file" id="importfile" accept=".json,application/json" hidden>
     </nav>
   </header>
@@ -164,26 +169,26 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
   </main>
 
   <details class="data" id="settings">
-    <summary>settings</summary>
+    <summary title="Sampling and prompt settings — stored only in this browser">settings</summary>
     <div class="setgrid">
       <label for="preset">preset</label>
       <div>
-        <select id="preset" style="width:auto;max-width:60%"></select>
+        <select id="preset" style="width:auto;max-width:60%" title="Apply a settings bundle (the fields below); editing any field switches back to (custom settings)"></select>
         <span class="presetbtns">
           <button type="button" class="pill" id="presetsave" title="Save the current fields as a preset">save current</button>
           <button type="button" class="pill" id="presetdel" title="Delete the selected user preset">delete</button>
         </span>
       </div>
       <label for="sys">system</label>
-      <textarea id="sys" placeholder="(none)"></textarea>
+      <textarea id="sys" placeholder="(none)" title="Sent as the system message with every request"></textarea>
       <label for="temp">temperature</label>
-      <input id="temp" type="number" min="0" max="2" step="0.05" value="0.6">
+      <input id="temp" type="number" min="0" max="2" step="0.05" value="0.6" title="Sampling randomness: lower is more deterministic (first-run default: Qwen4 0.8, others 0.6)">
       <label for="topp">top p</label>
-      <input id="topp" type="number" min="0.01" max="1" step="0.01" value="0.95">
+      <input id="topp" type="number" min="0.01" max="1" step="0.01" value="0.95" title="Nucleus sampling mass (0.95 is the recommended value for Qwen thinking mode)">
       <label for="maxtok">max tokens</label>
-      <input id="maxtok" type="number" min="0" step="1" placeholder="server default">
+      <input id="maxtok" type="number" min="0" step="1" placeholder="server default" title="Maximum reply length in tokens; empty = server default">
       <label for="effort">reasoning effort</label>
-      <select id="effort">
+      <select id="effort" title="Empty = server default: thinking on (Qwen4 high, Inkling-2 0.9). “none” disables thinking. GLM-5 ignores this setting">
         <option value="">server default</option>
         <option value="none">none</option>
         <option value="low">low</option>
@@ -191,6 +196,22 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
         <option value="high">high</option>
       </select>
     </div>
+  </details>
+
+  <details class="data" id="guide">
+    <summary title="What every control on this page does">guide — what the controls do</summary>
+    <dl class="guide">
+      <div><dt>attach · drag &amp; drop · paste</dt><dd>Text files (up to 1 MB) are embedded into your message between “--- attached file ---” markers. Images are downscaled and sent as vision parts — with vision models only (Qwen4, Inkling-2).</dd></div>
+      <div><dt>reasoning effort</dt><dd>“server default” sends nothing: Qwen4 then thinks at high effort, Inkling-2 at 0.9. “none” disables thinking; low/medium/high force a level. GLM-5 ignores this setting.</dd></div>
+      <div><dt>temperature · top p</dt><dd>Sampling. First-run defaults are model-aware (Qwen4: 0.8 / 0.95; others: 0.6 / 0.95) and are stored in this browser only.</dd></div>
+      <div><dt>presets</dt><dd>Named bundles of exactly the fields above. “default” resolves per served model; your own presets are saved in this browser. Editing any field switches back to “(custom settings)”.</dd></div>
+      <div><dt>perf line · footer</dt><dd>Per answer, from the server's timings chunk: time to first token, decode tok/s, prefill tok/s, cached prompt tokens. The footer adds prompt tokens and context share when the model reports a limit.</dd></div>
+      <div><dt>edit · regenerate · continue</dt><dd>“edit” resends the conversation from that message onward (later messages are dropped). “continue” lets the model finish an answer — edit an answer, then continue it, to steer the continuation.</dd></div>
+      <div><dt>html preview</dt><dd>Runs HTML code blocks in a sandboxed iframe (scripts allowed, opaque origin — no access to this page). Generated code can still call this server's API, so preview only code you trust.</dd></div>
+      <div><dt>math</dt><dd>Built-in TeX subset ($…$, $$…$$, fractions, scripts, big operators). Unsupported constructs are shown as raw source instead of broken output.</dd></div>
+      <div><dt>storage &amp; privacy</dt><dd>This page stores the conversation, settings and input draft only in this browser's localStorage (the API key lives in sessionStorage, shared with /expert-map). Nothing leaves the machine except the chat requests themselves.</dd></div>
+      <div><dt>keys</dt><dd>Enter sends · Shift+Enter adds a line · Ctrl/Cmd+K focuses the input · Ctrl+Shift+O starts a new chat</dd></div>
+    </dl>
   </details>
 
   <form id="keyform" hidden>
@@ -204,13 +225,13 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
     <input type="file" id="file" multiple hidden accept="image/*,.txt,.md,.markdown,.json,.csv,.log,.xml,.yaml,.yml,.toml,.ini,.py,.js,.ts,.rs,.c,.h,.cpp,.java,.sh,.ps1,.rst,text/plain,text/markdown,application/json,text/csv">
     <button type="button" class="pill" id="attach" title="Attach text files or images (or drag &amp; drop / paste)">attach</button>
     <textarea id="input" rows="1" placeholder="Message the model…" aria-label="Message"></textarea>
-    <button type="button" class="pill" id="send">send</button>
-    <button type="button" class="pill" id="stop" hidden>stop</button>
+    <button type="button" class="pill" id="send" title="Send (Enter)">send</button>
+    <button type="button" class="pill" id="stop" hidden title="Stop generating this answer">stop</button>
   </div>
 
   <footer>
-    <span id="status" role="status">connecting</span>
-    <span id="usage"></span>
+    <span id="status" role="status" title="Server connection and generation status">connecting</span>
+    <span id="usage" title="Last answer: prompt tokens (and context share when the model reports a limit) · completion tokens"></span>
   </footer>
 </div>
 
@@ -651,7 +672,7 @@ function enhanceBlocks(root) {
     const raw = code.textContent;
     const bar = document.createElement("div"); bar.className = "codebtns";
     const mk = label => { const b = document.createElement("button"); b.type = "button"; b.textContent = label; return b; };
-    const cp = mk("copy");
+    const cp = mk("copy"); cp.title = "copy code";
     cp.addEventListener("click", async () => {
       try { await navigator.clipboard.writeText(raw); cp.textContent = "copied"; }
       catch (e) { cp.textContent = "copy failed"; }
@@ -660,7 +681,7 @@ function enhanceBlocks(root) {
     bar.appendChild(cp);
     if (isHtmlDoc(raw)) {
       let frame = null;
-      const pv = mk("preview");
+      const pv = mk("preview"); pv.title = "run in a sandboxed iframe (scripts allowed, no same-origin access)";
       pv.addEventListener("click", () => {
         if (!frame) {
           frame = document.createElement("iframe");
@@ -747,7 +768,7 @@ function renderMessage(m, final) {
   meta.appendChild(who);
   if (m.content) {
     const copy = document.createElement("button");
-    copy.type = "button"; copy.className = "copy"; copy.textContent = "copy";
+    copy.type = "button"; copy.className = "copy"; copy.textContent = "copy"; copy.title = "copy message text";
     copy.addEventListener("click", async () => {
       try { await navigator.clipboard.writeText(m.content); copy.textContent = "copied"; }
       catch (e) { copy.textContent = "select text to copy"; }
