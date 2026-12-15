@@ -51,10 +51,10 @@ const ctx = { TextDecoder, TextEncoder, URL };  // vm contexts don't inherit Nod
 vm.createContext(ctx);
 vm.runInContext(
   script.slice(PURE_START, PURE_END) +
-    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, stripHtmlText, parseToolArgs, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch };",
+    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch };",
   ctx
 );
-const { md, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, stripHtmlText, parseToolArgs, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch } = ctx.__api;
+const { md, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch } = ctx.__api;
 
 // ---------------------------------------------------------------- markdown
 t("markdown: headings, bold, lists, inline code", () => {
@@ -251,13 +251,17 @@ t("web tool helpers: URL validation, HTML stripping, args parsing, definitions",
   assert(stripHtmlText("<p>" + "a".repeat(50) + "</p>", 10).endsWith("…[truncated]"), "length cap");
   eqJson(parseToolArgs('{"url":"https://example.com"}'), { url: "https://example.com" });
   assert.strictEqual(parseToolArgs("not json"), null);
-  eqJson(webToolDefs(true, true).map(d => d.function.name), ["research_request", "web_fetch"]);
-  eqJson(webToolDefs(true, false).map(d => d.function.name), ["research_request"]);
-  eqJson(webToolDefs(false, true).map(d => d.function.name), ["web_fetch"]);
+  assert.strictEqual(toolArgSummary({ function: { arguments: '{"query":"llm serving","sources":["hn","papers"]}' } }), "query=llm serving sources=hn,papers");
+  assert.strictEqual(toolArgSummary({ function: { arguments: "not json" } }), "(invalid arguments)");
+  assert(toolArgSummary({ function: { arguments: JSON.stringify({ q: "x".repeat(300) }) } }).length <= 140, "arg summary capped");
+  eqJson(webToolDefs(true, true).map(d => d.function.name), ["web_search", "web_fetch", "research_request"]);
+  eqJson(webToolDefs(true, false).map(d => d.function.name), ["web_search", "web_fetch"]);
+  eqJson(webToolDefs(false, true).map(d => d.function.name), ["research_request"]);
   eqJson(webToolDefs(false, false).map(d => d.function.name), []);
-  eqJson(normSources(["papers", "hn", "papers", "bogus"]), ["papers", "hn"]);
-  eqJson(normSources([]), ["web", "hn", "papers", "archive"]);
-  eqJson(normSources(undefined), ["web", "hn", "papers", "archive"]);
+  eqJson(webToolDefs(false, true)[0].function.parameters.properties.sources.items.enum, ["hn", "papers", "archive", "wikipedia"]);
+  eqJson(normSources(["papers", "hn", "papers", "bogus", "web"]), ["papers", "hn"]);
+  eqJson(normSources([]), ["hn", "papers", "archive", "wikipedia"]);
+  eqJson(normSources(undefined), ["hn", "papers", "archive", "wikipedia"]);
   assert(combineResearch([{ source: "hn", text: "H" }, { source: "papers", text: "P" }]) === "== hn ==\nH\n\n== papers ==\nP", "combined sections labelled");
   assert.strictEqual(jinaFallbackUrl("https://example.com/a"), "https://r.jina.ai/https://example.com/a");
   assert.strictEqual(jinaFallbackUrl("javascript:alert(1)"), null);
