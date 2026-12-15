@@ -55,6 +55,11 @@ pub fn rescue_json(r: &RescueSnapshot) -> serde_json::Value {
 
 pub const PAGE: &str = include_str!("expert_map.html");
 
+/// The slim single-file chat page (`chat.html`, same no-build-step embedding and
+/// `sessionStorage` API-key convention as the expert map), served at `GET /chat`
+/// and at `GET /` by every server flavour.
+pub const CHAT_PAGE: &str = include_str!("chat.html");
+
 /// When this server process first answered the page (ms since the Unix epoch). The route and
 /// event sequence numbers start again with the process, so a page left open across a restart
 /// must start again from 0 too: it sees this value change.
@@ -214,7 +219,7 @@ pub fn json(m: &ExpertMap, model: &str, engine: &str, ask: &Ask, token: Option<&
 
 #[cfg(test)]
 mod tests {
-    use super::{base64_encode, json, Ask};
+    use super::{base64_encode, json, Ask, CHAT_PAGE};
     use smalltide_tide::expert_map::{ExpertMap, MapRoute};
 
     #[test]
@@ -264,5 +269,18 @@ mod tests {
         assert!(unchanged["states"].is_null());
         assert_eq!(unchanged["routes"].as_array().unwrap().len(), 0);
         assert_eq!(unchanged["route_seq"].as_u64().unwrap(), 1);
+    }
+
+    #[test]
+    fn chat_page_is_self_contained_and_streams() {
+        // Single file, no build step, no external assets (works offline next to the model):
+        assert!(!CHAT_PAGE.contains("<script src"), "chat page must inline its script");
+        assert!(!CHAT_PAGE.contains("<link"), "chat page must inline its styles");
+        assert!(!CHAT_PAGE.contains("http://") && !CHAT_PAGE.contains("https://"), "chat page must not reference external URLs");
+        // Core behaviour: SSE streaming against the server's own endpoint, history in localStorage.
+        assert!(CHAT_PAGE.contains("/v1/chat/completions"));
+        assert!(CHAT_PAGE.contains("reasoning_content"));
+        assert!(CHAT_PAGE.contains("localStorage"));
+        assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
     }
 }

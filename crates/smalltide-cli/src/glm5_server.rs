@@ -1548,6 +1548,7 @@ pub fn run_glm5_serve(model_dir: &Path) {
     });
 
     println!("Listening on http://{bind_addr}");
+    println!("  GET  http://127.0.0.1:{port}/chat");
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else { continue };
         let h = Arc::clone(&handle);
@@ -1561,6 +1562,15 @@ fn write_http_json(stream: &mut TcpStream, status: &str, body: &Value) {
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn write_http_html(stream: &mut TcpStream, html: &str) {
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        html.len()
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
@@ -2297,6 +2307,10 @@ fn handle_http_conn(
         let _ = stream.write_all(
             b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n",
         );
+        return;
+    }
+    if method == "GET" && (path == "/chat" || path == "/") {
+        write_http_html(&mut stream, crate::expert_map::CHAT_PAGE);
         return;
     }
     if path == "/health" {

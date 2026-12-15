@@ -493,6 +493,7 @@ pub fn run_serve(args: &[String]) {
     thread::spawn(move || engine_worker_loop(engine, tok_worker, model_dir_worker, cmd_rx));
 
     println!("Listening on http://{bind_addr}");
+    println!("  GET  http://127.0.0.1:{port}/chat");
     println!("  GET  http://127.0.0.1:{port}/expert-map");
     println!("  GET  http://127.0.0.1:{port}/health");
     println!("  GET  http://127.0.0.1:{port}/v1/models");
@@ -2691,6 +2692,16 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
         }
         ("GET", "/expert-map") => {
             let page = crate::expert_map::PAGE;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                page.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(page.as_bytes());
+            let _ = stream.flush();
+        }
+        ("GET", "/chat") | ("GET", "/") => {
+            let page = crate::expert_map::CHAT_PAGE;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                 page.len()

@@ -38,6 +38,8 @@ h1 { margin: 0; font-weight: 400; font-size: 30px; letter-spacing: .01em; line-h
 .opt { display: inline-flex; gap: 2px; align-items: baseline; }
 .opt > span { margin-right: 4px; font-variant: small-caps; letter-spacing: .06em; text-transform: lowercase; }
 .opt button { background: none; border: 0; padding: 0 3px; cursor: pointer; color: var(--muted); font-style: italic; }
+.opt a { background: none; border: 0; padding: 0 3px; cursor: pointer; color: var(--muted); font-style: italic; text-decoration: none; }
+.opt a:hover { color: var(--ink); }
 .opt button + button::before { content: "·"; color: var(--faint); margin-right: 5px; font-style: normal; display: inline-block; text-decoration: none; }
 .opt button[aria-pressed="true"] { color: var(--ink); font-style: normal; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
 .opt button:disabled { opacity: .4; cursor: default; }
@@ -180,6 +182,7 @@ th { color: var(--muted); font-variant: small-caps; letter-spacing: .04em; } th:
     <span class="opt" role="group" aria-label="What is drawn"><span>show</span>
       <button type="button" data-k="routes" aria-pressed="true">routes</button><button type="button" data-k="reads" aria-pressed="true">reads</button><button type="button" data-k="loads" aria-pressed="true">loads</button><button type="button" data-k="rescue" aria-pressed="true">rescue</button></span>
     <button id="pause" type="button" aria-pressed="false">pause</button>
+    <span class="opt"><a href="/chat">chat</a></span>
   </nav>
 </header>
 
