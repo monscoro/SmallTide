@@ -3,22 +3,29 @@
 #
 # What it does:
 #   1. Prints GPU / PCIe / RAM / disk fingerprint + `smalltide-cli probe`.
-#   2. Auto-generates `.env` via `auto-profile` (with any SMALLTIDE_* env overrides preserved).
-#   3. Downloads Qwen4-35B-A3B-NVFP4 + DFlash 2 (or Inkling-2-Mini) if not already present.
-#   4. Starts `smalltide-cli serve`, logs real VRAM usage + Tier-0/Tier-1/Tier-2 residency.
-#   5. Runs `bench/bench.py` across BENCH_WORKLOADS and prints a ready-to-paste README Markdown row.
-#   6. If BENCH_KEEP_ALIVE=1 (default in Docker / SaladCloud), serves the results on HTTP :8000 so
+#   2. For each requested engine (qwen4, inkling2, or both):
+#        a. Auto-generates `.env` via `auto-profile` (with any user SMALLTIDE_* overrides preserved).
+#        b. Downloads weights + DFlash 2 (and packs `experts.stide` for Inkling-2-Mini) if missing.
+#        c. Starts `smalltide-cli serve`, logs real VRAM usage + Tier-0/Tier-1/Tier-2 residency & doorbell.
+#        d. Runs `bench/bench.py` across BENCH_WORKLOADS and writes per-engine JSON results.
+#        e. Stops the server cleanly and (when running multiple engines with BENCH_CLEANUP_MODELS=1)
+#           frees the finished engine's weights before downloading the next engine so both Qwen4 and
+#           Inkling-2-Mini fit comfortably inside an 80 GB SaladCloud container disk.
+#   3. Aggregates all engines into ready-to-paste README.md Markdown rows + combined report.txt / report.json.
+#   4. If BENCH_KEEP_ALIVE=1 (default in Docker / SaladCloud), serves the results on HTTP :8000 so
 #      SaladCloud does not restart-loop the container when benchmarking finishes.
 #
 # Key env knobs (all optional):
-#   BENCH_ENGINE        qwen4 (default) | inkling2
-#   BENCH_WORKLOADS     "prose code edit thinking random angry-birds mario"
-#   BENCH_RUNS          override runs per workload (default: bench.py defaults: 3 / 1 for games)
-#   BENCH_KEEP_ALIVE    1 = hold HTTP status server after finish (default: 0 standalone, 1 in Docker)
-#   BENCH_PORT          port for post-bench status server (default: 8000)
-#   BENCH_DATA_DIR      where models + results live (default: /data if writable, else $PWD)
-#   HF_TOKEN            optional Hugging Face token for faster downloads
-#   SMALLTIDE_*         any SmallTide override (e.g. SMALLTIDE_MAX_SEQ, SMALLTIDE_RESCUE_MODE)
+#   BENCH_ENGINE         both | qwen4 | inkling2 | "qwen4 inkling2" (default: qwen4 standalone, both in CUDA Docker)
+#   BENCH_WORKLOADS      "prose code edit thinking random angry-birds mario"
+#   BENCH_RUNS           override runs per workload (default: bench.py defaults: 3 / 1 for games)
+#   BENCH_CLEANUP_MODELS 1 = delete each engine's downloaded weights after benchmarking it when running >1 engine
+#                        (default: 1 for multi-engine, 0 for single-engine)
+#   BENCH_KEEP_ALIVE     1 = hold HTTP status server after finish (default: 0 standalone, 1 in Docker)
+#   BENCH_PORT           port for post-bench status server (default: 8000)
+#   BENCH_DATA_DIR       where models + results live (default: /data if writable, else $PWD)
+#   HF_TOKEN             optional Hugging Face token for faster downloads
+#   SMALLTIDE_*          any SmallTide override (e.g. SMALLTIDE_MAX_SEQ, SMALLTIDE_RESCUE_MODE)
 
 set -euo pipefail
 
@@ -31,14 +38,55 @@ else
     DATA_DIR="$APP_DIR"
 fi
 
-ENGINE="${BENCH_ENGINE:-qwen4}"
+RAW_ENGINE="${BENCH_ENGINE:-qwen4}"
 WORKLOADS="${BENCH_WORKLOADS:-prose code edit thinking random angry-birds mario}"
 KEEP_ALIVE="${BENCH_KEEP_ALIVE:-0}"
 STATUS_PORT="${BENCH_PORT:-8000}"
 OUT_DIR="$DATA_DIR/results"
-LOG_FILE="$OUT_DIR/server.log"
 REPORT_TXT="$OUT_DIR/report.txt"
 REPORT_JSON="$OUT_DIR/report.json"
+
+# Expand BENCH_ENGINE ("both", "all", "qwen4,inkling2", "qwen4 inkling2", etc.) into ENGINES array.
+ENGINES=()
+for tok in $(echo "$RAW_ENGINE" | tr ',;' ' '); do
+    case "$tok" in
+        both|all)
+            ENGINES+=(qwen4 inkling2)
+            ;;
+        qwen4|inkling2)
+            ENGINES+=("$tok")
+            ;;
+        "")
+            ;;
+        *)
+            echo "[cloud-bench] ERROR: unknown BENCH_ENGINE token '$tok' (expected qwen4, inkling2, or both)" >&2
+            exit 1
+            ;;
+    esac
+done
+if [[ "${#ENGINES[@]}" -eq 0 ]]; then
+    ENGINES=(qwen4)
+fi
+
+if [[ -n "${BENCH_CLEANUP_MODELS:-}" ]]; then
+    CLEANUP_MODELS="$BENCH_CLEANUP_MODELS"
+elif [[ "${#ENGINES[@]}" -gt 1 ]]; then
+    CLEANUP_MODELS="1"
+else
+    CLEANUP_MODELS="0"
+fi
+
+# Snapshot user-supplied SMALLTIDE_* env overrides before we run multiple engines so per-engine
+# model paths never leak from one engine into the next.
+USER_SMALLTIDE_OVERRIDES=()
+while IFS='=' read -r k v; do
+    case "$k" in
+        SMALLTIDE_APP_DIR|SMALLTIDE_ENGINE|SMALLTIDE_MODEL_DIR|SMALLTIDE_DFLASH2_DIR) ;;
+        SMALLTIDE_*) USER_SMALLTIDE_OVERRIDES+=("$k=$v") ;;
+    esac
+done < <(env | sort)
+USER_MODEL_DIR="${SMALLTIDE_MODEL_DIR:-}"
+USER_DFLASH2_DIR="${SMALLTIDE_DFLASH2_DIR:-}"
 
 mkdir -p "$OUT_DIR" "$DATA_DIR/models"
 
@@ -186,12 +234,13 @@ if [[ -d /usr/lib/wsl/lib ]]; then
     WSL_LIBS="$(ls /usr/lib/wsl/lib 2>/dev/null | tr '\n' ' ' || true)"
 fi
 
+ENGINES_STR="${ENGINES[*]}"
 PREFLIGHT_REPORT="$(cat <<EOF
 ================================================================================
 SMALLTIDE PRE-FLIGHT DRIVER & KERNEL CHECK (before model download)
 ================================================================================
 Kernel      : $(uname -srm)
-Engine      : $ENGINE ($BACKEND_LABEL)
+Engines     : $ENGINES_STR ($BACKEND_LABEL) [cleanup_models=$CLEANUP_MODELS]
 GPU         : $GPU_NAME (${GPU_VRAM_MIB} MiB, driver ${GPU_DRIVER}, ${PCIE_INFO})
 RAM         : ${RAM_AVAIL_GB} GiB avail / ${RAM_TOTAL_GB} GiB total
 Disk        : $(df -h "$DATA_DIR" | awk 'NR==2 { print $4 " free / " $2 " total (" $1 ")" }')
@@ -217,7 +266,7 @@ p, rc, backend, gpu, drv, out = sys.argv[1:7]
 with open(p, "w", encoding="utf-8") as f:
     json.dump({"status": "probe_failed", "probe_exit_code": int(rc), "backend": backend, "gpu": gpu, "driver": drv, "probe_output": out}, f, indent=2)
 PYEOF
-    log "Driver/kernel probe failed (exit=$PROBE_RC) — skipping 46.9 GB model download."
+    log "Driver/kernel probe failed (exit=$PROBE_RC) — skipping model download."
     if [[ "$KEEP_ALIVE" == "1" ]]; then
         log "Serving pre-flight diagnostic report on :$STATUS_PORT (open Gateway URL or check logs, then stop container)."
         serve_status_http "$REPORT_TXT" "$REPORT_JSON" "$STATUS_PORT" "probe_failed"
@@ -225,235 +274,323 @@ PYEOF
     exit "$PROBE_RC"
 fi
 
-# ---------------------------------------------------------------------------
-# 2. Generate .env via auto-profile (preserving any SMALLTIDE_* overrides)
-# ---------------------------------------------------------------------------
-ENV_FILE="$DATA_DIR/.env.bench"
-if [[ "$ENGINE" == "qwen4" ]]; then
-    "$EXE" auto-profile --qwen4 --force --out "$ENV_FILE"
-else
-    "$EXE" auto-profile --force --out "$ENV_FILE"
-fi
-
-# Ensure server binds local on port 8000 for bench.py and uses DATA_DIR/models/...
-{
-    echo ""
-    echo "# cloud_bench overrides"
-    echo "SMALLTIDE_HOST=127.0.0.1"
-    echo "SMALLTIDE_PORT=8000"
-    while IFS='=' read -r k v; do
-        case "$k" in
-            SMALLTIDE_APP_DIR) ;;
-            SMALLTIDE_*) echo "$k=$v" ;;
-        esac
-    done < <(env | sort)
-} >> "$ENV_FILE"
-
-echo "--- Active $ENV_FILE ---"
-grep -v '^#' "$ENV_FILE" | sed '/^$/d'
-echo "------------------------"
-
-# ---------------------------------------------------------------------------
-# 3. Download weights (resumable; skipped automatically if already complete)
-# ---------------------------------------------------------------------------
-if [[ "$ENGINE" == "qwen4" ]]; then
-    MODEL_DIR="${SMALLTIDE_MODEL_DIR:-$DATA_DIR/models/Qwen4-35B-A3B-Unbound-NVFP4}"
-    DFLASH2_DIR="${SMALLTIDE_DFLASH2_DIR:-$DATA_DIR/models/Qwen4-35B-A3B-Dflash2}"
-    export SMALLTIDE_MODEL_DIR="$MODEL_DIR"
-    export SMALLTIDE_DFLASH2_DIR="$DFLASH2_DIR"
-    log "Ensuring Qwen4-35B-A3B-Unbound-NVFP4 + DFlash 2 weights in $MODEL_DIR ..."
-    bash "$APP_DIR/scripts/download_qwen4.sh" --out-dir "$MODEL_DIR"
-else
-    MODEL_DIR="$DATA_DIR/models/Inkling-2-Mini-Unbound-noloop"
-    DFLASH2_DIR="$DATA_DIR/models/Inkling-2-Mini-DFlash2"
-    export SMALLTIDE_MODEL_DIR="$MODEL_DIR"
-    export SMALLTIDE_DFLASH2_DIR="$DFLASH2_DIR"
-    log "Ensuring Inkling-2-Mini + DFlash 2 weights in $MODEL_DIR ..."
-    bash "$APP_DIR/scripts/download_inkling2.sh" --out-dir "$MODEL_DIR"
-fi
-
-# ---------------------------------------------------------------------------
-# 4. Launch server and wait for /health (allows time for first-boot packing)
-# ---------------------------------------------------------------------------
-BASE_VRAM_MIB="$(read_vram_used_mib)"
-
-log "Starting smalltide-cli serve $ENV_FILE ..."
-"$EXE" serve "$ENV_FILE" > "$LOG_FILE" 2>&1 &
-SRV_PID=$!
-
-cleanup() {
-    if kill -0 "$SRV_PID" 2>/dev/null; then
+SRV_PID=""
+stop_server() {
+    if [[ -n "$SRV_PID" ]] && kill -0 "$SRV_PID" 2>/dev/null; then
         kill "$SRV_PID" 2>/dev/null || true
         wait "$SRV_PID" 2>/dev/null || true
     fi
+    SRV_PID=""
 }
-trap cleanup EXIT
-
-READY=0
-for i in $(seq 1 900); do
-    if ! kill -0 "$SRV_PID" 2>/dev/null; then
-        log "ERROR: smalltide-cli exited prematurely! Last 60 lines of $LOG_FILE:"
-        tail -n 60 "$LOG_FILE"
-        exit 1
-    fi
-    if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1; then
-        READY=1
-        break
-    fi
-    if (( i % 15 == 0 )); then
-        log "Waiting for server ready (${i}s)... latest log: $(tail -n 1 "$LOG_FILE")"
-    fi
-    sleep 1
-done
-
-if [[ "$READY" -ne 1 ]]; then
-    log "ERROR: server did not become ready within 900s"
-    tail -n 60 "$LOG_FILE"
-    exit 1
-fi
-
-LOADED_VRAM_MIB="$(read_vram_used_mib)"
-VRAM_DELTA_MIB=$(( LOADED_VRAM_MIB - BASE_VRAM_MIB ))
-VRAM_DELTA_GIB="$(awk -v m="$VRAM_DELTA_MIB" 'BEGIN { printf "%.2f", m / 1024.0 }')"
-
-echo "--- Server Startup Summary ---"
-grep -E "Loaded |Runtime VRAM|Loading experts|Ready in|Listening on" "$LOG_FILE" | head -n 15 || true
-log "Measured VRAM delta: ${VRAM_DELTA_MIB} MiB (${VRAM_DELTA_GIB} GiB) [base=${BASE_VRAM_MIB}, loaded=${LOADED_VRAM_MIB}]"
-echo "------------------------------"
-
-# ---------------------------------------------------------------------------
-# 5. Run bench.py across all requested workloads
-# ---------------------------------------------------------------------------
-for w in $WORKLOADS; do
-    extra=()
-    wl="$w"
-    if [[ "$w" == "thinking" ]]; then
-        wl="code"
-        extra+=(--thinking)
-    fi
-    if [[ -n "${BENCH_RUNS:-}" ]]; then
-        extra+=(--runs "$BENCH_RUNS")
-    fi
-    out_json="$OUT_DIR/${w}.json"
-    log "Running workload=$w ..."
-    python3 "$APP_DIR/bench/bench.py" \
-        --base http://127.0.0.1:8000 \
-        --workload "$wl" \
-        --label "$w" \
-        --no-save-oneshot \
-        --out "$out_json" \
-        "${extra[@]}" || log "WARNING: workload=$w failed"
-done
-
-# ---------------------------------------------------------------------------
-# 6. Aggregate into a ready-to-paste README Markdown row + JSON report
-# ---------------------------------------------------------------------------
-PEAK_VRAM_MIB="$(read_vram_used_mib)"
+trap stop_server EXIT
 
 APP_VER=""
 if [[ -f "$APP_DIR/VERSION" ]]; then
     APP_VER="$(tr -d '[:space:]' < "$APP_DIR/VERSION")"
 fi
-python3 - "$OUT_DIR" "$REPORT_TXT" "$REPORT_JSON" "$ENGINE" "$BACKEND_LABEL" "$GPU_NAME" "$GPU_VRAM_MIB" "$GPU_DRIVER" "$PCIE_INFO" "$RAM_TOTAL_GB" "$VRAM_DELTA_GIB" "$LOG_FILE" "$APP_VER" <<'PYEOF'
-import glob, json, os, re, sys
 
-out_dir, report_txt, report_json, engine, backend_label, gpu_name, vram_mib, driver, pcie, ram_gb, vram_delta, log_file, app_ver = sys.argv[1:14]
+# ---------------------------------------------------------------------------
+# 2..5. Run each requested engine sequentially
+# ---------------------------------------------------------------------------
+ENGINES_DONE=()
 
+run_engine_bench() {
+    local eng="$1"
+    local eng_idx="$2"
+    local eng_total="$3"
+    local eng_out_dir="$OUT_DIR/$eng"
+    local env_file="$DATA_DIR/.env.bench.${eng}"
+    local log_file="$eng_out_dir/server.log"
+    local vram_meta="$eng_out_dir/vram_delta.txt"
+
+    mkdir -p "$eng_out_dir"
+    log "======================================================================"
+    log "ENGINE [$eng_idx/$eng_total]: $eng ($BACKEND_LABEL)"
+    log "Disk free: $(df -h "$DATA_DIR" | awk 'NR==2 { print $4 " / " $2 }')"
+    log "======================================================================"
+
+    # Clean per-engine environment before auto-profile + download.
+    unset SMALLTIDE_MODEL_DIR SMALLTIDE_DFLASH2_DIR SMALLTIDE_ENGINE || true
+
+    local model_dir=""
+    local dflash2_dir=""
+    if [[ "$eng" == "qwen4" ]]; then
+        model_dir="$DATA_DIR/models/Qwen4-35B-A3B-Unbound-NVFP4"
+        dflash2_dir="$DATA_DIR/models/Qwen4-35B-A3B-Dflash2"
+        if [[ "$eng_total" -eq 1 && -n "$USER_MODEL_DIR" ]]; then model_dir="$USER_MODEL_DIR"; fi
+        if [[ "$eng_total" -eq 1 && -n "$USER_DFLASH2_DIR" ]]; then dflash2_dir="$USER_DFLASH2_DIR"; fi
+        "$EXE" auto-profile --qwen4 --force --out "$env_file"
+    else
+        model_dir="$DATA_DIR/models/Inkling-2-Mini-Unbound-noloop"
+        dflash2_dir="$DATA_DIR/models/Inkling-2-Mini-DFlash2"
+        if [[ "$eng_total" -eq 1 && -n "$USER_MODEL_DIR" ]]; then model_dir="$USER_MODEL_DIR"; fi
+        if [[ "$eng_total" -eq 1 && -n "$USER_DFLASH2_DIR" ]]; then dflash2_dir="$USER_DFLASH2_DIR"; fi
+        "$EXE" auto-profile --force --out "$env_file"
+    fi
+
+    # Append local bind + per-engine model paths + user overrides cleanly.
+    {
+        echo ""
+        echo "# cloud_bench overrides ($eng)"
+        echo "SMALLTIDE_ENGINE=$eng"
+        echo "SMALLTIDE_HOST=127.0.0.1"
+        echo "SMALLTIDE_PORT=8000"
+        echo "SMALLTIDE_MODEL_DIR=$model_dir"
+        echo "SMALLTIDE_DFLASH2_DIR=$dflash2_dir"
+        for kv in "${USER_SMALLTIDE_OVERRIDES[@]}"; do
+            echo "$kv"
+        done
+    } >> "$env_file"
+
+    echo "--- Active $env_file ---"
+    grep -v '^#' "$env_file" | sed '/^$/d'
+    echo "------------------------"
+
+    # Download weights (resumable; skipped automatically if already complete)
+    if [[ "$eng" == "qwen4" ]]; then
+        log "Ensuring Qwen4-35B-A3B-Unbound-NVFP4 + DFlash 2 weights in $model_dir ..."
+        SMALLTIDE_MODEL_DIR="$model_dir" SMALLTIDE_DFLASH2_DIR="$dflash2_dir" \
+            bash "$APP_DIR/scripts/download_qwen4.sh" --out-dir "$model_dir"
+    else
+        log "Ensuring Inkling-2-Mini + DFlash 2 weights in $model_dir ..."
+        SMALLTIDE_MODEL_DIR="$model_dir" SMALLTIDE_DFLASH2_DIR="$dflash2_dir" \
+            bash "$APP_DIR/scripts/download_inkling2.sh" --out-dir "$model_dir"
+        if [[ ! -f "$model_dir/experts.stide" ]]; then
+            log "Packing Inkling-2-Mini experts into $model_dir/experts.stide ..."
+            "$EXE" pack "$model_dir/model-00001-of-00001.safetensors" "$model_dir/experts.stide"
+        fi
+    fi
+
+    # Launch server and wait for /health (allows time for first-boot Qwen4 packing)
+    local base_vram_mib
+    base_vram_mib="$(read_vram_used_mib)"
+
+    log "Starting smalltide-cli serve $env_file ..."
+    "$EXE" serve "$env_file" > "$log_file" 2>&1 &
+    SRV_PID=$!
+
+    local ready=0
+    for i in $(seq 1 900); do
+        if ! kill -0 "$SRV_PID" 2>/dev/null; then
+            log "ERROR: smalltide-cli ($eng) exited prematurely! Last 60 lines of $log_file:"
+            tail -n 60 "$log_file" || true
+            SRV_PID=""
+            return 1
+        fi
+        if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1; then
+            ready=1
+            break
+        fi
+        if (( i % 15 == 0 )); then
+            log "Waiting for $eng server ready (${i}s)... latest log: $(tail -n 1 "$log_file")"
+        fi
+        sleep 1
+    done
+
+    if [[ "$ready" -ne 1 ]]; then
+        log "ERROR: $eng server did not become ready within 900s"
+        tail -n 60 "$log_file" || true
+        stop_server
+        return 1
+    fi
+
+    local loaded_vram_mib vram_delta_mib vram_delta_gib
+    loaded_vram_mib="$(read_vram_used_mib)"
+    vram_delta_mib=$(( loaded_vram_mib - base_vram_mib ))
+    vram_delta_gib="$(awk -v m="$vram_delta_mib" 'BEGIN { printf "%.2f", m / 1024.0 }')"
+    printf '%s\n' "$vram_delta_gib" > "$vram_meta"
+
+    echo "--- Server Startup Summary ($eng) ---"
+    grep -E "Loaded |Runtime VRAM|VRAM residency|Loading experts|Ready in|Listening on|doorbell|In-Place LRU" "$log_file" | head -n 20 || true
+    log "Measured VRAM delta ($eng): ${vram_delta_mib} MiB (${vram_delta_gib} GiB) [base=${base_vram_mib}, loaded=${loaded_vram_mib}]"
+    echo "-------------------------------------"
+
+    # Run bench.py across all requested workloads
+    for w in $WORKLOADS; do
+        local extra=()
+        local wl="$w"
+        if [[ "$w" == "thinking" ]]; then
+            wl="code"
+            extra+=(--thinking)
+        fi
+        if [[ -n "${BENCH_RUNS:-}" ]]; then
+            extra+=(--runs "$BENCH_RUNS")
+        fi
+        local out_json="$eng_out_dir/${w}.json"
+        log "[$eng] Running workload=$w ..."
+        python3 "$APP_DIR/bench/bench.py" \
+            --base http://127.0.0.1:8000 \
+            --workload "$wl" \
+            --label "${eng}_${w}" \
+            --no-save-oneshot \
+            --out "$out_json" \
+            "${extra[@]}" || log "WARNING: [$eng] workload=$w failed"
+    done
+
+    # Log any doorbell / runtime lines printed during inference
+    grep -E "doorbell|mapped coherent" "$log_file" | head -n 10 || true
+
+    # Stop server cleanly before optional disk cleanup or next engine
+    stop_server
+    sleep 2
+
+    if [[ "$CLEANUP_MODELS" == "1" && "$eng_idx" -lt "$eng_total" ]]; then
+        log "Cleaning up $eng weights ($model_dir, $dflash2_dir) to free disk space for next engine ..."
+        rm -rf "$model_dir" "$dflash2_dir" || true
+        log "Disk free after cleanup: $(df -h "$DATA_DIR" | awk 'NR==2 { print $4 " / " $2 }')"
+    fi
+    return 0
+}
+
+eng_idx=0
+eng_total="${#ENGINES[@]}"
+for eng in "${ENGINES[@]}"; do
+    eng_idx=$(( eng_idx + 1 ))
+    if run_engine_bench "$eng" "$eng_idx" "$eng_total"; then
+        ENGINES_DONE+=("$eng")
+    else
+        log "WARNING: engine=$eng failed (continuing so remaining engines and partial report are preserved)"
+        ENGINES_DONE+=("$eng")
+    fi
+done
+
+# ---------------------------------------------------------------------------
+# 6. Aggregate all engines into ready-to-paste README Markdown rows + JSON
+# ---------------------------------------------------------------------------
+ENGINES_CSV="$(IFS=,; echo "${ENGINES_DONE[*]}")"
+
+python3 - "$OUT_DIR" "$REPORT_TXT" "$REPORT_JSON" "$ENGINES_CSV" "$BACKEND_LABEL" "$GPU_NAME" "$GPU_VRAM_MIB" "$GPU_DRIVER" "$PCIE_INFO" "$RAM_TOTAL_GB" "$APP_VER" <<'PYEOF'
+import json, os, sys
+
+out_dir, report_txt, report_json, engines_csv, backend_label, gpu_name, vram_mib, driver, pcie, ram_gb, app_ver = sys.argv[1:12]
+engines = [e for e in engines_csv.split(",") if e]
 order = ["prose", "code", "edit", "thinking", "random", "angry-birds", "mario"]
-results = {}
-for w in order:
-    p = os.path.join(out_dir, f"{w}.json")
-    if os.path.exists(p):
-        with open(p, "r", encoding="utf-8") as f:
-            results[w] = json.load(f)
-
-def fmt_cell(w):
-    d = results.get(w)
-    if not d:
-        return "—"
-    tps = d.get("decode_tok_s_median")
-    if tps is None:
-        raw = d.get("raw", [])
-        if raw:
-            tps = raw[0].get("decode_tok_s")
-    return f"**{tps:.1f}**" if tps is not None else "—"
-
-loading_line = ""
-if os.path.exists(log_file):
-    with open(log_file, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            if "Loading experts:" in line or "Runtime VRAM:" in line or "Ready in " in line:
-                loading_line += line.strip() + "\n"
 
 vram_gb_round = round(float(vram_mib) / 1024.0) if vram_mib.isdigit() and int(vram_mib) > 0 else 0
 vram_str = f"{vram_gb_round} GB, " if vram_gb_round else ""
 setup = f"**{gpu_name}** ({vram_str}{backend_label}, {pcie}, {ram_gb} GB RAM)"
-eng_cell = f"⚡ `{engine}` (`v{app_ver}`)" if app_ver else f"`{engine}`"
-row = f"| {eng_cell} | {setup} | " + " | ".join(fmt_cell(w) for w in order) + " |"
 
+all_rows = []
+engine_reports = {}
 lines = [
     "=" * 80,
     "SMALLTIDE CLOUD BENCHMARK REPORT",
     "=" * 80,
-    f"Engine      : {engine}",
+    f"Engines     : {', '.join(engines)}",
     f"GPU         : {gpu_name} ({vram_mib} MiB, driver {driver}, {pcie})",
     f"System RAM  : {ram_gb} GiB total",
-    f"VRAM Delta  : {vram_delta} GiB",
     "",
-    "Startup lines:",
-    loading_line.strip() or "(none)",
-    "",
-    "Per-workload medians:",
 ]
-for w in order:
-    d = results.get(w)
-    if not d:
-        continue
-    tps = d.get("decode_tok_s_median") or 0.0
-    ttft = d.get("ttft_ms_median") or 0.0
-    em = d.get("engine_median") or {}
-    hit = em.get("expert_hit_rate")
-    skip = em.get("skipped_weight_pct")
-    disk = em.get("disk_reads")
-    extra = []
-    if hit is not None:
-        extra.append(f"hit={hit*100:.1f}%")
-    if skip is not None:
-        extra.append(f"skip_w={skip:.2f}%")
-    if disk is not None:
-        extra.append(f"disk={disk}")
-    lines.append(f"  {w:12s}  decode={tps:6.1f} tok/s  ttft={ttft:7.1f} ms  {' '.join(extra)}")
+
+for eng in engines:
+    eng_dir = os.path.join(out_dir, eng)
+    log_file = os.path.join(eng_dir, "server.log")
+    vram_meta = os.path.join(eng_dir, "vram_delta.txt")
+    vram_delta = open(vram_meta).read().strip() if os.path.exists(vram_meta) else "0.00"
+
+    results = {}
+    for w in order:
+        p = os.path.join(eng_dir, f"{w}.json")
+        if os.path.exists(p):
+            with open(p, "r", encoding="utf-8") as f:
+                results[w] = json.load(f)
+
+    def fmt_cell(w):
+        d = results.get(w)
+        if not d:
+            return "—"
+        tps = d.get("decode_tok_s_median")
+        if tps is None:
+            raw = d.get("raw", [])
+            if raw:
+                tps = raw[0].get("decode_tok_s")
+        return f"**{tps:.1f}**" if tps is not None else "—"
+
+    loading_lines = []
+    if os.path.exists(log_file):
+        with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if any(k in line for k in ("Loading experts:", "Runtime VRAM:", "VRAM residency", "Ready in ", "doorbell", "In-Place LRU")):
+                    loading_lines.append(line.strip())
+
+    eng_cell = f"⚡ `{eng}` (`v{app_ver}`)" if app_ver else f"`{eng}`"
+    row = f"| {eng_cell} | {setup} | " + " | ".join(fmt_cell(w) for w in order) + " |"
+    all_rows.append(row)
+
+    lines += [
+        "-" * 80,
+        f"ENGINE: {eng}  (VRAM delta: {vram_delta} GiB)",
+        "-" * 80,
+        "Startup lines:",
+        "\n".join(loading_lines[:15]) or "(none)",
+        "",
+        "Per-workload medians:",
+    ]
+    for w in order:
+        d = results.get(w)
+        if not d:
+            continue
+        tps = d.get("decode_tok_s_median") or 0.0
+        ttft = d.get("ttft_ms_median") or 0.0
+        em = d.get("engine_median") or {}
+        hit = em.get("expert_hit_rate")
+        skip = em.get("skipped_weight_pct")
+        disk = em.get("disk_reads")
+        extra = []
+        if hit is not None:
+            extra.append(f"hit={hit*100:.1f}%")
+        if skip is not None:
+            extra.append(f"skip_w={skip:.2f}%")
+        if disk is not None:
+            extra.append(f"disk={disk}")
+        lines.append(f"  {w:12s}  decode={tps:6.1f} tok/s  ttft={ttft:7.1f} ms  {' '.join(extra)}")
+    lines.append("")
+
+    engine_reports[eng] = {
+        "engine": eng,
+        "vram_delta_gib": vram_delta,
+        "markdown_row": row,
+        "workloads": results,
+    }
 
 lines += [
-    "",
-    "Ready-to-paste README.md row:",
-    "| Engine | GPU / Setup | `prose` | `code` | `edit` | `thinking` | `random` (8K) | `angry-birds` | `mario` |",
+    "=" * 80,
+    "Ready-to-paste README.md rows:",
+    "| Engine (ver) | GPU / Setup | `prose` | `code` | `edit` | `thinking` | `random` (8K) | `angry-birds` | `mario` |",
     "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-    row,
+] + all_rows + [
     "=" * 80,
 ]
 
 text = "\n".join(lines) + "\n"
 with open(report_txt, "w", encoding="utf-8") as f:
     f.write(text)
+
+payload = {
+    "engines": engines,
+    "gpu": gpu_name,
+    "vram_mib": vram_mib,
+    "driver": driver,
+    "pcie": pcie,
+    "ram_gb": ram_gb,
+    "markdown_rows": all_rows,
+    "by_engine": engine_reports,
+}
+# Backward-compatible top-level keys when running a single engine.
+if len(engines) == 1:
+    e0 = engine_reports[engines[0]]
+    payload["engine"] = engines[0]
+    payload["vram_delta_gib"] = e0["vram_delta_gib"]
+    payload["markdown_row"] = e0["markdown_row"]
+    payload["workloads"] = e0["workloads"]
+
 with open(report_json, "w", encoding="utf-8") as f:
-    json.dump({
-        "engine": engine,
-        "gpu": gpu_name,
-        "vram_mib": vram_mib,
-        "driver": driver,
-        "pcie": pcie,
-        "ram_gb": ram_gb,
-        "vram_delta_gib": vram_delta,
-        "markdown_row": row,
-        "workloads": results,
-    }, f, indent=2)
+    json.dump(payload, f, indent=2)
 
 print(text, flush=True)
 PYEOF
 
-# Stop inference server cleanly before optional keep-alive status HTTP server
-cleanup
+stop_server
 
 if [[ "$KEEP_ALIVE" == "1" ]]; then
     log "Benchmark complete! Serving $REPORT_TXT and $REPORT_JSON on :$STATUS_PORT (stop container in SaladCloud when done)."

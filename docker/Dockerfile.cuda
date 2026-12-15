@@ -6,7 +6,8 @@
 #
 # Designed for both one-shot cloud GPU benchmarking (SaladCloud / Vast.ai / RunPod) and serving:
 #   Default CMD ("bench"): runs /opt/smalltide/bench/cloud_bench.sh (auto-profiles GPU, downloads
-#                          Qwen4-35B-A3B-NVFP4 + DFlash 2, runs bench.py, prints Markdown row).
+#                          Qwen4-35B-A3B-NVFP4 + DFlash 2 and/or Inkling-2-Mini + DFlash 2 based
+#                          on BENCH_ENGINE=both|qwen4|inkling2, runs bench.py, prints Markdown rows).
 #   Serving CMD ("serve"): runs smalltide-cli serve directly.
 
 FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS build
@@ -49,6 +50,7 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
 
 # ---------------------------------------------------------------------------------------------
 FROM ubuntu:24.04
+ARG BENCH_ENGINE=both
 
 LABEL org.opencontainers.image.title="SmallTide CUDA" \
       org.opencontainers.image.description="Adaptive native NVFP4 MoE inference & cloud benchmark runner for Qwen4-35B-A3B and Inkling-2-Mini on NVIDIA CUDA GPUs"
@@ -61,6 +63,7 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     LD_LIBRARY_PATH=/usr/lib/wsl/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64 \
     SMALLTIDE_APP_DIR=/opt/smalltide \
+    BENCH_ENGINE=${BENCH_ENGINE} \
     BENCH_KEEP_ALIVE=1
 
 COPY --from=build /out /opt/smalltide
