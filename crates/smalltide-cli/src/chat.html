@@ -238,6 +238,8 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
         <option value="compact">compact (small)</option>
         <option value="hidden">hidden</option>
       </select>
+      <label for="webtools">web tools</label>
+      <span><input id="webtools" type="checkbox" style="width:auto" title="Opt-in: let the model call web_search/web_fetch, executed by this browser (CORS-enabled sources only, size-capped; not part of presets)"> <span style="color:var(--muted)">browser-executed search/fetch</span></span>
     </div>
   </details>
 
@@ -261,6 +263,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
       <div><dt>math</dt><dd>Built-in TeX subset ($…$, $$…$$, fractions, scripts, big operators). Unsupported constructs are shown as raw source instead of broken output.</dd></div>
       <div><dt>storage &amp; privacy</dt><dd>This page stores the conversation, settings and input draft only in this browser's localStorage (the API key lives in sessionStorage, shared with /expert-map). Nothing leaves the machine except the chat requests themselves.</dd></div>
       <div><dt>prompts list</dt><dd>Above this guide (right column on wide screens): every prompt you sent, shortened. Click one to jump to that point in the conversation; hovering highlights the message there. The list follows your scroll position.</dd></div>
+      <div><dt>web tools (opt-in)</dt><dd>If enabled, the model may call web_search/web_fetch and this browser executes them (search: DuckDuckGo/Wikipedia APIs; fetch: pages that allow browser fetching, i.e. CORS — many sites will simply error). Results are size-capped, shown as “[tool: …]” under the answer, and the tool exchange lives only within that one turn (later turns do not re-send fetched pages). This toggle is not part of presets.</dd></div>
       <div><dt>keys</dt><dd>Enter sends · Shift+Enter adds a line · Ctrl/Cmd+K focuses the input · Ctrl+Shift+O starts a new chat</dd></div>
     </dl>
   </details>
@@ -742,11 +745,37 @@ function importNormalize(list) {
   return out;
 }
 
+// ------------------------------------------------------------- web tools (browser-executed, opt-in)
+function webToolDefs() {
+  return [
+    { type: "function", function: { name: "web_search", description: "Search the web for current information. Returns a short text summary with source URLs.", parameters: { type: "object", properties: { query: { type: "string", description: "Search query" } }, required: ["query"] } } },
+    { type: "function", function: { name: "web_fetch", description: "Fetch an http(s) page and return its readable text (scripts/styles stripped, length-capped). Only works for pages that permit browser fetching (CORS).", parameters: { type: "object", properties: { url: { type: "string", description: "Absolute http(s) URL" } }, required: ["url"] } } },
+  ];
+}
+function isFetchableUrl(u) {
+  try { const x = new URL(u); return x.protocol === "http:" || x.protocol === "https:"; }
+  catch (e) { return false; }
+}
+function stripHtmlText(html, maxLen) {
+  let s = String(html || "");
+  s = s.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ");
+  s = s.replace(/<[^>]+>/g, " ");
+  s = s.replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&amp;/g, "&");
+  s = s.replace(/&#(\d+);/g, (m, d) => { try { return String.fromCodePoint(+d); } catch (e) { return m; } });
+  s = s.replace(/\s+/g, " ").trim();
+  const cap = maxLen || 12000;
+  return s.length > cap ? s.slice(0, cap) + " …[truncated]" : s;
+}
+function parseToolArgs(s) {
+  try { const o = JSON.parse(s || "{}"); return o && typeof o === "object" ? o : null; }
+  catch (e) { return null; }
+}
+
 // ------------------------------------------------------------- state
 let history = [], attachments = [], model = null, contextLimit = null, busy = false, controller = null;
 let genEpoch = 0;  // bumped by newChat/import: a superseded generate() must not finalize into the fresh history
 let untouchedDefaults = true, modelDefaultsApplied = false;
-const settings = { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto", v: 2 };
+const settings = { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto", webtools: false, v: 2 };
 try {
   const saved = JSON.parse(localStorage.getItem("smalltide-chat") || "null");
   if (saved) {
@@ -763,7 +792,7 @@ try {
 function save() {
   settings.v = 2;
   settings.system = $("sys").value; settings.temp = $("temp").value; settings.topp = $("topp").value;
-  settings.maxtok = $("maxtok").value; settings.effort = $("effort").value; settings.thinking = $("thinking").value;
+  settings.maxtok = $("maxtok").value; settings.effort = $("effort").value; settings.thinking = $("thinking").value; settings.webtools = $("webtools").checked;
   try { localStorage.setItem("smalltide-chat", JSON.stringify({ history, settings })); }
   catch (e) {  // quota: keep everything except image data (current session still has it)
     try {
@@ -1088,6 +1117,65 @@ function renderAttachments() {
   });
 }
 
+// ------------------------------------------------------------- web tool execution (in this browser)
+async function fetchTimeout(url, ms, opts) {
+  const ctl = new AbortController();
+  const to = setTimeout(() => ctl.abort(), ms);
+  try { return await fetch(url, { ...(opts || {}), signal: ctl.signal }); }
+  finally { clearTimeout(to); }
+}
+async function execWebSearch(q) {
+  const r = await fetchTimeout("https://api.duckduckgo.com/?q=" + encodeURIComponent(q) + "&format=json&no_html=1&skip_disambig=1", 15000);
+  if (!r.ok) throw new Error("search failed: HTTP " + r.status);
+  const d = await r.json();
+  const lines = [];
+  if (d.AbstractText) lines.push(d.AbstractText + (d.AbstractURL ? " (" + d.AbstractURL + ")" : ""));
+  for (const t of (d.RelatedTopics || []).slice(0, 5)) {
+    if (t.Text) lines.push(t.Text + (t.FirstURL ? " — " + t.FirstURL : ""));
+    else if (Array.isArray(t.Topics)) for (const st of t.Topics.slice(0, 2)) if (st.Text) lines.push(st.Text);
+  }
+  const out = lines.join("\n").trim();
+  if (out) return stripHtmlText(out, 8000);
+  const wu = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=" + encodeURIComponent(q) + "&format=json&srlimit=5&origin=*";
+  const wr = await fetchTimeout(wu, 15000);
+  if (!wr.ok) throw new Error("search failed: HTTP " + wr.status);
+  const wd = await wr.json();
+  const rows = ((wd.query || {}).search || []).map(x => "- " + x.title + ": " + stripHtmlText(x.snippet || "", 300));
+  return rows.length ? "Wikipedia search results:\n" + rows.join("\n") : "No web results for that query.";
+}
+async function execWebFetch(url) {
+  if (!isFetchableUrl(url)) throw new Error("invalid or non-http(s) URL");
+  const r = await fetchTimeout(url, 20000);
+  if (!r.ok) throw new Error("fetch failed: HTTP " + r.status);
+  let text = "";
+  if (r.body && r.body.getReader) {
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    const parts = []; let len = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value); len += value.byteLength;
+      if (len > 262144) { try { await reader.cancel(); } catch (e) {} break; }
+    }
+    const all = new Uint8Array(len); let off = 0;
+    for (const p of parts) { all.set(p, off); off += p.byteLength; }
+    text = dec.decode(all);
+  } else text = await r.text();
+  return stripHtmlText(text, 12000) || "(no readable text on the page)";
+}
+async function execToolCall(tc) {
+  const name = tc.function && tc.function.name;
+  const args = parseToolArgs(tc.function && tc.function.arguments);
+  if (!args) return "Error: tool arguments were not valid JSON.";
+  if (name === "web_search") {
+    const q = String(args.query || "").trim();
+    if (!q) return "Error: query is required.";
+    return await execWebSearch(q);
+  }
+  if (name === "web_fetch") return await execWebFetch(String(args.url || ""));
+  return "Error: unknown tool " + name;
+}
+
 // ------------------------------------------------------------- sending (SSE stream)
 async function send() {
   if (busy) return;
@@ -1128,25 +1216,31 @@ async function generate(asst, view, alreadyInHistory) {
   $("send").hidden = true; $("stop").hidden = false; $("usage").textContent = "";
   status("generating…");
 
-  const payload = { stream: true, messages: [], temperature: parseFloat($("temp").value) || 0 };
+  const basePayload = { stream: true, messages: [], temperature: parseFloat($("temp").value) || 0 };
   const tp = parseFloat($("topp").value);
-  if (tp > 0 && tp <= 1) payload.top_p = tp;
-  if (settings.system.trim()) payload.messages.push({ role: "system", content: settings.system });
-  for (const m of history) payload.messages.push(payloadMessage(m));
-  if (model) payload.model = model;
+  if (tp > 0 && tp <= 1) basePayload.top_p = tp;
+  if (settings.system.trim()) basePayload.messages.push({ role: "system", content: settings.system });
+  for (const m of history) basePayload.messages.push(payloadMessage(m));
+  if (model) basePayload.model = model;
   const mt = parseInt($("maxtok").value, 10);
-  if (mt > 0) payload.max_tokens = mt;
+  if (mt > 0) basePayload.max_tokens = mt;
   const eff = $("effort").value;
-  if (eff) payload.reasoning_effort = eff;  // "" = server default (thinking on for Qwen4/Inkling-2)
+  if (eff) basePayload.reasoning_effort = eff;  // "" = server default (thinking on for Qwen4/Inkling-2)
+  const webOn = $("webtools").checked;
+  if (webOn) basePayload.tools = webToolDefs();
 
   let usage = null, timings = null, errMsg = null, stopped = false, sawDone = false;
   const t0 = performance.now();
   let firstAt = null;
   try {
+   let toolRounds = 0;
+   for (;;) {
+    sawDone = false; usage = null; timings = null;
+    const toolMap = new Map();
     const r = await fetch("/v1/chat/completions", {
       method: "POST", signal: controller.signal,
       headers: { "Content-Type": "application/json", ...headers() },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(basePayload),
     });
     if (r.status === 401) { $("keyform").hidden = false; throw new Error("waiting for an API key (see above)"); }
     if (!r.ok) {
@@ -1199,11 +1293,46 @@ async function generate(asst, view, alreadyInHistory) {
           if (view.reason && !view.reasonTouched && thinkingMode() === "auto") view.reason.open = false;
         }
         if (d.tool_calls && d.tool_calls.length) {
-          const tc = d.tool_calls[0], nm = tc.function && tc.function.name;
-          if (nm) { view.note.hidden = false; view.note.textContent = "[tool call: " + nm + "]"; }
+          for (const tc of d.tool_calls) {
+            const idx = tc.index != null ? tc.index : toolMap.size;
+            const cur = toolMap.get(idx) || { id: "", type: "function", function: { name: "", arguments: "" } };
+            if (tc.id) cur.id = tc.id;
+            if (tc.function) {
+              if (tc.function.name) cur.function.name += tc.function.name;
+              if (tc.function.arguments) cur.function.arguments += tc.function.arguments;
+            }
+            toolMap.set(idx, cur);
+            view.note.hidden = false;
+            view.note.textContent = "[tool call: " + (cur.function.name || "…") + "]";
+          }
         }
       }
     }
+    if (epoch !== genEpoch) break;
+    const calls = [...toolMap.entries()].sort((a, b) => a[0] - b[0]).map(e => e[1]).filter(c => c.id && c.function.name);
+    if (calls.length && webOn && !errMsg && !stopped && toolRounds < 3) {
+      toolRounds++;
+      // Ephemeral within this turn: tool exchange lives only in basePayload, not in stored history.
+      basePayload.messages.push({ role: "assistant", content: asst.content || "", tool_calls: calls });
+      for (const c of calls) {
+        const nm = c.function.name;
+        view.note.hidden = false;
+        view.note.textContent = "[tool: " + nm + " — running in browser…]";
+        let result;
+        try { result = await execToolCall(c); }
+        catch (e) { result = "Error: " + (e.message || e); }
+        basePayload.messages.push({ role: "tool", tool_call_id: c.id, content: String(result).slice(0, 14000) });
+        view.note.textContent = "[tool: " + nm + " done (" + String(result).length + " chars)]";
+      }
+      status("using tool result…");
+      continue;
+    }
+    if (calls.length && toolRounds >= 3 && !errMsg) {
+      view.note.hidden = false;
+      view.note.textContent = "[tool rounds exhausted — continuing without more tools]";
+    }
+    break;
+   }
   } catch (e) {
     if (e.name === "AbortError") stopped = true; else errMsg = e.message || String(e);
   } finally {
@@ -1398,11 +1527,13 @@ buildPresetOptions("");
 // restore settings + conversation, then ask the server who it serves
 $("sys").value = settings.system; $("temp").value = settings.temp; $("topp").value = settings.topp || "0.95";
 $("maxtok").value = settings.maxtok; $("effort").value = settings.effort; $("thinking").value = settings.thinking || "auto";
+$("webtools").checked = !!settings.webtools;
+$("webtools").addEventListener("change", save);
 try { const draft = localStorage.getItem("smalltide-chat-draft"); if (draft) $("input").value = draft; } catch (e) {}
 for (const m of history) renderMessage(m, true);
 rebuildOutline();
 if (history.length) $("empty").hidden = true;
-if (window.matchMedia("(min-width: 981px)").matches) $("guide").open = true;  // sidebar layout: start unfolded
+// Guide stays collapsed at start; the prompt outline auto-unfolds on wide screens (rebuildOutline).
 
 async function loadModel() {
   try {
