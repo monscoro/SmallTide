@@ -51,10 +51,10 @@ const ctx = { TextDecoder, TextEncoder, URL };  // vm contexts don't inherit Nod
 vm.createContext(ctx);
 vm.runInContext(
   script.slice(PURE_START, PURE_END) +
-    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, stripHtmlText, parseToolArgs, webToolDefs };",
+    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, stripHtmlText, parseToolArgs, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch };",
   ctx
 );
-const { md, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, stripHtmlText, parseToolArgs, webToolDefs } = ctx.__api;
+const { md, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, stripHtmlText, parseToolArgs, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch } = ctx.__api;
 
 // ---------------------------------------------------------------- markdown
 t("markdown: headings, bold, lists, inline code", () => {
@@ -226,7 +226,27 @@ t("web tool helpers: URL validation, HTML stripping, args parsing, definitions",
   assert(stripHtmlText("<p>" + "a".repeat(50) + "</p>", 10).endsWith("…[truncated]"), "length cap");
   eqJson(parseToolArgs('{"url":"https://example.com"}'), { url: "https://example.com" });
   assert.strictEqual(parseToolArgs("not json"), null);
-  eqJson(webToolDefs().map(d => d.function.name), ["web_search", "web_fetch"]);
+  eqJson(webToolDefs().map(d => d.function.name), ["research_request", "web_fetch"]);
+  eqJson(normSources(["papers", "hn", "papers", "bogus"]), ["papers", "hn"]);
+  eqJson(normSources([]), ["web", "hn", "papers", "archive"]);
+  eqJson(normSources(undefined), ["web", "hn", "papers", "archive"]);
+  assert(combineResearch([{ source: "hn", text: "H" }, { source: "papers", text: "P" }]) === "== hn ==\nH\n\n== papers ==\nP", "combined sections labelled");
+  assert.strictEqual(jinaFallbackUrl("https://example.com/a"), "https://r.jina.ai/https://example.com/a");
+  assert.strictEqual(jinaFallbackUrl("javascript:alert(1)"), null);
+});
+
+t("archive helpers: search result formatting", () => {
+  const txt = archiveSearchText({ response: { numFound: 2, docs: [{ identifier: "abc", title: "Apollo 11", date: "2019", mediatype: "texts", description: "<p>Landing</p>" }] } });
+  assert(txt.includes("2 found") && txt.includes("Apollo 11") && txt.includes("https://archive.org/details/abc") && txt.includes("Landing"), txt);
+  assert.strictEqual(archiveSearchText({}), "No archive.org results.");
+});
+
+t("hnFormat/openAlexText: structured current rankings + scholarly metadata", () => {
+  const hn = hnFormat([{ id: 42, title: "Some Story", url: "https://example.com/s", score: 123, by: "alice", time: 1700000000 }], "top");
+  assert(hn.includes("Hacker News top stories") && hn.includes("Some Story (123 pts, by alice, 2023-11-14)") && hn.includes("https://example.com/s"), hn);
+  const oa = openAlexText({ meta: { count: 7 }, results: [{ title: "Deep Paper", publication_year: 2024, doi: "https://doi.org/10.1/x", open_access: { oa_url: "https://oa.example/x.pdf" }, authorships: [{ author: { display_name: "Ada Lovelace" } }, { author: { display_name: "Alan Turing" } }] }] });
+  assert(oa.includes("7 works found") && oa.includes("Deep Paper (2024)") && oa.includes("Ada Lovelace") && oa.includes("doi.org/10.1/x") && oa.includes("oa.example"), oa);
+  assert.strictEqual(openAlexText({ results: [] }), "No OpenAlex works found.");
 });
 
 t("importNormalize: OpenAI style, system dropped, only data: images kept", () => {

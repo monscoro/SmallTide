@@ -289,6 +289,9 @@ mod tests {
         // Opt-in browser web tools (search/fetch executed client-side).
         assert!(CHAT_PAGE.contains("id=\"webtools\""));
         assert!(CHAT_PAGE.contains("web_fetch"));
+        assert!(CHAT_PAGE.contains("execArchiveSearch"));
+        assert!(CHAT_PAGE.contains("r.jina.ai"));
+        assert!(CHAT_PAGE.contains("research_request"));
         assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
     }
 
