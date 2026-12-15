@@ -74,6 +74,17 @@ details.data summary { cursor: pointer; font-variant: small-caps; letter-spacing
 #keyform input { background: var(--page); border: 1px solid var(--rule-2); border-radius: 4px; padding: 2px 7px; width: 22ch; font-size: 13px; }
 #keyform button { background: none; border: 1px solid var(--rule-2); border-radius: 12px; padding: 1px 10px; cursor: pointer; font-style: italic; font-size: 13px; }
 
+#attachTray { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 2px 0; }
+.chip { display: inline-flex; align-items: center; gap: 7px; background: var(--panel); border: 1px solid var(--rule-2);
+        border-radius: 14px; padding: 2px 6px 2px 4px; font-size: 12.5px; color: var(--ink-2); max-width: 100%; }
+.chip img { width: 26px; height: 26px; object-fit: cover; border-radius: 50%; }
+.chip .sz { color: var(--faint); }
+.chip button { background: none; border: 0; cursor: pointer; color: var(--muted); padding: 0 4px; }
+.chip button:hover { color: var(--ink); }
+body.dragging #composer { outline: 1.5px dashed var(--load); outline-offset: 4px; }
+.msg .imgs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.msg .imgs img { max-width: 320px; max-height: 220px; border: 1px solid var(--rule-2); border-radius: 6px; }
+
 #composer { display: flex; gap: 8px; align-items: flex-end; border-top: 1px solid var(--rule); padding-top: 10px; }
 #input { flex: 1; background: var(--panel); border: 1px solid var(--rule-2); border-radius: 6px; padding: 8px 11px;
          resize: none; max-height: 38vh; line-height: 1.45; }
@@ -104,7 +115,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
   </header>
 
   <main id="messages" aria-live="polite">
-    <div id="empty">Ask the served model anything.<br>Enter sends, Shift+Enter adds a line.</div>
+    <div id="empty">Ask the served model anything.<br>Enter sends, Shift+Enter adds a line.<br>Attach text files or images with <i>attach</i>, drag &amp; drop, or paste.</div>
   </main>
 
   <details class="data" id="settings">
@@ -131,7 +142,11 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
     <input id="keyin" type="password" autocomplete="off"><button>use key</button>
   </form>
 
+  <div id="attachTray" hidden></div>
+
   <div id="composer">
+    <input type="file" id="file" multiple hidden accept="image/*,.txt,.md,.markdown,.json,.csv,.log,.xml,.yaml,.yml,.toml,.ini,.py,.js,.ts,.rs,.c,.h,.cpp,.java,.sh,.ps1,.rst,text/plain,text/markdown,application/json,text/csv">
+    <button type="button" class="pill" id="attach" title="Attach text files or images (or drag &amp; drop / paste)">attach</button>
     <textarea id="input" rows="1" placeholder="Message the model…" aria-label="Message"></textarea>
     <button type="button" class="pill" id="send">send</button>
     <button type="button" class="pill" id="stop" hidden>stop</button>
@@ -189,8 +204,24 @@ function md(src) {  // fenced code blocks first, prose through mdBlock
   return out;
 }
 
+// ------------------------------------------------------------- attachments (pure helpers, unit-tested)
+const VISION_MODELS = new Set(["inkling-2-mini", "qwen4-35b-a3b"]);  // GLM-5 server takes text only
+function withTextAttachments(text, atts) {
+  const texts = (atts || []).filter(a => a.kind === "text");
+  if (!texts.length) return text;
+  return text + texts.map(a => "\n\n--- attached file: " + a.name + " ---\n" + a.text).join("") + "\n\n--- end attached files ---";
+}
+function payloadMessage(m) {
+  if (m.images && m.images.length) {
+    const content = [{ type: "text", text: m.content || "" }];
+    for (const u of m.images) content.push({ type: "image_url", image_url: { url: u } });
+    return { role: m.role, content };
+  }
+  return { role: m.role, content: m.content };
+}
+
 // ------------------------------------------------------------- state
-let history = [], model = null, busy = false, controller = null;
+let history = [], attachments = [], model = null, busy = false, controller = null;
 const settings = { system: "", temp: "0.6", maxtok: "", effort: "none" };
 try {
   const saved = JSON.parse(localStorage.getItem("smalltide-chat") || "null");
@@ -202,7 +233,13 @@ try {
 function save() {
   settings.system = $("sys").value; settings.temp = $("temp").value;
   settings.maxtok = $("maxtok").value; settings.effort = $("effort").value;
-  try { localStorage.setItem("smalltide-chat", JSON.stringify({ history, settings })); } catch (e) {}
+  try { localStorage.setItem("smalltide-chat", JSON.stringify({ history, settings })); }
+  catch (e) {  // quota: keep everything except image data (current session still has it)
+    try {
+      const stripped = history.map(m => m.images && m.images.length ? Object.assign({}, m, { images: [], imageCount: m.images.length }) : m);
+      localStorage.setItem("smalltide-chat", JSON.stringify({ history: stripped, settings }));
+    } catch (e2) {}
+  }
 }
 function status(msg, bad) { const s = $("status"); s.textContent = msg; s.className = bad ? "bad" : ""; }
 const nearBottom = () => { const m = $("messages"); return m.scrollHeight - m.scrollTop - m.clientHeight < 140; };
@@ -237,6 +274,20 @@ function renderMessage(m, final) {
   if (final && m.role === "assistant") text.innerHTML = md(m.content || "");
   else text.textContent = m.content || "";
   body.appendChild(text);
+  if (m.images && m.images.length) {
+    const wrap = document.createElement("div"); wrap.className = "imgs";
+    for (const u of m.images) {
+      if (!u) continue;
+      const im = document.createElement("img"); im.src = u; im.alt = "attached image";
+      wrap.appendChild(im);
+    }
+    if (wrap.childNodes.length) body.appendChild(wrap);
+  }
+  if (m.imageCount) {
+    const dropped = document.createElement("div"); dropped.className = "toolnote";
+    dropped.textContent = "[" + m.imageCount + " image(s) not kept in browser storage]";
+    body.appendChild(dropped);
+  }
   const note = document.createElement("div"); note.className = "toolnote"; note.hidden = true;
   body.appendChild(note);
   el.append(meta, body);
@@ -252,14 +303,78 @@ function renderError(msg) {
   return el;
 }
 
+// ------------------------------------------------------------- attachments
+const visionOk = () => !model || VISION_MODELS.has(model);
+const fmtSize = n => n < 1024 ? n + " B" : n < 1024 * 1024 ? Math.round(n / 1024) + " KB" : (n / 1048576).toFixed(1) + " MB";
+async function imageAttachment(f) {
+  const url = URL.createObjectURL(f);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im); im.onerror = () => reject(new Error("the browser could not decode it"));
+      im.src = url;
+    });
+    // Downscale before encoding: ~1.6 MP keeps the payload (and localStorage) sane;
+    // the server additionally caps by its vision-token budget.
+    const MAX_AREA = 1600 * 1024, MAX_DIM = 1920;
+    let w = img.naturalWidth, h = img.naturalHeight;
+    const scale = Math.min(1, MAX_DIM / Math.max(w, h), Math.sqrt(MAX_AREA / Math.max(w * h, 1)));
+    w = Math.max(1, Math.round(w * scale)); h = Math.max(1, Math.round(h * scale));
+    const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+    cv.getContext("2d").drawImage(img, 0, 0, w, h);
+    const type = f.type === "image/png" ? "image/png" : "image/jpeg";
+    return { kind: "image", name: f.name, dataUrl: cv.toDataURL(type, 0.85) };
+  } finally { URL.revokeObjectURL(url); }
+}
+async function addFiles(list) {
+  for (const f of Array.from(list || [])) {
+    try {
+      if (f.type.startsWith("image/")) {
+        if (!visionOk()) { status("the served model (" + (model || "?") + ") takes no images", true); continue; }
+        attachments.push(await imageAttachment(f));
+      } else {
+        if (f.size > 1024 * 1024) { status(f.name + ": text attachments are limited to 1 MB", true); continue; }
+        const head = await f.slice(0, 8192).text();
+        if (head.includes("\0")) { status(f.name + ": looks binary — attach text files or images", true); continue; }
+        attachments.push({ kind: "text", name: f.name, text: await f.text() });
+      }
+    } catch (e) { status("could not read " + f.name + ": " + (e.message || e), true); }
+  }
+  renderAttachments();
+}
+function renderAttachments() {
+  const tray = $("attachTray");
+  tray.innerHTML = "";
+  tray.hidden = !attachments.length;
+  attachments.forEach((a, i) => {
+    const chip = document.createElement("span"); chip.className = "chip";
+    if (a.kind === "image") {
+      const im = document.createElement("img"); im.src = a.dataUrl; im.alt = "";
+      chip.appendChild(im);
+    }
+    const nm = document.createElement("span"); nm.textContent = a.name;
+    const sz = document.createElement("span"); sz.className = "sz";
+    sz.textContent = fmtSize(a.kind === "image" ? Math.round(a.dataUrl.length * 0.75) : a.text.length);
+    const rm = document.createElement("button"); rm.type = "button"; rm.textContent = "×";
+    rm.title = "remove attachment"; rm.setAttribute("aria-label", "remove " + a.name);
+    rm.addEventListener("click", () => { attachments.splice(i, 1); renderAttachments(); });
+    chip.append(nm, sz, rm);
+    tray.appendChild(chip);
+  });
+}
+
 // ------------------------------------------------------------- sending (SSE stream)
 async function send() {
   if (busy) return;
   const text = $("input").value.trim();
-  if (!text) return;
+  if (!text && !attachments.length) return;
   save();
-  history.push({ role: "user", content: text });
-  renderMessage(history[history.length - 1], true);
+  const userMsg = { role: "user", content: withTextAttachments(text, attachments) };
+  const imgs = attachments.filter(a => a.kind === "image").map(a => a.dataUrl);
+  if (imgs.length) userMsg.images = imgs;
+  attachments = []; renderAttachments();
+  history.push(userMsg);
+  renderMessage(userMsg, true);
   $("input").value = ""; autosize(); save(); toBottom();
 
   const asst = { role: "assistant", content: "", reasoning: "" };
@@ -270,7 +385,7 @@ async function send() {
 
   const payload = { stream: true, messages: [], temperature: parseFloat($("temp").value) || 0 };
   if (settings.system.trim()) payload.messages.push({ role: "system", content: settings.system });
-  for (const m of history) payload.messages.push({ role: m.role, content: m.content });
+  for (const m of history) payload.messages.push(payloadMessage(m));
   if (model) payload.model = model;
   const mt = parseInt($("maxtok").value, 10);
   if (mt > 0) payload.max_tokens = mt;
@@ -366,9 +481,21 @@ $("input").addEventListener("keydown", ev => {
 });
 $("send").addEventListener("click", send);
 $("stop").addEventListener("click", () => { if (controller) controller.abort(); });
+$("attach").addEventListener("click", () => $("file").click());
+$("file").addEventListener("change", ev => { addFiles(ev.target.files); ev.target.value = ""; });
+document.addEventListener("dragover", ev => { ev.preventDefault(); document.body.classList.add("dragging"); });
+document.addEventListener("dragleave", ev => { if (!ev.relatedTarget) document.body.classList.remove("dragging"); });
+document.addEventListener("drop", ev => {
+  ev.preventDefault(); document.body.classList.remove("dragging");
+  if (ev.dataTransfer && ev.dataTransfer.files.length) addFiles(ev.dataTransfer.files);
+});
+document.addEventListener("paste", ev => {
+  const fs = ev.clipboardData && ev.clipboardData.files;
+  if (fs && fs.length) { ev.preventDefault(); addFiles(fs); }
+});
 $("newchat").addEventListener("click", () => {
   if (controller) controller.abort();
-  history = []; save();
+  history = []; attachments = []; renderAttachments(); save();
   $("messages").querySelectorAll(".msg").forEach(el => el.remove());
   $("empty").hidden = false; $("usage").textContent = "";
   $("input").focus();
