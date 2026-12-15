@@ -107,6 +107,12 @@ dl.guide dd { margin: 0; color: var(--ink-2); }
 .tl-item.run { border-left-color: var(--read); }
 .tl-item.error { border-left-color: var(--miss); color: var(--ink-2); }
 .tl-item.done { border-left-color: var(--load); }
+.tl-item.image { border-left-color: var(--read); }
+.tl-imgwrap { margin-top: 6px; }
+.tl-thumb { display: block; max-width: 100%; max-height: 180px; width: auto; height: auto;
+            border: 1px solid var(--rule-2); border-radius: 4px; background: var(--field-lo); }
+.tl-actions { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; align-items: baseline; }
+.tl-state { color: var(--faint); font-style: italic; font-size: 12px; }
 .toollogfoot { padding: 0 0 4px; }
 .ol-item { display: block; width: 100%; text-align: left; background: none; border: 0; border-left: 2px solid var(--rule);
            padding: 4px 8px; cursor: pointer; color: var(--ink-2); font-size: 13px;
@@ -253,7 +259,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
       </select>
       <label>web tools</label>
       <div class="toolopts">
-        <label class="toolline"><input id="webtools" type="checkbox"> <b>web search + fetch</b> — DuckDuckGo search and reading a public page by URL (web_search, web_fetch)</label>
+        <label class="toolline"><input id="webtools" type="checkbox"> <b>web search + fetch</b> — DuckDuckGo search, reading a public page by URL, and staging web images for your approval (web_search, web_fetch, web_image_fetch)</label>
         <label class="toolline"><input id="deeptools" type="checkbox"> <b>deep research (extra)</b> — Hacker News, OpenAlex papers, Internet Archive, Wikipedia (research_request)</label>
         <div class="toolhint">Two independent opt-ins, both off by default and neither part of a preset: the standard web tools work as a pair, the deep-research sources are a separate extra switch. The model only sees the tools you enable; this browser executes them. Queries/URLs go to the chosen provider, a CORS-blocked fetch falls back to r.jina.ai, and literal local/private IPs are refused (DNS resolution and redirects to them are not checked). Stop cancels running tools. See the guide for details.</div>
       </div>
@@ -287,7 +293,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
       <div><dt>storage &amp; privacy</dt><dd>This page stores the conversation, settings and input draft only in this browser's localStorage (the API key lives in sessionStorage, shared with /expert-map). With web tools off, the only network traffic goes to this SmallTide server; with them on, the third-party requests described below also leave the machine.</dd></div>
       <div><dt>prompts list</dt><dd>Above this guide (right column on wide screens): every prompt you sent, shortened. Click one to jump to that point in the conversation; hovering highlights the message there. The list follows your scroll position.</dd></div>
       <div><dt>tool activity</dt><dd>Under the prompts list: a live log of browser-executed tool calls (round, tool, arguments, result size/duration, errors, cancellations). It unfolds on wide screens when the first call happens, keeps the last 80 entries of this page session, and is not stored in or exported with the conversation; use its clear button to empty it.</dd></div>
-      <div><dt>web tools (opt-in)</dt><dd>Two independent switches, both off by default; the model only gets definitions for what you enable, and this browser executes them. “web search + fetch” is the standard pair: web_search (DuckDuckGo Instant Answer) and web_fetch (read a public http(s) page, strip markup; literal loopback, link-local and private IP addresses are blocked, but any public URL is allowed — a browser cannot check DNS resolution or redirect targets, so a hostname that resolves (or redirects) to a local address is not caught). “deep research” is a separate extra switch for the research_request dispatch: hn (current Hacker News front page via Firebase), papers (OpenAlex metadata with DOI/open-access links), archive (Internet Archive collection) and wikipedia (Wikipedia article search); several sources run in parallel in one call. Results are size-capped, shown as “[tool: …]” under the answer and in the tool activity log, and the exchange lives only within that turn (later turns do not re-send fetched pages). Stop, new chat or import cancels running tool fetches too. After three tool rounds the page makes one final request without tool definitions so the model answers from the results it already has, instead of stopping. Privacy: the model chooses the queries and URLs, so those strings — and anything from your chat that they quote — go to the chosen provider (DuckDuckGo, Firebase, OpenAlex, archive.org, Wikipedia); on a CORS-blocked fetch r.jina.ai sees the URL. Fetched text is untrusted input: a page can contain instructions aimed at the model; nothing is applied automatically, but verify tool-derived claims. Archived page contents cannot be fetched from the browser (archive.org sends no CORS headers on its snapshot/download hosts, public reader proxies block that domain) — open a snapshot manually and attach its text or a screenshot instead. hn/papers add live ranking and structured DOI/OA metadata over plain web snippets. Neither toggle is part of a preset.</dd></div>
+      <div><dt>web tools (opt-in)</dt><dd>Two independent switches, both off by default; the model only gets definitions for what you enable, and this browser executes them. “web search + fetch” is the standard group: web_search (DuckDuckGo Instant Answer), web_fetch (read a public http(s) page, strip markup; literal loopback, link-local and private IP addresses are blocked, but any public URL is allowed — a browser cannot check DNS resolution or redirect targets, so a hostname that resolves (or redirects) to a local address is not caught) and web_image_fetch (fetch a public PNG/JPEG/WebP/GIF image and stage it in the tool activity log with a preview; the model does not see it until you click attach there, which moves it into the attachment tray for your next message — discard leaves it unsent). “deep research” is a separate extra switch for the research_request dispatch: hn (current Hacker News front page via Firebase), papers (OpenAlex metadata with DOI/open-access links), archive (Internet Archive collection) and wikipedia (Wikipedia article search); several sources run in parallel in one call. Results are size-capped, shown as “[tool: …]” under the answer and in the tool activity log, and the exchange lives only within that turn (later turns do not re-send fetched pages). Stop, new chat or import cancels running tool fetches too. After three tool rounds the page makes one final request without tool definitions so the model answers from the results it already has, instead of stopping. Privacy: the model chooses the queries and URLs, so those strings — and anything from your chat that they quote — go to the chosen provider (DuckDuckGo, Firebase, OpenAlex, archive.org, Wikipedia); on a CORS-blocked fetch r.jina.ai sees the URL. Fetched text is untrusted input: a page can contain instructions aimed at the model; nothing is applied automatically, but verify tool-derived claims. Archived page contents cannot be fetched from the browser (archive.org sends no CORS headers on its snapshot/download hosts, public reader proxies block that domain) — open a snapshot manually and attach its text or a screenshot instead. hn/papers add live ranking and structured DOI/OA metadata over plain web snippets. Neither toggle is part of a preset.</dd></div>
       <div><dt>keys</dt><dd>Enter sends · Shift+Enter adds a line · Ctrl/Cmd+K focuses the input · Ctrl+Shift+O starts a new chat</dd></div>
     </dl>
   </details>
@@ -790,6 +796,7 @@ function webToolDefs(webOn, deepOn) {
   if (webOn) {
     out.push({ type: "function", function: { name: "web_search", description: "Search the web for current information (DuckDuckGo Instant Answer). Returns a short text summary with source URLs.", parameters: { type: "object", properties: { query: { type: "string", description: "Search query" } }, required: ["query"] } } });
     out.push({ type: "function", function: { name: "web_fetch", description: "Fetch a public http(s) page and return its readable text (scripts/styles stripped, length-capped). Literal local/private IP addresses are blocked (DNS/redirect targets are not checked); a CORS-blocked fetch falls back to a reader proxy.", parameters: { type: "object", properties: { url: { type: "string", description: "Absolute public http(s) URL" } }, required: ["url"] } } });
+    out.push({ type: "function", function: { name: "web_image_fetch", description: "Fetch a public http(s) image (PNG/JPEG/WebP/GIF). The image is shown to the user in the tool activity log and is NOT sent to you automatically; the user must attach it there before you can see it in a later message.", parameters: { type: "object", properties: { url: { type: "string", description: "Absolute public http(s) image URL" } }, required: ["url"] } } });
   }
   if (deepOn) out.push({ type: "function", function: { name: "research_request", description: "Search deep-research sources in parallel and return combined, labelled sections. Sources: hn = current Hacker News front page, ranked with scores (query-independent); papers = OpenAlex scholarly works (title/year/authors/DOI/open-access URL); archive = Internet Archive collection (books/audio/film/texts); wikipedia = Wikipedia article search (titles and snippets). Pass one source for targeted lookups or several for a broad sweep.", parameters: { type: "object", properties: { query: { type: "string", description: "Search query (ignored for the hn section)" }, sources: { type: "array", items: { type: "string", enum: ["hn", "papers", "archive", "wikipedia"] }, description: "Sources to query in parallel (default: all four)" } }, required: ["query"] } } });
   return out;
@@ -847,6 +854,19 @@ function isFetchableUrl(u) {
     const x = new URL(u);
     return (x.protocol === "http:" || x.protocol === "https:") && !isNonPublicHost(x.hostname);
   } catch (e) { return false; }
+}
+function webImageType(contentType) {  // supported raster types for web_image_fetch (SVG deliberately excluded)
+  const ct = String(contentType || "").split(";")[0].trim().toLowerCase();
+  return ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(ct) ? ct : null;
+}
+function webImageName(url) {
+  try {
+    const base = decodeURIComponent(new URL(url).pathname.split("/").filter(Boolean).pop() || "");
+    return base.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80) || "web-image";
+  } catch (e) { return "web-image"; }
+}
+function webSourceHost(url) {
+  try { return new URL(url).hostname || String(url); } catch (e) { return "web"; }
 }
 function stripHtmlText(html, maxLen) {
   let s = String(html || "");
@@ -1027,7 +1047,7 @@ function jumpToPrompt(m) {
   setTimeout(() => el.classList.remove("flash"), 1400);
 }
 // ------------------------------------------------------------- tool activity log (right column, session-only)
-let toolLog = [];
+let toolLog = [], toolLogSeq = 0;
 function renderToolLog() {
   const list = $("toolLogList"), det = $("toolLogDetails");
   if (!list || !det) return;
@@ -1038,6 +1058,35 @@ function renderToolLog() {
     li.className = "tl-item " + e.kind;
     const t = document.createElement("span"); t.className = "tl-time"; t.textContent = e.stamp;
     li.append(t, document.createTextNode(e.text));
+    if (e.kind === "image" && e.state === "sent") {
+      const st = document.createElement("span"); st.className = "tl-state";
+      st.textContent = "sent with your last message";
+      li.append(document.createElement("br"), st);
+    } else if (e.kind === "image" && e.state !== "discarded" && e.dataUrl) {
+      const wrap = document.createElement("div"); wrap.className = "tl-imgwrap";
+      const im = document.createElement("img"); im.className = "tl-thumb"; im.src = e.dataUrl; im.alt = e.name || "web image";
+      wrap.appendChild(im);
+      const acts = document.createElement("div"); acts.className = "tl-actions";
+      const mkBtn = (label, title, fn) => {
+        const b = document.createElement("button"); b.type = "button"; b.className = "pill";
+        b.textContent = label; b.title = title; b.addEventListener("click", fn); return b;
+      };
+      if (e.state === "attached") {
+        const st = document.createElement("span"); st.className = "tl-state";
+        st.textContent = "in the attachment tray — sent with your next message";
+        acts.append(st, mkBtn("remove", "remove this image from the attachment tray", () => toggleStagedImage(e.id)));
+      } else {
+        acts.append(
+          mkBtn("attach", "attach this image from " + (e.url || "the web") + " (sent to the model with your next message)", () => toggleStagedImage(e.id)),
+          mkBtn("discard", "discard this image without sending it", () => discardStagedImage(e.id)));
+      }
+      wrap.appendChild(acts);
+      li.appendChild(wrap);
+    } else if (e.kind === "image" && e.state === "discarded") {
+      const st = document.createElement("span"); st.className = "tl-state";
+      st.textContent = "discarded — not sent";
+      li.append(document.createElement("br"), st);
+    }
     list.appendChild(li);
   }
   det.hidden = !toolLog.length;
@@ -1046,12 +1095,45 @@ function renderToolLog() {
   if (toolLog.length && wasHidden && window.matchMedia("(min-width: 981px)").matches) det.open = true;
   list.scrollTop = list.scrollHeight;
 }
-function logTool(kind, text) {
+function logTool(kind, text, extra) {
   const d = new Date();
   const stamp = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0") + ":" + String(d.getSeconds()).padStart(2, "0");
-  toolLog.push({ kind, text, stamp });
+  const entry = Object.assign({ id: ++toolLogSeq, kind, text, stamp }, extra || {});
+  toolLog.push(entry);
   if (toolLog.length > 80) toolLog.splice(0, toolLog.length - 80);
   renderToolLog();
+  return entry;
+}
+function stagedEntry(id) { return toolLog.find(e => e.id === id); }
+function toggleStagedImage(id) {
+  const e = stagedEntry(id);
+  if (!e || e.kind !== "image" || !e.dataUrl) return;
+  if (e.state === "attached") {
+    const i = attachments.findIndex(a => a.kind === "image" && a.dataUrl === e.dataUrl);
+    if (i >= 0) attachments.splice(i, 1);
+    renderAttachments();
+    e.state = "pending";
+  } else {
+    if (!visionOk()) { status("the served model (" + (model || "?") + ") takes no images", true); return; }
+    attachments.push({ kind: "image", name: e.name || "web-image", dataUrl: e.dataUrl, sourceUrl: e.url || "" });
+    renderAttachments();
+    e.state = "attached";
+  }
+  renderToolLog();
+}
+function discardStagedImage(id) {
+  const e = stagedEntry(id);
+  if (!e) return;
+  if (e.state === "attached") {
+    const i = attachments.findIndex(a => a.kind === "image" && a.dataUrl === e.dataUrl);
+    if (i >= 0) attachments.splice(i, 1);
+    renderAttachments();
+  }
+  e.state = "discarded"; e.dataUrl = null;
+  renderToolLog();
+}
+function stageWebImage(dataUrl, name, url) {
+  return logTool("image", "web_image_fetch: staged for your approval — source: " + url, { dataUrl, name, url, state: "pending" });
 }
 function clearToolLog() { toolLog = []; renderToolLog(); }
 function rebuildOutline() {
@@ -1289,7 +1371,15 @@ function renderAttachments() {
     const rm = document.createElement("button"); rm.type = "button"; rm.textContent = "×";
     rm.title = "remove attachment"; rm.setAttribute("aria-label", "remove " + a.name);
     rm.addEventListener("click", () => { attachments.splice(i, 1); renderAttachments(); });
-    chip.append(nm, sz, rm);
+    const parts = [nm];
+    if (a.sourceUrl) {  // web-fetched image: keep its origin visible in the tray, not just the file name
+      chip.title = "Fetched from " + a.sourceUrl;
+      const src = document.createElement("span"); src.className = "sz";
+      src.textContent = webSourceHost(a.sourceUrl); src.title = a.sourceUrl;
+      parts.push(src);
+    }
+    parts.push(sz, rm);
+    chip.append(...parts);
     tray.appendChild(chip);
   });
 }
@@ -1369,6 +1459,40 @@ async function execWebFetch(url, signal) {
     throw e;
   }
 }
+async function readCappedBytes(r, maxBytes) {  // read at most maxBytes, then cancel + fail
+  if (!r.body || !r.body.getReader) {
+    const buf = new Uint8Array(await r.arrayBuffer());
+    if (buf.byteLength > maxBytes) throw new Error("image too large (>" + Math.round(maxBytes / 1048576) + " MB)");
+    return buf;
+  }
+  const reader = r.body.getReader();
+  const parts = []; let len = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value); len += value.byteLength;
+    if (len > maxBytes) { try { await reader.cancel(); } catch (e) {} throw new Error("image too large (>" + Math.round(maxBytes / 1048576) + " MB)"); }
+  }
+  const all = new Uint8Array(len); let off = 0;
+  for (const p of parts) { all.set(p, off); off += p.byteLength; }
+  return all;
+}
+async function execWebImageFetch(url, signal) {
+  if (!isFetchableUrl(url)) throw new Error("invalid or non-public http(s) URL");
+  if (!visionOk()) throw new Error("the served model takes no images — image not fetched");
+  const r = await fetchTimeout(url, 20000, null, signal);
+  if (!r.ok) throw new Error("image fetch failed: HTTP " + r.status);
+  const ct = webImageType(r.headers.get("content-type"));
+  if (!ct) throw new Error("not a supported image (content-type: " + (r.headers.get("content-type") || "?") + ")");
+  const declared = parseInt(r.headers.get("content-length") || "", 10);
+  if (declared > 12 * 1024 * 1024) throw new Error("image too large (>12 MB)");
+  const bytes = await readCappedBytes(r, 12 * 1024 * 1024);
+  const file = new File([bytes], webImageName(url), { type: ct });
+  const att = await imageAttachment(file);  // downscale + re-encode (strips metadata), same pipeline as manual attach
+  stageWebImage(att.dataUrl, att.name, url);
+  return "Image fetched and shown to the user in the tool activity log for approval; it has NOT been sent to you. " +
+         "Tell the user it is ready there and ask them to attach it and ask again if they want you to look at it.";
+}
 async function execArchiveSearch(q, signal) {
   const u = new URL("https://archive.org/advancedsearch.php");
   u.searchParams.set("q", q);
@@ -1435,6 +1559,10 @@ async function execToolCall(tc, signal, enabled) {
     if (!enabled || !enabled.web) return "Error: web_fetch is disabled in this chat.";
     return await execWebFetch(String(args.url || ""), signal);
   }
+  if (name === "web_image_fetch") {
+    if (!enabled || !enabled.web) return "Error: web_image_fetch is disabled in this chat.";
+    return await execWebImageFetch(String(args.url || ""), signal);
+  }
   return "Error: unknown tool " + name;
 }
 
@@ -1448,6 +1576,11 @@ async function send() {
   const imgs = attachments.filter(a => a.kind === "image").map(a => a.dataUrl);
   if (imgs.length) userMsg.images = imgs;
   attachments = []; renderAttachments();
+  if (imgs.length) {  // staged web images in the log follow the tray: sent now, no longer pending
+    let touched = false;
+    for (const e of toolLog) if (e.kind === "image" && e.state === "attached" && imgs.includes(e.dataUrl)) { e.state = "sent"; touched = true; }
+    if (touched) renderToolLog();
+  }
   history.push(userMsg);
   renderMessage(userMsg, true);
   rebuildOutline();

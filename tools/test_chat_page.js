@@ -51,10 +51,10 @@ const ctx = { TextDecoder, TextEncoder, URL };  // vm contexts don't inherit Nod
 vm.createContext(ctx);
 vm.runInContext(
   script.slice(PURE_START, PURE_END) +
-    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch };",
+    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch };",
   ctx
 );
-const { md, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch } = ctx.__api;
+const { md, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch } = ctx.__api;
 
 // ---------------------------------------------------------------- markdown
 t("markdown: headings, bold, lists, inline code", () => {
@@ -254,10 +254,18 @@ t("web tool helpers: URL validation, HTML stripping, args parsing, definitions",
   assert.strictEqual(toolArgSummary({ function: { arguments: '{"query":"llm serving","sources":["hn","papers"]}' } }), "query=llm serving sources=hn,papers");
   assert.strictEqual(toolArgSummary({ function: { arguments: "not json" } }), "(invalid arguments)");
   assert(toolArgSummary({ function: { arguments: JSON.stringify({ q: "x".repeat(300) }) } }).length <= 140, "arg summary capped");
-  eqJson(webToolDefs(true, true).map(d => d.function.name), ["web_search", "web_fetch", "research_request"]);
-  eqJson(webToolDefs(true, false).map(d => d.function.name), ["web_search", "web_fetch"]);
+  eqJson(webToolDefs(true, true).map(d => d.function.name), ["web_search", "web_fetch", "web_image_fetch", "research_request"]);
+  eqJson(webToolDefs(true, false).map(d => d.function.name), ["web_search", "web_fetch", "web_image_fetch"]);
   eqJson(webToolDefs(false, true).map(d => d.function.name), ["research_request"]);
   eqJson(webToolDefs(false, false).map(d => d.function.name), []);
+  assert.strictEqual(webImageType("image/png"), "image/png");
+  assert.strictEqual(webImageType("IMAGE/JPEG; charset=binary"), "image/jpeg");
+  assert.strictEqual(webImageType("image/svg+xml"), null, "SVG excluded");
+  assert.strictEqual(webImageType("text/html"), null);
+  assert.strictEqual(webImageName("https://example.com/a/b/pic%20one.png?x=1"), "pic_one.png");
+  assert.strictEqual(webImageName("https://example.com/"), "web-image");
+  assert.strictEqual(webSourceHost("https://img.example/a/pic.png"), "img.example");
+  assert.strictEqual(webSourceHost("not a url"), "web");
   eqJson(webToolDefs(false, true)[0].function.parameters.properties.sources.items.enum, ["hn", "papers", "archive", "wikipedia"]);
   eqJson(normSources(["papers", "hn", "papers", "bogus", "web"]), ["papers", "hn"]);
   eqJson(normSources([]), ["hn", "papers", "archive", "wikipedia"]);

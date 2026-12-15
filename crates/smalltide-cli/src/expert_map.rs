@@ -290,6 +290,7 @@ mod tests {
         assert!(CHAT_PAGE.contains("id=\"webtools\"") && CHAT_PAGE.contains("id=\"deeptools\""));
         assert!(CHAT_PAGE.contains("id=\"toolLogDetails\"") && CHAT_PAGE.contains("id=\"toolLogList\"") && CHAT_PAGE.contains("id=\"toolLogClear\""));
         assert!(CHAT_PAGE.contains("web_fetch"));
+        assert!(CHAT_PAGE.contains("web_image_fetch") && CHAT_PAGE.contains("stageWebImage"));
         assert!(CHAT_PAGE.contains("execArchiveSearch"));
         assert!(CHAT_PAGE.contains("r.jina.ai"));
         assert!(CHAT_PAGE.contains("research_request"));
