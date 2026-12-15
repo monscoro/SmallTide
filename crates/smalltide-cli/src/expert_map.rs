@@ -306,6 +306,9 @@ mod tests {
         assert!(CHAT_PAGE.contains("what the controls do"));
         assert!(CHAT_PAGE.contains("sandboxed iframe"));
         assert!(CHAT_PAGE.contains("title=\"Send (Enter)\""));
+        // Wide layout: guide docks as the right margin column next to the messages.
+        assert!(CHAT_PAGE.contains("\"main guide\""));
+        assert!(CHAT_PAGE.contains("#guide"));
         assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
     }
 
