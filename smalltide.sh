@@ -9,6 +9,7 @@
 #   vram-probe  Measure VRAM allocation bandwidth chunk by chunk
 #   bench-gpu   Verify the GPU kernels and run GPU microbenchmarks
 #   bench ...   Run bench/bench.py against the running server (auto-detects the port from .env/.env.qwen4, default http://127.0.0.1:8000)
+#   test ...    Headless-check the built-in chat page against the running server (tools/test_chat_page_headless.py)
 #   pack        Pack model-00001-of-00001.safetensors into 4KB-aligned experts.stide
 #   build       Build smalltide-cli from source (requires Rust + ROCm hipcc)
 #   help        Show this help text
@@ -102,6 +103,7 @@ Commands:
   vram-probe  Measure VRAM allocation bandwidth chunk by chunk
   bench-gpu   Run GPU kernel verification and GPU microbenchmarks
   bench ...   Run bench/bench.py against the running server
+  test ...    Headless-check the built-in chat page against the running server
   pack        Build 4KB-aligned experts.stide from model-00001-of-00001.safetensors
   build       Compile smalltide-cli from source (requires Rust + CUDA Toolkit nvcc or ROCm hipcc)
 EOF
@@ -354,6 +356,12 @@ main() {
             py="$(find_python)"
             [[ -f "$ROOT/bench/bench.py" ]] || die "bench/bench.py not found."
             exec "$py" "$ROOT/bench/bench.py" "$@"
+            ;;
+        test)
+            local py
+            py="$(find_python)"
+            [[ -f "$ROOT/tools/test_chat_page_headless.py" ]] || die "tools/test_chat_page_headless.py not found."
+            exec "$py" "$ROOT/tools/test_chat_page_headless.py" "$@"
             ;;
         *)
             # serve, run, probe, vram-probe, bench-gpu and any other smalltide-cli command
