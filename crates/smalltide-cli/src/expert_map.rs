@@ -281,6 +281,11 @@ mod tests {
         assert!(CHAT_PAGE.contains("/v1/chat/completions"));
         assert!(CHAT_PAGE.contains("reasoning_content"));
         assert!(CHAT_PAGE.contains("localStorage"));
+        // Attachments: text files embedded into the prompt, images as vision content parts.
+        assert!(CHAT_PAGE.contains("type=\"file\""));
+        assert!(CHAT_PAGE.contains("attached file:"));
+        assert!(CHAT_PAGE.contains("image_url"));
+        assert!(CHAT_PAGE.contains("dataTransfer"));
         assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
     }
 }
