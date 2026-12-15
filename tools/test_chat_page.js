@@ -40,21 +40,21 @@ t("script compiles (syntax)", () => {
 t("page is self-contained (no external assets)", () => {
   assert(!html.includes("<script src"), "no external script");
   assert(!html.includes("<link"), "no external stylesheet");
-  assert(!html.includes("http://") && !html.includes("https://"), "no external URL references");
+  assert(!/(src|href)\s*=\s*"https?:/.test(html), "no external assets loaded (fetch targets for opt-in web tools are fine)");
   assert(html.includes('id="input"') && html.includes('id="send"'), "core elements present");
 });
 
 const PURE_START = script.indexOf("const esc =");
 const PURE_END = script.indexOf("// ------------------------------------------------------------- state");
 assert(PURE_START >= 0 && PURE_END > PURE_START, "pure-segment markers (esc .. state) not found in chat.html");
-const ctx = { TextDecoder, TextEncoder };  // vm contexts don't inherit Node globals
+const ctx = { TextDecoder, TextEncoder, URL };  // vm contexts don't inherit Node globals
 vm.createContext(ctx);
 vm.runInContext(
   script.slice(PURE_START, PURE_END) +
-    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes };",
+    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, stripHtmlText, parseToolArgs, webToolDefs };",
   ctx
 );
-const { md, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes } = ctx.__api;
+const { md, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, stripHtmlText, parseToolArgs, webToolDefs } = ctx.__api;
 
 // ---------------------------------------------------------------- markdown
 t("markdown: headings, bold, lists, inline code", () => {
@@ -217,6 +217,16 @@ t("outlineLabel: whitespace, truncation, attached files, images", () => {
   assert.strictEqual(outlineLabel({ content: "question\n\n--- attached file: a.py ---\ncode" }), "question");
   assert.strictEqual(outlineLabel({ content: "", images: ["data:x"] }), "[image]");
   assert.strictEqual(outlineLabel({ content: "look", images: ["data:x", "data:y"] }), "look [2 image]");
+});
+
+t("web tool helpers: URL validation, HTML stripping, args parsing, definitions", () => {
+  assert(isFetchableUrl("https://example.com/a") && isFetchableUrl("http://127.0.0.1:7606/x"), "http(s) allowed");
+  assert(!isFetchableUrl("javascript:alert(1)") && !isFetchableUrl("ftp://x") && !isFetchableUrl("not a url"), "non-http(s) rejected");
+  assert.strictEqual(stripHtmlText("<style>x{}</style><p>Hello <b>World</b> &amp; friends</p><script>bad()</script>", 100), "Hello World & friends");
+  assert(stripHtmlText("<p>" + "a".repeat(50) + "</p>", 10).endsWith("…[truncated]"), "length cap");
+  eqJson(parseToolArgs('{"url":"https://example.com"}'), { url: "https://example.com" });
+  assert.strictEqual(parseToolArgs("not json"), null);
+  eqJson(webToolDefs().map(d => d.function.name), ["web_search", "web_fetch"]);
 });
 
 t("importNormalize: OpenAI style, system dropped, only data: images kept", () => {

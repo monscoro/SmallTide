@@ -276,7 +276,9 @@ mod tests {
         // Single file, no build step, no external assets (works offline next to the model):
         assert!(!CHAT_PAGE.contains("<script src"), "chat page must inline its script");
         assert!(!CHAT_PAGE.contains("<link"), "chat page must inline its styles");
-        assert!(!CHAT_PAGE.contains("http://") && !CHAT_PAGE.contains("https://"), "chat page must not reference external URLs");
+        // No external *assets* loaded (src=/href= to http(s)); fetch targets of the
+        // opt-in browser web tools (DuckDuckGo/Wikipedia APIs) are fine as strings.
+        assert!(!CHAT_PAGE.contains("src=\"http") && !CHAT_PAGE.contains("href=\"http"), "chat page must not load external assets");
         // Core invariants only — feature behaviour lives in tools/test_chat_page.js:
         // SSE streaming against the server's own endpoint with reasoning deltas,
         // browser-local history, and the sandboxed HTML preview.
@@ -284,6 +286,9 @@ mod tests {
         assert!(CHAT_PAGE.contains("reasoning_content"));
         assert!(CHAT_PAGE.contains("localStorage"));
         assert!(CHAT_PAGE.contains("sandbox"));
+        // Opt-in browser web tools (search/fetch executed client-side).
+        assert!(CHAT_PAGE.contains("id=\"webtools\""));
+        assert!(CHAT_PAGE.contains("web_fetch"));
         assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
     }
 
