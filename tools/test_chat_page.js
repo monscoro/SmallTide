@@ -51,10 +51,10 @@ const ctx = { TextDecoder, TextEncoder, URL };  // vm contexts don't inherit Nod
 vm.createContext(ctx);
 vm.runInContext(
   script.slice(PURE_START, PURE_END) +
-    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, stripHtmlText, parseToolArgs, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch };",
+    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, stripHtmlText, parseToolArgs, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch };",
   ctx
 );
-const { md, texRender, withTextAttachments, payloadMessage, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, stripHtmlText, parseToolArgs, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch } = ctx.__api;
+const { md, texRender, withTextAttachments, payloadMessage, payloadMessages, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, stripHtmlText, parseToolArgs, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch } = ctx.__api;
 
 // ---------------------------------------------------------------- markdown
 t("markdown: headings, bold, lists, inline code", () => {
@@ -78,6 +78,8 @@ t("markdown: GFM tables with alignment; pipe text is not a table", () => {
   assert(out.includes('style="text-align:center"'), out);
   assert(out.includes("<strong>x</strong>") && out.includes("<td>2</td>"), out);
   assert(!md("a | b\njust a paragraph").includes("<table>"), "no separator row -> no table");
+  const spaced = md("| A | B |\n| : --- | --- : |\n| 1 | 2 |");
+  assert(spaced.includes("<table>") && spaced.includes('style="text-align:left"'), spaced);
 });
 
 t("markdown: raw HTML in prose is escaped", () => {
@@ -173,6 +175,20 @@ t("payload: plain string vs vision content parts; assistant prefix unchanged", (
     payloadMessage({ role: "assistant", content: "partial ans" }),
     { role: "assistant", content: "partial ans" }
   );
+  const hist = [
+    { role: "user", content: "q" },
+    { role: "assistant", content: "a", reasoning: "old think" },
+  ];
+  eqJson(payloadMessages(hist, "sys", ""), [
+    { role: "system", content: "sys" },
+    { role: "user", content: "q" },
+    { role: "assistant", content: "a" },
+  ]);
+  eqJson(payloadMessages(hist.slice(0, 1), "", "old think"), [
+    { role: "user", content: "q" },
+    { role: "assistant", content: "", reasoning_content: "old think" },
+  ]);
+  assert(hist[1].reasoning === "old think" && hist[1].content === "a", "regenerate prefill is request-only");
 });
 
 // ---------------------------------------------------------------- perf / context / import
@@ -220,13 +236,25 @@ t("outlineLabel: whitespace, truncation, attached files, images", () => {
 });
 
 t("web tool helpers: URL validation, HTML stripping, args parsing, definitions", () => {
-  assert(isFetchableUrl("https://example.com/a") && isFetchableUrl("http://127.0.0.1:7606/x"), "http(s) allowed");
+  assert(isFetchableUrl("https://example.com/a") && isFetchableUrl("http://example.org:8080/x"), "public http(s) allowed");
   assert(!isFetchableUrl("javascript:alert(1)") && !isFetchableUrl("ftp://x") && !isFetchableUrl("not a url"), "non-http(s) rejected");
+  for (const bad of ["http://127.0.0.1:7606/x", "http://localhost/x", "http://localhost./x", "http://foo.localhost./",
+                     "http://10.0.0.1/", "http://172.16.0.1/", "http://192.168.1.1/",
+                     "http://169.254.169.254/latest/meta-data", "http://[::1]/",
+                     "http://[fd00::1]/", "http://[fe80::1]/", "http://100.64.0.1/",
+                     "http://[::ffff:127.0.0.1]/", "http://[::ffff:7f00:1]/", "http://[::ffff:a00:1]/"]) {
+    assert(!isFetchableUrl(bad) && isNonPublicHost(new URL(bad).hostname), "local/private blocked: " + bad);
+  }
+  assert(isFetchableUrl("http://[::ffff:808:808]/") && isFetchableUrl("http://[::ffff:8.8.8.8]/"), "public IPv4-mapped IPv6 allowed");
+  assert.strictEqual(jinaFallbackUrl("http://127.0.0.1/"), null, "no Jina fallback for a blocked local target");
   assert.strictEqual(stripHtmlText("<style>x{}</style><p>Hello <b>World</b> &amp; friends</p><script>bad()</script>", 100), "Hello World & friends");
   assert(stripHtmlText("<p>" + "a".repeat(50) + "</p>", 10).endsWith("…[truncated]"), "length cap");
   eqJson(parseToolArgs('{"url":"https://example.com"}'), { url: "https://example.com" });
   assert.strictEqual(parseToolArgs("not json"), null);
-  eqJson(webToolDefs().map(d => d.function.name), ["research_request", "web_fetch"]);
+  eqJson(webToolDefs(true, true).map(d => d.function.name), ["research_request", "web_fetch"]);
+  eqJson(webToolDefs(true, false).map(d => d.function.name), ["research_request"]);
+  eqJson(webToolDefs(false, true).map(d => d.function.name), ["web_fetch"]);
+  eqJson(webToolDefs(false, false).map(d => d.function.name), []);
   eqJson(normSources(["papers", "hn", "papers", "bogus"]), ["papers", "hn"]);
   eqJson(normSources([]), ["web", "hn", "papers", "archive"]);
   eqJson(normSources(undefined), ["web", "hn", "papers", "archive"]);
