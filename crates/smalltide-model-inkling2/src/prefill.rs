@@ -278,7 +278,10 @@ fn part(buf: DeviceBuf, idx: usize, m: usize, h: usize) -> DeviceBuf {
 impl<B: ComputeBackend> Inkling2Engine<B> {
     /// Prefills `tokens` at positions `pos0..` in chunks of up to `prefill_chunk()` rows. When
     /// `need_logits`, the logits of the last token are left in the logits buffer for sampling.
-    pub fn prefill(&mut self, tokens: &[u32], pos0: usize, need_logits: bool) -> Result<()> {
+    pub fn prefill(&mut self, tokens: &[u32], pos0: usize, need_logits: bool) -> Result<()>
+    where
+        B: 'static,
+    {
         if tokens.is_empty() {
             return Ok(());
         }
@@ -492,14 +495,20 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                     let bank_start = prelude_nb + 1;
                     bank_count = nb.saturating_sub(bank_start);
                     if bank_count > 0 {
-                        self.backend.vec_copy(
-                            bank.slice(0, bank_count * m * h * 4),
-                            blocks.slice(bank_start * m * h * 4, bank_count * m * h * 4),
-                            bank_count * m * h,
+                        self.backend.vec_copy_batch(
+                            &[
+                                (
+                                    bank.slice(0, bank_count * m * h * 4),
+                                    blocks.slice(bank_start * m * h * 4, bank_count * m * h * 4),
+                                    bank_count * m * h,
+                                ),
+                                (bank_out, cur, m * h),
+                            ],
                             s,
                         )?;
+                    } else {
+                        self.backend.vec_copy(bank_out, cur, m * h, s)?;
                     }
-                    self.backend.vec_copy(bank_out, cur, m * h, s)?;
                     if self.dream_tap.is_some() {
                         self.dream_relay_stash_state(3 + 2 * (pass - 1), bank_out)?;
                     }
@@ -517,6 +526,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                         run(self, il, ip, &mut nb, Some(messages))?;
                     }
                 }
+                if self.split_overlap_active && !self.tide.doorbell_is_armed() && pass + 1 < self.cfg.loop_passes {
+                    self.tide.flush_split_table_updates()?;
+                }
             }
             if self.dream_tap.is_some() {
                 self.dream_tap_exit_loop()?;
@@ -528,6 +540,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             run(self, coda_base + (ip - end), ip, &mut nb, None)?;
         }
         drop(run);
+        if self.split_overlap_active && !self.tide.doorbell_is_armed() {
+            self.tide.flush_split_table_updates()?;
+        }
 
         if decode {
             // Final mix + norm and lm_head for every row.
@@ -553,7 +568,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             if !self.pending_checks.is_empty() {
                 self.service_verify_rescue_checks(m, pos0)?;
                 self.run_deferred_tide_step()?;
-            } else if self.verify_rescue_active {
+            } else if self.verify_rescue_active && !self.tide.doorbell_is_armed() {
                 self.run_deferred_tide_step()?;
             }
             if let (Some(dh), Some(dr)) = (dump_hidden, dump_routes) {
@@ -803,6 +818,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                     hidden: h,
                     rows: m,
                     eps,
+                    sconv: None,
                 },
                 s,
             )?;
@@ -1132,6 +1148,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         if !prepped && !inline_rel {
             b.rel_table(pf.rel_table, pf.r, layer.rel_logits_proj, m * nqh, cfg.rel_extent, s)?;
         }
+        let mut gate_fused = false;
         match (lanes, vbatch) {
             (None, Some(slices)) => {
                 let mut attn_items = Vec::with_capacity(slices.len());
@@ -1160,6 +1177,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                         decode_rows: true,
                         rel_factors: None,
                         d_rel: cfg.d_rel,
+                        gate_out: None,
                     };
                     attn_items.push((
                         row_range(pf.attn_out, off, w, q_dim),
@@ -1177,6 +1195,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                 if !prepped {
                     b.kv_store_fp8_rows(st.k_cache, st.k_scales, st.v_cache, st.v_scales, pf.k, pf.v, nkv, st.max_seq, hd, pos0, m, is_local, st.page_table, st.v_q4, s)?;
                 }
+                let fuse_gate = fused_proj
+                    && m <= crate::engine::MAX_BATCH_ROWS
+                    && self.dream_lora.is_none()
+                    && self.dream_tap.is_none();
                 let attn_params = PrefillAttnParams {
                     page_table: st.page_table,
                     n_q_heads: nqh,
@@ -1200,6 +1222,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                     decode_rows: verify,
                     rel_factors: inline_rel.then_some((pf.r, layer.rel_logits_proj)),
                     d_rel: cfg.d_rel,
+                    gate_out: fuse_gate.then_some(pf.gate_out),
                 };
                 let rel_table = if inline_rel { None } else { Some(pf.rel_table) };
                 if m <= crate::engine::MAX_BATCH_ROWS {
@@ -1208,6 +1231,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                         pf.q, st.k_cache, st.k_scales, st.v_cache, st.v_scales,
                         rel_table, Some(pf.sinks), attn_params, s,
                     )?;
+                    gate_fused = fuse_gate;
                 } else {
                     b.attn_prefill_fp8(
                         pf.attn_out, pf.q, st.k_cache, st.k_scales, st.v_cache, st.v_scales,
@@ -1277,7 +1301,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         }
         let pf = self.pf.as_ref().unwrap();
         let layer = &self.dense.layers[ip];
-        b.gate_attn_sigmoid_mul(pf.attn_out, pf.attn_out, pf.gate_out, m * q_dim, s)?;
+        if !gate_fused {
+            b.gate_attn_sigmoid_mul(pf.attn_out, pf.attn_out, pf.gate_out, m * q_dim, s)?;
+        }
         self.mm_rows(pf.o_raw, pf.attn_out, &layer.wo, m, s)?;
         if self.dream_lora.is_some() {
             let (att_b, o_b) = {
@@ -1290,27 +1316,39 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         let layer = &self.dense.layers[ip];
         let cfg = &self.cfg;
         let st = &self.layer_states[il];
-        match (lanes, vbatch) {
-            (None, Some(slices)) => {
-                let mut sc_items = Vec::with_capacity(slices.len());
-                for sl in slices {
-                    let ls = self.lane_layer_state(sl.lane, il);
-                    let (off, w) = (sl.row_off, sl.width);
-                    sc_items.push((
-                        row_range(pf.sconv_tmp, off, w, h),
-                        ls.sconv_attn,
-                        row_range(pf.o_raw, off, w, h),
-                        hist_vb(self, 2, sl),
-                        w,
-                    ));
+        let fused_sconv_hist = if lanes.is_none()
+            && vbatch.is_none()
+            && fuse_mix
+            && self.dream_inject.is_none()
+            && h % 4 == 0
+        {
+            hist(2)
+        } else {
+            None
+        };
+        if fused_sconv_hist.is_none() {
+            match (lanes, vbatch) {
+                (None, Some(slices)) => {
+                    let mut sc_items = Vec::with_capacity(slices.len());
+                    for sl in slices {
+                        let ls = self.lane_layer_state(sl.lane, il);
+                        let (off, w) = (sl.row_off, sl.width);
+                        sc_items.push((
+                            row_range(pf.sconv_tmp, off, w, h),
+                            ls.sconv_attn,
+                            row_range(pf.o_raw, off, w, h),
+                            hist_vb(self, 2, sl),
+                            w,
+                        ));
+                    }
+                    b.sconv_k4_rows_multi(layer.attn_sconv, h, &sc_items, s)?;
                 }
-                b.sconv_k4_rows_multi(layer.attn_sconv, h, &sc_items, s)?;
-            }
-            (None, None) => b.sconv_k4_rows_hist(pf.sconv_tmp, st.sconv_attn, pf.o_raw, layer.attn_sconv, None, h, 0, m, 0, hist(2), s)?,
-            (Some(rows), _) => {
-                for (r, &(lane, _)) in rows.iter().enumerate() {
-                    let ls = self.lane_layer_state(lane, il);
-                    b.sconv_k4_rows(row(pf.sconv_tmp, r, h), ls.sconv_attn, row(pf.o_raw, r, h), layer.attn_sconv, None, h, 0, 1, 0, s)?;
+                (None, None) => b.sconv_k4_rows_hist(pf.sconv_tmp, st.sconv_attn, pf.o_raw, layer.attn_sconv, None, h, 0, m, 0, hist(2), s)?,
+                (Some(rows), _) => {
+                    for (r, &(lane, _)) in rows.iter().enumerate() {
+                        let ls = self.lane_layer_state(lane, il);
+                        b.sconv_k4_rows(row(pf.sconv_tmp, r, h), ls.sconv_attn, row(pf.o_raw, r, h), layer.attn_sconv, None, h, 0, 1, 0, s)?;
+                    }
                 }
             }
         }
@@ -1324,7 +1362,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             b.mix_rows(
                 smalltide_core::backend::MixRowsParams {
                     cur: pf.cur,
-                    add_src: Some(pf.sconv_tmp),
+                    add_src: fused_sconv_hist.is_none().then_some(pf.sconv_tmp),
                     residual: Some(pf.inp_sa),
                     blocks: Some(pf.blocks.slice(0, (*nb + 1) * hb)),
                     copy_out: Some(pf.ffn_inp),
@@ -1338,6 +1376,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                     hidden: h,
                     rows: m,
                     eps,
+                    sconv: fused_sconv_hist.map(|hh| (pf.o_raw, st.sconv_attn, layer.attn_sconv, hh)),
                 },
                 s,
             )?;
@@ -1399,7 +1438,15 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         let batched_grouped = lanes.is_some() && std::env::var_os("SMALLTIDE_BATCH_MOE_DEDUP").is_none();
         let no_rescue_check = !self.verify_rescue_active
             || self.tide.scheduler.is_layer_fully_resident_vram(PhysicalLayerId(ip as u16));
-        let fuse_router_moe = (verify || batched_grouped) && no_rescue_check && m <= 64;
+        let use_split_rows = self.split_overlap_active && !no_rescue_check && m <= 16;
+        let use_doorbell_rows = use_split_rows
+            && verify
+            && lanes.is_none()
+            && vbatch.is_none()
+            && m <= 8
+            && self.dream_route_replay.is_none()
+            && self.tide.doorbell_is_armed();
+        let fuse_router_moe = ((verify || batched_grouped) && no_rescue_check && m <= 64) || use_doorbell_rows;
         if !fuse_router_moe {
             b.router_topk8_rows(route, pf.router_logits, Some(layer.router_bias), cfg.route_scale, m, 16, s)?;
             if self.dream_route_replay.is_some() && self.dream_tap.is_some() {
@@ -1413,67 +1460,118 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         // 10. expert-grouped MoE (host plan from the routed ids)
         b.seg_mark("pf: moe route sync + host plan", s);
         if let Some(rows) = lanes {
-            // The rows of a batched round are rescued like a verify block's (a no-op unless the
-            // round armed it: `begin_rows_rescue`).
-            if !fuse_router_moe {
-                self.queue_verify_rescue_check(il, ip, route, m)?;
-            }
-            // Batched decode MoE: device-side routing, experts deduplicated across rows;
-            // per-row renormalized sum + MLP short conv + residual.
-            let cfg = &self.cfg;
             let pf = self.pf.as_ref().unwrap();
-            let is_mx = cfg.is_mxfp8_layer(ip);
+            let is_mx = self.cfg.is_mxfp8_layer(ip);
             let (pool, stride, dtype) = if is_mx {
                 (self.tide.vram_pool_mxfp8, self.tide.mxfp8_layout.aligned_slab_bytes, smalltide_core::DType::MXFP8)
             } else {
                 (self.tide.vram_pool_nvfp4, self.tide.nvfp4_layout.aligned_slab_bytes, smalltide_core::DType::NVFP4)
             };
-            let n_exp = cfg.n_routed_experts;
+            let n_exp = self.cfg.n_routed_experts;
             let slot_table = self.tide.gpu_slot_table.slice(ip * n_exp * 4, n_exp * 4);
             let params = smalltide_core::backend::MoeDispatchParams {
                 batch_size: m,
                 hidden_size: h,
-                intermediate_size: cfg.intermediate_size,
-                top_k: cfg.num_experts_per_tok,
+                intermediate_size: self.cfg.intermediate_size,
+                top_k: self.cfg.num_experts_per_tok,
                 weight_dtype: dtype,
                 expert_stride_bytes: stride,
             };
-            if std::env::var_os("SMALLTIDE_BATCH_MOE_DEDUP").is_some() {
-                b.moe_decode_rows(pf.moe_mid, pf.moe_tmp, pf.moe_norm, pool, slot_table, route, m, params, s)?;
-            } else if fuse_router_moe {
-                let layer = &self.dense.layers[ip];
-                b.router_topk8_and_moe_rows_grouped(
-                    route, pf.router_logits, Some(layer.router_bias), cfg.route_scale, 16,
-                    pf.moe_mid, pf.moe_tmp, pf.moe_norm, pf.moe_out, slot_table, pool, pf.desc, m, params, s,
-                )?;
-            } else {
+            let mut split_staged: Option<smalltide_tide::runtime::StagedSplitRescues> = None;
+            if use_split_rows && batched_grouped {
+                b.record_event(self.tide.route_ready_event, s)?;
+                // Pass 1 (VRAM-Hit MoE): runs on `compute_stream` in parallel with `copy_stream` DMAs!
                 b.moe_rows_grouped(pf.moe_mid, pf.moe_tmp, pf.moe_norm, pf.moe_out, route, slot_table, pool, pf.desc, m, params, s)?;
+                b.record_event(self.tide.compute_kick_event, s)?;
+                let _ = b.query_event(self.tide.compute_kick_event)?;
+
+                b.stream_wait_event(self.tide.copy_stream, self.tide.route_ready_event)?;
+                let mut rb = [0u8; 16 * 64];
+                b.memcpy_d2h_sync(&mut rb[..m * 64], route, 0, self.tide.copy_stream)?;
+                let mut rows_ids = [[0u16; 8]; 16];
+                let mut rows_ws = [[0.0f32; 8]; 16];
+                for r in 0..m {
+                    for k in 0..8 {
+                        let o = (r * 16 + k) * 4;
+                        let wo = (r * 16 + 8 + k) * 4;
+                        rows_ids[r][k] = u32::from_le_bytes([rb[o], rb[o + 1], rb[o + 2], rb[o + 3]]) as u16;
+                        rows_ws[r][k] = f32::from_le_bytes([rb[wo], rb[wo + 1], rb[wo + 2], rb[wo + 3]]);
+                    }
+                }
+                let staged = self.tide.stage_rescues_split_layer(
+                    PhysicalLayerId(ip as u16),
+                    &rows_ids[..m],
+                    &rows_ws[..m],
+                    false,
+                )?;
+                if staged.n_mapped > 0 {
+                    b.record_event(self.tide.rescue_done_event, self.tide.copy_stream)?;
+                    b.stream_wait_event(s, self.tide.rescue_done_event)?;
+                    let pf = self.pf.as_ref().unwrap();
+                    b.moe_rows_grouped(
+                        pf.moe_mid,
+                        pf.moe_tmp,
+                        pf.moe_norm,
+                        pf.moe_out,
+                        route,
+                        self.tide.rescue_only_st_gpu,
+                        pool,
+                        pf.desc,
+                        m,
+                        params,
+                        s,
+                    )?;
+                    self.verify_rescued.extend(staged.rescued_ids.iter().map(|&id| (il, id)));
+                }
+                split_staged = Some(staged);
+            } else {
+                // The rows of a batched round are rescued like a verify block's (a no-op unless the
+                // round armed it: `begin_rows_rescue`).
+                if !fuse_router_moe {
+                    self.queue_verify_rescue_check(il, ip, route, m)?;
+                }
+                let pf = self.pf.as_ref().unwrap();
+                if std::env::var_os("SMALLTIDE_BATCH_MOE_DEDUP").is_some() {
+                    b.moe_decode_rows(pf.moe_mid, pf.moe_tmp, pf.moe_norm, pool, slot_table, route, m, params, s)?;
+                } else if fuse_router_moe {
+                    let layer = &self.dense.layers[ip];
+                    b.router_topk8_and_moe_rows_grouped(
+                        route, pf.router_logits, Some(layer.router_bias), self.cfg.route_scale, 16,
+                        pf.moe_mid, pf.moe_tmp, pf.moe_norm, pf.moe_out, slot_table, pool, pf.desc, m, params, s,
+                    )?;
+                } else {
+                    b.moe_rows_grouped(pf.moe_mid, pf.moe_tmp, pf.moe_norm, pf.moe_out, route, slot_table, pool, pf.desc, m, params, s)?;
+                }
             }
+            let post_st = if use_doorbell_rows || split_staged.as_ref().is_some_and(|st| st.n_mapped > 0) {
+                self.tide.merged_st_gpu
+            } else {
+                slot_table
+            };
             self.prefetch_next_projections(il, s)?;
+            let pf = self.pf.as_ref().unwrap();
+            let (pf_cur, pf_moe_tmp, pf_ffn_inp) = (pf.cur, pf.moe_tmp, pf.ffn_inp);
             let layer = &self.dense.layers[ip];
             for (r, &(lane, _)) in rows.iter().enumerate() {
                 let ls = self.lane_layer_state(lane, il);
                 b.moe_decode_post(
-                    row(pf.cur, r, h),
-                    pf.moe_tmp.slice(r * 8 * h * 4, 8 * h * 4),
-                    slot_table,
+                    row(pf_cur, r, h),
+                    pf_moe_tmp.slice(r * 8 * h * 4, 8 * h * 4),
+                    post_st,
                     route.slice(r * 64, 32),
                     route.slice(r * 64 + 32, 32),
-                    cfg.num_experts_per_tok,
-                    Some((ls.sconv_mlp, layer.mlp_sconv, row(pf.ffn_inp, r, h))),
+                    self.cfg.num_experts_per_tok,
+                    Some((ls.sconv_mlp, layer.mlp_sconv, row(pf_ffn_inp, r, h))),
                     h,
                     s,
                 )?;
             }
+            if let Some(ref staged) = split_staged {
+                self.tide.commit_split_layer_table(PhysicalLayerId(ip as u16), staged)?;
+            }
             return Ok(Vec::new());
         }
         let ids = if verify {
-            // Inline GPU-side rescue check (zero-sync when layer is 100% resident or rescue disabled).
-            if !fuse_router_moe {
-                self.queue_verify_rescue_check(il, ip, route, m)?;
-            }
-            // Device-side multi-row MoE (as in batched decode), weighted sum per row into moe_out;
-            // the MLP short conv below then runs over the rows with history.
             let pf = self.pf.as_ref().unwrap();
             let is_mx = self.cfg.is_mxfp8_layer(ip);
             let (pool, stride, dtype) = if is_mx {
@@ -1492,18 +1590,94 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                 expert_stride_bytes: stride,
             };
             let b = self.backend.clone();
-            if fuse_router_moe {
+            let mut split_staged: Option<smalltide_tide::runtime::StagedSplitRescues> = None;
+            if use_doorbell_rows {
                 let layer = &self.dense.layers[ip];
-                b.router_topk8_and_moe_rows_grouped(
+                let (db_buf, d_mc, d_seq) = self.tide.doorbell_bufs().expect("doorbell armed");
+                let desc2 = pf.desc.slice(16384, pf.desc.size_bytes - 16384);
+                b.inkling2_router_doorbell_and_moe_pass1(
                     route, pf.router_logits, Some(layer.router_bias), self.cfg.route_scale, 16,
-                    pf.moe_mid, pf.moe_tmp, pf.moe_norm, pf.moe_out, slot_table, pool, pf.desc, m, params, s,
+                    pf.moe_mid, pf.moe_tmp, pf.moe_norm, pf.moe_out,
+                    slot_table, pool, pf.desc, m, params,
+                    db_buf, d_mc, d_seq, il, ip, s,
                 )?;
-            } else {
+                b.inkling2_doorbell_wait_and_moe_pass2(
+                    route, pf.moe_mid, pf.moe_tmp, pf.moe_out,
+                    self.tide.gpu_slot_table, self.tide.merged_st_gpu, pool, desc2, m, params,
+                    db_buf, d_mc, d_seq, il, ip, s,
+                )?;
+            } else if use_split_rows {
+                b.record_event(self.tide.route_ready_event, s)?;
+                // Pass 1 (VRAM-Hit MoE): runs on `compute_stream` in parallel with `copy_stream` DMAs!
                 b.moe_rows_grouped(pf.moe_mid, pf.moe_tmp, pf.moe_norm, pf.moe_out, route, slot_table, pool, pf.desc, m, params, s)?;
+                b.record_event(self.tide.compute_kick_event, s)?;
+                let _ = b.query_event(self.tide.compute_kick_event)?;
+
+                b.stream_wait_event(self.tide.copy_stream, self.tide.route_ready_event)?;
+                let mut rb = [0u8; 16 * 64];
+                b.memcpy_d2h_sync(&mut rb[..m * 64], route, 0, self.tide.copy_stream)?;
+                let mut rows_ids = [[0u16; 8]; 16];
+                let mut rows_ws = [[0.0f32; 8]; 16];
+                for r in 0..m {
+                    for k in 0..8 {
+                        let o = (r * 16 + k) * 4;
+                        let wo = (r * 16 + 8 + k) * 4;
+                        rows_ids[r][k] = u32::from_le_bytes([rb[o], rb[o + 1], rb[o + 2], rb[o + 3]]) as u16;
+                        rows_ws[r][k] = f32::from_le_bytes([rb[wo], rb[wo + 1], rb[wo + 2], rb[wo + 3]]);
+                    }
+                }
+                let staged = self.tide.stage_rescues_split_layer(
+                    PhysicalLayerId(ip as u16),
+                    &rows_ids[..m],
+                    &rows_ws[..m],
+                    false,
+                )?;
+                if staged.n_mapped > 0 {
+                    b.record_event(self.tide.rescue_done_event, self.tide.copy_stream)?;
+                    b.stream_wait_event(s, self.tide.rescue_done_event)?;
+                    let pf = self.pf.as_ref().unwrap();
+                    b.moe_rows_grouped(
+                        pf.moe_mid,
+                        pf.moe_tmp,
+                        pf.moe_norm,
+                        pf.moe_out,
+                        route,
+                        self.tide.rescue_only_st_gpu,
+                        pool,
+                        pf.desc,
+                        m,
+                        params,
+                        s,
+                    )?;
+                    self.verify_rescued.extend(staged.rescued_ids.iter().map(|&id| (il, id)));
+                }
+                split_staged = Some(staged);
+            } else {
+                // Inline GPU-side rescue check (zero-sync when layer is 100% resident or rescue disabled).
+                if !fuse_router_moe {
+                    self.queue_verify_rescue_check(il, ip, route, m)?;
+                }
+                let pf = self.pf.as_ref().unwrap();
+                if fuse_router_moe {
+                    let layer = &self.dense.layers[ip];
+                    b.router_topk8_and_moe_rows_grouped(
+                        route, pf.router_logits, Some(layer.router_bias), self.cfg.route_scale, 16,
+                        pf.moe_mid, pf.moe_tmp, pf.moe_norm, pf.moe_out, slot_table, pool, pf.desc, m, params, s,
+                    )?;
+                } else {
+                    b.moe_rows_grouped(pf.moe_mid, pf.moe_tmp, pf.moe_norm, pf.moe_out, route, slot_table, pool, pf.desc, m, params, s)?;
+                }
             }
+            let post_st = if use_doorbell_rows || split_staged.as_ref().is_some_and(|st| st.n_mapped > 0) {
+                self.tide.merged_st_gpu
+            } else {
+                slot_table
+            };
             self.prefetch_next_projections(il, s)?;
             if std::env::var_os("SMALLTIDE_VERIFY_UNFUSED").is_none() {
                 // Fused epilogue: weighted sum + MLP conv (+history) + residual; done here.
+                let pf = self.pf.as_ref().unwrap();
+                let (pf_cur, pf_ffn_inp, pf_moe_tmp) = (pf.cur, pf.ffn_inp, pf.moe_tmp);
                 let layer = &self.dense.layers[ip];
                 if let Some(slices) = vbatch {
                     let mut mp_items = Vec::with_capacity(slices.len());
@@ -1511,24 +1685,31 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                         let ls = self.lane_layer_state(sl.lane, il);
                         let (off, w) = (sl.row_off, sl.width);
                         mp_items.push((
-                            row_range(pf.cur, off, w, h),
-                            row_range(pf.ffn_inp, off, w, h),
-                            pf.moe_tmp.slice(off * 8 * h * 4, w * 8 * h * 4),
+                            row_range(pf_cur, off, w, h),
+                            row_range(pf_ffn_inp, off, w, h),
+                            pf_moe_tmp.slice(off * 8 * h * 4, w * 8 * h * 4),
                             route.slice(off * 64, w * 64),
                             ls.sconv_mlp,
                             hist_vb(self, 3, sl),
                             w,
                         ));
                     }
-                    b.moe_post_sconv_rows_multi(slot_table, layer.mlp_sconv, h, &mp_items, s)?;
+                    b.moe_post_sconv_rows_multi(post_st, layer.mlp_sconv, h, &mp_items, s)?;
                 } else {
                     let st = &self.layer_states[il];
-                    b.moe_post_sconv_rows(pf.cur, pf.ffn_inp, pf.moe_tmp, slot_table, route, st.sconv_mlp, layer.mlp_sconv, hist(3), h, m, s)?;
+                    b.moe_post_sconv_rows(pf_cur, pf_ffn_inp, pf_moe_tmp, post_st, route, st.sconv_mlp, layer.mlp_sconv, hist(3), h, m, s)?;
+                }
+                if let Some(ref staged) = split_staged {
+                    self.tide.commit_split_layer_table(PhysicalLayerId(ip as u16), staged)?;
                 }
                 b.seg_mark("pf: moe post", s);
                 return Ok(Vec::new());
             }
-            b.moe_post_rows(pf.moe_out, pf.moe_tmp, slot_table, route, m, h, s)?;
+            let pf = self.pf.as_ref().unwrap();
+            b.moe_post_rows(pf.moe_out, pf.moe_tmp, post_st, route, m, h, s)?;
+            if let Some(ref staged) = split_staged {
+                self.tide.commit_split_layer_table(PhysicalLayerId(ip as u16), staged)?;
+            }
             Vec::new()
         } else {
             self.prefill_moe(ip, il, m)?
@@ -1623,6 +1804,11 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         let mut missing: Vec<(ExpertId, Vec<u32>)> = Vec::new();
         let mut skipped_pairs: Vec<u32> = Vec::new();
         let mut used_scratch = false;
+        let all_ram_backed = self.tide.is_all_ram_backed();
+        let threshold_mode = matches!(
+            self.tide.scheduler.tide_cfg.rescue_policy,
+            smalltide_core::RescuePolicy::Threshold(_)
+        );
         for (e, prs) in by_expert.into_iter().enumerate() {
             if prs.is_empty() {
                 continue;
@@ -1632,12 +1818,13 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             let slot = self.tide.scheduler.cache.gpu_slot_table()[self.tide.scheduler.cache.flat_index(id)];
             // Use BOTH resident experts AND still-live scratch-ring experts in Wave 0 BEFORE
             // Wave 1 unloads/overwrites the scratch ring!
+            let fast_ram_rescue = all_ram_backed && threshold_mode && self.tide.scheduler.cache.is_ram_ready(id);
             if slot != SlotIndex::MISSING.0 && !entry.vram_pending {
                 if entry.is_scratch_slot {
                     used_scratch = true;
                 }
                 resident.push((slot, prs));
-            } else if min_share.is_some_and(|t| prs.iter().map(|&pr| share(pr)).sum::<f32>() < t) {
+            } else if !fast_ram_rescue && min_share.is_some_and(|t| prs.iter().map(|&pr| share(pr)).sum::<f32>() < t) {
                 skipped_pairs.extend_from_slice(&prs);
             } else {
                 missing.push((id, prs));

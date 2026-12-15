@@ -282,8 +282,12 @@ pub struct Inkling2Engine<B: ComputeBackend> {
     pub(crate) diag_service: RescueServiceDiag,
     /// True during a `verify` forward when inline GPU-side TideLM rescue is active.
     pub(crate) verify_rescue_active: bool,
-    /// Experts rescued inline during the current `verify` pass (credited in `post_batch_tide_step`).
-    verify_rescued: Vec<smalltide_core::ExpertId>,
+    /// True during a `verify` / batched decode forward when 2-Pass Hit/Rescue Compute–DMA overlap
+    /// with In-Place Per-Layer LRU is active (replaces blocking spin-wait kernels).
+    pub(crate) split_overlap_active: bool,
+    /// Experts rescued inline during the current `verify` pass `(logical_layer, expert_id)`
+    /// (credited per logical layer in `post_batch_tide_step` for exact pre-rescue hit telemetry).
+    pub(crate) verify_rescued: Vec<(usize, smalltide_core::ExpertId)>,
     /// Expert map: the decoded tokens' routing (host copies of what the engine already read back),
     /// the last single-token decode's (lane, pos, token) and the last batched round's rows.
     pub routes: smalltide_tide::expert_map::RouteLog,
@@ -636,6 +640,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             pending_checks: Vec::new(),
             diag_service: RescueServiceDiag::default(),
             verify_rescue_active: false,
+            split_overlap_active: false,
             verify_rescued: Vec::new(),
             routes: smalltide_tide::expert_map::RouteLog::default(),
             kv_pool,
@@ -1493,6 +1498,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         self.verify_rescue_active = rescue;
         let fwd_res = self.rows_forward(&tokens, crate::prefill::RowsMode::Decode { rows: &lp }, true);
         self.verify_rescue_active = false;
+        self.split_overlap_active = false;
         fwd_res?;
         for &(lane, _, pos) in rows {
             self.kv_evict_local(lane, None, (pos + 1).saturating_sub(local_win), pos + 1);
@@ -1555,6 +1561,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             };
             self.batch_logits = Some(bl);
             self.batch_route_log = Some(self.backend.alloc_device(self.layer_states.len() * MAX_BATCH_ROWS * 64)?);
+        }
+        if self.argmax_rows_buf.is_none() {
+            self.argmax_rows_buf = Some(self.backend.alloc_device(ARGMAX_FILTER_BUF_BYTES)?);
         }
         Ok(())
     }
@@ -2196,7 +2205,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                 rescued_ops_total += sync_transfers.len();
                 match self.tide.execute_rescue_now(&sync_transfers) {
                     Ok(dirty) => {
-                        self.verify_rescued.extend_from_slice(&rescued);
+                        self.verify_rescued.extend(rescued.iter().map(|&id| (il, id)));
                         let (n4, m8) = self.tide.pool_slots();
                         let (ring4, ring8) = smalltide_tide::runtime::rescue_ring_slots();
                         let n_exp = self.cfg.n_routed_experts;
@@ -3081,7 +3090,39 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
     /// or a batched round's rows, one a lane - and says whether they are on (threshold rescue with
     /// GPU-side waits, no dump). The rows forward then queues a check at every layer that is not
     /// fully resident (`queue_verify_rescue_check`) and services them (`service_verify_rescue_checks`).
+    /// True when 2-Pass Hit/Rescue Compute–DMA overlap + In-Place Per-Layer LRU should be used
+    /// instead of legacy GPU spin-wait rescues (`SMALLTIDE_INPLACE_LRU=0` disables).
+    pub(crate) fn split_overlap_enabled(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let env_on = *ON.get_or_init(|| {
+            std::env::var("SMALLTIDE_INPLACE_LRU")
+                .map(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
+                .unwrap_or(true)
+        });
+        env_on
+            && self.dump.is_none()
+            && self.tide.is_all_ram_backed()
+            && !matches!(
+                self.tide.scheduler.tide_cfg.rescue_policy,
+                smalltide_core::RescuePolicy::Disabled
+            )
+            && std::env::var_os("SMALLTIDE_VERIFY_NO_RESCUE").is_none()
+    }
+
     pub(crate) fn begin_rows_rescue(&mut self, m: usize, speculative: bool) -> Result<bool> {
+        if m <= 16 && self.split_overlap_enabled() {
+            if self.tide.pending_batch_count() > 0 {
+                let pub2 = self.tide.wait_and_publish_all_pending()?;
+                self.tide.scheduler.telemetry.stage1_async_published += pub2 as u64;
+            }
+            self.tide.begin_split_step()?;
+            self.tide.scheduler.begin_verify_step_kind(m, speculative);
+            self.pending_checks.clear();
+            self.verify_rescued.clear();
+            self.split_overlap_active = true;
+            return Ok(true);
+        }
+        self.split_overlap_active = false;
         let on = self.dump.is_none()
             && matches!(self.tide.scheduler.tide_cfg.rescue_policy, smalltide_core::RescuePolicy::Threshold(_))
             && std::env::var_os("SMALLTIDE_VERIFY_NO_RESCUE").is_none()
@@ -3111,7 +3152,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         Ok(true)
     }
 
-    pub fn verify(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
+    pub fn verify(&mut self, tokens: &[u32], pos0: usize) -> Result<()>
+    where
+        B: 'static,
+    {
         self.verify_for_sampling(tokens, pos0, true)
     }
 
@@ -3119,7 +3163,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
     /// positions `pos0..` in one pass; logits of every row land in the batch logits buffer and the
     /// drafter taps in `taps_buf` (if `capture_taps`). Set `greedy = false` when sampling with
     /// `temperature > 0` or `repetition_penalty != 1.0` so final logit softcapping is applied.
-    pub fn verify_for_sampling(&mut self, tokens: &[u32], pos0: usize, greedy: bool) -> Result<()> {
+    pub fn verify_for_sampling(&mut self, tokens: &[u32], pos0: usize, greedy: bool) -> Result<()>
+    where
+        B: 'static,
+    {
         let m = tokens.len();
         let lane = self.active_lane;
         let local_win = self.cfg.local_window_size;
@@ -3143,8 +3190,16 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         }
         self.verify_rescue_active = use_verify_rescue;
         self.map_batch_rows = tokens.iter().enumerate().map(|(i, &t)| (self.active_lane, pos0 + i, t)).collect();
+        let use_doorbell = self.split_overlap_active && m <= 8 && self.tide.ensure_doorbell_ready();
+        if use_doorbell {
+            self.tide.arm_doorbell_verify()?;
+        }
         let fwd_res = self.rows_forward(tokens, crate::prefill::RowsMode::Verify { pos0, greedy }, true);
         self.verify_rescue_active = false;
+        self.split_overlap_active = false;
+        if fwd_res.is_err() && use_doorbell {
+            let _ = self.tide.finish_doorbell_verify(&mut self.verify_rescued);
+        }
         fwd_res?;
         // Defer drafter context KV ingest & local window eviction until `verify_rewind`, so
         // `rows_argmax` / `verify_sample` doesn't wait behind it and rejected rows are never ingested.
@@ -3214,6 +3269,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             true,
         );
         self.verify_rescue_active = false;
+        self.split_overlap_active = false;
         fwd_res?;
         self.verify_ingest_pos0 = None;
         self.batch_pending_rows = m;
@@ -3636,7 +3692,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                 self.drafter_ingest(pos0, keep)?;
             }
         }
-        if keep >= m {
+        // When `verify_hist` is active, always commit `hist[keep..keep+3] -> state[0..3]`
+        // (even when `keep == m`) so `mix_rows` can run fused static `attn_sconv` lock-free
+        // across row blocks without writing `sconv_attn` in place.
+        if keep >= m && self.verify_hist.is_none() {
             return Ok(());
         }
         let lane = self.active_lane;
@@ -3686,9 +3745,23 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
     /// misses, heat, skipped weight, async promotion queue; the async step itself is deferred
     /// into the next forward like after a single-row token.
     pub fn post_batch_tide_step(&mut self) -> Result<()> {
+        let db_admissions = if self.tide.doorbell_is_armed() {
+            let adms = self.tide.disarm_doorbell_verify()?;
+            for adm in &adms {
+                if adm.victim.is_some() {
+                    self.verify_rescued.push((adm.logical_layer, adm.admitted));
+                }
+            }
+            adms
+        } else {
+            Vec::new()
+        };
         let m = std::mem::take(&mut self.batch_pending_rows);
         let mask = std::mem::replace(&mut self.batch_commit_mask, u64::MAX);
         if m == 0 {
+            for adm in &db_admissions {
+                self.tide.apply_doorbell_admission(adm);
+            }
             return Ok(());
         }
         let n_log = self.layer_states.len();
@@ -3709,6 +3782,15 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                 self.routes.push(lane, pos, tok, 8, picks);
             }
         }
+        let rescued_by_layer = std::mem::take(&mut self.verify_rescued);
+        let mut committed = 0u64;
+        for r in 0..m {
+            if (mask & (1u64 << r)) != 0 {
+                committed += 1;
+            }
+        }
+        let mut layer_rescued: Vec<smalltide_core::ExpertId> = Vec::new();
+        let mut db_idx = 0usize;
         for il in 0..n_log {
             let (phys, _) = crate::map_logical_to_physical(&self.cfg, smalltide_core::LogicalLayerId(il as u16));
             let mut seen: Vec<u16> = Vec::with_capacity(64);
@@ -3721,16 +3803,12 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                 }
             }
             self.dev_unique_resident += seen.len() as u64;
-        }
-        let rescued = std::mem::take(&mut self.verify_rescued);
-        let mut committed = 0u64;
-        for r in 0..m {
-            if (mask & (1u64 << r)) != 0 {
-                committed += 1;
+            layer_rescued.clear();
+            for &(r_il, r_id) in &rescued_by_layer {
+                if r_il == il {
+                    layer_rescued.push(r_id);
+                }
             }
-        }
-        for il in 0..n_log {
-            let (phys, _) = crate::map_logical_to_physical(&self.cfg, smalltide_core::LogicalLayerId(il as u16));
             for r in 0..m {
                 if (mask & (1u64 << r)) == 0 {
                     continue;
@@ -3744,8 +3822,19 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                     ids[k] = word(base + k) as u16;
                     ws[k] = f32::from_bits(word(base + 8 + k));
                 }
-                self.tide.scheduler.record_batch_dispatch_with_rescued(phys, &ids, &ws, &rescued);
+                self.tide.scheduler.record_batch_dispatch_with_rescued(phys, &ids, &ws, &layer_rescued);
             }
+            // Replay GPU-patched in-place LRU admissions for logical layer `il` AFTER recording
+            // `il`'s pre-rescue dispatch telemetry so earlier layers see victims that were resident
+            // when they executed, and later passes of `phys` see experts admitted at `il`.
+            while db_idx < db_admissions.len() && db_admissions[db_idx].logical_layer == il {
+                self.tide.apply_doorbell_admission(&db_admissions[db_idx]);
+                db_idx += 1;
+            }
+        }
+        while db_idx < db_admissions.len() {
+            self.tide.apply_doorbell_admission(&db_admissions[db_idx]);
+            db_idx += 1;
         }
         self.tide.scheduler.cache.set_current_lane(self.active_lane);
         self.tokens_decoded += committed;
@@ -4151,6 +4240,13 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             && !is_prefill
             && !need_dump_routes
             && (matches!(policy, smalltide_core::RescuePolicy::Disabled) || budget_capped);
+        let split_single = !fully_resident
+            && !defer
+            && !is_prefill
+            && !need_dump_routes
+            && self.split_overlap_enabled();
+        let mut split_staged: Option<smalltide_tide::runtime::StagedSplitRescues> = None;
+
         // Threshold rescue in decode: the routing row goes to the host asynchronously and the
         // expert kernels are queued right away (unpublished experts skipped); the host decides
         // while they run and only a rescue re-runs this layer's experts. No GPU drain per layer.
@@ -4158,11 +4254,35 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             && !defer
             && !is_prefill
             && !need_dump_routes
+            && !split_single
             && matches!(policy, smalltide_core::RescuePolicy::Threshold(_))
             && std::env::var_os("SMALLTIDE_RESCUE_SERIAL").is_none();
         let wait_mode = if overlap { self.rescue_wait_mode()? } else { RescueWaitMode::Off };
         let use_wait = wait_mode != RescueWaitMode::Off;
-        if overlap {
+        if split_single {
+            self.backend.record_event(self.tide.route_ready_event, s)?;
+            self.backend.stream_wait_event(self.tide.copy_stream, self.tide.route_ready_event)?;
+            let mut rb = [0u8; 64];
+            self.backend.memcpy_d2h_sync(&mut rb, route_row, 0, self.tide.copy_stream)?;
+            let mut topk_ids_u16 = [0u16; 8];
+            let mut topk_w_f32 = [0.0f32; 8];
+            for k in 0..8 {
+                topk_ids_u16[k] = u32::from_le_bytes(rb[k * 4..(k + 1) * 4].try_into().unwrap()) as u16;
+                topk_w_f32[k] = f32::from_le_bytes(rb[32 + k * 4..32 + (k + 1) * 4].try_into().unwrap());
+            }
+            self.layer_planned[il] = true;
+            let staged = self.tide.stage_rescues_split_layer(
+                phys_id,
+                &[topk_ids_u16],
+                &[topk_w_f32],
+                true,
+            )?;
+            if staged.n_mapped > 0 {
+                self.backend.record_event(self.tide.rescue_done_event, self.tide.copy_stream)?;
+                self.backend.stream_wait_event(s, self.tide.rescue_done_event)?;
+            }
+            split_staged = Some(staged);
+        } else if overlap {
             if self.route_pinned.is_none() {
                 let n_log = self.layer_planned.len();
                 let (view, host) = self.backend.alloc_host_signal(n_log * ROUTE_MIRROR_STRIDE_WORDS * 4)?;
@@ -4331,12 +4451,17 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             weight_dtype: dtype,
             expert_stride_bytes: stride,
         };
+        let active_st = if split_staged.as_ref().is_some_and(|st| st.n_mapped > 0) {
+            self.tide.merged_st_gpu
+        } else {
+            layer_slot_table
+        };
         self.backend.moe_decode_experts(
             self.scratch.moe_mid,
             self.scratch.moe_tmp,
             self.scratch.moe_norm,
             pool,
-            layer_slot_table,
+            active_st,
             topk_ids,
             params,
             s,
@@ -4391,7 +4516,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         self.backend.moe_decode_post(
             self.scratch.cur,
             self.scratch.moe_tmp,
-            layer_slot_table,
+            active_st,
             topk_ids,
             topk_weights,
             self.cfg.num_experts_per_tok,
@@ -4399,6 +4524,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             h,
             s,
         )?;
+        if let Some(ref staged) = split_staged {
+            self.tide.commit_split_layer_table(phys_id, staged)?;
+        }
         let dt_moe = self.prof_end(t_moe, s);
         if self.profile_enabled { self.profile.moe_ms += dt_moe; }
         if self.dump.is_some() {
@@ -4481,14 +4609,19 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         // rebalance), drain & publish it via hipStreamWaitEvent on compute_stream BEFORE queueing
         // any WAIT_REG_MEM so compute_stream never stalls in WAIT_REG_MEM behind a large rebalance
         // batch and all newly loaded experts become immediate hits on this token.
+        let use_split_this_token = !is_prefill && self.split_overlap_enabled();
         let use_wait_this_token = !is_prefill
+            && !use_split_this_token
             && self.dump.is_none()
             && matches!(self.tide.scheduler.tide_cfg.rescue_policy, smalltide_core::RescuePolicy::Threshold(_))
             && std::env::var_os("SMALLTIDE_RESCUE_SERIAL").is_none()
             && self.rescue_wait_mode()? != RescueWaitMode::Off;
-        if use_wait_this_token && self.tide.pending_batch_count() > 0 {
+        if (use_wait_this_token || use_split_this_token) && self.tide.pending_batch_count() > 0 {
             let pub2 = self.tide.wait_and_publish_all_pending()?;
             self.tide.scheduler.telemetry.stage1_async_published += pub2 as u64;
+        }
+        if use_split_this_token {
+            self.tide.begin_split_step()?;
         }
         self.tide.scheduler.begin_token();
         if is_prefill {
@@ -4625,6 +4758,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                     self.service_rescue_checks(pos)?;
                 }
             }
+            if use_split_this_token && pass + 1 < self.cfg.loop_passes {
+                self.tide.flush_split_table_updates()?;
+            }
         }
 
         // 3. Coda: physical layers 18..24 (logical 42..48)
@@ -4636,6 +4772,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                 any_rescue_checks = true;
                 self.service_rescue_checks(pos)?;
             }
+        }
+        if use_split_this_token {
+            self.tide.flush_split_table_updates()?;
         }
 
         // Evict any expired local sliding-window pages back to the shared pool (stream-ordered).

@@ -1298,7 +1298,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         &mut self,
         tokens: &[u32],
         cfg: DreamTapConfig,
-    ) -> Result<DreamTapCapture> {
+    ) -> Result<DreamTapCapture>
+    where
+        B: 'static,
+    {
         self.prefill_with_dream_tap_inner(tokens, cfg, None, false, None)
     }
 
@@ -1308,7 +1311,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         tokens: &[u32],
         cfg: DreamTapConfig,
         stream_ctx: &GpuStreamContext,
-    ) -> Result<DreamTapCapture> {
+    ) -> Result<DreamTapCapture>
+    where
+        B: 'static,
+    {
         self.prefill_with_dream_tap_inner(tokens, cfg, Some(stream_ctx as *const GpuStreamContext), false, None)
     }
 
@@ -1319,7 +1325,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         cfg: DreamTapConfig,
         stream_ctx: &GpuStreamContext,
         save_boundary: bool,
-    ) -> Result<DreamTapCapture> {
+    ) -> Result<DreamTapCapture>
+    where
+        B: 'static,
+    {
         self.prefill_with_dream_tap_inner(
             tokens,
             cfg,
@@ -1335,7 +1344,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         tokens: &[u32],
         cfg: DreamTapConfig,
         boundary: &CodaBoundarySnapshot,
-    ) -> Result<DreamTapCapture> {
+    ) -> Result<DreamTapCapture>
+    where
+        B: 'static,
+    {
         self.prefill_with_dream_tap_inner(
             tokens,
             cfg,
@@ -1352,7 +1364,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         cfg: DreamTapConfig,
         stream_ctx: &GpuStreamContext,
         boundary: &CodaBoundarySnapshot,
-    ) -> Result<DreamTapCapture> {
+    ) -> Result<DreamTapCapture>
+    where
+        B: 'static,
+    {
         self.prefill_with_dream_tap_inner(
             tokens,
             cfg,
@@ -1369,7 +1384,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         gpu_stream: Option<*const GpuStreamContext>,
         save_coda_boundary: bool,
         resume_coda: Option<*const CodaBoundarySnapshot>,
-    ) -> Result<DreamTapCapture> {
+    ) -> Result<DreamTapCapture>
+    where
+        B: 'static,
+    {
         self.reset_sequence()?;
         if self.dream_route_rec_on {
             self.dream_route_rec = Some(RouteTrace::new(self.layer_states.len(), tokens.len()));

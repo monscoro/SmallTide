@@ -537,9 +537,16 @@ impl<B: ComputeBackend> DFlash2Drafter<B> {
         // exact Top-16 extraction, and selector hidden projection -> 1 tiny ~8 KB D2H copy.
         let hb = sc.xn.slice(D * 4, n * D * 4);
         let u = &dense.unembed_fp8;
-        u.gemm_rows_decode(b, sc.base, hb, n, self.vocab, s)?;
+        if n <= 8 && !u.is_bf16 && !self.sel_hidden_proj.is_bf16 {
+            let mut u_seg = u.seg(hb, sc.base);
+            u_seg.n_rows = self.vocab;
+            // Place `sel_hidden_proj` (256 % 8 == 0) before `unembed` (unpadded vocab) so `can_fp8_n8` applies.
+            b.gemv_multi_rows(&[seg(&self.sel_hidden_proj, hb, sc.h_proj), u_seg], n, s)?;
+        } else {
+            u.gemm_rows_decode(b, sc.base, hb, n, self.vocab, s)?;
+            b.gemv_multi_rows(&[seg(&self.sel_hidden_proj, hb, sc.h_proj)], n, s)?;
+        }
         b.topk16_rows(sc.topk_val, sc.topk_idx, sc.part_val, sc.part_idx, sc.base, n, self.vocab, s)?;
-        b.gemv_multi_rows(&[seg(&self.sel_hidden_proj, hb, sc.h_proj)], n, s)?;
 
         let mut raw = [0u8; ((BLOCK - 1) * TOP_K * 2 + (BLOCK - 1) * R) * 4];
         b.memcpy_d2h_sync(&mut raw, sc.sel_out, 0, s)?;
@@ -903,9 +910,15 @@ impl<B: ComputeBackend> DFlash2Drafter<B> {
             pack_row += n;
         }
         let u = &dense.unembed_fp8;
-        u.gemm_rows_decode(b, base, hb_pack, total_n, self.vocab, s)?;
+        if total_n <= 8 && !u.is_bf16 && !self.sel_hidden_proj.is_bf16 {
+            let mut u_seg = u.seg(hb_pack, base);
+            u_seg.n_rows = self.vocab;
+            b.gemv_multi_rows(&[seg(&self.sel_hidden_proj, hb_pack, h_proj), u_seg], total_n, s)?;
+        } else {
+            u.gemm_rows_decode(b, base, hb_pack, total_n, self.vocab, s)?;
+            b.gemv_multi_rows(&[seg(&self.sel_hidden_proj, hb_pack, h_proj)], total_n, s)?;
+        }
         b.topk16_rows(topk_val, topk_idx, part_val, part_idx, base, total_n, self.vocab, s)?;
-        b.gemv_multi_rows(&[seg(&self.sel_hidden_proj, hb_pack, h_proj)], total_n, s)?;
 
         let mut raw = vec![0u8; topk_val_bytes + topk_idx_bytes + h_proj_bytes];
         b.memcpy_d2h_sync(&mut raw, sel_out, 0, s)?;

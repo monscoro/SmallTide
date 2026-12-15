@@ -1270,6 +1270,10 @@ struct MixRowsArgs {
     uint32_t hidden;
     uint32_t rows;
     float eps;
+    const float* sconv_x;
+    const float* sconv_state;
+    const float* sconv_w;
+    float* sconv_hist;
 };
 
 extern "C" __global__ void smalltide_mix_rows(MixRowsArgs a) {
@@ -1286,7 +1290,56 @@ extern "C" __global__ void smalltide_mix_rows(MixRowsArgs a) {
     const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 c[3];
     uint32_t nbm = a.nb;
-    if (a.add_src != nullptr) {
+    if (a.sconv_x != nullptr) {
+        // Fused static causal K=4 short-conv directly from `o_raw` + read-only `sconv_state`,
+        // writing `sconv_hist` for unconditional `sconv_rewind` (eliminates `sconv_k4_rows_f32` + `sconv_tmp`).
+        const float4* res4 = reinterpret_cast<const float4*>(a.residual) + ro4;
+        const float4* sx4 = reinterpret_cast<const float4*>(a.sconv_x);
+        const float4* st4 = reinterpret_cast<const float4*>(a.sconv_state);
+        const float4* sw4 = reinterpret_cast<const float4*>(a.sconv_w);
+        float4* sh4 = reinterpret_cast<float4*>(a.sconv_hist);
+        float4* cur4 = reinterpret_cast<float4*>(a.cur) + ro4;
+        float4* blk4 = (a.boundary != 0u)
+            ? reinterpret_cast<float4*>(a.blocks) + (static_cast<size_t>(a.nb) * M + r) * H4
+            : nullptr;
+        const float k_scale = 0.4472135954999579f;
+        #pragma unroll
+        for (uint32_t e = 0u; e < 3u; ++e) {
+            uint32_t h4 = t + e * nt;
+            c[e] = z4;
+            if (h4 < H4) {
+                float4 xcur = __ldg(sx4 + ro4 + h4);
+                float4 s0 = (r >= 3u) ? __ldg(sx4 + static_cast<size_t>(r - 3u) * H4 + h4) : __ldg(st4 + static_cast<size_t>(r) * H4 + h4);
+                float4 s1 = (r >= 2u) ? __ldg(sx4 + static_cast<size_t>(r - 2u) * H4 + h4) : __ldg(st4 + static_cast<size_t>(r + 1u) * H4 + h4);
+                float4 s2 = (r >= 1u) ? __ldg(sx4 + static_cast<size_t>(r - 1u) * H4 + h4) : __ldg(st4 + static_cast<size_t>(r + 2u) * H4 + h4);
+                if (sh4 != nullptr) {
+                    if (r == 0u) {
+                        sh4[h4] = s0;
+                        sh4[static_cast<size_t>(H4) + h4] = s1;
+                        sh4[static_cast<size_t>(2u * H4) + h4] = s2;
+                    }
+                    sh4[static_cast<size_t>(3u + r) * H4 + h4] = xcur;
+                }
+                const float4* wp = sw4 + (h4 << 2);
+                const float4 w0 = __ldg(wp + 0u), w1 = __ldg(wp + 1u), w2 = __ldg(wp + 2u), w3 = __ldg(wp + 3u);
+                float4 yv = make_float4(
+                    (xcur.x + fmaf(s0.x, w0.x, fmaf(s1.x, w0.y, fmaf(s2.x, w0.z, xcur.x * w0.w)))) * k_scale,
+                    (xcur.y + fmaf(s0.y, w1.x, fmaf(s1.y, w1.y, fmaf(s2.y, w1.z, xcur.y * w1.w)))) * k_scale,
+                    (xcur.z + fmaf(s0.z, w2.x, fmaf(s1.z, w2.y, fmaf(s2.z, w2.z, xcur.z * w2.w)))) * k_scale,
+                    (xcur.w + fmaf(s0.w, w3.x, fmaf(s1.w, w3.y, fmaf(s2.w, w3.z, xcur.w * w3.w)))) * k_scale
+                );
+                float4 rv = res4[h4];
+                if (a.boundary != 0u) {
+                    blk4[h4] = rv;
+                    c[e] = yv;
+                } else {
+                    c[e] = make_float4(rv.x + yv.x, rv.y + yv.y, rv.z + yv.z, rv.w + yv.w);
+                }
+                cur4[h4] = c[e];
+            }
+        }
+        if (a.boundary != 0u) nbm = a.nb + 1u;
+    } else if (a.add_src != nullptr) {
         const float4* res4 = reinterpret_cast<const float4*>(a.residual) + ro4;
         const float4* add4 = reinterpret_cast<const float4*>(a.add_src) + ro4;
         float4* cur4 = reinterpret_cast<float4*>(a.cur) + ro4;
@@ -1332,7 +1385,70 @@ extern "C" __global__ void smalltide_mix_rows(MixRowsArgs a) {
         for (uint32_t q = 0u; q < 3u; ++q)
             #pragma unroll
             for (uint32_t e = 0u; e < 3u; ++e) m[q][e] = c[e];
+    } else if (nq == 1u) {
+        // Specialized nq == 1 fast path (MoE AttnRes, 50% of calls): cuts register pressure from
+        // ~180 regs (spilling xb[9][3]) to ~40 regs (zero local-memory spills) and halves shuffles.
+        const float inv_sqrt_h = rsqrtf(static_cast<float>(H));
+        const float4* q4 = reinterpret_cast<const float4*>(a.queries);
+        float4 qv0[3];
+        #pragma unroll
+        for (uint32_t e = 0u; e < 3u; ++e) {
+            uint32_t h4 = t + e * nt;
+            qv0[e] = (h4 < H4) ? __ldg(q4 + h4) : z4;
+        }
+        const float4* blks4 = reinterpret_cast<const float4*>(a.blocks);
+        for (uint32_t s = 0u; s <= nbm; ++s) {
+            const float4* bs = (s < nbm) ? (blks4 + (static_cast<size_t>(s) * M + r) * H4) : nullptr;
+            float sq = 0.0f, d0 = 0.0f;
+            #pragma unroll
+            for (uint32_t e = 0u; e < 3u; ++e) {
+                uint32_t h4 = t + e * nt;
+                float4 x = (h4 < H4) ? ((s < nbm) ? __ldg(bs + h4) : c[e]) : z4;
+                sq = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, sq))));
+                d0 = fmaf(x.x, qv0[e].x, fmaf(x.y, qv0[e].y, fmaf(x.z, qv0[e].z, fmaf(x.w, qv0[e].w, d0))));
+            }
+            sq = wave32_sum(sq); d0 = wave32_sum(d0);
+            if (lane == 0u) {
+                red[2u * s][wid] = sq; red[2u * s + 1u][wid] = d0;
+            }
+        }
+        __syncthreads();
+        if (t <= nbm) {
+            float acc0 = 0.0f, acc1 = 0.0f;
+            for (uint32_t w = 0u; w < nwarps; ++w) {
+                acc0 += red[2u * t][w];
+                acc1 += red[2u * t + 1u][w];
+            }
+            float ir = rsqrtf(acc0 / static_cast<float>(H) + a.eps);
+            s_inv[t] = ir;
+            s_w[t][0] = acc1 * ir * inv_sqrt_h;
+        }
+        __syncthreads();
+        if (t == 0u) {
+            float mx = s_w[0][0];
+            for (uint32_t s = 1u; s <= nbm; ++s) mx = fmaxf(mx, s_w[s][0]);
+            float sum = 0.0f;
+            for (uint32_t s = 0u; s <= nbm; ++s) { float e_ = expf(s_w[s][0] - mx); s_w[s][0] = e_; sum += e_; }
+            float inv = 1.0f / fmaxf(sum, 1e-12f);
+            for (uint32_t s = 0u; s <= nbm; ++s) s_w[s][0] *= inv;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t e = 0u; e < 3u; ++e) m[0][e] = z4;
+        for (uint32_t s = 0u; s <= nbm; ++s) {
+            const float4* bs = (s < nbm) ? (blks4 + (static_cast<size_t>(s) * M + r) * H4) : nullptr;
+            float w0 = s_w[s][0] * s_inv[s];
+            #pragma unroll
+            for (uint32_t e = 0u; e < 3u; ++e) {
+                uint32_t h4 = t + e * nt;
+                float4 x = (h4 < H4) ? ((s < nbm) ? __ldg(bs + h4) : c[e]) : z4;
+                m[0][e].x = fmaf(w0, x.x, m[0][e].x); m[0][e].y = fmaf(w0, x.y, m[0][e].y);
+                m[0][e].z = fmaf(w0, x.z, m[0][e].z); m[0][e].w = fmaf(w0, x.w, m[0][e].w);
+            }
+        }
     } else {
+        // Multi-query (nq <= 3, Attn Q/K/V AttnRes): re-reads L1/L2-hot `blocks` instead of
+        // holding xb[9][3] (108 regs), eliminating local-memory register spills.
         const float inv_sqrt_h = rsqrtf(static_cast<float>(H));
         const float4* q4 = reinterpret_cast<const float4*>(a.queries);
         float4 qv[3][3];
@@ -1341,29 +1457,17 @@ extern "C" __global__ void smalltide_mix_rows(MixRowsArgs a) {
             #pragma unroll
             for (uint32_t e = 0u; e < 3u; ++e) {
                 uint32_t h4 = t + e * nt;
-                qv[q][e] = (q < nq && h4 < H4) ? q4[static_cast<size_t>(q) * H4 + h4] : z4;
+                qv[q][e] = (q < nq && h4 < H4) ? __ldg(q4 + static_cast<size_t>(q) * H4 + h4) : z4;
             }
         }
         const float4* blks4 = reinterpret_cast<const float4*>(a.blocks);
-        float4 xb[9][3];
-        #pragma unroll
-        for (uint32_t s = 0u; s < 9u; ++s) {
-            if (s <= nbm) {
-                const float4* bs = (s < nbm) ? (blks4 + (static_cast<size_t>(s) * M + r) * H4) : nullptr;
-                #pragma unroll
-                for (uint32_t e = 0u; e < 3u; ++e) {
-                    uint32_t h4 = t + e * nt;
-                    xb[s][e] = (h4 < H4) ? ((s < nbm) ? bs[h4] : c[e]) : z4;
-                }
-            }
-        }
-        #pragma unroll
-        for (uint32_t s = 0u; s < 9u; ++s) {
-            if (s > nbm) break;
+        for (uint32_t s = 0u; s <= nbm; ++s) {
+            const float4* bs = (s < nbm) ? (blks4 + (static_cast<size_t>(s) * M + r) * H4) : nullptr;
             float sq = 0.0f, d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
             #pragma unroll
             for (uint32_t e = 0u; e < 3u; ++e) {
-                float4 x = xb[s][e];
+                uint32_t h4 = t + e * nt;
+                float4 x = (h4 < H4) ? ((s < nbm) ? __ldg(bs + h4) : c[e]) : z4;
                 sq = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, sq))));
                 d0 = fmaf(x.x, qv[0][e].x, fmaf(x.y, qv[0][e].y, fmaf(x.z, qv[0][e].z, fmaf(x.w, qv[0][e].w, d0))));
                 d1 = fmaf(x.x, qv[1][e].x, fmaf(x.y, qv[1][e].y, fmaf(x.z, qv[1][e].z, fmaf(x.w, qv[1][e].w, d1))));
@@ -1403,14 +1507,14 @@ extern "C" __global__ void smalltide_mix_rows(MixRowsArgs a) {
         for (uint32_t q = 0u; q < 3u; ++q)
             #pragma unroll
             for (uint32_t e = 0u; e < 3u; ++e) m[q][e] = z4;
-        #pragma unroll
-        for (uint32_t s = 0u; s < 9u; ++s) {
-            if (s > nbm) break;
+        for (uint32_t s = 0u; s <= nbm; ++s) {
+            const float4* bs = (s < nbm) ? (blks4 + (static_cast<size_t>(s) * M + r) * H4) : nullptr;
             float ir = s_inv[s];
             float w0 = s_w[s][0] * ir, w1 = s_w[s][1] * ir, w2 = s_w[s][2] * ir;
             #pragma unroll
             for (uint32_t e = 0u; e < 3u; ++e) {
-                float4 x = xb[s][e];
+                uint32_t h4 = t + e * nt;
+                float4 x = (h4 < H4) ? ((s < nbm) ? __ldg(bs + h4) : c[e]) : z4;
                 m[0][e].x = fmaf(w0, x.x, m[0][e].x); m[0][e].y = fmaf(w0, x.y, m[0][e].y);
                 m[0][e].z = fmaf(w0, x.z, m[0][e].z); m[0][e].w = fmaf(w0, x.w, m[0][e].w);
                 m[1][e].x = fmaf(w1, x.x, m[1][e].x); m[1][e].y = fmaf(w1, x.y, m[1][e].y);
@@ -1726,59 +1830,144 @@ extern "C" __global__ void smalltide_router_topk8_group_rows(
     __shared__ float s_sel[4][128];
     __shared__ float s_score[4][128];
     __shared__ uint16_t s_pe[512];
+    __shared__ uint32_t s_mask_lo[128];
+    __shared__ uint32_t s_mask_hi[128];
     __shared__ uint32_t s_wsum[4], s_osum[4];
     __shared__ uint32_t s_tot_nw;
-    const uint32_t slot_id = tid >> 7; // 0..3 (512 threads = 4 rows processed simultaneously!)
-    const uint32_t e = tid & 127u;
-    const float my_bias = (bias != nullptr) ? bias[e] : 0.0f;
-    for (uint32_t r0 = 0u; r0 < rows; r0 += 4u) {
-        const uint32_t r = r0 + slot_id;
-        if (r < rows) {
-            float lg = logits[static_cast<size_t>(r) * 128u + e];
-            float sc = 1.0f / (1.0f + expf(-lg));
-            s_score[slot_id][e] = sc;
-            s_sel[slot_id][e] = sc + my_bias;
-        }
+    const uint32_t np_total = rows * 8u;
+    const bool use_bitmask = (np_total <= 64u);
+    if (use_bitmask && tid < 128u) {
+        s_mask_lo[tid] = 0u;
+        s_mask_hi[tid] = 0u;
+    }
+    if (rows <= 8u && blockDim.x == 256u) {
+        // Fast warp-per-row register top-8 over 128 experts (8 warps = 8 rows simultaneously,
+        // ZERO O(128x128) SMEM loop, ZERO __syncthreads() during top-8!).
         __syncthreads();
-        if (r < rows) {
-            float mine = s_sel[slot_id][e];
-            uint32_t rank = 0u;
-            #pragma unroll 8
-            for (uint32_t j = 0u; j < 128u; ++j) {
-                float o = s_sel[slot_id][j];
-                rank += (o > mine || (o == mine && j < e)) ? 1u : 0u;
+        const uint32_t wid = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        if (wid < rows) {
+            const float* row_lg = logits + static_cast<size_t>(wid) * 128u;
+            float sc[4], sel[4];
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                uint32_t e = lane + j * 32u;
+                float s_val = 1.0f / (1.0f + expf(-__ldg(row_lg + e)));
+                sc[j] = s_val;
+                sel[j] = s_val + ((bias != nullptr) ? __ldg(bias + e) : 0.0f);
             }
-            if (rank < 8u) s_pe[r * 8u + rank] = static_cast<uint16_t>(e);
-        }
-        __syncthreads();
-        if (tid < 4u) {
-            uint32_t rw = r0 + tid;
-            if (rw < rows) {
-                float sum = 0.0f;
+            uint32_t top_id[8];
+            float top_sc[8];
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                float bv = -1e30f;
+                uint32_t bi = 0xFFFFFFFFu;
+                float bs = 0.0f;
                 #pragma unroll
-                for (uint32_t k = 0u; k < 8u; ++k) sum += s_score[tid][s_pe[rw * 8u + k]];
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    uint32_t e = lane + j * 32u;
+                    if (sel[j] > bv || (sel[j] == bv && e < bi)) {
+                        bv = sel[j];
+                        bi = e;
+                        bs = sc[j];
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+                    uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+                    float os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
+                        bs = os;
+                    }
+                }
+                if (lane == 0u) {
+                    top_id[k] = bi;
+                    top_sc[k] = bs;
+                    sum += bs;
+                    uint32_t q_idx = wid * 8u + k;
+                    if (q_idx < 32u) atomicOr(&s_mask_lo[bi], 1u << q_idx);
+                    else atomicOr(&s_mask_hi[bi], 1u << (q_idx - 32u));
+                }
+                if ((bi & 31u) == lane) {
+                    uint32_t jj = bi >> 5;
+                    if (jj == 0u) sel[0] = -1e30f;
+                    else if (jj == 1u) sel[1] = -1e30f;
+                    else if (jj == 2u) sel[2] = -1e30f;
+                    else sel[3] = -1e30f;
+                }
+            }
+            if (lane == 0u) {
                 float f = route_scale / (sum + 1e-20f);
-                uint32_t* rp = route + static_cast<size_t>(rw) * row_stride_words;
+                uint32_t* rp = route + static_cast<size_t>(wid) * row_stride_words;
                 #pragma unroll
                 for (uint32_t k = 0u; k < 8u; ++k) {
-                    uint32_t id = s_pe[rw * 8u + k];
-                    rp[k] = id;
-                    rp[8u + k] = __float_as_uint(s_score[tid][id] * f);
+                    rp[k] = top_id[k];
+                    rp[8u + k] = __float_as_uint(top_sc[k] * f);
                 }
             }
         }
-        if (r0 + 4u < rows) __syncthreads();
+        __syncthreads();
+    } else {
+        const uint32_t slot_id = tid >> 7; // 0..3 (512 threads = 4 rows processed simultaneously!)
+        const uint32_t e = tid & 127u;
+        const float my_bias = (bias != nullptr) ? bias[e] : 0.0f;
+        for (uint32_t r0 = 0u; r0 < rows; r0 += 4u) {
+            const uint32_t r = r0 + slot_id;
+            if (r < rows) {
+                float lg = logits[static_cast<size_t>(r) * 128u + e];
+                float sc = 1.0f / (1.0f + expf(-lg));
+                s_score[slot_id][e] = sc;
+                s_sel[slot_id][e] = sc + my_bias;
+            }
+            __syncthreads();
+            if (r < rows) {
+                float mine = s_sel[slot_id][e];
+                uint32_t rank = 0u;
+                #pragma unroll 8
+                for (uint32_t j = 0u; j < 128u; ++j) {
+                    float o = s_sel[slot_id][j];
+                    rank += (o > mine || (o == mine && j < e)) ? 1u : 0u;
+                }
+                if (rank < 8u) {
+                    uint32_t q_idx = r * 8u + rank;
+                    s_pe[q_idx] = static_cast<uint16_t>(e);
+                    if (use_bitmask) {
+                        if (q_idx < 32u) atomicOr(&s_mask_lo[e], 1u << q_idx);
+                        else atomicOr(&s_mask_hi[e], 1u << (q_idx - 32u));
+                    }
+                }
+            }
+            __syncthreads();
+            if (tid < 4u) {
+                uint32_t rw = r0 + tid;
+                if (rw < rows) {
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (uint32_t k = 0u; k < 8u; ++k) sum += s_score[tid][s_pe[rw * 8u + k]];
+                    float f = route_scale / (sum + 1e-20f);
+                    uint32_t* rp = route + static_cast<size_t>(rw) * row_stride_words;
+                    #pragma unroll
+                    for (uint32_t k = 0u; k < 8u; ++k) {
+                        uint32_t id = s_pe[rw * 8u + k];
+                        rp[k] = id;
+                        rp[8u + k] = __float_as_uint(s_score[tid][id] * f);
+                    }
+                }
+            }
+            if (r0 + 4u < rows) __syncthreads();
+        }
     }
-    const uint32_t np_total = rows * 8u;
     uint32_t slot = 0xFFFFFFFFu, cnt = 0u, nw = 0u;
     uint64_t hit_mask = 0ull;
     if (tid < 128u) {
         slot = slot_table[tid];
         if (slot != 0xFFFFFFFFu) {
-            if (np_total <= 64u) {
-                for (uint32_t q = 0u; q < np_total; ++q) {
-                    if (s_pe[q] == tid) hit_mask |= (1ull << q);
-                }
+            if (use_bitmask) {
+                hit_mask = static_cast<uint64_t>(s_mask_lo[tid]) | (static_cast<uint64_t>(s_mask_hi[tid]) << 32u);
                 cnt = static_cast<uint32_t>(__popcll(hit_mask));
             } else {
                 for (uint32_t q = 0u; q < np_total; ++q) {
@@ -1969,4 +2158,365 @@ extern "C" __global__ void smalltide_moe_post_sconv_rows_multi(MoePostMultiArgs 
         s0 = s1; s1 = s2; s2 = acc;
     }
     st4[c4] = s0; st4[h4 + c4] = s1; st4[2u * h4 + c4] = s2;
+}
+
+// =================================================================================================
+// Inkling-2-Mini Graph-Captured Mapped Doorbell (Zero-PCIe fast-skip + Overlapped In-Place LRU DMA)
+// =================================================================================================
+struct Ink2DoorbellSlot {
+    uint32_t req_seq;
+    uint32_t ack_seq;
+    uint32_t phys_layer;
+    uint32_t miss_count;
+    uint32_t active[4];
+    uint32_t miss_ids[64];
+    uint32_t new_slots[64];
+    uint32_t evict_ids[64];
+    uint32_t evict_layers[64];
+    uint32_t ring_flags[8];
+};
+static_assert(sizeof(Ink2DoorbellSlot) == 1088, "Ink2DoorbellSlot size mismatch");
+
+// Grid: (rows + 1, 1, 1), Block: 256 (`rows <= 8`, 128 experts).
+extern "C" __global__ void smalltide_inkling2_router_doorbell_group_128(
+    uint32_t* __restrict__ work, uint32_t* __restrict__ pairs,
+    uint32_t* __restrict__ route, const float* __restrict__ logits, const float* __restrict__ bias,
+    float route_scale, uint32_t row_stride_words,
+    const uint32_t* __restrict__ slot_table, uint32_t rows,
+    __half* __restrict__ x16, const float* __restrict__ x, uint32_t hidden,
+    uint8_t* __restrict__ doorbell_base,
+    uint32_t* __restrict__ d_mc_vram,
+    uint32_t* __restrict__ d_seq_vram,
+    uint32_t logical_layer,
+    uint32_t phys_layer
+) {
+    const uint32_t tid = threadIdx.x;
+    if (blockIdx.x > 0u) {
+        const uint32_t r = blockIdx.x - 1u;
+        if (r >= rows) return;
+        const uint32_t h4 = hidden >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * hidden);
+        uint2* dst2 = reinterpret_cast<uint2*>(x16 + static_cast<size_t>(r) * hidden);
+        for (uint32_t i = tid; i < h4; i += blockDim.x) {
+            float4 fv = x4[i];
+            __half2 h0 = __float22half2_rn(make_float2(fv.x, fv.y));
+            __half2 h1 = __float22half2_rn(make_float2(fv.z, fv.w));
+            dst2[i] = make_uint2(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1));
+        }
+        return;
+    }
+
+    __shared__ uint32_t s_mask_lo[128];
+    __shared__ uint32_t s_mask_hi[128];
+    __shared__ uint32_t s_active[4];
+    __shared__ uint32_t s_miss_ids[64];
+    __shared__ uint32_t s_mc;
+    __shared__ uint32_t s_wsum[4], s_osum[4], s_tot_nw;
+
+    if (tid < 128u) {
+        s_mask_lo[tid] = 0u;
+        s_mask_hi[tid] = 0u;
+    }
+    if (tid < 4u) s_active[tid] = 0u;
+    if (tid == 0u) s_mc = 0u;
+    __syncthreads();
+
+    // 1. Warp-per-row register top-8 over 128 experts (`rows <= 8`, 8 warps simultaneously).
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    if (wid < rows) {
+        const float* row_lg = logits + static_cast<size_t>(wid) * 128u;
+        float sc[4], sel[4];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            uint32_t e = lane + j * 32u;
+            float s_val = 1.0f / (1.0f + expf(-__ldg(row_lg + e)));
+            sc[j] = s_val;
+            sel[j] = s_val + ((bias != nullptr) ? __ldg(bias + e) : 0.0f);
+        }
+        uint32_t top_id[8];
+        float top_sc[8];
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            float bv = -1e30f;
+            uint32_t bi = 0xFFFFFFFFu;
+            float bs = 0.0f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                uint32_t e = lane + j * 32u;
+                if (sel[j] > bv || (sel[j] == bv && e < bi)) {
+                    bv = sel[j]; bi = e; bs = sc[j];
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+                uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+                float os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov; bi = oi; bs = os;
+                }
+            }
+            if (lane == 0u) {
+                top_id[k] = bi;
+                top_sc[k] = bs;
+                sum += bs;
+                uint32_t q_idx = wid * 8u + k;
+                if (q_idx < 32u) atomicOr(&s_mask_lo[bi], 1u << q_idx);
+                else atomicOr(&s_mask_hi[bi], 1u << (q_idx - 32u));
+            }
+            if ((bi & 31u) == lane) {
+                uint32_t jj = bi >> 5;
+                if (jj == 0u) sel[0] = -1e30f;
+                else if (jj == 1u) sel[1] = -1e30f;
+                else if (jj == 2u) sel[2] = -1e30f;
+                else sel[3] = -1e30f;
+            }
+        }
+        if (lane == 0u) {
+            float f = route_scale / (sum + 1e-20f);
+            uint32_t* rp = route + static_cast<size_t>(wid) * row_stride_words;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                rp[k] = top_id[k];
+                rp[8u + k] = __float_as_uint(top_sc[k] * f);
+            }
+        }
+    }
+    __syncthreads();
+
+    // 2. Partition routed experts into VRAM-resident Pass-1 hits vs misses (ring doorbell if mc > 0).
+    uint32_t slot = 0xFFFFFFFFu, cnt = 0u, nw = 0u;
+    uint64_t hit_mask = 0ull;
+    if (tid < 128u) {
+        hit_mask = static_cast<uint64_t>(s_mask_lo[tid]) | (static_cast<uint64_t>(s_mask_hi[tid]) << 32u);
+        if (hit_mask != 0ull) {
+            atomicOr(&s_active[tid >> 5], 1u << (tid & 31u));
+            slot = slot_table[tid];
+            if (slot != 0xFFFFFFFFu) {
+                cnt = static_cast<uint32_t>(__popcll(hit_mask));
+                nw = (cnt + 15u) >> 4;
+            } else {
+                uint32_t mi = atomicAdd(&s_mc, 1u);
+                if (mi < 64u) s_miss_ids[mi] = tid;
+            }
+        }
+    }
+    uint32_t wi0 = 0u, off = 0u;
+    if (tid < 128u) {
+        uint32_t w_inc = nw, o_inc = cnt;
+        #pragma unroll
+        for (uint32_t d = 1u; d < 32u; d <<= 1u) {
+            uint32_t w_up = __shfl_up_sync(0xFFFFFFFFu, w_inc, d);
+            uint32_t o_up = __shfl_up_sync(0xFFFFFFFFu, o_inc, d);
+            if (lane >= d) { w_inc += w_up; o_inc += o_up; }
+        }
+        if (lane == 31u) { s_wsum[wid] = w_inc; s_osum[wid] = o_inc; }
+        wi0 = w_inc - nw;
+        off = o_inc - cnt;
+    }
+    __syncthreads();
+
+    // Ring host-mapped doorbell ONLY when mc > 0 (zero PCIe traffic on hit-only layers!).
+    const uint32_t mc = (s_mc <= 64u) ? s_mc : 64u;
+    if (tid == 0u) {
+        d_mc_vram[logical_layer] = mc;
+        uint32_t w0 = s_wsum[0], w1 = s_wsum[1], w2 = s_wsum[2], w3 = s_wsum[3];
+        s_wsum[0] = 0u; s_wsum[1] = w0; s_wsum[2] = w0 + w1; s_wsum[3] = w0 + w1 + w2;
+        s_tot_nw = w0 + w1 + w2 + w3;
+        uint32_t o0 = s_osum[0], o1 = s_osum[1], o2 = s_osum[2];
+        s_osum[0] = 0u; s_osum[1] = o0; s_osum[2] = o0 + o1; s_osum[3] = o0 + o1 + o2;
+    }
+    if (mc > 0u) {
+        Ink2DoorbellSlot* db = reinterpret_cast<Ink2DoorbellSlot*>(doorbell_base) + logical_layer;
+        if (tid < mc) db->miss_ids[tid] = s_miss_ids[tid];
+        if (tid < 4u) db->active[tid] = s_active[tid];
+        if (tid == 0u) {
+            db->phys_layer = phys_layer;
+            db->miss_count = mc;
+        }
+    }
+    __syncthreads();
+    if (mc > 0u && tid == 0u) {
+        Ink2DoorbellSlot* db = reinterpret_cast<Ink2DoorbellSlot*>(doorbell_base) + logical_layer;
+        __threadfence_system();
+        uint32_t next_seq = d_seq_vram[logical_layer] + 1u;
+        d_seq_vram[logical_layer] = next_seq;
+        volatile uint32_t* p_req = &db->req_seq;
+        *p_req = next_seq;
+        __threadfence_system();
+    }
+
+    if (tid < 128u && nw > 0u) {
+        wi0 += s_wsum[wid];
+        off += s_osum[wid];
+        uint64_t m = hit_mask;
+        uint32_t j = 0u;
+        while (m != 0ull) {
+            uint32_t q = static_cast<uint32_t>(__ffsll(static_cast<long long>(m)) - 1);
+            pairs[off + j++] = q;
+            m &= (m - 1ull);
+        }
+        for (uint32_t ch = 0u; ch < nw; ++ch) {
+            uint32_t wi = wi0 + ch;
+            uint32_t c0 = ch * 16u;
+            uint32_t cn = (cnt - c0 < 16u) ? (cnt - c0) : 16u;
+            work[wi * 4u] = slot;
+            work[wi * 4u + 1u] = off + c0;
+            work[wi * 4u + 2u] = cn;
+            work[wi * 4u + 3u] = 0u;
+        }
+    }
+    const uint32_t max_work = rows * 8u;
+    if (tid >= s_tot_nw && tid < max_work) {
+        work[tid * 4u] = 0u; work[tid * 4u + 1u] = 0u; work[tid * 4u + 2u] = 0u; work[tid * 4u + 3u] = 0u;
+    }
+}
+
+// Grid: (1, 1, 1), Block: 128.
+// Zero-PCIe fast-skip when d_mc_vram[il] == 0; otherwise waits for ack_seq, patches full_slot_table
+// + merged_st, and builds Pass-2 work2/pairs2 ONLY for the newly-DMA'd missed experts.
+extern "C" __global__ void smalltide_inkling2_doorbell_wait_group_128(
+    uint32_t* __restrict__ work2, uint32_t* __restrict__ pairs2,
+    const uint32_t* __restrict__ route, uint32_t row_stride_words,
+    uint32_t* __restrict__ full_slot_table, uint32_t* __restrict__ merged_st,
+    uint32_t rows,
+    uint8_t* __restrict__ doorbell_base,
+    const uint32_t* __restrict__ d_mc_vram,
+    const uint32_t* __restrict__ d_seq_vram,
+    uint32_t logical_layer,
+    uint32_t phys_layer,
+    uint32_t max_work2
+) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    __shared__ uint32_t s_mc;
+    if (tid == 0u) s_mc = d_mc_vram[logical_layer];
+    __syncthreads();
+    const uint32_t mc = s_mc;
+    uint32_t* layer_st = full_slot_table + static_cast<size_t>(phys_layer) * 128u;
+    const uint32_t old_slot = layer_st[tid];
+
+    // Fast path: 0 misses -> zero PCIe reads, copy 512B slot_table -> merged_st, zero work2, return!
+    if (mc == 0u) {
+        merged_st[tid] = old_slot;
+        if (tid < max_work2) {
+            work2[tid * 4u] = 0u; work2[tid * 4u + 1u] = 0u; work2[tid * 4u + 2u] = 0u; work2[tid * 4u + 3u] = 0u;
+        }
+        return;
+    }
+
+    Ink2DoorbellSlot* db = reinterpret_cast<Ink2DoorbellSlot*>(doorbell_base) + logical_layer;
+    if (tid == 0u) {
+        const uint32_t target_seq = d_seq_vram[logical_layer];
+        volatile const uint32_t* p_ack = &db->ack_seq;
+        while (*p_ack != target_seq) {
+            #if __CUDA_ARCH__ >= 700
+            __nanosleep(64);
+            #endif
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+
+    __shared__ uint32_t s_new_st[128];
+    __shared__ uint32_t s_mask_lo[128];
+    __shared__ uint32_t s_mask_hi[128];
+    __shared__ uint32_t s_wsum[4], s_osum[4], s_tot_nw;
+    s_new_st[tid] = 0xFFFFFFFFu;
+    s_mask_lo[tid] = 0u;
+    s_mask_hi[tid] = 0u;
+    __syncthreads();
+
+    // Pass A: clear evicted victims in full_slot_table, record newly-loaded slots in s_new_st.
+    if (tid < mc) {
+        uint32_t e = db->miss_ids[tid];
+        uint32_t ns = db->new_slots[tid];
+        uint32_t ev_e = db->evict_ids[tid];
+        uint32_t ev_l = db->evict_layers[tid];
+        if (ev_e < 128u) {
+            full_slot_table[static_cast<size_t>(ev_l) * 128u + ev_e] = 0xFFFFFFFFu;
+        }
+        if (e < 128u && ns != 0xFFFFFFFFu) {
+            s_new_st[e] = ns;
+        }
+    }
+    __syncthreads();
+
+    // Pass B: publish permanent in-place LRU admissions into layer_st (after evictions finished).
+    if (tid < mc) {
+        uint32_t e = db->miss_ids[tid];
+        uint32_t ns = db->new_slots[tid];
+        uint32_t is_ring = (db->ring_flags[tid >> 5] >> (tid & 31u)) & 1u;
+        if (e < 128u && ns != 0xFFFFFFFFu && is_ring == 0u) {
+            layer_st[e] = ns;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t ns_mine = s_new_st[tid];
+    merged_st[tid] = (ns_mine != 0xFFFFFFFFu) ? ns_mine : old_slot;
+
+    // Build Pass-2 work2/pairs2 ONLY for newly-loaded experts (`s_new_st[e] != 0xFFFFFFFF`).
+    const uint32_t np_total = rows * 8u;
+    if (tid < np_total) {
+        uint32_t r = tid >> 3;
+        uint32_t k = tid & 7u;
+        uint32_t e = route[static_cast<size_t>(r) * row_stride_words + k];
+        if (e < 128u && s_new_st[e] != 0xFFFFFFFFu) {
+            if (tid < 32u) atomicOr(&s_mask_lo[e], 1u << tid);
+            else atomicOr(&s_mask_hi[e], 1u << (tid - 32u));
+        }
+    }
+    __syncthreads();
+
+    uint64_t hit_mask = static_cast<uint64_t>(s_mask_lo[tid]) | (static_cast<uint64_t>(s_mask_hi[tid]) << 32u);
+    uint32_t cnt = (ns_mine != 0xFFFFFFFFu) ? static_cast<uint32_t>(__popcll(hit_mask)) : 0u;
+    uint32_t nw = (cnt + 15u) >> 4;
+    uint32_t w_inc = nw, o_inc = cnt;
+    #pragma unroll
+    for (uint32_t d = 1u; d < 32u; d <<= 1u) {
+        uint32_t w_up = __shfl_up_sync(0xFFFFFFFFu, w_inc, d);
+        uint32_t o_up = __shfl_up_sync(0xFFFFFFFFu, o_inc, d);
+        if (lane >= d) { w_inc += w_up; o_inc += o_up; }
+    }
+    if (lane == 31u) { s_wsum[wid] = w_inc; s_osum[wid] = o_inc; }
+    uint32_t wi0 = w_inc - nw;
+    uint32_t off = o_inc - cnt;
+    __syncthreads();
+    if (tid == 0u) {
+        uint32_t w0 = s_wsum[0], w1 = s_wsum[1], w2 = s_wsum[2], w3 = s_wsum[3];
+        s_wsum[0] = 0u; s_wsum[1] = w0; s_wsum[2] = w0 + w1; s_wsum[3] = w0 + w1 + w2;
+        s_tot_nw = w0 + w1 + w2 + w3;
+        uint32_t o0 = s_osum[0], o1 = s_osum[1], o2 = s_osum[2];
+        s_osum[0] = 0u; s_osum[1] = o0; s_osum[2] = o0 + o1; s_osum[3] = o0 + o1 + o2;
+    }
+    __syncthreads();
+    if (nw > 0u) {
+        wi0 += s_wsum[wid];
+        off += s_osum[wid];
+        uint64_t m = hit_mask;
+        uint32_t j = 0u;
+        while (m != 0ull) {
+            uint32_t q = static_cast<uint32_t>(__ffsll(static_cast<long long>(m)) - 1);
+            pairs2[off + j++] = q;
+            m &= (m - 1ull);
+        }
+        for (uint32_t ch = 0u; ch < nw; ++ch) {
+            uint32_t wi = wi0 + ch;
+            if (wi < max_work2) {
+                uint32_t c0 = ch * 16u;
+                uint32_t cn = (cnt - c0 < 16u) ? (cnt - c0) : 16u;
+                work2[wi * 4u] = ns_mine;
+                work2[wi * 4u + 1u] = off + c0;
+                work2[wi * 4u + 2u] = cn;
+                work2[wi * 4u + 3u] = 0u;
+            }
+        }
+    }
+    if (tid >= s_tot_nw && tid < max_work2) {
+        work2[tid * 4u] = 0u; work2[tid * 4u + 1u] = 0u; work2[tid * 4u + 2u] = 0u; work2[tid * 4u + 3u] = 0u;
+    }
 }

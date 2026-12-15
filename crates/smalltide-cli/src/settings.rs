@@ -532,17 +532,22 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
     let mut tide = TideExecutor::new(backend.clone(), cfg.clone(), tide_cfg, nvfp4_slots, mxfp8_slots, ram_budget_bytes, Some(pack))
         .expect("create TideExecutor");
     tide.set_mxfp8_host_mapped(mxfp8_host_mapped);
-    // SMALLTIDE_RAM_PINNED_GB: this much of the RAM tier (SMALLTIDE_RAM_GB) in page-locked
-    // memory. An expert whose RAM copy is page-locked uploads straight from it, with no copy
-    // into the staging buffer. Off by default and capped at 3: this driver loses the GPU context
-    // (hipError_t=719) somewhere above 6 GB of page-locked memory in all, and the prefix cache's
-    // snapshots are page-locked too. With 5 GB here the server lost the context during a
-    // 26K-token prompt; with 2 GB it passed the validation requests.
-    let pinned_gb: f64 = parse("SMALLTIDE_RAM_PINNED_GB", 0.0, "GiB");
-    if pinned_gb > 3.0 {
-        eprintln!("[settings] SMALLTIDE_RAM_PINNED_GB={pinned_gb} is above the 3 GiB cap; using 3");
+    // SMALLTIDE_RAM_PINNED_GB: how much of the RAM tier (SMALLTIDE_RAM_GB) to allocate in chunked
+    // page-locked host memory for zero-copy direct PCIe DMA (eliminating ~0.25 ms/expert CPU
+    // staging copies).
+    // - On CUDA (Windows & Linux) and Linux HIP: defaults to the full `SMALLTIDE_RAM_GB` budget
+    //   so all RAM-backed experts stream via zero-copy PCIe DMA (falling back cleanly to pageable
+    //   RAM if the OS pinned-memory cap is ever hit).
+    // - On Windows HIP: off by default and capped at 3 GiB because AMD Windows Adrenalin loses the
+    //   GPU context (`hipError_t=719`) above ~6 GiB total pinned memory (shared with prefix cache).
+    let is_windows_hip = cfg!(windows) && matches!(backend.as_ref(), GpuBackend::Hip(_));
+    let pinned_default = if is_windows_hip { 0.0 } else { s.ram_gb };
+    let mut pinned_gb: f64 = parse("SMALLTIDE_RAM_PINNED_GB", pinned_default, "GiB");
+    if is_windows_hip && pinned_gb > 3.0 {
+        eprintln!("[settings] SMALLTIDE_RAM_PINNED_GB={pinned_gb} is above the 3 GiB Windows HIP cap; using 3");
+        pinned_gb = 3.0;
     }
-    tide.set_ram_pinned_budget((pinned_gb.clamp(0.0, 3.0) * (1u64 << 30) as f64) as usize);
+    tide.set_ram_pinned_budget((pinned_gb.clamp(0.0, s.ram_gb.max(16.0)) * (1u64 << 30) as f64) as usize);
 
     // Engine buffers (activations, KV, prefill scratch) before the expert pools: on Windows the
     // driver backs allocations beyond the resident budget with system memory, in order.
@@ -714,8 +719,19 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
         println!("[priors] resident set covers {:.1}% of the expected routing mass per token", cov * 100.0);
     }
     let (pre, core, coda) = engine.tide.scheduler.cache.count_vram_resident();
+    let (pinned_cnt, pinned_bytes) = engine.tide.ram_pinned_stats();
+    let inplace_on = std::env::var("SMALLTIDE_INPLACE_LRU")
+        .map(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let lru_tag = if inplace_on && engine.tide.is_all_ram_backed() {
+        format!(" [In-Place LRU + 2-Pass Overlap, pinned {pinned_cnt} ({:.2} GiB)]", pinned_bytes as f64 / gib)
+    } else if pinned_cnt > 0 {
+        format!(" [pinned {pinned_cnt} ({:.2} GiB)]", pinned_bytes as f64 / gib)
+    } else {
+        String::new()
+    };
     println!(
-        "[Ready in {:.2}s] VRAM free: {:.2}/{:.2} GiB | KV({} ctx): {:.2} GiB | Experts resident: pre={}, core={}/1536, coda={} (slots nvfp4={}, mxfp8={}{}) | RAM warm: {} | Rescue: {:?}",
+        "[Ready in {:.2}s] VRAM free: {:.2}/{:.2} GiB | KV({} ctx): {:.2} GiB | Experts resident: pre={}, core={}/1536, coda={} (slots nvfp4={}, mxfp8={}{}) | RAM warm: {}{} | Rescue: {:?}",
         t_start.elapsed().as_secs_f64(),
         info.free_vram_bytes as f64 / gib,
         info.total_vram_bytes as f64 / gib,
@@ -728,6 +744,7 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
         mxfp8_slots,
         if mxfp8_host_mapped { " host-mapped" } else { "" },
         engine.tide.scheduler.cache.count_ram_resident(),
+        lru_tag,
         s.rescue_policy,
     );
     Loaded { engine, tok, backend, nvfp4_slots, mxfp8_slots }

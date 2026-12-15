@@ -1768,6 +1768,17 @@ fn run_generate(args: &[String]) {
             if k > 0 {
                 println!("[rescue-check] {k} experts staged in all (prefill included): {:.3} ms each copying from RAM into the staging buffer", c * 1e3 / k as f64);
             }
+        } else if engine.tide.split_in_place_count > 0 || engine.tide.split_ring_spill_count > 0 {
+            let (pn, pb) = engine.tide.ram_pinned_stats();
+            let (c, k) = engine.tide.stage_copy;
+            println!(
+                "[in-place-lru] {} in-place LRU admissions + {} ring spills | {} direct zero-copy pinned DMAs ({pn} experts in {:.2} GiB pinned RAM){}",
+                engine.tide.split_in_place_count,
+                engine.tide.split_ring_spill_count,
+                engine.tide.pinned_uploads,
+                pb as f64 / (1u64 << 30) as f64,
+                if k > 0 { format!(" | {k} pageable staging copies ({:.3} ms each)", c * 1e3 / k as f64) } else { String::new() }
+            );
         }
     }
     if spec && spec_steps > 0 {

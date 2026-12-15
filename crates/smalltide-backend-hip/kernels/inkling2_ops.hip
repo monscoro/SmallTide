@@ -371,7 +371,14 @@ extern "C" __global__ void smalltide_vec_copy_f32(
     const float* __restrict__ src,
     uint32_t n
 ) {
-    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if ((n & 3u) == 0u && (((uintptr_t)dst | (uintptr_t)src) & 15u) == 0u) {
+        const uint32_t n4 = n >> 2;
+        if (i < n4) {
+            reinterpret_cast<float4*>(dst)[i] = reinterpret_cast<const float4*>(src)[i];
+        }
+        return;
+    }
     if (i < n) dst[i] = src[i];
 }
 

@@ -139,6 +139,9 @@ pub struct TideCache {
     scratch_occupants_mxfp8: Vec<Option<ExpertId>>,
 
     step: u64,
+    /// Monotonic per-layer step clock + last-used tick per flat expert for O(1) In-Place LRU.
+    lru_clock: u64,
+    last_lru_tick: Vec<u64>,
 
     /// Raw routing demand of the current request (sum of normalized router shares per expert,
     /// one touch per logical pass), folded into `TidePriors` at request end.
@@ -206,6 +209,8 @@ impl TideCache {
             scratch_occupants_nvfp4: vec![None; 8],
             scratch_occupants_mxfp8: vec![None; 8],
             step: 0,
+            lru_clock: 1000,
+            last_lru_tick: vec![0; total],
             demand: vec![0.0; total],
             prior_rate: vec![0.0; total],
             prior_heat_equiv: 0.0,
@@ -1163,5 +1168,192 @@ impl TideCache {
             }
         }
         (disk_only, in_flight, dup)
+    }
+
+    /// Total payload bytes across all routed experts in the model.
+    pub fn total_all_experts_bytes(&self) -> usize {
+        let n_exp = self.model_cfg.n_routed_experts;
+        let mut total = 0usize;
+        for l in 0..self.model_cfg.num_physical_layers {
+            total += n_exp * self.model_cfg.expert_bytes(l);
+        }
+        total
+    }
+
+    /// True when the configured Tier-1 RAM budget can hold a permanent shadow copy of every expert.
+    #[inline]
+    pub fn has_full_ram_budget(&self) -> bool {
+        self.ram_budget_bytes >= self.total_all_experts_bytes()
+    }
+
+    /// True when every expert in the model is currently resident in VRAM (no paging needed).
+    pub fn is_all_vram_resident(&self) -> bool {
+        self.entries
+            .iter()
+            .all(|e| !e.vram_slot.is_missing() && !e.is_scratch_slot && !e.vram_pending)
+    }
+
+    /// True when every evictable or off-card expert in the model has a ready (non-in-flight) copy
+    /// in Tier-1 RAM (permanently VRAM-pinned experts are never evicted), enabling zero-D2H
+    /// In-Place Per-Layer LRU admission directly into unused VRAM slots.
+    pub fn is_all_ram_ready(&self) -> bool {
+        self.entries
+            .iter()
+            .all(|e| e.vram_pinned || (!e.ram_slot.is_missing() && !e.ram_in_flight))
+    }
+
+    /// Advances and returns the monotonic LRU clock (once per layer dispatch).
+    #[inline]
+    pub fn advance_lru_clock(&mut self) -> u64 {
+        self.lru_clock += 1;
+        self.lru_clock
+    }
+
+    #[inline]
+    pub fn lru_clock(&self) -> u64 {
+        self.lru_clock
+    }
+
+    /// Updates an expert's LRU timestamp to `tick`.
+    #[inline]
+    pub fn set_lru_tick(&mut self, id: ExpertId, tick: u64) {
+        let idx = self.flat_index(id);
+        self.last_lru_tick[idx] = tick;
+    }
+
+    /// Reads an expert's current LRU timestamp.
+    #[inline]
+    pub fn lru_tick_of(&self, id: ExpertId) -> u64 {
+        let idx = self.flat_index(id);
+        self.last_lru_tick[idx]
+    }
+
+    /// Synchronizes LRU clock and timestamps back from the graph-captured doorbell worker.
+    pub fn sync_lru_state(&mut self, clock: u64, ticks: &[u64]) {
+        if clock > self.lru_clock {
+            self.lru_clock = clock;
+        }
+        let n = self.last_lru_tick.len().min(ticks.len());
+        self.last_lru_tick[..n].copy_from_slice(&ticks[..n]);
+    }
+
+    /// Collects resident, non-pinned, non-scratch, RAM-backed experts of `layer` that are NOT in
+    /// `routed_mask`, sorted oldest-used first for O(1) In-Place Per-Layer LRU eviction.
+    pub fn layer_lru_victims(&self, layer: PhysicalLayerId, routed_mask: &[bool]) -> Vec<(u64, ExpertId)> {
+        let n_exp = self.model_cfg.n_routed_experts;
+        let base = (layer.0 as usize) * n_exp;
+        let mut victims = Vec::new();
+        for e_id in 0..n_exp {
+            if e_id < routed_mask.len() && routed_mask[e_id] {
+                continue;
+            }
+            let idx = base + e_id;
+            let e = &self.entries[idx];
+            if e.vram_slot.is_missing() || e.is_scratch_slot || e.vram_pending || e.vram_pinned {
+                continue;
+            }
+            if e.ram_slot.is_missing() || e.ram_in_flight {
+                continue;
+            }
+            victims.push((
+                self.last_lru_tick[idx],
+                ExpertId {
+                    layer,
+                    expert: e_id as u16,
+                },
+            ));
+        }
+        victims.sort_unstable_by_key(|&(ts, _)| ts);
+        victims
+    }
+
+    /// Fallback cross-layer LRU victims of the same `ExpertClass` (used only when a layer has more
+    /// unique misses in a multi-row verify pass than `layer_lru_victims + ring_cap`). Prefers
+    /// non-Loop-Core layers first so the 3x-executed Loop Core stays protected, oldest-used first.
+    pub fn class_lru_victims_fallback(
+        &self,
+        cls: ExpertClass,
+        exclude_layer: PhysicalLayerId,
+        step_start_tick: u64,
+    ) -> Vec<(u64, ExpertId)> {
+        let n_exp = self.model_cfg.n_routed_experts;
+        let mut victims: Vec<(u8, u64, ExpertId)> = Vec::new();
+        for l in 0..self.model_cfg.num_physical_layers {
+            if l == exclude_layer.0 as usize {
+                continue;
+            }
+            let layer = PhysicalLayerId(l as u16);
+            if self.expert_class(ExpertId { layer, expert: 0 }) != cls {
+                continue;
+            }
+            let is_core = self.model_cfg.is_loop_core_layer(l);
+            let base = l * n_exp;
+            for e_id in 0..n_exp {
+                let idx = base + e_id;
+                let e = &self.entries[idx];
+                if e.vram_slot.is_missing() || e.is_scratch_slot || e.vram_pending || e.vram_pinned {
+                    continue;
+                }
+                if e.ram_slot.is_missing() || e.ram_in_flight {
+                    continue;
+                }
+                let used_this_step = self.last_lru_tick[idx] >= step_start_tick;
+                // Tier 0: non-Loop-Core unused this step; Tier 1: Loop-Core unused this step;
+                // Tier 2: non-Loop-Core used this step; Tier 3: Loop-Core used this step.
+                let tier = (u8::from(used_this_step) << 1) | u8::from(is_core);
+                victims.push((
+                    tier,
+                    self.last_lru_tick[idx],
+                    ExpertId {
+                        layer,
+                        expert: e_id as u16,
+                    },
+                ));
+            }
+        }
+        victims.sort_unstable_by_key(|&(tier, ts, _)| (tier, ts));
+        victims.into_iter().map(|(_, ts, id)| (ts, id)).collect()
+    }
+
+    /// Moves `victim`'s resident VRAM slot directly to `admitted` (same `ExpertClass`, zero D2H
+    /// eviction because `victim` remains permanently backed in Tier-1 RAM) and publishes `admitted`
+    /// in the host mirror of `gpu_slot_table`. Returns the reassigned VRAM slot.
+    pub fn in_place_lru_evict_and_admit(&mut self, victim: ExpertId, admitted: ExpertId) -> SlotIndex {
+        debug_assert_eq!(self.expert_class(victim), self.expert_class(admitted));
+        let v_idx = self.flat_index(victim);
+        let a_idx = self.flat_index(admitted);
+        let slot = self.entries[v_idx].vram_slot;
+        debug_assert!(!slot.is_missing() && !self.entries[v_idx].is_scratch_slot);
+
+        // If `admitted` still occupied a transient scratch slot, release that scratch mapping first.
+        if self.entries[a_idx].is_scratch_slot {
+            self.clear_scratch_occupant(admitted);
+        }
+
+        // Evict victim -> remains in Tier-1 RAM (0 D2H).
+        self.entries[v_idx].vram_slot = SlotIndex::MISSING;
+        self.entries[v_idx].vram_pinned = false;
+        self.entries[v_idx].vram_pending = false;
+        self.gpu_slot_table[v_idx] = SlotIndex::MISSING.0;
+        self.dirty_gpu_indices.insert(v_idx);
+
+        // Admit missed expert into `slot`.
+        self.entries[a_idx].vram_slot = slot;
+        self.entries[a_idx].is_scratch_slot = false;
+        self.entries[a_idx].vram_pinned = false;
+        self.entries[a_idx].vram_pending = false;
+        self.gpu_slot_table[a_idx] = slot.0;
+        self.dirty_gpu_indices.insert(a_idx);
+        self.last_lru_tick[a_idx] = self.lru_clock;
+        slot
+    }
+
+    /// Clears dirty-table tracking flags for `layer` after its per-layer slice was uploaded to GPU.
+    pub fn clear_layer_dirty(&mut self, layer: PhysicalLayerId) {
+        let n_exp = self.model_cfg.n_routed_experts;
+        let base = (layer.0 as usize) * n_exp;
+        for idx in base..base + n_exp {
+            self.dirty_gpu_indices.remove(&idx);
+        }
     }
 }

@@ -1808,7 +1808,7 @@ extern "C" __global__ void smalltide_attn_prefill_wmma_split(
 //   Grid: (n_q_heads, rows, 1), Block: (32, 1, 1)
 extern "C" __global__ void smalltide_attn_prefill_wmma_reduce(
     float* __restrict__ out, const float* __restrict__ part_o, const float* __restrict__ part_m,
-    const float* __restrict__ part_l, const float* __restrict__ sinks,
+    const float* __restrict__ part_l, const float* __restrict__ sinks, const float* __restrict__ gate,
     uint32_t n_q_heads, uint32_t num_splits
 ) {
     const float LOG2E = 1.4426950408889634f;
@@ -1832,8 +1832,15 @@ extern "C" __global__ void smalltide_attn_prefill_wmma_reduce(
         }
     }
     float inv = (lb > 1e-30f) ? (1.0f / lb) : 0.0f;
-    reinterpret_cast<float4*>(out + (static_cast<size_t>(t) * n_q_heads + qh) * 128u)[lane] =
-        make_float4(ob.x * inv, ob.y * inv, ob.z * inv, ob.w * inv);
+    float4 o = make_float4(ob.x * inv, ob.y * inv, ob.z * inv, ob.w * inv);
+    if (gate != nullptr) {
+        float4 gv = reinterpret_cast<const float4*>(gate + (static_cast<size_t>(t) * n_q_heads + qh) * 128u)[lane];
+        o.x /= (1.0f + expf(-gv.x));
+        o.y /= (1.0f + expf(-gv.y));
+        o.z /= (1.0f + expf(-gv.z));
+        o.w /= (1.0f + expf(-gv.w));
+    }
+    reinterpret_cast<float4*>(out + (static_cast<size_t>(t) * n_q_heads + qh) * 128u)[lane] = o;
 }
 
 // ---------------------------------------------------------------------------

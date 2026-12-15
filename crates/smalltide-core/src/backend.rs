@@ -131,6 +131,9 @@ pub struct PrefillAttnParams {
     /// `prefill_attn_inline_rel` computes the bias from these and gets no `rel_table`.
     pub rel_factors: Option<(DeviceBuf, DeviceBuf)>,
     pub d_rel: usize,
+    /// Optional `[rows][n_q_heads * 128]` output-gate logits to fuse `out *= sigmoid(gate)` inside
+    /// `attn_prefill_wmma_reduce` (eliminates standalone `gate_attn_sigmoid_mul_f32` launch).
+    pub gate_out: Option<DeviceBuf>,
 }
 
 /// Expert-grouped MoE launch for prefill (see `moe_grouped`).
@@ -215,6 +218,11 @@ pub struct MixRowsParams {
     pub hidden: usize,
     pub rows: usize,
     pub eps: f32,
+    /// Optional fused static causal K=4 short-conv on `add_src`:
+    /// `(o_raw, sconv_state, sconv_weight, sconv_hist)`. When set, `smalltide_mix_rows` computes
+    /// the K=4 static short-conv directly from `o_raw` + `sconv_state` (writing `sconv_hist`
+    /// for unconditional `sconv_rewind`) instead of reading a precomputed `add_src` buffer.
+    pub sconv: Option<(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)>,
 }
 
 /// Fused decode residual / attention-residual mix / RMSNorm (see `ComputeBackend::fused_mix_decode`).
@@ -934,6 +942,63 @@ pub trait ComputeBackend: Send + Sync {
         self.moe_rows_grouped(mid, tmp, x, xscratch, route, slot_table, pool, desc, rows, params, stream)
     }
 
+    /// Graph-captured mapped-doorbell Pass 1 for Inkling-2-Mini (`rows <= 8`, 128 experts):
+    /// computes top-8 routing + `x -> x16` + Pass-1 VRAM-hit grouping, rings host-mapped doorbell
+    /// ONLY when `miss_count > 0` (zero PCIe traffic when all routed experts hit VRAM), and
+    /// immediately runs Pass-1 VRAM-hit MoE overlapped with background pinned DMA.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_router_doorbell_and_moe_pass1(
+        &self,
+        _route: DeviceBuf,
+        _logits: DeviceBuf,
+        _bias: Option<DeviceBuf>,
+        _route_scale: f32,
+        _row_stride_words: usize,
+        _mid: DeviceBuf,
+        _tmp: DeviceBuf,
+        _x: DeviceBuf,
+        _xscratch: DeviceBuf,
+        _slot_table: DeviceBuf,
+        _pool: DeviceBuf,
+        _desc: DeviceBuf,
+        _rows: usize,
+        _params: MoeDispatchParams,
+        _doorbell: DeviceBuf,
+        _d_mc_vram: DeviceBuf,
+        _d_seq_vram: DeviceBuf,
+        _logical_layer: usize,
+        _phys_layer: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("inkling2_router_doorbell_and_moe_pass1".into()))
+    }
+
+    /// Graph-captured mapped-doorbell Pass 2 for Inkling-2-Mini (`rows <= 8`, 128 experts):
+    /// zero-PCIe fast-skip when `d_mc_vram[il] == 0`; otherwise waits for `ack_seq`, patches
+    /// `full_slot_table` + `merged_st`, builds Pass-2 work items, and runs Pass-2 GPU MoE.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_doorbell_wait_and_moe_pass2(
+        &self,
+        _route: DeviceBuf,
+        _mid: DeviceBuf,
+        _tmp: DeviceBuf,
+        _xscratch: DeviceBuf,
+        _full_slot_table: DeviceBuf,
+        _merged_st: DeviceBuf,
+        _pool: DeviceBuf,
+        _desc2: DeviceBuf,
+        _rows: usize,
+        _params: MoeDispatchParams,
+        _doorbell: DeviceBuf,
+        _d_mc_vram: DeviceBuf,
+        _d_seq_vram: DeviceBuf,
+        _logical_layer: usize,
+        _phys_layer: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("inkling2_doorbell_wait_and_moe_pass2".into()))
+    }
+
     /// `out[r] = sum_k w_rk * renorm_r * tmp[r*8+k]` for `rows` rows (no conv / residual).
     fn moe_post_rows(&self, out: DeviceBuf, tmp: DeviceBuf, slot_table: DeviceBuf, route: DeviceBuf,
         rows: usize, hidden: usize, stream: Stream) -> Result<()>;
@@ -1063,7 +1128,11 @@ pub trait ComputeBackend: Send + Sync {
     fn attn_prefill_fp8_split(&self, out: DeviceBuf, _part_o: DeviceBuf, _part_m: DeviceBuf, _part_l: DeviceBuf,
         q: DeviceBuf, k_cache: DeviceBuf, k_scales: DeviceBuf, v_cache: DeviceBuf, v_scales: DeviceBuf,
         rel_table: Option<DeviceBuf>, sinks: Option<DeviceBuf>, params: PrefillAttnParams, stream: Stream) -> Result<()> {
-        self.attn_prefill_fp8(out, q, k_cache, k_scales, v_cache, v_scales, rel_table, sinks, params, stream)
+        self.attn_prefill_fp8(out, q, k_cache, k_scales, v_cache, v_scales, rel_table, sinks, params, stream)?;
+        if let Some(g) = params.gate_out {
+            self.gate_attn_sigmoid_mul(out, out, g, params.rows * params.n_q_heads * 128, stream)?;
+        }
+        Ok(())
     }
 
     /// FP8/K8V4 context K/V store of `rows` rows at positions `pos0..` (`ring` = 0: linear;

@@ -418,7 +418,7 @@ impl HipBackend {
         macro_rules! names {
             ($($field:ident),*) => {{ $( if f == k.$field { return stringify!($field); } )* "unknown" }};
         }
-        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_rope_neox, vit_attn, vit_attn_hd72, qwen4_hc_up_mix_reduce_fp8_wmma, gemv_fp8_swiglu_wmma, qwen4_gdn_conv1d_silu_gate_f32, qwen4_hc_inject_moe_f32, qwen4_router_topk8_group_256, vec_copy_batch_f32, qwen4_gdn_recurrent_rollback_batch_f32, argmax_rows_reduce_max, logits_filter_rows, gemv_bf16_f32, gemv_bf16_rows, gemm_bf16_rows_wmma_small, gemm_bf16_rows_wmma_m32, gemm_bf16_rows_wmma_m64, gemv_multi_wmma_bf16, gemv_multi_wmma_bf16_m32, gemv_multi_wmma_bf16_m64, qwen4_rmsnorm_1plus_f32, qwen4_repeat_hc_f32, qwen4_scale_silu_f32, qwen4_hc_mix_reduce_f32, qwen4_hc_inject_f32, qwen4_ple_gate_f32, qwen4_ple_conv_add_f32, qwen4_gdn_conv1d_silu_f32, qwen4_gdn_gate_f32, qwen4_gdn_recurrent_f32, qwen4_rmsnorm_gated_f32, qwen4_qsa_prep_f32, qwen4_qsa_indexer_q_f32, qwen4_qsa_indexer_k_f32, qwen4_qsa_indexer_score_f32, qwen4_qsa_topk_groups_f32, qwen4_qsa_attn_split_f32, qwen4_qsa_attn_reduce_f32, qwen4_router_softmax_topk8_f32, qwen4_moe_group_rows_256, qwen4_shared_gate_add_f32, qwen4_moe_group_prefill_256, qwen4_hc_up_mix_reduce_fp8_f32, qwen4_gdn_conv1d_silu_prefill_f32, qwen4_hc_down_inj_fp8_f32, qwen4_lmhead_argmax_f32, qwen4_argmax_reduce_f32, qwen4_route_publish_f32, qwen4_token_publish_f32, qwen4_doorbell_publish_f32, qwen4_router_doorbell_group_256, qwen4_doorbell_wait_scatter_f32)
+        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_rope_neox, vit_attn, vit_attn_hd72, qwen4_hc_up_mix_reduce_fp8_wmma, gemv_fp8_swiglu_wmma, qwen4_gdn_conv1d_silu_gate_f32, qwen4_hc_inject_moe_f32, qwen4_router_topk8_group_256, vec_copy_batch_f32, qwen4_gdn_recurrent_rollback_batch_f32, argmax_rows_reduce_max, logits_filter_rows, gemv_bf16_f32, gemv_bf16_rows, gemm_bf16_rows_wmma_small, gemm_bf16_rows_wmma_m32, gemm_bf16_rows_wmma_m64, gemv_multi_wmma_bf16, gemv_multi_wmma_bf16_m32, gemv_multi_wmma_bf16_m64, qwen4_rmsnorm_1plus_f32, qwen4_repeat_hc_f32, qwen4_scale_silu_f32, qwen4_hc_mix_reduce_f32, qwen4_hc_inject_f32, qwen4_ple_gate_f32, qwen4_ple_conv_add_f32, qwen4_gdn_conv1d_silu_f32, qwen4_gdn_gate_f32, qwen4_gdn_recurrent_f32, qwen4_rmsnorm_gated_f32, qwen4_qsa_prep_f32, qwen4_qsa_indexer_q_f32, qwen4_qsa_indexer_k_f32, qwen4_qsa_indexer_score_f32, qwen4_qsa_topk_groups_f32, qwen4_qsa_attn_split_f32, qwen4_qsa_attn_reduce_f32, qwen4_router_softmax_topk8_f32, qwen4_moe_group_rows_256, qwen4_shared_gate_add_f32, qwen4_moe_group_prefill_256, qwen4_hc_up_mix_reduce_fp8_f32, qwen4_gdn_conv1d_silu_prefill_f32, qwen4_hc_down_inj_fp8_f32, qwen4_lmhead_argmax_f32, qwen4_argmax_reduce_f32, qwen4_route_publish_f32, qwen4_token_publish_f32, qwen4_doorbell_publish_f32, qwen4_router_doorbell_group_256, qwen4_doorbell_wait_scatter_f32, inkling2_router_doorbell_group_128, inkling2_doorbell_wait_group_128)
     }
 
     /// Enables/disables per-kernel GPU timing (adds 2 timing events per launch).
@@ -1156,11 +1156,14 @@ impl ComputeBackend for HipBackend {
         // Single-sync path for decode-sized readbacks (drafts, argmax, filtered logits, route logs):
         // stream-ordered async D2H into a reusable pinned bounce buffer + one hipStreamSynchronize,
         // avoiding a second blocking default-stream hipMemcpy round-trip on WDDM.
-        const MAX_BOUNCE_BYTES: usize = 1 << 20;
+        // Single-sync stream-ordered bounce for tiny readbacks (<= 4 KiB). Larger D2H copies
+        // sync `stream` first so a queued SDMA D2H waiting on `compute_stream` cannot block
+        // `copy_stream`'s concurrent H2D DMAs during mapped-doorbell execution on WDDM.
+        const MAX_BOUNCE_BYTES: usize = 4096;
         if dst.len() <= MAX_BOUNCE_BYTES {
             let s = self.raw_stream(stream)?;
             let mut guard = self.d2h_bounce.lock().unwrap();
-            let need = dst.len().max(64 * 1024);
+            let need = MAX_BOUNCE_BYTES;
             if guard.as_ref().map_or(true, |b| b.cap < dst.len()) {
                 let mut hptr: *mut c_void = ptr::null_mut();
                 let r = unsafe { (self.rt.hip_host_malloc)(&mut hptr, need, HIP_HOST_MALLOC_DEFAULT) };
@@ -2568,6 +2571,127 @@ impl ComputeBackend for HipBackend {
         self.launch(self.kernels.moe_w2_grouped_wmma2, (n_work, h.div_ceil(128), 1), 256, &mut args, stream, "launch(moe_w2_grouped_wmma2)")
     }
 
+    fn inkling2_router_doorbell_and_moe_pass1(
+        &self,
+        route: DeviceBuf,
+        logits: DeviceBuf,
+        bias: Option<DeviceBuf>,
+        route_scale: f32,
+        row_stride_words: usize,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        x: DeviceBuf,
+        xscratch: DeviceBuf,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        rows: usize,
+        mp: MoeDispatchParams,
+        doorbell: DeviceBuf,
+        d_mc_vram: DeviceBuf,
+        d_seq_vram: DeviceBuf,
+        logical_layer: usize,
+        phys_layer: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        let (mut w, mut pr, mut rt, mut lg, mut bi) = (
+            self.dev_ptr(desc)?,
+            self.dev_ptr(desc.slice(4096, desc.size_bytes - 4096))?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(logits)?,
+            self.opt_dev_ptr(bias)?,
+        );
+        let (mut rs, mut rsw, mut stb, mut nr) = (route_scale, row_stride_words as u32, self.dev_ptr(slot_table)?, rows as u32);
+        let (mut xo, mut xi, mut hh) = (self.dev_ptr(xscratch)?, self.dev_ptr(x)?, mp.hidden_size as u32);
+        let (mut db, mut dmc, mut dsq, mut ll, mut pl) = (
+            self.dev_ptr(doorbell)?,
+            self.dev_ptr(d_mc_vram)?,
+            self.dev_ptr(d_seq_vram)?,
+            logical_layer as u32,
+            phys_layer as u32,
+        );
+        let mut gargs = [
+            p(&mut w), p(&mut pr), p(&mut rt), p(&mut lg), p(&mut bi),
+            p(&mut rs), p(&mut rsw), p(&mut stb), p(&mut nr),
+            p(&mut xo), p(&mut xi), p(&mut hh),
+            p(&mut db), p(&mut dmc), p(&mut dsq), p(&mut ll), p(&mut pl),
+        ];
+        self.launch(
+            self.kernels.inkling2_router_doorbell_group_128,
+            (nr + 1, 1, 1),
+            256,
+            &mut gargs,
+            stream,
+            "launch(inkling2_router_doorbell_group_128)",
+        )?;
+        let n_work = (rows * 8) as u32;
+        let (mut a, mut x16, mut c, mut d, mut e) = (self.dev_ptr(mid)?, xo, self.dev_ptr(pool)?, w, pr);
+        let (mut st, mut h, mut i, mut gc, mut uc) = (mp.expert_stride_bytes as u64, mp.hidden_size as u32, mp.intermediate_size as u32, 4.0f32, 25.0f32);
+        let mut args13 = [p(&mut a), p(&mut x16), p(&mut c), p(&mut d), p(&mut e), p(&mut st), p(&mut h), p(&mut i), p(&mut gc), p(&mut uc)];
+        self.launch(self.kernels.moe_w13_grouped_wmma2, (n_work, (2 * i).div_ceil(128), 1), 256, &mut args13, stream, "launch(moe_w13_grouped_wmma2)")?;
+        let (mut a2, mut bm, mut c2, mut d2, mut e2) = (self.dev_ptr(tmp)?, a, c, w, pr);
+        let mut f2: *mut c_void = ptr::null_mut();
+        let mut args2 = [p(&mut a2), p(&mut bm), p(&mut c2), p(&mut d2), p(&mut e2), p(&mut f2), p(&mut st), p(&mut h), p(&mut i)];
+        self.launch(self.kernels.moe_w2_grouped_wmma2, (n_work, h.div_ceil(128), 1), 256, &mut args2, stream, "launch(moe_w2_grouped_wmma2)")
+    }
+
+    fn inkling2_doorbell_wait_and_moe_pass2(
+        &self,
+        route: DeviceBuf,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        xscratch: DeviceBuf,
+        full_slot_table: DeviceBuf,
+        merged_st: DeviceBuf,
+        pool: DeviceBuf,
+        desc2: DeviceBuf,
+        rows: usize,
+        mp: MoeDispatchParams,
+        doorbell: DeviceBuf,
+        d_mc_vram: DeviceBuf,
+        d_seq_vram: DeviceBuf,
+        logical_layer: usize,
+        phys_layer: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        let mut max_work2 = (rows * 8).min(64) as u32;
+        let (mut w2, mut pr2, mut rt, mut rsw) = (
+            self.dev_ptr(desc2)?,
+            self.dev_ptr(desc2.slice(4096, desc2.size_bytes - 4096))?,
+            self.dev_ptr(route)?,
+            16u32,
+        );
+        let (mut fst, mut mst, mut nr) = (self.dev_ptr(full_slot_table)?, self.dev_ptr(merged_st)?, rows as u32);
+        let (mut db, mut dmc, mut dsq, mut ll, mut pl) = (
+            self.dev_ptr(doorbell)?,
+            self.dev_ptr(d_mc_vram)?,
+            self.dev_ptr(d_seq_vram)?,
+            logical_layer as u32,
+            phys_layer as u32,
+        );
+        let mut wargs = [
+            p(&mut w2), p(&mut pr2), p(&mut rt), p(&mut rsw),
+            p(&mut fst), p(&mut mst), p(&mut nr),
+            p(&mut db), p(&mut dmc), p(&mut dsq), p(&mut ll), p(&mut pl), p(&mut max_work2),
+        ];
+        self.launch(
+            self.kernels.inkling2_doorbell_wait_group_128,
+            (1, 1, 1),
+            128,
+            &mut wargs,
+            stream,
+            "launch(inkling2_doorbell_wait_group_128)",
+        )?;
+        let (mut a, mut x16, mut c, mut d, mut e) = (self.dev_ptr(mid)?, self.dev_ptr(xscratch)?, self.dev_ptr(pool)?, w2, pr2);
+        let (mut st, mut h, mut i, mut gc, mut uc) = (mp.expert_stride_bytes as u64, mp.hidden_size as u32, mp.intermediate_size as u32, 4.0f32, 25.0f32);
+        let mut args13 = [p(&mut a), p(&mut x16), p(&mut c), p(&mut d), p(&mut e), p(&mut st), p(&mut h), p(&mut i), p(&mut gc), p(&mut uc)];
+        self.launch(self.kernels.moe_w13_grouped_wmma2, (max_work2, (2 * i).div_ceil(128), 1), 256, &mut args13, stream, "launch(moe_w13_grouped_wmma2)")?;
+        let (mut a2, mut bm, mut c2, mut d2, mut e2) = (self.dev_ptr(tmp)?, a, c, w2, pr2);
+        let mut f2: *mut c_void = ptr::null_mut();
+        let mut args2 = [p(&mut a2), p(&mut bm), p(&mut c2), p(&mut d2), p(&mut e2), p(&mut f2), p(&mut st), p(&mut h), p(&mut i)];
+        self.launch(self.kernels.moe_w2_grouped_wmma2, (max_work2, h.div_ceil(128), 1), 256, &mut args2, stream, "launch(moe_w2_grouped_wmma2)")
+    }
+
     fn moe_post_rows(&self, out: DeviceBuf, tmp: DeviceBuf, slot_table: DeviceBuf, route: DeviceBuf,
         rows: usize, hidden: usize, stream: Stream) -> Result<()> {
         let (mut a, mut b, mut c, mut d, mut h) = (self.dev_ptr(out)?, self.dev_ptr(tmp)?, self.dev_ptr(slot_table)?, self.dev_ptr(route)?, hidden as u32);
@@ -2638,10 +2762,18 @@ impl ComputeBackend for HipBackend {
             hidden: u32,
             rows: u32,
             eps: f32,
+            sconv_x: *mut c_void,
+            sconv_state: *mut c_void,
+            sconv_w: *mut c_void,
+            sconv_hist: *mut c_void,
         }
         if pp.hidden > 3072 || pp.nq == 0 || pp.nq > 3 || pp.nb + 1 > 15 || pp.rows == 0 {
             return Err(SmallTideError::Backend { backend: "hip", message: "mix_rows: unsupported shape".into() });
         }
+        let (sx, sst, sw, sh) = match pp.sconv {
+            Some((x, st, w, h)) => (self.dev_ptr(x)?, self.dev_ptr(st)?, self.dev_ptr(w)?, self.dev_ptr(h)?),
+            None => (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()),
+        };
         let mut a = ArgsC {
             cur: self.dev_ptr(pp.cur)?,
             add_src: self.opt_dev_ptr(pp.add_src)?,
@@ -2660,6 +2792,10 @@ impl ComputeBackend for HipBackend {
             hidden: pp.hidden as u32,
             rows: pp.rows as u32,
             eps: pp.eps,
+            sconv_x: sx,
+            sconv_state: sst,
+            sconv_w: sw,
+            sconv_hist: sh,
         };
         let mut args = [p(&mut a)];
         self.launch(self.kernels.mix_rows, (pp.rows as u32, 1, 1), 1024, &mut args, stream, "launch(mix_rows)")
@@ -2894,7 +3030,11 @@ impl ComputeBackend for HipBackend {
         let q_blks = (pp.rows * g).div_ceil(16);
         let num_splits = (n_tiles / 8).clamp(1, 16);
         if pp.rows > 8 || num_splits <= 1 || std::env::var_os("SMALLTIDE_ATTN_NOSPLIT").is_some() {
-            return self.attn_prefill_fp8(out, q, k_cache, k_scales, v_cache, v_scales, rel_table, sinks, pp, stream);
+            self.attn_prefill_fp8(out, q, k_cache, k_scales, v_cache, v_scales, rel_table, sinks, pp, stream)?;
+            if let Some(g) = pp.gate_out {
+                self.gate_attn_sigmoid_mul(out, out, g, pp.rows * pp.n_q_heads * 128, stream)?;
+            }
+            return Ok(());
         }
         let (mut po, mut pm, mut pl) = (self.dev_ptr(part_o)?, self.dev_ptr(part_m)?, self.dev_ptr(part_l)?);
         let (mut qq, mut kc, mut ks, mut vc, mut vs) = (self.dev_ptr(q)?, self.dev_ptr(k_cache)?, self.dev_ptr(k_scales)?,
@@ -2907,9 +3047,10 @@ impl ComputeBackend for HipBackend {
             p(&mut rt), p(&mut nqh), p(&mut nkv), p(&mut ms), p(&mut win), p(&mut p0), p(&mut re), p(&mut isd),
             p(&mut rr), p(&mut ns), p(&mut pt), p(&mut vq4)];
         self.launch(self.kernels.attn_prefill_wmma_split, (nkv, q_blks as u32, ns), 128, &mut args1, stream, "launch(attn_prefill_wmma_split)")?;
-        let (mut oo, mut po2, mut pm2, mut pl2, mut sk, mut nqh2, mut ns2) = (
-            self.dev_ptr(out)?, po, pm, pl, self.opt_dev_ptr(sinks)?, pp.n_q_heads as u32, num_splits as u32);
-        let mut args2 = [p(&mut oo), p(&mut po2), p(&mut pm2), p(&mut pl2), p(&mut sk), p(&mut nqh2), p(&mut ns2)];
+        let (mut oo, mut po2, mut pm2, mut pl2, mut sk, mut gt, mut nqh2, mut ns2) = (
+            self.dev_ptr(out)?, po, pm, pl, self.opt_dev_ptr(sinks)?, self.opt_dev_ptr(pp.gate_out)?,
+            pp.n_q_heads as u32, num_splits as u32);
+        let mut args2 = [p(&mut oo), p(&mut po2), p(&mut pm2), p(&mut pl2), p(&mut sk), p(&mut gt), p(&mut nqh2), p(&mut ns2)];
         self.launch(self.kernels.attn_prefill_wmma_reduce, (nqh2, rr, 1), 32, &mut args2, stream, "launch(attn_prefill_wmma_reduce)")
     }
 

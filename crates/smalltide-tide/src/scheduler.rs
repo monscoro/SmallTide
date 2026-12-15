@@ -326,6 +326,8 @@ impl TideScheduler {
         let mut ops = Vec::new();
         let n_exp = self.model_cfg.n_routed_experts;
 
+        let full_ram = self.cache.has_full_ram_budget();
+
         if self.cache.has_priors() {
             // Priors known: load the experts with the highest expected routing mass per byte
             // (both pools), unpinned so the session can still trade them; then warm RAM.
@@ -337,12 +339,53 @@ impl TideScheduler {
                 })
                 .collect();
             ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-            self.cache.no_ram_copy_on_direct = true;
-            for &(id, _) in &ranked {
-                if self.cache.has_free_vram_room_for(id) {
-                    if let Some(op) = self.cache.promote_to_vram(id, false, true) {
-                        self.record_transfer_telemetry(&op, false);
-                        ops.push(op);
+            // When the RAM budget holds all experts (`full_ram`), let `DiskToVramDirect` populate
+            // each expert's permanent RAM backing slot in the same NVMe read (avoiding reading all
+            // VRAM-resident experts a second time from NVMe in `fill_ram`).
+            self.cache.no_ram_copy_on_direct = !full_ram;
+            if full_ram {
+                // Guarantee a small per-layer VRAM floor (top-12 hottest experts per layer) so
+                // In-Place Per-Layer LRU always has resident slots to work with on tight 10-12 GB cards.
+                let mut placed = vec![false; total];
+                for l in 0..self.model_cfg.num_physical_layers {
+                    let mut layer_ord: Vec<(ExpertId, f32)> = (0..n_exp)
+                        .map(|e| {
+                            let id = ExpertId {
+                                layer: PhysicalLayerId(l as u16),
+                                expert: e as u16,
+                            };
+                            (id, self.cache.prior_rate(id))
+                        })
+                        .collect();
+                    layer_ord.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    for &(id, _) in layer_ord.iter().take(12) {
+                        if self.cache.has_free_vram_room_for(id) {
+                            if let Some(op) = self.cache.promote_to_vram(id, false, true) {
+                                self.record_transfer_telemetry(&op, false);
+                                ops.push(op);
+                                placed[self.cache.flat_index(id)] = true;
+                            }
+                        }
+                    }
+                }
+                for &(id, _) in &ranked {
+                    if placed[self.cache.flat_index(id)] {
+                        continue;
+                    }
+                    if self.cache.has_free_vram_room_for(id) {
+                        if let Some(op) = self.cache.promote_to_vram(id, false, true) {
+                            self.record_transfer_telemetry(&op, false);
+                            ops.push(op);
+                        }
+                    }
+                }
+            } else {
+                for &(id, _) in &ranked {
+                    if self.cache.has_free_vram_room_for(id) {
+                        if let Some(op) = self.cache.promote_to_vram(id, false, true) {
+                            self.record_transfer_telemetry(&op, false);
+                            ops.push(op);
+                        }
                     }
                 }
             }
@@ -365,7 +408,7 @@ impl TideScheduler {
             }
         }
         loop_experts.sort_by(|a, b| b.1.total_cmp(&a.1));
-        self.cache.no_ram_copy_on_direct = true;
+        self.cache.no_ram_copy_on_direct = !full_ram;
         let loop_order: Vec<ExpertId> = loop_experts.iter().map(|&(id, _)| id).collect();
         for (id, _) in loop_experts {
             if !self.cache.has_free_vram_room_for(id) {
@@ -623,6 +666,49 @@ impl TideScheduler {
         } else {
             self.telemetry.vram_hits_coda += top_k;
         }
+    }
+
+    /// Records a single split-overlap rescue transfer (for `/expert-map` + telemetry).
+    pub fn record_split_rescue(&mut self, id: ExpertId, share: f32, slab_bytes: usize, evicted: Option<ExpertId>) {
+        self.telemetry.stage1_sync_rescues += 1;
+        self.telemetry.stage1_bytes_transferred += slab_bytes as u64;
+        self.rescues_this_token += 1;
+        let zone = self.zone_of(id.layer);
+        self.rescues_by_zone[zone] += 1;
+        self.step_rescued.push(id);
+        self.events.push(
+            id.layer.0 as usize,
+            id.expert as usize,
+            crate::expert_map::EV_RESCUE,
+            share,
+            evicted.map(|v| (v.layer.0 as usize, v.expert as usize)),
+        );
+        if !self.rescue_tracker.step_is_prefill {
+            let rz = &mut self.rescue_tracker.cur.zones[zone];
+            rz.rescued = rz.rescued.saturating_add(1);
+            rz.rescued_share_sum += share;
+            if share < rz.rescued_share_min {
+                rz.rescued_share_min = share;
+            }
+        }
+    }
+
+    /// Records single-token split-overlap hit/miss counts when `post_batch_tide_step` will not run.
+    pub fn record_split_single_row(&mut self, layer: PhysicalLayerId, hits: u64, misses: u64, skipped_slots: u64, skipped_wt: f64) {
+        let l = layer.0 as usize;
+        self.telemetry.routed_weight_total += 1.0;
+        if self.model_cfg.is_loop_core_layer(l) {
+            self.telemetry.vram_hits_loop += hits;
+            self.telemetry.vram_misses_loop += misses;
+        } else if l < self.model_cfg.loop_start_layer {
+            self.telemetry.vram_hits_prelude += hits;
+            self.telemetry.vram_misses_prelude += misses;
+        } else {
+            self.telemetry.vram_hits_coda += hits;
+            self.telemetry.vram_misses_coda += misses;
+        }
+        self.telemetry.stage1_skipped_tail_misses += skipped_slots;
+        self.telemetry.routed_weight_skipped += skipped_wt;
     }
 
     /// Mode 4: Per-layer decode dispatch planner (Split-Batch Hit/Miss + Sync Rescue + Renorm).
@@ -1484,6 +1570,14 @@ impl TideScheduler {
             let id = ExpertId { layer, expert: exp };
             let norm_w = w * inv;
             self.cache.touch_expert(id, norm_w);
+            if rescued.contains(&id) {
+                self.record_miss(layer);
+                if !self.rescue_tracker.step_is_prefill {
+                    let bin = rescue_hist_bin(norm_w);
+                    self.rescue_tracker.cur.zones[zone].miss_hist[bin] += 1;
+                }
+                continue;
+            }
             if self.cache.is_vram_hit(id) {
                 self.record_hit(layer);
                 continue;
@@ -1491,10 +1585,6 @@ impl TideScheduler {
             if !self.rescue_tracker.step_is_prefill {
                 let bin = rescue_hist_bin(norm_w);
                 self.rescue_tracker.cur.zones[zone].miss_hist[bin] += 1;
-            }
-            if rescued.contains(&id) {
-                self.record_miss(layer);
-                continue;
             }
             self.record_miss(layer);
             self.telemetry.stage1_skipped_tail_misses += 1;
@@ -2415,5 +2505,64 @@ mod tests {
         let mut r_exps: Vec<u16> = rescued.into_iter().map(|e| e.expert).collect();
         r_exps.sort_unstable();
         assert_eq!(r_exps, vec![10, 18]);
+    }
+
+    #[test]
+    fn test_in_place_per_layer_lru_and_full_ram_backing() {
+        let model_cfg = Inkling2Config::default();
+        let tide_cfg = TideConfig::default();
+        // ~6 GiB VRAM (~1150 NVFP4 + 150 MXFP8), 16 GiB RAM (>= 14.6 GiB total experts -> full RAM backed)
+        let mut sched = TideScheduler::new(model_cfg.clone(), tide_cfg, 6 * GIB, 16 * GIB);
+        sched.cache.configure_scratch_rings(1150, 150, 8, 8);
+        let mut priors = TidePriors::new("Inkling-2-Mini", model_cfg.num_physical_layers, model_cfg.n_routed_experts);
+        let mut demand = vec![0.01f32; model_cfg.num_physical_layers * model_cfg.n_routed_experts];
+        for l in 6..18 {
+            for e in 0..128 {
+                demand[l * 128 + e] = 0.25;
+            }
+        }
+        priors.merge_demand(&demand, 1.0);
+        sched.install_priors(PriorsStore {
+            priors,
+            path: None,
+            newest_share: 0.25,
+            prior_weight: 1.0,
+            update: false,
+        });
+
+        let ops = sched.plan_pre_prefill(None);
+        sched.cache.publish_all_pending();
+        // Every single one of the 3,072 experts must be read at most ONCE at startup and RAM-backed!
+        assert_eq!(ops.len(), 3072, "single-pass startup should emit exactly 3072 ops");
+        assert!(sched.cache.is_all_ram_ready());
+        assert!(!sched.cache.is_all_vram_resident());
+
+        // Per-layer VRAM floor guarantees every physical layer has >= 8 resident slots.
+        let layer = PhysicalLayerId(0);
+        let routed_mask = [false; 128];
+        let victims0 = sched.cache.layer_lru_victims(layer, &routed_mask);
+        assert!(victims0.len() >= 8, "Prelude layer 0 must have >= 8 resident slots for In-Place LRU");
+
+        // Touch the first victim so the second victim becomes oldest, then admit a missing expert in-place.
+        let t1 = sched.cache.advance_lru_clock();
+        sched.cache.set_lru_tick(victims0[0].1, t1);
+        let victims1 = sched.cache.layer_lru_victims(layer, &routed_mask);
+        let oldest = victims1[0].1;
+        assert_ne!(oldest, victims0[0].1);
+
+        let missing = (0..128u16)
+            .map(|e| ExpertId { layer, expert: e })
+            .find(|&id| sched.cache.entry(id).vram_slot.is_missing())
+            .expect("layer 0 should have missing experts");
+        let old_slot = sched.cache.entry(oldest).vram_slot;
+        let used_before = sched.cache.vram_used_bytes();
+
+        let assigned = sched.cache.in_place_lru_evict_and_admit(oldest, missing);
+        assert_eq!(assigned, old_slot);
+        assert_eq!(sched.cache.vram_used_bytes(), used_before);
+        assert!(sched.cache.entry(oldest).vram_slot.is_missing());
+        assert!(sched.cache.is_ram_ready(oldest), "evicted victim must remain RAM-backed (0 D2H)");
+        assert_eq!(sched.cache.entry(missing).vram_slot, old_slot);
+        assert!(sched.cache.is_vram_hit(missing));
     }
 }

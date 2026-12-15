@@ -342,6 +342,8 @@ pub struct CoreKernels {
     pub qwen4_doorbell_publish_f32: HipFunction,
     pub qwen4_router_doorbell_group_256: HipFunction,
     pub qwen4_doorbell_wait_scatter_f32: HipFunction,
+    pub inkling2_router_doorbell_group_128: HipFunction,
+    pub inkling2_doorbell_wait_group_128: HipFunction,
 }
 
 pub struct HipRuntime {
@@ -786,6 +788,8 @@ impl HipRuntime {
             qwen4_doorbell_publish_f32: get_fn("smalltide_qwen4_doorbell_publish_f32")?,
             qwen4_router_doorbell_group_256: get_fn("smalltide_qwen4_router_doorbell_group_256")?,
             qwen4_doorbell_wait_scatter_f32: get_fn("smalltide_qwen4_doorbell_wait_scatter_f32")?,
+            inkling2_router_doorbell_group_128: get_fn("smalltide_inkling2_router_doorbell_group_128")?,
+            inkling2_doorbell_wait_group_128: get_fn("smalltide_inkling2_doorbell_wait_group_128")?,
         })
     }
 

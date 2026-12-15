@@ -56,6 +56,8 @@ pub struct InklingProfile {
     pub rescue_auto_min: &'static str,
     pub rescue_budgets: (usize, usize, usize),
     pub swap_hysteresis: Option<&'static str>,
+    pub resident_margin_mb: usize,
+    pub resident_tail_mb: usize,
 }
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -245,6 +247,8 @@ pub fn plan_inkling_profile(hw: &HardwareSpec, model_dir: String, stock: bool) -
             rescue_auto_min: "0.10",
             rescue_budgets: (25, 24, 30),
             swap_hysteresis: None,
+            resident_margin_mb: 768,
+            resident_tail_mb: 512,
         }
     } else if usable_gib >= 40.0 {
         let max_ctx = if usable_gib >= 64.0 { 524_288 } else { 262_144 };
@@ -270,6 +274,8 @@ pub fn plan_inkling_profile(hw: &HardwareSpec, model_dir: String, stock: bool) -
             rescue_auto_min: "0.10",
             rescue_budgets: (25, 24, 30),
             swap_hysteresis: None,
+            resident_margin_mb: 768,
+            resident_tail_mb: 512,
         }
     } else if usable_gib >= 25.0 {
         let prefill_chunk = if is_cuda {
@@ -298,6 +304,8 @@ pub fn plan_inkling_profile(hw: &HardwareSpec, model_dir: String, stock: bool) -
             rescue_auto_min: "0.09",
             rescue_budgets: (25, 24, 30),
             swap_hysteresis: None,
+            resident_margin_mb: 768,
+            resident_tail_mb: 512,
         }
     } else if usable_gib >= 18.5 {
         let dense_fmt = if usable_gib >= 21.5 { "bf16" } else { "fp8" };
@@ -326,11 +334,24 @@ pub fn plan_inkling_profile(hw: &HardwareSpec, model_dir: String, stock: bool) -
             rescue_auto_min: "0.09",
             rescue_budgets: (25, 24, 30),
             swap_hysteresis: None,
+            resident_margin_mb: 768,
+            resident_tail_mb: 512,
         }
     } else if usable_gib >= 13.7 {
         let prefill_chunk = if !is_cuda && usable_gib >= 14.3 { 1024 } else { 512 };
+        // On 24-32 GB+ DRAM hosts (avail >= 20 GiB), allocate 16 GiB Tier-1 RAM so all 3,072
+        // experts (~14.6 GiB) stay RAM-backed for In-Place Per-Layer LRU + 2-Pass Hit/Rescue overlap.
+        let ram_gb = if avail_ram_gib >= 20.0 {
+            16
+        } else {
+            safe_ram_gb(avail_ram_gib, 5.0, 2, 12)
+        };
         InklingProfile {
-            tier_label: "16 GB headless class (TideLM adaptive residency, FP8 dense, elastic 32K->192K k8v4 KV)",
+            tier_label: if avail_ram_gib >= 20.0 {
+                "16 GB headless class (TideLM In-Place LRU + 2-pass DMA overlap, FP8 dense, elastic 32K->192K k8v4 KV)"
+            } else {
+                "16 GB headless class (TideLM adaptive residency, FP8 dense, elastic 32K->192K k8v4 KV)"
+            },
             backend: hw.backend,
             model_dir,
             loop_detect,
@@ -339,7 +360,7 @@ pub fn plan_inkling_profile(hw: &HardwareSpec, model_dir: String, stock: bool) -
             kv_fmt: "k8v4",
             dense_fmt: "fp8",
             lanes: 4,
-            ram_gb: safe_ram_gb(avail_ram_gib, 5.0, 2, 12),
+            ram_gb,
             prefill_chunk,
             attn_vtiles: "local",
             attn_vtiles_max: None,
@@ -350,36 +371,80 @@ pub fn plan_inkling_profile(hw: &HardwareSpec, model_dir: String, stock: bool) -
             rescue_auto_min: "0.09",
             rescue_budgets: (25, 24, 30),
             swap_hysteresis: None,
+            resident_margin_mb: 768,
+            resident_tail_mb: 512,
         }
-    } else {
-        let max_ctx = if usable_gib >= 11.5 { 131_072 } else { 65_536 };
-        let kv_initial = if usable_gib >= 11.5 { 32_768 } else { 16_384 };
+    } else if usable_gib >= 11.5 {
         let lanes = if usable_gib >= 12.5 { 4 } else { 2 };
+        let ram_gb = if avail_ram_gib >= 20.0 {
+            16
+        } else {
+            safe_ram_gb(avail_ram_gib, 5.0, 2, 12)
+        };
         InklingProfile {
-            tier_label: if usable_gib >= 11.5 {
-                "16 GB display-attached class (TideLM adaptive residency, FP8 dense, elastic 32K->128K k8v4 KV)"
+            tier_label: if avail_ram_gib >= 20.0 {
+                "16 GB display-attached class (TideLM In-Place LRU + 2-pass DMA overlap, FP8 dense, elastic 32K->128K k8v4 KV)"
             } else {
-                "12 GB / constrained VRAM class (TideLM adaptive residency, FP8 dense, elastic 16K->64K k8v4 KV)"
+                "16 GB display-attached class (TideLM adaptive residency, FP8 dense, elastic 32K->128K k8v4 KV)"
             },
             backend: hw.backend,
             model_dir,
             loop_detect,
-            max_ctx,
-            kv_initial_tokens: kv_initial,
+            max_ctx: 131_072,
+            kv_initial_tokens: 32_768,
             kv_fmt: "k8v4",
             dense_fmt: "fp8",
             lanes,
-            ram_gb: safe_ram_gb(avail_ram_gib, 5.0, 2, 12),
+            ram_gb,
             prefill_chunk: 512,
             attn_vtiles: "local",
             attn_vtiles_max: None,
             prefix_snapshots: if avail_ram_gib < 14.0 { 2 } else { 4 },
-            prefix_tokens: max_ctx,
+            prefix_tokens: 131_072,
             rescue_threshold: "0.10",
             rescue_threshold_core: "0.08",
             rescue_auto_min: "0.10",
             rescue_budgets: (18, 18, 22),
             swap_hysteresis: Some("1.05"),
+            resident_margin_mb: 768,
+            resident_tail_mb: 512,
+        }
+    } else {
+        // 10-12 GB GPU class (~8.5-11.4 GiB usable VRAM): lean 1-lane + 16K->128K elastic k8v4 KV
+        // + 256 prefill chunk + tighter WDDM margins to maximize Loop Core NVFP4 residency, with
+        // 16 GiB Tier-1 Pinned RAM shadow on 24-32 GB+ RAM hosts for lossless In-Place Per-Layer LRU!
+        let ram_gb = if avail_ram_gib >= 20.0 {
+            16
+        } else {
+            safe_ram_gb(avail_ram_gib, 4.5, 4, 12)
+        };
+        InklingProfile {
+            tier_label: if avail_ram_gib >= 20.0 {
+                "10-12 GB class (TideLM In-Place LRU + 2-pass DMA overlap, FP8 dense + Pinned RAM, elastic 16K->128K k8v4 KV)"
+            } else {
+                "10-12 GB / constrained VRAM class (TideLM adaptive residency, FP8 dense, elastic 16K->64K k8v4 KV)"
+            },
+            backend: hw.backend,
+            model_dir,
+            loop_detect,
+            max_ctx: if avail_ram_gib >= 20.0 { 131_072 } else { 65_536 },
+            kv_initial_tokens: 16_384,
+            kv_fmt: "k8v4",
+            dense_fmt: "fp8",
+            lanes: 1,
+            ram_gb,
+            prefill_chunk: 256,
+            attn_vtiles: "local",
+            attn_vtiles_max: None,
+            prefix_snapshots: 2,
+            prefix_tokens: 65_536,
+            rescue_threshold: "0.10",
+            rescue_threshold_core: "0.08",
+            rescue_auto_min: "0.10",
+            rescue_budgets: (18, 18, 22),
+            swap_hysteresis: Some("1.05"),
+            resident_margin_mb: 512,
+            resident_tail_mb: 256,
         }
     }
 }
@@ -428,8 +493,8 @@ pub fn render_dotenv(hw: &HardwareSpec, p: &InklingProfile) -> String {
         let _ = writeln!(s, "SMALLTIDE_MXFP8_HOST=off");
         let _ = writeln!(s, "SMALLTIDE_POOL_BUDGET=resident");
     }
-    let _ = writeln!(s, "SMALLTIDE_RESIDENT_MARGIN_MB=768");
-    let _ = writeln!(s, "SMALLTIDE_RESIDENT_TAIL_MB=512");
+    let _ = writeln!(s, "SMALLTIDE_RESIDENT_MARGIN_MB={}", p.resident_margin_mb);
+    let _ = writeln!(s, "SMALLTIDE_RESIDENT_TAIL_MB={}", p.resident_tail_mb);
     let _ = writeln!(s, "SMALLTIDE_RAM_GB={}", p.ram_gb);
     let _ = writeln!(s);
     let _ = writeln!(s, "# --- Inline miss rescue & swap tuning ---------------------------------------------------------");
@@ -1041,7 +1106,30 @@ mod tests {
         assert_eq!(p16h.kv_fmt, "k8v4");
         assert_eq!(p16h.max_ctx, 196_608);
         assert_eq!(p16h.rescue_threshold, "0.07");
-        assert_eq!(p16h.ram_gb, 12);
+        assert_eq!(p16h.ram_gb, 16);
+
+        // 10-12 GB RTX 3080 10GB / 4070 Ti 12GB (~9.5 GiB usable VRAM, 32 GB RAM)
+        let p10 = plan_inkling_profile(
+            &HardwareSpec {
+                backend: BackendKind::Cuda,
+                gpu_name: "RTX 3080".into(),
+                total_vram_bytes: gb(10.0),
+                usable_vram_bytes: gb(9.5),
+                total_ram_bytes: gb(32.0),
+                avail_ram_bytes: gb(22.0),
+            },
+            model.clone(),
+            false,
+        );
+        assert_eq!(p10.dense_fmt, "fp8");
+        assert_eq!(p10.kv_fmt, "k8v4");
+        assert_eq!(p10.lanes, 1);
+        assert_eq!(p10.kv_initial_tokens, 16_384);
+        assert_eq!(p10.max_ctx, 131_072);
+        assert_eq!(p10.prefill_chunk, 256);
+        assert_eq!(p10.ram_gb, 16);
+        assert_eq!(p10.resident_margin_mb, 512);
+        assert_eq!(p10.resident_tail_mb, 256);
 
         // 16 GB RX 9070 XT monitor-attached on a 16 GB RAM PC (~12.8 GiB VRAM, 9.5 GiB RAM free)
         let p16m = plan_inkling_profile(

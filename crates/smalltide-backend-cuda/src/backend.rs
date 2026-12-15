@@ -253,6 +253,8 @@ struct KernelTable {
     logits_filter_rows: Option<CuFunction>,
     moe_group_rows3: Option<CuFunction>,
     router_topk8_group_rows: Option<CuFunction>,
+    inkling2_router_doorbell_group_128: Option<CuFunction>,
+    inkling2_doorbell_wait_group_128: Option<CuFunction>,
     sconv_k4_rows_multi: Option<CuFunction>,
     moe_post_sconv_rows_multi: Option<CuFunction>,
     attn_prep_rows_multi: Option<CuFunction>,
@@ -544,6 +546,8 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_logits_filter_rows",
     "smalltide_moe_group_rows3",
     "smalltide_router_topk8_group_rows",
+    "smalltide_inkling2_router_doorbell_group_128",
+    "smalltide_inkling2_doorbell_wait_group_128",
     "smalltide_sconv_k4_rows_multi",
     "smalltide_moe_post_sconv_rows_multi",
     "smalltide_attn_prep_rows_multi",
@@ -1173,6 +1177,8 @@ impl CudaBackend {
             logits_filter_rows: load_fn("smalltide_logits_filter_rows"),
             moe_group_rows3: load_fn("smalltide_moe_group_rows3"),
             router_topk8_group_rows: load_fn("smalltide_router_topk8_group_rows"),
+            inkling2_router_doorbell_group_128: load_fn("smalltide_inkling2_router_doorbell_group_128"),
+            inkling2_doorbell_wait_group_128: load_fn("smalltide_inkling2_doorbell_wait_group_128"),
             sconv_k4_rows_multi: load_fn("smalltide_sconv_k4_rows_multi"),
             moe_post_sconv_rows_multi: load_fn("smalltide_moe_post_sconv_rows_multi"),
             attn_prep_rows_multi: load_fn("smalltide_attn_prep_rows_multi"),
@@ -2064,7 +2070,8 @@ impl CudaBackend {
                         && !no_wmma
                         && self.kernels.gemv_multi_wmma_n8.is_some()
                         && env_cached("SMALLTIDE_WMMA_N8").map_or(true, |v| v.trim() != "0")
-                        && chunk.iter().all(|sg| !sg.is_bf16 && sg.row_scales.is_some() && sg.n_rows % 8 == 0 && sg.k_cols % 64 == 0);
+                        && chunk.iter().all(|sg| !sg.is_bf16 && sg.row_scales.is_some() && sg.k_cols % 64 == 0)
+                        && chunk[..chunk.len() - 1].iter().all(|sg| sg.n_rows % 8 == 0);
                     let can_wmma_bf16 = r >= 4
                         && !no_wmma
                         && chunk
@@ -2168,7 +2175,7 @@ impl CudaBackend {
                             self.launch_shared(self.kernels.gemv_multi_bf16_hstream, (blocks, 1, 1), warps * 32, 2 * r * 512, &mut hargs, stream, "gemv_multi_bf16_hstream")?;
                         }
                     } else if can_f32_few {
-                        let warps = 2u32;
+                        let warps = 1u32;
                         let blocks: u32 = chunk.iter().map(|sg| (sg.n_rows as u32).div_ceil(warps)).sum();
                         self.launch(self.kernels.gemv_multi_f32_few, (blocks, 1, 1), warps * 32, &mut args, stream, "gemv_multi_f32_few")?;
                     } else if can_xstream {
@@ -2181,13 +2188,7 @@ impl CudaBackend {
                         let shared = (r * max_k as u32 * 2).next_multiple_of(16);
                         let use_f32_direct = self.kernels.gemv_multi_bf16_xstream_f32.is_some()
                             && shared <= 48 * 1024
-                            && match env_cached("SMALLTIDE_XSTREAM_F32").as_deref().map(str::trim) {
-                                Some("1") => true,
-                                Some("0") => false,
-                                // For tiny-K projections (e.g. loop-controller gain/forget, k=64),
-                                // activations are <= 4 KB and rounding inline saves a full launch.
-                                _ => max_k <= 256,
-                            };
+                            && env_cached("SMALLTIDE_XSTREAM_F32").map_or(false, |v| v.trim() == "1");
                         if use_f32_direct {
                             self.launch_shared(self.kernels.gemv_multi_bf16_xstream_f32, (blocks, 1, 1), warps * 32, shared, &mut args, stream, "gemv_multi_bf16_xstream_f32")?;
                         } else {
@@ -2506,9 +2507,32 @@ impl CudaBackend {
         }
         let mut run = std::mem::take(run);
         let res = self.issue_run(ag, &run, stream_id);
+        let ktime_wait = match &res {
+            Ok(Some((s, events))) => {
+                let names: Vec<&'static str> = run.items.iter().map(|it| it.name).collect();
+                Some((*s, events.clone(), names))
+            }
+            _ => None,
+        };
         run.clear();
         ag.pending.insert(stream_id, run); // keep the buffers
-        res
+        drop(guard);
+        let _ = res?;
+        if let Some((s, events, names)) = ktime_wait {
+            // Sync OUTSIDE `auto_graph` lock so background DMA threads (e.g. mapped doorbell) can
+            // safely call `memcpy_h2d_async` / `sync_stream` on `copy_stream` while this stream runs.
+            check_cu(unsafe { (self.rt.cu_stream_synchronize)(s) }, "cuStreamSynchronize")?;
+            let mut guard = self.auto_graph.lock().unwrap();
+            for (i, name) in names.into_iter().enumerate() {
+                let mut ms = 0f32;
+                if unsafe { (self.rt.cu_event_elapsed_time)(&mut ms, events[i], events[i + 1]) } == 0 {
+                    let t = guard.ktimes.entry(name).or_insert((0, 0.0));
+                    t.0 += 1;
+                    t.1 += ms as f64;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn flush_all_streams(&self) -> Result<()> {
@@ -2525,7 +2549,7 @@ impl CudaBackend {
         Ok(())
     }
 
-    fn issue_run(&self, ag: &mut AutoGraph, run: &PendingRun, stream_id: u64) -> Result<()> {
+    fn issue_run(&self, ag: &mut AutoGraph, run: &PendingRun, stream_id: u64) -> Result<Option<(CuStream, Vec<CuEvent>)>> {
         self.bind();
         let s = self.raw_stream_nf(Stream(stream_id))?;
         ag.tick += 1;
@@ -2577,19 +2601,9 @@ impl CudaBackend {
                 ag.stat_updates += updates;
                 check_cu(unsafe { launch(e.exec, s) }, "cuGraphLaunch")?;
                 if !e.events.is_empty() {
-                    // Dev timing: wait for the replay and read each kernel's time between its events.
-                    check_cu(unsafe { (self.rt.cu_stream_synchronize)(s) }, "cuStreamSynchronize")?;
-                    let events = e.events.clone();
-                    for (i, it) in run.items.iter().enumerate() {
-                        let mut ms = 0f32;
-                        if unsafe { (self.rt.cu_event_elapsed_time)(&mut ms, events[i], events[i + 1]) } == 0 {
-                            let t = ag.ktimes.entry(it.name).or_insert((0, 0.0));
-                            t.0 += 1;
-                            t.1 += ms as f64;
-                        }
-                    }
+                    return Ok(Some((s, e.events.clone())));
                 }
-                return Ok(());
+                return Ok(None);
             }
             // Second sighting of a shape: build its graph.
             let seen = ag.seen.entry(run.hash).or_insert(0);
@@ -2615,7 +2629,8 @@ impl CudaBackend {
                             ag.stat_builds += 1;
                             ag.stat_graph_runs += 1;
                             ag.stat_graph_nodes += run.items.len() as u64;
-                            return check_cu(unsafe { launch(exec, s) }, "cuGraphLaunch");
+                            check_cu(unsafe { launch(exec, s) }, "cuGraphLaunch")?;
+                            return Ok(None);
                         }
                         None => {
                             ag.seen.insert(run.hash, u32::MAX);
@@ -2635,7 +2650,7 @@ impl CudaBackend {
                 it.name,
             )?;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// A linear graph of the run's kernels (each node depends on the one before it).
@@ -3221,25 +3236,32 @@ impl ComputeBackend for CudaBackend {
         if dst.is_empty() {
             return self.sync_stream(stream);
         }
-        self.flush_all_streams()?;
-        self.bind();
-        let dptr = self.dev_ptr(src)? + src_offset as u64;
-        const MAX_BOUNCE_BYTES: usize = 1 << 20;
-        if dst.len() <= MAX_BOUNCE_BYTES {
-            let s = self.raw_stream(stream)?;
-            let mut guard = self.d2h_bounce.lock().unwrap();
-            let need = dst.len().max(64 * 1024);
-            if guard.as_ref().map_or(true, |b| b.cap < dst.len()) {
-                let mut hptr: *mut c_void = std::ptr::null_mut();
-                let r = unsafe { (self.rt.cu_mem_host_alloc)(&mut hptr, need, CU_MEMHOSTALLOC_PORTABLE) };
-                if r == 0 && !hptr.is_null() {
-                    if let Some(old) = guard.replace(D2hBounce { ptr: hptr as *mut u8, cap: need }) {
-                        unsafe {
-                            let _ = (self.rt.cu_mem_free_host)(old.ptr as *mut c_void);
+        // Single-sync stream-ordered bounce for tiny readbacks (<= 4 KiB: argmax, scalar status).
+        // Larger D2H copies (> 4 KiB, e.g. 131 KiB filtered logits) sync `stream` FIRST so a
+        // queued Copy-Engine D2H waiting on `compute_stream` can never block `copy_stream`'s
+        // concurrent H2D DMAs during mapped-doorbell execution on WDDM.
+        const MAX_INLINE_BOUNCE_BYTES: usize = 4096;
+        if dst.len() <= MAX_INLINE_BOUNCE_BYTES {
+            self.bind();
+            {
+                let mut guard = self.d2h_bounce.lock().unwrap();
+                if guard.as_ref().map_or(true, |b| b.cap < dst.len()) {
+                    let need = 64 * 1024;
+                    let mut hptr: *mut c_void = std::ptr::null_mut();
+                    let r = unsafe { (self.rt.cu_mem_host_alloc)(&mut hptr, need, CU_MEMHOSTALLOC_PORTABLE) };
+                    if r == 0 && !hptr.is_null() {
+                        if let Some(old) = guard.replace(D2hBounce { ptr: hptr as *mut u8, cap: need }) {
+                            unsafe {
+                                let _ = (self.rt.cu_mem_free_host)(old.ptr as *mut c_void);
+                            }
                         }
                     }
                 }
             }
+            self.flush_all_streams()?;
+            let dptr = self.dev_ptr(src)? + src_offset as u64;
+            let s = self.raw_stream(stream)?;
+            let guard = self.d2h_bounce.lock().unwrap();
             if let Some(b) = guard.as_ref().filter(|b| b.cap >= dst.len()) {
                 check_cu(
                     unsafe { (self.rt.cu_memcpy_d2h_async)(b.ptr as *mut c_void, dptr, dst.len(), s) },
@@ -3252,6 +3274,9 @@ impl ComputeBackend for CudaBackend {
                 return Ok(());
             }
         }
+        self.flush_all_streams()?;
+        self.bind();
+        let dptr = self.dev_ptr(src)? + src_offset as u64;
         self.sync_stream(stream)?;
         check_cu(
             unsafe { (self.rt.cu_memcpy_d2h)(dst.as_mut_ptr() as *mut c_void, dptr, dst.len()) },
@@ -3822,7 +3847,12 @@ impl ComputeBackend for CudaBackend {
     fn vec_copy(&self, dst: DeviceBuf, src: DeviceBuf, n: usize, stream: Stream) -> Result<()> {
         let (mut d, mut s, mut nn) = (self.dev_ptr(dst)?, self.dev_ptr(src)?, n as u32);
         let mut args = [arg(&mut d), arg(&mut s), arg(&mut nn)];
-        self.launch(self.kernels.vec_copy_f32, (nn.div_ceil(256), 1, 1), 256, &mut args, stream, "vec_copy_f32")
+        let gx = if (nn & 3) == 0 && ((d | s) & 15) == 0 {
+            (nn >> 2).div_ceil(256)
+        } else {
+            nn.div_ceil(256)
+        };
+        self.launch(self.kernels.vec_copy_f32, (gx.max(1), 1, 1), 256, &mut args, stream, "vec_copy_f32")
     }
 
     fn zero_f32(&self, dst: DeviceBuf, n: usize, stream: Stream) -> Result<()> {
@@ -3961,6 +3991,25 @@ impl ComputeBackend for CudaBackend {
             return self.gemm_fp8_rows(y, x, w_fp8, row_scales, rows, n_rows, k_cols, stream);
         }
         if rows >= 2
+            && k_cols % 64 == 0
+            && self.kernels.gemv_multi_wmma_n8.is_some()
+            && env_cached("SMALLTIDE_NO_WMMA_DECODE").is_none()
+        {
+            return self.gemv_multi_impl(
+                &[GemvSegment {
+                    w: w_fp8,
+                    row_scales: Some(row_scales),
+                    x,
+                    y,
+                    n_rows,
+                    k_cols,
+                    is_bf16: false,
+                }],
+                Some(rows as u32),
+                stream,
+            );
+        }
+        if rows >= 2
             && n_rows % 8 == 0
             && k_cols % 64 == 0
             && self.kernels.gemv_multi_wmma_n8.is_some()
@@ -4080,7 +4129,7 @@ impl ComputeBackend for CudaBackend {
         }
         if rows <= 8 && k_cols % 4 == 0 && self.kernels.gemm_f32_rows_few.is_some() {
             // Tiled K_TILE=1024 SMEM kernel (`<= 32 KB` SMEM for ALL `rows <= 8`, ZERO 96 KB carveout!).
-            let warps = if n_rows >= 64 { 2u32 } else { 1u32 };
+            let warps = if n_rows >= 256 { 2u32 } else { 1u32 };
             let sh = (rows * k_cols.min(1024) * 4) as u32;
             return self.launch_shared(self.kernels.gemm_f32_rows_few, (n.div_ceil(warps), 1, 1), warps * 32, sh, &mut args, stream, "gemm_f32_rows_few");
         }
@@ -4099,7 +4148,13 @@ impl ComputeBackend for CudaBackend {
         let (mut a, mut b, mut c, mut d) = (self.dev_ptr(out)?, self.opt_dev_ptr(blocks)?, self.dev_ptr(cur)?, self.dev_ptr(queries)?);
         let (mut nb, mut nq, mut h, mut e, mut nv, mut m) = (num_blocks as u32, num_queries as u32, hidden as u32, eps, 1u32, rows as u32);
         let mut args = [arg(&mut a), arg(&mut b), arg(&mut c), arg(&mut d), arg(&mut nb), arg(&mut nq), arg(&mut h), arg(&mut e), arg(&mut nv), arg(&mut m)];
-        let threads = if m == 1 { 1024 } else { 256 };
+        let threads = if hidden % 4 == 0 && hidden <= 3072 && num_blocks < 9 {
+            (((hidden / 4).div_ceil(3) as u32).div_ceil(32) * 32).clamp(32, 256)
+        } else if m == 1 {
+            1024
+        } else {
+            256
+        };
         self.launch(self.kernels.attn_res_mix_rows_f32, (nq, m, 1), threads, &mut args, stream, "attn_res_mix_rows_f32")
     }
 
@@ -4229,7 +4284,8 @@ impl ComputeBackend for CudaBackend {
             arg(&mut rs), arg(&mut rsw), arg(&mut stb), arg(&mut nr),
             arg(&mut xo), arg(&mut xi), arg(&mut hh),
         ];
-        self.launch(self.kernels.router_topk8_group_rows, (nr + 1, 1, 1), 512, &mut gargs, stream, "router_topk8_group_rows")?;
+        let g_threads = if rows <= 8 { 256u32 } else { 512u32 };
+        self.launch(self.kernels.router_topk8_group_rows, (nr + 1, 1, 1), g_threads, &mut gargs, stream, "router_topk8_group_rows")?;
         let n_work = if rows <= 16 { (rows * 8) as u32 } else { 160u32 };
         let (hs, is) = (mp.hidden_size, mp.intermediate_size);
         let native_min: usize = env_cached("SMALLTIDE_MOE_NATIVE_ROWS_MIN").and_then(|v| v.trim().parse().ok()).unwrap_or(usize::MAX);
@@ -4267,6 +4323,125 @@ impl ComputeBackend for CudaBackend {
         self.launch(self.kernels.moe_w2_grouped_wmma2, (n_work, h.div_ceil(64), 1), 128, &mut args, stream, "moe_w2_grouped_wmma2")
     }
 
+    fn inkling2_router_doorbell_and_moe_pass1(
+        &self,
+        route: DeviceBuf,
+        logits: DeviceBuf,
+        bias: Option<DeviceBuf>,
+        route_scale: f32,
+        row_stride_words: usize,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        x: DeviceBuf,
+        xscratch: DeviceBuf,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        rows: usize,
+        mp: MoeDispatchParams,
+        doorbell: DeviceBuf,
+        d_mc_vram: DeviceBuf,
+        d_seq_vram: DeviceBuf,
+        logical_layer: usize,
+        phys_layer: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        let (mut w, mut pr, mut rt, mut lg, mut bi) = (
+            self.dev_ptr(desc)?,
+            self.dev_ptr(desc.slice(4096, desc.size_bytes - 4096))?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(logits)?,
+            self.opt_dev_ptr(bias)?,
+        );
+        let (mut rs, mut rsw, mut stb, mut nr) = (route_scale, row_stride_words as u32, self.dev_ptr(slot_table)?, rows as u32);
+        let (mut xo, mut xi, mut hh) = (self.dev_ptr(xscratch)?, self.dev_ptr(x)?, mp.hidden_size as u32);
+        let (mut db, mut dmc, mut dsq, mut ll, mut pl) = (
+            self.dev_ptr(doorbell)?,
+            self.dev_ptr(d_mc_vram)?,
+            self.dev_ptr(d_seq_vram)?,
+            logical_layer as u32,
+            phys_layer as u32,
+        );
+        let mut gargs = [
+            arg(&mut w), arg(&mut pr), arg(&mut rt), arg(&mut lg), arg(&mut bi),
+            arg(&mut rs), arg(&mut rsw), arg(&mut stb), arg(&mut nr),
+            arg(&mut xo), arg(&mut xi), arg(&mut hh),
+            arg(&mut db), arg(&mut dmc), arg(&mut dsq), arg(&mut ll), arg(&mut pl),
+        ];
+        self.launch(
+            self.kernels.inkling2_router_doorbell_group_128,
+            (nr + 1, 1, 1),
+            256,
+            &mut gargs,
+            stream,
+            "inkling2_router_doorbell_group_128",
+        )?;
+        let n_work = (rows * 8) as u32;
+        let (mut a, mut x16, mut c, mut d, mut e) = (self.dev_ptr(mid)?, xo, self.dev_ptr(pool)?, w, pr);
+        let (mut st, mut h, mut i, mut gc, mut uc) = (mp.expert_stride_bytes as u64, mp.hidden_size as u32, mp.intermediate_size as u32, 4.0f32, 25.0f32);
+        let mut args13 = [arg(&mut a), arg(&mut x16), arg(&mut c), arg(&mut d), arg(&mut e), arg(&mut st), arg(&mut h), arg(&mut i), arg(&mut gc), arg(&mut uc)];
+        self.launch(self.kernels.moe_w13_grouped_wmma2, (n_work, (2 * i).div_ceil(64), 1), 128, &mut args13, stream, "moe_w13_grouped_wmma2")?;
+        let (mut a2, mut bm, mut c2, mut d2, mut e2, mut f2) = (self.dev_ptr(tmp)?, a, c, w, pr, 0u64);
+        let mut args2 = [arg(&mut a2), arg(&mut bm), arg(&mut c2), arg(&mut d2), arg(&mut e2), arg(&mut f2), arg(&mut st), arg(&mut h), arg(&mut i)];
+        self.launch(self.kernels.moe_w2_grouped_wmma2, (n_work, h.div_ceil(64), 1), 128, &mut args2, stream, "moe_w2_grouped_wmma2")
+    }
+
+    fn inkling2_doorbell_wait_and_moe_pass2(
+        &self,
+        route: DeviceBuf,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        xscratch: DeviceBuf,
+        full_slot_table: DeviceBuf,
+        merged_st: DeviceBuf,
+        pool: DeviceBuf,
+        desc2: DeviceBuf,
+        rows: usize,
+        mp: MoeDispatchParams,
+        doorbell: DeviceBuf,
+        d_mc_vram: DeviceBuf,
+        d_seq_vram: DeviceBuf,
+        logical_layer: usize,
+        phys_layer: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        let mut max_work2 = (rows * 8).min(64) as u32;
+        let (mut w2, mut pr2, mut rt, mut rsw) = (
+            self.dev_ptr(desc2)?,
+            self.dev_ptr(desc2.slice(4096, desc2.size_bytes - 4096))?,
+            self.dev_ptr(route)?,
+            16u32,
+        );
+        let (mut fst, mut mst, mut nr) = (self.dev_ptr(full_slot_table)?, self.dev_ptr(merged_st)?, rows as u32);
+        let (mut db, mut dmc, mut dsq, mut ll, mut pl) = (
+            self.dev_ptr(doorbell)?,
+            self.dev_ptr(d_mc_vram)?,
+            self.dev_ptr(d_seq_vram)?,
+            logical_layer as u32,
+            phys_layer as u32,
+        );
+        let mut wargs = [
+            arg(&mut w2), arg(&mut pr2), arg(&mut rt), arg(&mut rsw),
+            arg(&mut fst), arg(&mut mst), arg(&mut nr),
+            arg(&mut db), arg(&mut dmc), arg(&mut dsq), arg(&mut ll), arg(&mut pl), arg(&mut max_work2),
+        ];
+        self.launch(
+            self.kernels.inkling2_doorbell_wait_group_128,
+            (1, 1, 1),
+            128,
+            &mut wargs,
+            stream,
+            "inkling2_doorbell_wait_group_128",
+        )?;
+        let (mut a, mut x16, mut c, mut d, mut e) = (self.dev_ptr(mid)?, self.dev_ptr(xscratch)?, self.dev_ptr(pool)?, w2, pr2);
+        let (mut st, mut h, mut i, mut gc, mut uc) = (mp.expert_stride_bytes as u64, mp.hidden_size as u32, mp.intermediate_size as u32, 4.0f32, 25.0f32);
+        let mut args13 = [arg(&mut a), arg(&mut x16), arg(&mut c), arg(&mut d), arg(&mut e), arg(&mut st), arg(&mut h), arg(&mut i), arg(&mut gc), arg(&mut uc)];
+        self.launch(self.kernels.moe_w13_grouped_wmma2, (max_work2, (2 * i).div_ceil(64), 1), 128, &mut args13, stream, "moe_w13_grouped_wmma2")?;
+        let (mut a2, mut bm, mut c2, mut d2, mut e2, mut f2) = (self.dev_ptr(tmp)?, a, c, w2, pr2, 0u64);
+        let mut args2 = [arg(&mut a2), arg(&mut bm), arg(&mut c2), arg(&mut d2), arg(&mut e2), arg(&mut f2), arg(&mut st), arg(&mut h), arg(&mut i)];
+        self.launch(self.kernels.moe_w2_grouped_wmma2, (max_work2, h.div_ceil(64), 1), 128, &mut args2, stream, "moe_w2_grouped_wmma2")
+    }
+
     fn moe_post_rows(&self, out: DeviceBuf, tmp: DeviceBuf, slot_table: DeviceBuf, route: DeviceBuf, rows: usize, hidden: usize, stream: Stream) -> Result<()> {
         let (mut a, mut b, mut c, mut d, mut h) = (self.dev_ptr(out)?, self.dev_ptr(tmp)?, self.dev_ptr(slot_table)?, self.dev_ptr(route)?, hidden as u32);
         let mut args = [arg(&mut a), arg(&mut b), arg(&mut c), arg(&mut d), arg(&mut h)];
@@ -4280,6 +4455,9 @@ impl ComputeBackend for CudaBackend {
         );
         let (mut hd, mut r) = (hidden as u32, rows as u32);
         let mut args = [arg(&mut a), arg(&mut b), arg(&mut c), arg(&mut d), arg(&mut e), arg(&mut f), arg(&mut g), arg(&mut hh), arg(&mut hd), arg(&mut r)];
+        if rows <= 8 && hidden % 4 == 0 {
+            return self.launch(self.kernels.moe_post_sconv_rows, ((hd >> 2).div_ceil(32), 1, 1), 32, &mut args, stream, "moe_post_sconv_rows");
+        }
         self.launch(self.kernels.moe_post_sconv_rows, (hd.div_ceil(256), 1, 1), 256, &mut args, stream, "moe_post_sconv_rows")
     }
 
@@ -4625,16 +4803,22 @@ impl ComputeBackend for CudaBackend {
             copy_out: CuDevicePtr, queries: CuDevicePtr, mix_out: CuDevicePtr,
             norm_w0: CuDevicePtr, norm_w1: CuDevicePtr, norm_w2: CuDevicePtr, norm_out: CuDevicePtr,
             nb: u32, boundary: u32, nq: u32, hidden: u32, rows: u32, eps: f32,
+            sconv_x: CuDevicePtr, sconv_state: CuDevicePtr, sconv_w: CuDevicePtr, sconv_hist: CuDevicePtr,
         }
         if pp.hidden > 3072 || pp.hidden % 4 != 0 || pp.nq == 0 || pp.nq > 3 || pp.nb + (pp.boundary as usize) > 8 || pp.rows == 0 {
             return Err(SmallTideError::Backend { backend: "cuda", message: "mix_rows: unsupported shape".into() });
         }
+        let (sx, sst, sw, sh) = match pp.sconv {
+            Some((x, st, w, h)) => (self.dev_ptr(x)?, self.dev_ptr(st)?, self.dev_ptr(w)?, self.dev_ptr(h)?),
+            None => (0, 0, 0, 0),
+        };
         let mut a = ArgsC {
             cur: self.dev_ptr(pp.cur)?, add_src: self.opt_dev_ptr(pp.add_src)?, residual: self.opt_dev_ptr(pp.residual)?,
             blocks: self.opt_dev_ptr(pp.blocks)?, copy_out: self.opt_dev_ptr(pp.copy_out)?, queries: self.opt_dev_ptr(pp.queries)?,
             mix_out: self.opt_dev_ptr(pp.mix_out)?, norm_w0: self.opt_dev_ptr(pp.norm_w[0])?, norm_w1: self.opt_dev_ptr(pp.norm_w[1])?,
             norm_w2: self.opt_dev_ptr(pp.norm_w[2])?, norm_out: self.opt_dev_ptr(pp.norm_out)?,
             nb: pp.nb as u32, boundary: pp.boundary as u32, nq: pp.nq as u32, hidden: pp.hidden as u32, rows: pp.rows as u32, eps: pp.eps,
+            sconv_x: sx, sconv_state: sst, sconv_w: sw, sconv_hist: sh,
         };
         let mut args = [arg(&mut a)];
         let threads = ((pp.hidden / 4).div_ceil(3) as u32).div_ceil(32) * 32;
@@ -6486,7 +6670,11 @@ impl ComputeBackend for CudaBackend {
         // Prefill rows keep the staged kernel whatever their number, so a prompt reads the same
         // however it was cut into chunks (the split kernel folds a row's keys in another order).
         if pp.rows > 8 || num_splits <= 1 || env_cached("SMALLTIDE_ATTN_NOSPLIT").is_some() || (!pp.decode_rows && self.attn_staged_on()) {
-            return self.attn_prefill_fp8(out, q, k_cache, k_scales, v_cache, v_scales, rel_table, sinks, pp, stream);
+            self.attn_prefill_fp8(out, q, k_cache, k_scales, v_cache, v_scales, rel_table, sinks, pp, stream)?;
+            if let Some(g) = pp.gate_out {
+                self.gate_attn_sigmoid_mul(out, out, g, pp.rows * pp.n_q_heads * 128, stream)?;
+            }
+            return Ok(());
         }
         let (mut po, mut pm, mut pl) = (self.dev_ptr(part_o)?, self.dev_ptr(part_m)?, self.dev_ptr(part_l)?);
         let (mut qq, mut kc, mut ks, mut vc, mut vs) = (self.dev_ptr(q)?, self.dev_ptr(k_cache)?, self.dev_ptr(k_scales)?, self.dev_ptr(v_cache)?, self.dev_ptr(v_scales)?);
@@ -6497,8 +6685,11 @@ impl ComputeBackend for CudaBackend {
         );
         let mut args1 = [arg(&mut po), arg(&mut pm), arg(&mut pl), arg(&mut qq), arg(&mut kc), arg(&mut ks), arg(&mut vc), arg(&mut vs), arg(&mut rt), arg(&mut nqh), arg(&mut nkv), arg(&mut ms), arg(&mut win), arg(&mut p0), arg(&mut re), arg(&mut isd), arg(&mut rr), arg(&mut ns), arg(&mut pt), arg(&mut vq4)];
         self.launch(self.kernels.attn_prefill_wmma_split, (nkv, q_blks as u32, ns), 128, &mut args1, stream, "attn_prefill_wmma_split")?;
-        let (mut oo, mut po2, mut pm2, mut pl2, mut sk, mut nqh2, mut ns2) = (self.dev_ptr(out)?, po, pm, pl, self.opt_dev_ptr(sinks)?, pp.n_q_heads as u32, num_splits as u32);
-        let mut args2 = [arg(&mut oo), arg(&mut po2), arg(&mut pm2), arg(&mut pl2), arg(&mut sk), arg(&mut nqh2), arg(&mut ns2)];
+        let (mut oo, mut po2, mut pm2, mut pl2, mut sk, mut gt, mut nqh2, mut ns2) = (
+            self.dev_ptr(out)?, po, pm, pl, self.opt_dev_ptr(sinks)?, self.opt_dev_ptr(pp.gate_out)?,
+            pp.n_q_heads as u32, num_splits as u32,
+        );
+        let mut args2 = [arg(&mut oo), arg(&mut po2), arg(&mut pm2), arg(&mut pl2), arg(&mut sk), arg(&mut gt), arg(&mut nqh2), arg(&mut ns2)];
         self.launch(self.kernels.attn_prefill_wmma_reduce, (nqh2, rr, 1), 32, &mut args2, stream, "attn_prefill_wmma_reduce")
     }
 

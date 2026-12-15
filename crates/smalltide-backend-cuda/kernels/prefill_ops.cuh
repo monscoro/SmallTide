@@ -43,10 +43,99 @@ extern "C" __global__ void smalltide_attn_res_mix_rows_f32(
 ) {
     uint32_t q_idx = blockIdx.x, row = blockIdx.y;
     if (q_idx >= num_queries || row >= m_rows) return;
+    uint32_t total = num_blocks + 1u;
+    // Fast single-pass float4 register-cached path (`hidden <= 3072 && hidden % 4 == 0 && total <= 9`,
+    // launched with 192..256 threads): reads each block ONCE and uses only 2 barriers total.
+    if ((hidden & 3u) == 0u && hidden <= 3072u && total <= 9u && blockDim.x <= 256u) {
+        const uint32_t H4 = hidden >> 2, nt = blockDim.x, t = threadIdx.x;
+        const uint32_t lane = t & 31u, wid = t >> 5, nwarps = nt >> 5;
+        const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4* q4 = reinterpret_cast<const float4*>(queries + static_cast<size_t>(q_idx) * hidden);
+        const float4* cur4 = reinterpret_cast<const float4*>(cur + static_cast<size_t>(row) * hidden);
+        const float4* blk4 = reinterpret_cast<const float4*>(blocks);
+        float4 qv[3];
+        #pragma unroll
+        for (uint32_t e = 0u; e < 3u; ++e) {
+            uint32_t h4 = t + e * nt;
+            qv[e] = (h4 < H4) ? __ldg(q4 + h4) : z4;
+        }
+        __shared__ float s_red[18][8];
+        __shared__ float s_w[9];
+        float4 xb[9][3];
+        #pragma unroll
+        for (uint32_t s = 0u; s < 9u; ++s) {
+            if (s >= total) break;
+            const float4* st4 = (s < num_blocks)
+                ? (blk4 + (static_cast<size_t>(s) * m_rows + row) * H4)
+                : cur4;
+            float sq = 0.0f, dot = 0.0f;
+            #pragma unroll
+            for (uint32_t e = 0u; e < 3u; ++e) {
+                uint32_t h4 = t + e * nt;
+                float4 v = (h4 < H4) ? __ldg(st4 + h4) : z4;
+                xb[s][e] = v;
+                sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
+                dot = fmaf(v.x, qv[e].x, fmaf(v.y, qv[e].y, fmaf(v.z, qv[e].z, fmaf(v.w, qv[e].w, dot))));
+            }
+            sq = wave32_sum(sq);
+            dot = wave32_sum(dot);
+            if (lane == 0u) {
+                s_red[2u * s][wid] = sq;
+                s_red[2u * s + 1u][wid] = dot;
+            }
+        }
+        __syncthreads();
+        if (t == 0u) {
+            float inv_sqrt_h = rsqrtf(static_cast<float>(hidden));
+            float inv_h = 1.0f / static_cast<float>(hidden);
+            float sc[9], irs[9];
+            float mx = -1e30f;
+            for (uint32_t s = 0u; s < total; ++s) {
+                float tq = 0.0f, td = 0.0f;
+                for (uint32_t w = 0u; w < nwarps; ++w) {
+                    tq += s_red[2u * s][w];
+                    td += s_red[2u * s + 1u][w];
+                }
+                float ir = rsqrtf(tq * inv_h + eps);
+                irs[s] = ir;
+                sc[s] = td * ir * inv_sqrt_h;
+                mx = fmaxf(mx, sc[s]);
+            }
+            float sum = 0.0f;
+            for (uint32_t s = 0u; s < total; ++s) {
+                sc[s] = expf(sc[s] - mx);
+                sum += sc[s];
+            }
+            float inv_sum = 1.0f / fmaxf(sum, 1e-12f);
+            for (uint32_t s = 0u; s < total; ++s) {
+                s_w[s] = sc[s] * inv_sum * (normalize_values != 0u ? irs[s] : 1.0f);
+            }
+        }
+        __syncthreads();
+        float4* out4 = reinterpret_cast<float4*>(out + (static_cast<size_t>(q_idx) * m_rows + row) * hidden);
+        #pragma unroll
+        for (uint32_t e = 0u; e < 3u; ++e) {
+            uint32_t h4 = t + e * nt;
+            if (h4 < H4) {
+                float4 acc = z4;
+                #pragma unroll
+                for (uint32_t s = 0u; s < 9u; ++s) {
+                    if (s >= total) break;
+                    float ws = s_w[s];
+                    float4 v = xb[s][e];
+                    acc.x = fmaf(ws, v.x, acc.x);
+                    acc.y = fmaf(ws, v.y, acc.y);
+                    acc.z = fmaf(ws, v.z, acc.z);
+                    acc.w = fmaf(ws, v.w, acc.w);
+                }
+                out4[h4] = acc;
+            }
+        }
+        return;
+    }
     const float* query = queries + static_cast<size_t>(q_idx) * hidden;
     float* out_row = out + (static_cast<size_t>(q_idx) * m_rows + row) * hidden;
     const float* cur_row = cur + static_cast<size_t>(row) * hidden;
-    uint32_t total = num_blocks + 1u;
     __shared__ float s_scores[16];
     __shared__ float s_inv[16];
     __shared__ float s_wsq[32];
@@ -1907,7 +1996,7 @@ extern "C" __global__ void smalltide_attn_prefill_wmma_reduce_multi(AttnSplitMul
 
 extern "C" __global__ void smalltide_attn_prefill_wmma_reduce(
     float* __restrict__ out, const float* __restrict__ part_o, const float* __restrict__ part_m,
-    const float* __restrict__ part_l, const float* __restrict__ sinks,
+    const float* __restrict__ part_l, const float* __restrict__ sinks, const float* __restrict__ gate,
     uint32_t n_q_heads, uint32_t num_splits
 ) {
     const float LOG2E = 1.4426950408889634f;
@@ -1931,8 +2020,15 @@ extern "C" __global__ void smalltide_attn_prefill_wmma_reduce(
         }
     }
     float inv = (lb > 1e-30f) ? (1.0f / lb) : 0.0f;
-    reinterpret_cast<float4*>(out + (static_cast<size_t>(t) * n_q_heads + qh) * 128u)[lane] =
-        make_float4(ob.x * inv, ob.y * inv, ob.z * inv, ob.w * inv);
+    float4 o = make_float4(ob.x * inv, ob.y * inv, ob.z * inv, ob.w * inv);
+    if (gate != nullptr) {
+        float4 gv = reinterpret_cast<const float4*>(gate + (static_cast<size_t>(t) * n_q_heads + qh) * 128u)[lane];
+        o.x /= (1.0f + expf(-gv.x));
+        o.y /= (1.0f + expf(-gv.y));
+        o.z /= (1.0f + expf(-gv.z));
+        o.w /= (1.0f + expf(-gv.w));
+    }
+    reinterpret_cast<float4*>(out + (static_cast<size_t>(t) * n_q_heads + qh) * 128u)[lane] = o;
 }
 
 // ---------------------------------------------------------------------------
@@ -2786,6 +2882,73 @@ extern "C" __global__ void smalltide_moe_post_sconv_rows(
     const uint32_t* __restrict__ slot_table, const uint32_t* __restrict__ route, float* __restrict__ state,
     const float* __restrict__ weight, float* __restrict__ hist, uint32_t hidden, uint32_t rows
 ) {
+    // Fast float4 + shared-renorm-weights path for `rows <= 8` and `hidden % 4 == 0`
+    // (launched with blockDim.x == 32: 18 blocks for H=2304, zero __syncthreads(), 4x coalesced IO).
+    if (rows <= 8u && (hidden & 3u) == 0u && blockDim.x == 32u) {
+        __shared__ float s_ew[8][8];
+        const uint32_t tid = threadIdx.x;
+        if (tid < rows) {
+            const uint32_t* ids = route + tid * 16u;
+            const float* wts = reinterpret_cast<const float*>(route + tid * 16u + 8u);
+            float tot = 0.0f, ex = 0.0f;
+            uint32_t ok_mask = 0u;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                float wk = wts[k];
+                tot += wk;
+                if (slot_table[ids[k]] != 0xFFFFFFFFu) {
+                    ex += wk;
+                    ok_mask |= (1u << k);
+                }
+            }
+            float renorm = (ex > 1e-8f) ? (tot / ex) : 0.0f;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                s_ew[tid][k] = ((ok_mask >> k) & 1u) ? (wts[k] * renorm) : 0.0f;
+            }
+        }
+        __syncwarp();
+        const uint32_t h4 = hidden >> 2;
+        const uint32_t c4 = blockIdx.x * 32u + tid;
+        if (c4 >= h4) return;
+        float4* st4 = reinterpret_cast<float4*>(state);
+        float4* cur4 = reinterpret_cast<float4*>(cur);
+        const float4* ffn4 = reinterpret_cast<const float4*>(ffn_inp);
+        const float4* tmp4 = reinterpret_cast<const float4*>(tmp);
+        float4* hist4 = reinterpret_cast<float4*>(hist);
+        float4 s0 = st4[c4], s1 = st4[h4 + c4], s2 = st4[2u * h4 + c4];
+        if (hist4 != nullptr) {
+            hist4[c4] = s0; hist4[h4 + c4] = s1; hist4[2u * h4 + c4] = s2;
+        }
+        const float4* wp = reinterpret_cast<const float4*>(weight) + (c4 << 2);
+        const float4 w0 = wp[0], w1 = wp[1], w2 = wp[2], w3 = wp[3];
+        const float k_scale = 0.4472135954999579f;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float4* tr = tmp4 + static_cast<size_t>(r) * 8u * h4 + c4;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                float wk = s_ew[r][k];
+                if (wk != 0.0f) {
+                    float4 v = __ldg(tr + static_cast<size_t>(k) * h4);
+                    acc.x = fmaf(wk, v.x, acc.x);
+                    acc.y = fmaf(wk, v.y, acc.y);
+                    acc.z = fmaf(wk, v.z, acc.z);
+                    acc.w = fmaf(wk, v.w, acc.w);
+                }
+            }
+            if (hist4 != nullptr) hist4[static_cast<size_t>(3u + r) * h4 + c4] = acc;
+            float y0 = (acc.x + fmaf(s0.x, w0.x, fmaf(s1.x, w0.y, fmaf(s2.x, w0.z, acc.x * w0.w)))) * k_scale;
+            float y1 = (acc.y + fmaf(s0.y, w1.x, fmaf(s1.y, w1.y, fmaf(s2.y, w1.z, acc.y * w1.w)))) * k_scale;
+            float y2 = (acc.z + fmaf(s0.z, w2.x, fmaf(s1.z, w2.y, fmaf(s2.z, w2.z, acc.z * w2.w)))) * k_scale;
+            float y3 = (acc.w + fmaf(s0.w, w3.x, fmaf(s1.w, w3.y, fmaf(s2.w, w3.z, acc.w * w3.w)))) * k_scale;
+            float4 f = __ldg(ffn4 + static_cast<size_t>(r) * h4 + c4);
+            cur4[static_cast<size_t>(r) * h4 + c4] = make_float4(f.x + y0, f.y + y1, f.z + y2, f.w + y3);
+            s0 = s1; s1 = s2; s2 = acc;
+        }
+        st4[c4] = s0; st4[h4 + c4] = s1; st4[2u * h4 + c4] = s2;
+        return;
+    }
     uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= hidden) return;
     float s0 = state[c], s1 = state[hidden + c], s2 = state[2u * hidden + c];

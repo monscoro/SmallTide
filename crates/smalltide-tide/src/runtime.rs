@@ -22,12 +22,14 @@ use crate::cache::{ExpertClass, TransferOp};
 use crate::io_worker::Stage2IoWorker;
 use crate::scheduler::TideScheduler;
 use smalltide_core::{
-    ComputeBackend, DType, DeviceBuf, Event, ExpertId, Inkling2Config, PinnedBuf, QueueKind,
-    Result, SlotIndex, SmallTideError, Stream, TideConfig,
+    ComputeBackend, DType, DeviceBuf, Event, ExpertId, Inkling2Config, PhysicalLayerId, PinnedBuf,
+    QueueKind, RescuePolicy, Result, SlotIndex, SmallTideError, Stream, TideConfig,
 };
 use smalltide_io::stide_pack::{ExpertSlabLayout, StidePackReader};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 pub const DEFAULT_SCRATCH_RING_SLOTS: usize = 8;
 
@@ -45,7 +47,7 @@ pub fn rescue_ring_slots() -> (usize, usize) {
         (get("SMALLTIDE_RESCUE_RING_NVFP4"), get("SMALLTIDE_RESCUE_RING_MXFP8"))
     })
 }
-const TABLE_UPLOAD_RING: usize = 8;
+const TABLE_UPLOAD_RING: usize = 16;
 
 struct TableUploadBuf {
     pinned: PinnedBuf,
@@ -55,17 +57,113 @@ struct TableUploadBuf {
 
 const STAGE_KICK_DEFAULT: bool = true;
 
-/// A RAM-tier expert copy in page-locked memory (`SMALLTIDE_RAM_PINNED_GB`): its upload to VRAM
-/// goes straight from this buffer, without the copy into the staging ring that otherwise takes
-/// about 0.2 of the 0.45 ms a rescued expert costs. One buffer per RAM slot, allocated on first
-/// use while the page-locked budget lasts, and kept for the slot's later occupants.
-struct PinnedSlab {
-    /// The expert whose bytes the buffer holds now (None: nothing valid).
-    owner: Option<ExpertId>,
-    buf: PinnedBuf,
-    len: usize,
-    /// `uploads_issued` at the last upload queued from this buffer.
-    upload_seq: u64,
+/// Chunked page-locked RAM pool for one expert class (`NVFP4` or `MXFP8`).
+/// Allocates multi-slab pinned chunks (~250-275 MiB each) instead of one `alloc_pinned` call per
+/// expert, enabling zero-copy direct PCIe DMA across the entire Tier-1 RAM shadow (`all_ram_backed`)
+/// with clean fallback to pageable `ram_slabs` if the OS pinned-memory cap is reached.
+struct PinnedChunkPool {
+    slab_bytes: usize,
+    chunk_slots: usize,
+    chunks: Vec<(PinnedBuf, usize)>,
+    total_slots: usize,
+    owners: Vec<Option<ExpertId>>,
+    lens: Vec<usize>,
+    upload_seq: Vec<u64>,
+    alloc_failed: bool,
+}
+
+impl PinnedChunkPool {
+    fn new(slab_bytes: usize, chunk_slots: usize) -> Self {
+        Self {
+            slab_bytes,
+            chunk_slots: chunk_slots.max(1),
+            chunks: Vec::new(),
+            total_slots: 0,
+            owners: Vec::new(),
+            lens: Vec::new(),
+            upload_seq: Vec::new(),
+            alloc_failed: false,
+        }
+    }
+
+    #[inline]
+    fn locate(&self, slot: usize) -> Option<(PinnedBuf, usize)> {
+        let mut off = slot;
+        for &(buf, cap) in &self.chunks {
+            if off < cap {
+                return Some((buf, off * self.slab_bytes));
+            }
+            off -= cap;
+        }
+        None
+    }
+
+    fn ensure_slot<B: ComputeBackend>(
+        &mut self,
+        backend: &B,
+        slot: usize,
+        pinned_bytes: &mut usize,
+        pinned_budget: usize,
+    ) -> Option<(PinnedBuf, usize)> {
+        if slot < self.total_slots {
+            return self.locate(slot);
+        }
+        if self.alloc_failed || *pinned_bytes + self.slab_bytes > pinned_budget {
+            return None;
+        }
+        while slot >= self.total_slots {
+            let rem_bytes = pinned_budget.saturating_sub(*pinned_bytes);
+            let max_slots = rem_bytes / self.slab_bytes;
+            if max_slots == 0 {
+                return None;
+            }
+            let take = self.chunk_slots.min(max_slots);
+            match backend.alloc_pinned(take * self.slab_bytes) {
+                Ok(buf) => {
+                    self.chunks.push((buf, take));
+                    self.total_slots += take;
+                    self.owners.resize(self.total_slots, None);
+                    self.lens.resize(self.total_slots, 0);
+                    self.upload_seq.resize(self.total_slots, 0);
+                    *pinned_bytes += take * self.slab_bytes;
+                }
+                Err(_) => {
+                    self.alloc_failed = true;
+                    return None;
+                }
+            }
+        }
+        self.locate(slot)
+    }
+
+    fn occupied_count(&self) -> usize {
+        self.owners.iter().filter(|o| o.is_some()).count()
+    }
+
+    fn free_all<B: ComputeBackend>(&mut self, backend: &B) {
+        for (buf, _) in self.chunks.drain(..) {
+            let _ = backend.free_pinned(buf);
+        }
+        self.total_slots = 0;
+        self.owners.clear();
+        self.lens.clear();
+        self.upload_seq.clear();
+    }
+}
+
+/// Result of `stage_rescues_split_layer` for one MoE layer under 2-Pass Hit/Rescue overlap.
+#[derive(Debug, Clone, Default)]
+pub struct StagedSplitRescues {
+    /// Total missed experts staged (in-place LRU admissions + temporary ring spills).
+    pub n_mapped: usize,
+    /// Missed experts admitted permanently in-place into unused LRU VRAM slots (0 D2H eviction).
+    pub n_in_place: usize,
+    /// Missed experts staged into transient scratch ring slots (when misses exceed layer victims).
+    pub n_ring_spill: usize,
+    /// True if any in-place victim came from another physical layer (requires immediate GPU table sync).
+    pub cross_layer_evicted: bool,
+    /// Expert IDs rescued in this layer (for committed-row telemetry / expert map).
+    pub rescued_ids: Vec<ExpertId>,
 }
 
 pub struct TideExecutor<B: ComputeBackend> {
@@ -80,6 +178,23 @@ pub struct TideExecutor<B: ComputeBackend> {
     /// GPU-side indirection table (`[num_physical_layers * n_routed_experts]` u32).
     pub gpu_slot_table: DeviceBuf,
 
+    /// Dedicated per-layer (`n_routed_experts * 4` = 512 B) GPU slot tables for 2-Pass Hit/Rescue
+    /// compute–DMA overlap (zero race with Pass-1 VRAM-Hit MoE reading `gpu_slot_table[layer]`!):
+    /// - `rescue_only_st_gpu`: maps ONLY rescued misses -> target VRAM/ring slots (`u32::MAX` elsewhere)
+    /// - `merged_st_gpu`: union of resident hits + rescued misses for `moe_post_*`
+    pub rescue_only_st_gpu: DeviceBuf,
+    pub merged_st_gpu: DeviceBuf,
+    rescue_only_st_host: Vec<u32>,
+    merged_st_host: Vec<u32>,
+    split_st_pinned: PinnedBuf,
+    pub route_ready_event: Event,
+    pub rescue_done_event: Event,
+    pub compute_kick_event: Event,
+    split_nvme_step_rescues: usize,
+    split_step_start_tick: u64,
+    pub split_in_place_count: u64,
+    pub split_ring_spill_count: u64,
+
     /// Bounded page-locked DMA staging ring (read only by the copy stream).
     pinned_staging: PinnedBuf,
     staging_cursor: usize,
@@ -91,14 +206,14 @@ pub struct TideExecutor<B: ComputeBackend> {
     table_ring: Vec<TableUploadBuf>,
     table_ring_cursor: usize,
 
-    /// Tier 1 Host RAM warm expert slabs, keyed by `(class, ram_slot)` and tagged with the
-    /// expert they hold so a re-used slot can never silently feed stale bytes to a DMA.
+    /// Tier 1 Host RAM warm expert slabs (pageable overflow when pinned budget is exceeded).
     ram_slabs: HashMap<(ExpertClass, SlotIndex), (ExpertId, Vec<u8>)>,
-    /// Page-locked part of the RAM tier (see `PinnedSlab`): byte budget, bytes allocated, buffers.
-    /// A RAM copy is in `pinned_slabs` or in `ram_slabs`, never both.
+    /// Page-locked chunked RAM tier: byte budget, bytes allocated, per-class chunk pools.
+    /// A RAM copy lives in its chunk pool or in `ram_slabs`, never both.
     ram_pinned_budget: usize,
     ram_pinned_bytes: usize,
-    pinned_slabs: HashMap<(ExpertClass, SlotIndex), PinnedSlab>,
+    pinned_nvfp4: PinnedChunkPool,
+    pinned_mxfp8: PinnedChunkPool,
     /// Uploads queued straight from page-locked RAM copies, and how many of them the host has
     /// since seen land (a copy-stream sync): a buffer with a later upload is not overwritten.
     uploads_issued: u64,
@@ -140,6 +255,8 @@ pub struct TideExecutor<B: ComputeBackend> {
     pub copy_stream: Stream,
     pub dma_event: Event,
     /// Resident slots (excluding the scratch ring) the full pools are allocated with.
+    doorbell: Option<Ink2Doorbell>,
+    doorbell_init_tried: bool,
     pool_slots: (usize, usize),
     pools_allocated: bool,
     /// Measured copy bandwidth (GB/s) of the fast resident NVFP4 pool from the last residency check.
@@ -180,8 +297,12 @@ impl<B: ComputeBackend> TideExecutor<B> {
         let vram_pool_nvfp4 = backend.alloc_device((1 + ring4) * nvfp4_layout.aligned_slab_bytes)?;
         let vram_pool_mxfp8 = backend.alloc_device((1 + ring8) * mxfp8_layout.aligned_slab_bytes)?;
 
-        let total_experts = model_cfg.num_physical_layers * model_cfg.n_routed_experts;
+        let n_exp = model_cfg.n_routed_experts;
+        let total_experts = model_cfg.num_physical_layers * n_exp;
         let gpu_slot_table = backend.alloc_device(total_experts * 4)?;
+        let rescue_only_st_gpu = backend.alloc_device(n_exp * 4)?;
+        let merged_st_gpu = backend.alloc_device(n_exp * 4)?;
+        let split_st_pinned = backend.alloc_pinned(2 * n_exp * 4)?;
 
         let staging_bytes = tide_cfg.pinned_staging_mib * 1024 * 1024;
         let pinned_staging = backend.alloc_pinned(staging_bytes.max(16 * 1024 * 1024))?;
@@ -200,6 +321,9 @@ impl<B: ComputeBackend> TideExecutor<B> {
         let dma_event = backend.create_event()?;
         let kick_event = backend.create_event()?;
         let compute_fence = backend.create_event()?;
+        let route_ready_event = backend.create_event()?;
+        let rescue_done_event = backend.create_event()?;
+        let compute_kick_event = backend.create_event()?;
 
         let max_slab = nvfp4_layout
             .aligned_slab_bytes
@@ -213,6 +337,9 @@ impl<B: ComputeBackend> TideExecutor<B> {
             TideScheduler::new(model_cfg, tide_cfg, unified_resident_vram_bytes, ram_budget_bytes);
         scheduler.cache.configure_scratch_rings(resident_nvfp4 as u32, resident_mxfp8 as u32, ring4 as u32, ring8 as u32);
 
+        let pinned_nvfp4 = PinnedChunkPool::new(nvfp4_layout.aligned_slab_bytes, 64);
+        let pinned_mxfp8 = PinnedChunkPool::new(mxfp8_layout.aligned_slab_bytes, 32);
+
         let mut exec = Self {
             backend,
             scheduler,
@@ -221,6 +348,18 @@ impl<B: ComputeBackend> TideExecutor<B> {
             vram_pool_nvfp4,
             vram_pool_mxfp8,
             gpu_slot_table,
+            rescue_only_st_gpu,
+            merged_st_gpu,
+            rescue_only_st_host: vec![u32::MAX; n_exp],
+            merged_st_host: vec![u32::MAX; n_exp],
+            split_st_pinned,
+            route_ready_event,
+            rescue_done_event,
+            compute_kick_event,
+            split_nvme_step_rescues: 0,
+            split_step_start_tick: 0,
+            split_in_place_count: 0,
+            split_ring_spill_count: 0,
             pinned_staging,
             staging_cursor: 0,
             staging_sync_needed: false,
@@ -229,7 +368,8 @@ impl<B: ComputeBackend> TideExecutor<B> {
             ram_slabs: HashMap::new(),
             ram_pinned_budget: 0,
             ram_pinned_bytes: 0,
-            pinned_slabs: HashMap::new(),
+            pinned_nvfp4,
+            pinned_mxfp8,
             uploads_issued: 0,
             uploads_synced: 0,
             pinned_uploads: 0,
@@ -257,6 +397,8 @@ impl<B: ComputeBackend> TideExecutor<B> {
             last_pool_bw_gbs: 0.0,
             mxfp8_host_mapped: false,
             mxfp8_host: None,
+            doorbell: None,
+            doorbell_init_tried: false,
         };
         exec.upload_table_on_compute()?;
         Ok(exec)
@@ -940,17 +1082,33 @@ impl<B: ComputeBackend> TideExecutor<B> {
     ) -> Result<()> {
         let host_pool = self.mxfp8_host_mapped && cls == ExpertClass::Mxfp8;
         if let (false, Some(rs)) = (host_pool, ram_slot) {
-            if let Some(ps) = self.pinned_slabs.get(&(cls, rs)) {
-                if ps.owner == Some(expert) && ps.len >= slab_len && dst_off + slab_len <= dst_pool.size_bytes {
-                    // Page-locked RAM copy: the transfer reads it in place. With nothing to copy
-                    // meanwhile there is no reason to start it early.
-                    let buf = ps.buf;
-                    self.backend.memcpy_h2d_async(dst_pool, dst_off, buf, 0, slab_len, self.copy_stream)?;
-                    self.uploads_issued += 1;
-                    self.pinned_uploads += 1;
-                    self.pinned_slabs.get_mut(&(cls, rs)).unwrap().upload_seq = self.uploads_issued;
-                    return Ok(());
+            let si = rs.0 as usize;
+            let hit = {
+                let pool = match cls {
+                    ExpertClass::Nvfp4 => &self.pinned_nvfp4,
+                    ExpertClass::Mxfp8 => &self.pinned_mxfp8,
+                };
+                if si < pool.total_slots
+                    && pool.owners[si] == Some(expert)
+                    && pool.lens[si] >= slab_len
+                    && dst_off + slab_len <= dst_pool.size_bytes
+                {
+                    pool.locate(si)
+                } else {
+                    None
                 }
+            };
+            if let Some((buf, off)) = hit {
+                // Chunked page-locked RAM copy: direct zero-copy PCIe DMA into VRAM!
+                self.backend.memcpy_h2d_async(dst_pool, dst_off, buf, off, slab_len, self.copy_stream)?;
+                self.uploads_issued += 1;
+                self.pinned_uploads += 1;
+                let pool = match cls {
+                    ExpertClass::Nvfp4 => &mut self.pinned_nvfp4,
+                    ExpertClass::Mxfp8 => &mut self.pinned_mxfp8,
+                };
+                pool.upload_seq[si] = self.uploads_issued;
+                return Ok(());
             }
         }
         let src_offset = self.reserve_staging(slab_len)?;
@@ -970,57 +1128,409 @@ impl<B: ComputeBackend> TideExecutor<B> {
 
     /// (experts whose RAM copy is page-locked now, page-locked bytes allocated).
     pub fn ram_pinned_stats(&self) -> (usize, usize) {
-        (self.pinned_slabs.values().filter(|p| p.owner.is_some()).count(), self.ram_pinned_bytes)
+        (
+            self.pinned_nvfp4.occupied_count() + self.pinned_mxfp8.occupied_count(),
+            self.ram_pinned_bytes,
+        )
     }
 
-    /// Stores `bytes` as `expert`'s RAM copy in slot `(cls, slot)`: in the slot's page-locked
-    /// buffer when it has one (or can still get one), else on the heap.
+    /// Stores `bytes` as `expert`'s RAM copy in slot `(cls, slot)`: in the chunked page-locked
+    /// pool when it fits the pinned budget, else on the heap.
     fn ram_put(&mut self, cls: ExpertClass, slot: SlotIndex, expert: ExpertId, bytes: Vec<u8>) -> Result<()> {
         let key = (cls, slot);
+        let si = slot.0 as usize;
         let cap = match cls {
             ExpertClass::Nvfp4 => self.nvfp4_layout.aligned_slab_bytes,
             ExpertClass::Mxfp8 => self.mxfp8_layout.aligned_slab_bytes,
         };
         let host_pool = self.mxfp8_host_mapped && cls == ExpertClass::Mxfp8;
         if bytes.len() <= cap && !host_pool {
-            if !self.pinned_slabs.contains_key(&key) && self.ram_pinned_bytes + cap <= self.ram_pinned_budget {
-                if let Ok(buf) = self.backend.alloc_pinned(cap) {
-                    self.ram_pinned_bytes += cap;
-                    self.pinned_slabs.insert(key, PinnedSlab { owner: None, buf, len: 0, upload_seq: 0 });
-                }
-            }
-            if let Some(ps) = self.pinned_slabs.get(&key) {
-                let (buf, seq) = (ps.buf, ps.upload_seq);
+            let loc = {
+                let pool = match cls {
+                    ExpertClass::Nvfp4 => &mut self.pinned_nvfp4,
+                    ExpertClass::Mxfp8 => &mut self.pinned_mxfp8,
+                };
+                pool.ensure_slot(self.backend.as_ref(), si, &mut self.ram_pinned_bytes, self.ram_pinned_budget)
+            };
+            if let Some((buf, off)) = loc {
+                let seq = match cls {
+                    ExpertClass::Nvfp4 => self.pinned_nvfp4.upload_seq[si],
+                    ExpertClass::Mxfp8 => self.pinned_mxfp8.upload_seq[si],
+                };
                 if seq > self.uploads_synced {
-                    // An upload from this buffer may still be in flight: it must land first.
+                    // An upload from this slot may still be in flight: it must land first.
                     self.backend.sync_stream(self.copy_stream)?;
                     self.uploads_synced = self.uploads_issued;
                 }
                 unsafe {
                     let dst = self.backend.pinned_as_mut_slice(buf)?;
-                    dst[..bytes.len()].copy_from_slice(&bytes);
+                    dst[off..off + bytes.len()].copy_from_slice(&bytes);
                 }
-                let ps = self.pinned_slabs.get_mut(&key).unwrap();
-                ps.owner = Some(expert);
-                ps.len = bytes.len();
+                let pool = match cls {
+                    ExpertClass::Nvfp4 => &mut self.pinned_nvfp4,
+                    ExpertClass::Mxfp8 => &mut self.pinned_mxfp8,
+                };
+                pool.owners[si] = Some(expert);
+                pool.lens[si] = bytes.len();
                 self.ram_slabs.remove(&key);
                 return Ok(());
             }
         }
-        if let Some(ps) = self.pinned_slabs.get_mut(&key) {
-            ps.owner = None;
+        let pool = match cls {
+            ExpertClass::Nvfp4 => &mut self.pinned_nvfp4,
+            ExpertClass::Mxfp8 => &mut self.pinned_mxfp8,
+        };
+        if si < pool.owners.len() {
+            pool.owners[si] = None;
         }
         self.ram_slabs.insert(key, (expert, bytes));
         Ok(())
     }
 
-    /// Forgets the RAM copy in slot `(cls, slot)`; a page-locked buffer stays for the slot's
+    /// Forgets the RAM copy in slot `(cls, slot)`; a page-locked chunk stays for the slot's
     /// next occupant.
     fn ram_drop(&mut self, cls: ExpertClass, slot: SlotIndex) {
         self.ram_slabs.remove(&(cls, slot));
-        if let Some(ps) = self.pinned_slabs.get_mut(&(cls, slot)) {
-            ps.owner = None;
+        let si = slot.0 as usize;
+        let pool = match cls {
+            ExpertClass::Nvfp4 => &mut self.pinned_nvfp4,
+            ExpertClass::Mxfp8 => &mut self.pinned_mxfp8,
+        };
+        if si < pool.owners.len() {
+            pool.owners[si] = None;
         }
+    }
+
+    /// True when the model is paged (not 100% VRAM resident) and every routed expert has a ready
+    /// Tier-1 RAM backing copy, enabling zero-D2H In-Place Per-Layer LRU + 2-Pass Hit/Rescue overlap.
+    #[inline]
+    pub fn is_all_ram_backed(&self) -> bool {
+        !self.scheduler.cache.is_all_vram_resident() && self.scheduler.cache.is_all_ram_ready()
+    }
+
+    /// Resets per-step counters at the start of a 2-Pass Hit/Rescue split-overlap step.
+    pub fn begin_split_step(&mut self) -> Result<()> {
+        if self.doorbell_is_armed() {
+            let mut dummy = Vec::new();
+            self.finish_doorbell_verify(&mut dummy)?;
+        }
+        self.split_nvme_step_rescues = 0;
+        self.split_step_start_tick = self.scheduler.cache.lru_clock() + 1;
+        // Clear any legacy transient scratch-ring entries left over from prefill/fallback paths.
+        self.scheduler.cache.clear_scratch_ring();
+        if self.scheduler.cache.has_dirty_gpu_table() {
+            self.upload_table_on_compute()?;
+        }
+        Ok(())
+    }
+
+    /// Stages missed experts across `rows_ids[..m]` on `copy_stream` WITHOUT mutating
+    /// `gpu_slot_table` on the GPU, uploading:
+    /// - `self.rescue_only_st_gpu` (ONLY rescued misses -> target VRAM/ring slots) for Pass-2 MoE
+    /// - `self.merged_st_gpu` (union of resident hits + rescued misses) for `moe_post_*`
+    ///
+    /// Caller invariant: `copy_stream` MUST already have waited on `route_ready_event` (recorded
+    /// after router on `compute_stream` before Pass-1 VRAM-Hit MoE), guaranteeing every earlier
+    /// layer finished and Pass-1 only reads slots of `routed_mask` experts.
+    pub fn stage_rescues_split_layer(
+        &mut self,
+        phys: PhysicalLayerId,
+        rows_ids: &[[u16; 8]],
+        rows_ws: &[[f32; 8]],
+        record_single_row: bool,
+    ) -> Result<StagedSplitRescues> {
+        let rows = rows_ids.len();
+        let n_exp = self.scheduler.model_cfg.n_routed_experts;
+        let base = (phys.0 as usize) * n_exp;
+        let all_ram_backed = self.scheduler.cache.is_all_ram_ready();
+        let tick = self.scheduler.cache.advance_lru_clock();
+
+        // 1. Scan routed experts: mark `routed_mask`, gather unique misses + per-row safety floor.
+        let mut routed_mask = [false; 128];
+        let mut miss_stats: Vec<(usize, f32, f32)> = Vec::new(); // (expert, max_norm_wt, sum_norm_wt)
+        let mut row_has_hit = vec![false; rows];
+        let mut row_best_miss: Vec<Option<(usize, f32)>> = vec![None; rows];
+        let mut hit_count = 0u64;
+        let mut miss_count = 0u64;
+
+        for r in 0..rows {
+            let tot: f32 = rows_ws[r].iter().sum();
+            let inv = if tot > 1e-8 { 1.0 / tot } else { 1.0 };
+            for k in 0..8usize {
+                let e = rows_ids[r][k] as usize;
+                let nw = (rows_ws[r][k] * inv).max(0.0);
+                if e >= n_exp {
+                    continue;
+                }
+                if e < routed_mask.len() {
+                    routed_mask[e] = true;
+                }
+                let id = ExpertId {
+                    layer: phys,
+                    expert: e as u16,
+                };
+                self.scheduler.cache.set_lru_tick(id, tick);
+                if record_single_row {
+                    self.scheduler.cache.touch_expert(id, nw);
+                }
+                if self.scheduler.cache.gpu_slot_table()[base + e] != u32::MAX {
+                    hit_count += 1;
+                    row_has_hit[r] = true;
+                } else {
+                    miss_count += 1;
+                    if let Some(st) = miss_stats.iter_mut().find(|x| x.0 == e) {
+                        st.1 = st.1.max(nw);
+                        st.2 += nw;
+                    } else {
+                        miss_stats.push((e, nw, nw));
+                    }
+                    if row_best_miss[r].map_or(true, |(_, bw)| nw > bw) {
+                        row_best_miss[r] = Some((e, nw));
+                    }
+                }
+            }
+        }
+
+        if miss_stats.is_empty() {
+            if record_single_row {
+                self.scheduler.record_split_single_row(phys, hit_count, 0, 0, 0.0);
+            }
+            return Ok(StagedSplitRescues::default());
+        }
+
+        // 2. Collect per-layer In-Place LRU victims (not routed in this layer, RAM-backed, non-pinned).
+        //    If a layer has more unique misses than `layer_victims + ring_cap` (rare, e.g. wide verify
+        //    on a tight 10 GB card), extend with cross-layer same-class fallback victims (preferring
+        //    non-Loop-Core layers) so zero misses are ever dropped due to ring overflow.
+        let cls = self.scheduler.cache.expert_class(ExpertId { layer: phys, expert: 0 });
+        let (ring_base, ring_cap) = self.scheduler.cache.scratch_ring(cls);
+        let ring_cap = ring_cap as usize;
+        let mut victims = if all_ram_backed {
+            self.scheduler.cache.layer_lru_victims(phys, &routed_mask)
+        } else {
+            Vec::new()
+        };
+        if all_ram_backed && miss_stats.len() > victims.len() + ring_cap {
+            let need_extra = miss_stats.len() - victims.len() - ring_cap;
+            let fallback = self
+                .scheduler
+                .cache
+                .class_lru_victims_fallback(cls, phys, self.split_step_start_tick);
+            victims.extend(fallback.into_iter().take(need_extra));
+        }
+        let max_stageable = victims.len() + ring_cap;
+
+        // 3. Select which misses to rescue: fast Tier-1 RAM hits ALWAYS rescue in Exact & Threshold
+        //    (0.00% skipped weight when RAM-backed); only slow Tier-2 NVMe reads are threshold-gated.
+        let policy = self.scheduler.tide_cfg.rescue_policy;
+        let mut selected: Vec<(usize, f32)> = Vec::new();
+        match policy {
+            RescuePolicy::Exact => {
+                miss_stats.sort_by(|a, b| b.2.total_cmp(&a.2));
+                for &(e, max_w, _) in miss_stats.iter().take(max_stageable) {
+                    selected.push((e, max_w));
+                }
+            }
+            RescuePolicy::Threshold(tau) => {
+                miss_stats.sort_by(|a, b| b.2.total_cmp(&a.2));
+                const NVME_STEP_CAP: usize = 6;
+                const NVME_MUST_CAP: usize = 10;
+                let must_tau = self.scheduler.rescue_must_threshold.unwrap_or(0.25);
+                let mut nvme_sel = 0usize;
+                for &(e, max_w, _) in &miss_stats {
+                    if selected.len() >= max_stageable {
+                        break;
+                    }
+                    let id = ExpertId { layer: phys, expert: e as u16 };
+                    if self.scheduler.cache.is_ram_ready(id) {
+                        selected.push((e, max_w));
+                    } else {
+                        let is_must = must_tau > 0.0 && max_w >= must_tau;
+                        let used = self.split_nvme_step_rescues + nvme_sel;
+                        let cap = if is_must { NVME_MUST_CAP } else { NVME_STEP_CAP };
+                        if max_w >= tau && used < cap {
+                            selected.push((e, max_w));
+                            nvme_sel += 1;
+                        }
+                    }
+                }
+                self.split_nvme_step_rescues += nvme_sel;
+                // Per-row safety floor: guarantee every row executes >= 1 expert.
+                for r in 0..rows {
+                    if !row_has_hit[r] {
+                        if let Some((be, bw)) = row_best_miss[r] {
+                            if !selected.iter().any(|&(id, _)| id == be) && selected.len() < max_stageable {
+                                selected.push((be, bw));
+                            }
+                        }
+                    }
+                }
+            }
+            RescuePolicy::Disabled => {
+                for r in 0..rows {
+                    if !row_has_hit[r] {
+                        if let Some((be, bw)) = row_best_miss[r] {
+                            if !selected.iter().any(|&(id, _)| id == be) && selected.len() < max_stageable {
+                                selected.push((be, bw));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if record_single_row {
+            let mut skipped_slots = 0u64;
+            let mut skipped_wt = 0.0f64;
+            for r in 0..rows {
+                let tot: f32 = rows_ws[r].iter().sum();
+                let inv = if tot > 1e-8 { 1.0 / tot } else { 1.0 };
+                for k in 0..8usize {
+                    let e = rows_ids[r][k] as usize;
+                    if e >= n_exp {
+                        continue;
+                    }
+                    if self.scheduler.cache.gpu_slot_table()[base + e] == u32::MAX
+                        && !selected.iter().any(|&(id, _)| id == e)
+                    {
+                        skipped_slots += 1;
+                        skipped_wt += (rows_ws[r][k] * inv).max(0.0) as f64;
+                    }
+                }
+            }
+            self.scheduler.record_split_single_row(phys, hit_count, miss_count, skipped_slots, skipped_wt);
+        }
+
+        if selected.is_empty() {
+            return Ok(StagedSplitRescues::default());
+        }
+
+        // 4. DMA each selected miss on `copy_stream`: In-Place Per-Layer LRU first, scratch ring spill only if needed.
+        self.rescue_only_st_host.fill(u32::MAX);
+        let mut n_mapped = 0usize;
+        let mut n_in_place = 0usize;
+        let mut n_ring_spill = 0usize;
+        let mut cross_layer_evicted = false;
+        let mut ring_entries: Vec<(usize, u32)> = Vec::new();
+        let mut rescued_ids: Vec<ExpertId> = Vec::with_capacity(selected.len());
+        let slab_len = self.slab_len_for(ExpertId { layer: phys, expert: 0 });
+
+        for (sel_i, &(e, wt)) in selected.iter().enumerate() {
+            let more_follow = sel_i + 1 < selected.len();
+            let id = ExpertId { layer: phys, expert: e as u16 };
+            let ram_slot = {
+                let entry = self.scheduler.cache.entry(id);
+                if !entry.ram_slot.is_missing() && !entry.ram_in_flight {
+                    Some(entry.ram_slot)
+                } else {
+                    None
+                }
+            };
+
+            if all_ram_backed && n_in_place < victims.len() && ram_slot.is_some() {
+                let (_, victim) = victims[n_in_place];
+                if victim.layer != phys {
+                    cross_layer_evicted = true;
+                }
+                let vslot = self.scheduler.cache.in_place_lru_evict_and_admit(victim, id);
+                let (dst_pool, dst_off) = self.vram_target(id, vslot);
+                self.stage_and_upload(id, cls, ram_slot, dst_pool, dst_off, slab_len, more_follow)?;
+                self.rescue_only_st_host[e] = vslot.0;
+                self.scheduler.record_split_rescue(id, wt, slab_len, Some(victim));
+                rescued_ids.push(id);
+                n_in_place += 1;
+                n_mapped += 1;
+                continue;
+            }
+
+            if n_ring_spill >= ring_cap {
+                break;
+            }
+            let ring_slot = SlotIndex(ring_base + n_ring_spill as u32);
+            let (dst_pool, dst_off) = self.vram_target(id, ring_slot);
+            self.stage_and_upload(id, cls, ram_slot, dst_pool, dst_off, slab_len, more_follow)?;
+            self.rescue_only_st_host[e] = ring_slot.0;
+            ring_entries.push((e, ring_slot.0));
+            self.scheduler.record_split_rescue(id, wt, slab_len, None);
+            rescued_ids.push(id);
+            n_ring_spill += 1;
+            n_mapped += 1;
+        }
+
+        if n_mapped == 0 {
+            return Ok(StagedSplitRescues::default());
+        }
+        self.split_in_place_count += n_in_place as u64;
+        self.split_ring_spill_count += n_ring_spill as u64;
+
+        // 5. Build `merged_st_host` = permanent updated layer table + transient ring spills.
+        self.merged_st_host
+            .copy_from_slice(&self.scheduler.cache.gpu_slot_table()[base..base + n_exp]);
+        for &(e, ring_slot) in &ring_entries {
+            self.merged_st_host[e] = ring_slot;
+        }
+
+        // 6. Upload `rescue_only_st_gpu` (slot 0) and `merged_st_gpu` (slot 1) on `copy_stream`.
+        let st_bytes = n_exp * 4;
+        unsafe {
+            let dst = self.backend.pinned_as_mut_slice(self.split_st_pinned)?;
+            let r_src = std::slice::from_raw_parts(self.rescue_only_st_host.as_ptr() as *const u8, st_bytes);
+            let m_src = std::slice::from_raw_parts(self.merged_st_host.as_ptr() as *const u8, st_bytes);
+            dst[..st_bytes].copy_from_slice(r_src);
+            dst[st_bytes..2 * st_bytes].copy_from_slice(m_src);
+        }
+        self.backend.memcpy_h2d_async(
+            self.rescue_only_st_gpu,
+            0,
+            self.split_st_pinned,
+            0,
+            st_bytes,
+            self.copy_stream,
+        )?;
+        self.backend.memcpy_h2d_async(
+            self.merged_st_gpu,
+            0,
+            self.split_st_pinned,
+            st_bytes,
+            st_bytes,
+            self.copy_stream,
+        )?;
+
+        Ok(StagedSplitRescues {
+            n_mapped,
+            n_in_place,
+            n_ring_spill,
+            cross_layer_evicted,
+            rescued_ids,
+        })
+    }
+
+    /// Commits permanent In-Place Per-Layer LRU updates for `phys`:
+    /// - When a cross-layer fallback victim was evicted (`staged.cross_layer_evicted`), uploads the
+    ///   full 12 KiB `gpu_slot_table` immediately on `compute_stream` so no later layer in this
+    ///   pass can read the evicted victim's old slot.
+    /// - In the common same-layer case (`!staged.cross_layer_evicted`), physical layer `phys` will
+    ///   not execute again until the next Loop Core pass or next step, so the upload is deferred to
+    ///   `flush_split_table_updates()` at pass/step boundaries (keeping CUDA AutoGraph unbroken
+    ///   between Pass-2, `moe_post`, and the next layer's attention!).
+    pub fn commit_split_layer_table(
+        &mut self,
+        _phys: PhysicalLayerId,
+        staged: &StagedSplitRescues,
+    ) -> Result<()> {
+        if staged.cross_layer_evicted {
+            self.upload_table_on_compute()?;
+        }
+        Ok(())
+    }
+
+    /// Flushes any deferred same-layer In-Place LRU table updates in one 12 KiB async H2D on
+    /// `compute_stream` (called at Loop Core pass boundaries and at the end of a forward pass).
+    pub fn flush_split_table_updates(&mut self) -> Result<()> {
+        if self.scheduler.cache.has_dirty_gpu_table() {
+            self.upload_table_on_compute()?;
+        }
+        Ok(())
     }
 
     /// Copies an expert's slab into the staging ring from its RAM slot, verifying the slot really
@@ -1255,12 +1765,505 @@ impl<B: ComputeBackend> TideExecutor<B> {
     pub fn sync_full_slot_table_to_gpu(&mut self) -> Result<()> {
         self.upload_table_on_compute()
     }
+
+    /// True when every expert has a ready zero-copy page-locked RAM copy (required for graph-captured doorbell).
+    pub fn all_experts_pinned(&self) -> bool {
+        if !self.is_all_ram_backed() || self.mxfp8_host_mapped {
+            return false;
+        }
+        let cfg = &self.scheduler.model_cfg;
+        let total = cfg.num_physical_layers * cfg.n_routed_experts;
+        let (pn, _) = self.ram_pinned_stats();
+        pn >= total
+    }
+
+    /// Lazily initializes the graph-captured mapped doorbell worker when all experts are pinned in RAM
+    /// and `SMALLTIDE_DOORBELL != 0`. Returns `true` if the doorbell is ready for graph-captured verify.
+    pub fn ensure_doorbell_ready(&mut self) -> bool
+    where
+        B: 'static,
+    {
+        if self.doorbell.is_some() {
+            return self.all_experts_pinned();
+        }
+        if self.doorbell_init_tried {
+            return false;
+        }
+        if std::env::var("SMALLTIDE_DOORBELL")
+            .map(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("false"))
+            .unwrap_or(false)
+            || std::env::var_os("SMALLTIDE_GRAPH_KTIMING").is_some()
+        {
+            self.doorbell_init_tried = true;
+            return false;
+        }
+        if !self.all_experts_pinned() || !self.pools_allocated {
+            return false;
+        }
+        self.doorbell_init_tried = true;
+        match Ink2Doorbell::start(self) {
+            Ok(db) => {
+                eprintln!(
+                    "[inkling2-tide] Graph-captured mapped doorbell enabled ({} slots x {} B coherent ring, zero-PCIe hit fast-skip, overlapped In-Place LRU pinned DMA)",
+                    INK2_DB_SLOTS,
+                    std::mem::size_of::<Ink2DoorbellSlot>()
+                );
+                self.doorbell = Some(db);
+                true
+            }
+            Err(e) => {
+                eprintln!("[inkling2-tide] Mapped doorbell unavailable ({e}); using 2-pass host split overlap");
+                false
+            }
+        }
+    }
+
+    /// Returns `(doorbell_dev, d_mc_vram, d_seq_vram)` when doorbell is initialized.
+    pub fn doorbell_bufs(&self) -> Option<(DeviceBuf, DeviceBuf, DeviceBuf)> {
+        self.doorbell.as_ref().map(|d| (d.dev_ring, d.d_mc_vram, d.d_seq_vram))
+    }
+
+    /// True if the doorbell worker is currently armed for an in-flight verify pass.
+    pub fn doorbell_is_armed(&self) -> bool {
+        self.doorbell.as_ref().is_some_and(|d| d.armed_by_main)
+    }
+
+    /// Arms the doorbell worker before launching a graph-captured verify pass (syncs the mirror
+    /// slot table, LRU ticks, and VRAM pool handles while worker is `IDLE`).
+    pub fn arm_doorbell_verify(&mut self) -> Result<()> {
+        let Some(ref mut db) = self.doorbell else {
+            return Ok(());
+        };
+        if db.armed_by_main {
+            return Ok(());
+        }
+        let cfg = &self.scheduler.model_cfg;
+        let n_phys = cfg.num_physical_layers;
+        let n_exp = cfg.n_routed_experts;
+        let mut st = db.shared.state.lock().unwrap();
+        st.slot_table.clear();
+        st.slot_table.extend_from_slice(self.scheduler.cache.gpu_slot_table());
+        st.lru_clock = self.scheduler.cache.lru_clock();
+        if st.lru_ticks.len() != n_phys * n_exp {
+            st.lru_ticks.resize(n_phys * n_exp, 0);
+        }
+        for l in 0..n_phys {
+            for e in 0..n_exp {
+                let id = ExpertId { layer: PhysicalLayerId(l as u16), expert: e as u16 };
+                st.lru_ticks[l * n_exp + e] = self.scheduler.cache.lru_tick_of(id);
+            }
+        }
+        st.vram_pool_nvfp4 = self.vram_pool_nvfp4;
+        st.vram_pool_mxfp8 = self.vram_pool_mxfp8;
+        st.pending_admissions.clear();
+        db.shared.phase.store(DB_ARMED, Ordering::Release);
+        db.shared.arm_cvar.notify_one();
+        drop(st);
+        db.armed_by_main = true;
+        Ok(())
+    }
+
+    /// Disarms the doorbell worker AFTER `compute_stream` has finished the verify pass, returning
+    /// the ordered list of in-place LRU admissions without yet mutating `self.scheduler.cache`, so
+    /// the caller can replay them layer-by-layer in exact temporal order for 100% accurate telemetry.
+    pub fn disarm_doorbell_verify(&mut self) -> Result<Vec<DoorbellAdmission>> {
+        let Some(ref mut db) = self.doorbell else {
+            return Ok(Vec::new());
+        };
+        if !db.armed_by_main {
+            return Ok(Vec::new());
+        }
+        // Caller already synced compute_stream (via verify_sample/read), but guarantee GPU idle
+        // before disarming so no in-flight kernel can ring a doorbell after DISARMING.
+        let _ = self.backend.sync_stream(self.compute_stream);
+        db.disarm_and_wait_idle();
+        let (admissions, new_clock, new_ticks) = {
+            let mut st = db.shared.state.lock().unwrap();
+            (std::mem::take(&mut st.pending_admissions), st.lru_clock, st.lru_ticks.clone())
+        };
+        self.scheduler.cache.sync_lru_state(new_clock, &new_ticks);
+        Ok(admissions)
+    }
+
+    /// Applies one GPU-patched doorbell admission into `self.scheduler.cache` and telemetry.
+    pub fn apply_doorbell_admission(&mut self, adm: &DoorbellAdmission) {
+        if let Some(victim) = adm.victim {
+            let actual = self.scheduler.cache.in_place_lru_evict_and_admit(victim, adm.admitted);
+            debug_assert_eq!(actual.0, adm.slot);
+            self.scheduler.cache.clear_layer_dirty(victim.layer);
+            self.scheduler.cache.clear_layer_dirty(adm.admitted.layer);
+            self.scheduler.record_split_rescue(adm.admitted, 0.125, adm.slab_len, Some(victim));
+            self.split_in_place_count += 1;
+            self.pinned_uploads += 1;
+        }
+    }
+
+    /// Disarms the doorbell worker AFTER `compute_stream` has finished the verify pass, then
+    /// immediately replays all GPU-patched In-Place LRU admissions into `self.scheduler.cache`.
+    pub fn finish_doorbell_verify(&mut self, verify_rescued: &mut Vec<(usize, ExpertId)>) -> Result<()> {
+        let admissions = self.disarm_doorbell_verify()?;
+        for adm in &admissions {
+            self.apply_doorbell_admission(adm);
+            if adm.victim.is_some() {
+                verify_rescued.push((adm.logical_layer, adm.admitted));
+            }
+        }
+        Ok(())
+    }
+}
+
+const INK2_DB_SLOTS: usize = 48;
+const DB_IDLE: u8 = 0;
+const DB_ARMED: u8 = 1;
+const DB_DISARMING: u8 = 2;
+const DB_SHUTDOWN: u8 = 3;
+
+#[repr(C)]
+struct Ink2DoorbellSlot {
+    req_seq: u32,
+    ack_seq: u32,
+    phys_layer: u32,
+    miss_count: u32,
+    active: [u32; 4],
+    miss_ids: [u32; 64],
+    new_slots: [u32; 64],
+    evict_ids: [u32; 64],
+    evict_layers: [u32; 64],
+    ring_flags: [u32; 8],
+}
+const _: () = assert!(std::mem::size_of::<Ink2DoorbellSlot>() == 1088);
+
+pub struct DoorbellAdmission {
+    pub logical_layer: usize,
+    pub victim: Option<ExpertId>,
+    pub admitted: ExpertId,
+    pub slot: u32,
+    pub slab_len: usize,
+}
+
+struct DoorbellWorkState {
+    slot_table: Vec<u32>,
+    lru_ticks: Vec<u64>,
+    lru_clock: u64,
+    vram_pool_nvfp4: DeviceBuf,
+    vram_pool_mxfp8: DeviceBuf,
+    pending_admissions: Vec<DoorbellAdmission>,
+}
+
+struct DoorbellShared {
+    phase: AtomicU8,
+    state: Mutex<DoorbellWorkState>,
+    arm_cvar: Condvar,
+    idle_cvar: Condvar,
+}
+
+struct Ink2Doorbell {
+    dev_ring: DeviceBuf,
+    host_ring: PinnedBuf,
+    d_mc_vram: DeviceBuf,
+    d_seq_vram: DeviceBuf,
+    shared: Arc<DoorbellShared>,
+    worker: Option<JoinHandle<()>>,
+    armed_by_main: bool,
+}
+
+impl Ink2Doorbell {
+    fn start<B: ComputeBackend + 'static>(exec: &TideExecutor<B>) -> Result<Self> {
+        let ring_bytes = INK2_DB_SLOTS * std::mem::size_of::<Ink2DoorbellSlot>();
+        let (dev_ring, host_ring) = exec.backend.alloc_host_signal(ring_bytes)?;
+        let host_ptr_usize = unsafe {
+            let s = exec.backend.pinned_as_mut_slice(host_ring)?;
+            s.fill(0);
+            s.as_mut_ptr() as usize
+        };
+        let d_mc_vram = exec.backend.alloc_device(INK2_DB_SLOTS * 4)?;
+        let d_seq_vram = exec.backend.alloc_device(INK2_DB_SLOTS * 4)?;
+        exec.backend.zero_f32(d_mc_vram, INK2_DB_SLOTS, exec.compute_stream)?;
+        exec.backend.zero_f32(d_seq_vram, INK2_DB_SLOTS, exec.compute_stream)?;
+        exec.backend.sync_stream(exec.compute_stream)?;
+
+        let cfg = &exec.scheduler.model_cfg;
+        let n_phys = cfg.num_physical_layers;
+        let n_exp = cfg.n_routed_experts;
+        let mut is_mx_layer = vec![false; n_phys];
+        let mut is_core_layer = vec![false; n_phys];
+        for l in 0..n_phys {
+            is_mx_layer[l] = cfg.is_mxfp8_layer(l);
+            is_core_layer[l] = cfg.is_loop_core_layer(l);
+        }
+        // Snapshot immutable pinned RAM `(PinnedBuf, src_off, slab_len)` for every expert.
+        let mut pinned_locs: Vec<Option<(PinnedBuf, usize, usize)>> = vec![None; n_phys * n_exp];
+        for l in 0..n_phys {
+            let cls = if is_mx_layer[l] { ExpertClass::Mxfp8 } else { ExpertClass::Nvfp4 };
+            let pool = match cls {
+                ExpertClass::Nvfp4 => &exec.pinned_nvfp4,
+                ExpertClass::Mxfp8 => &exec.pinned_mxfp8,
+            };
+            for e in 0..n_exp {
+                let id = ExpertId { layer: PhysicalLayerId(l as u16), expert: e as u16 };
+                let entry = exec.scheduler.cache.entry(id);
+                if !entry.ram_slot.is_missing() {
+                    let si = entry.ram_slot.0 as usize;
+                    if si < pool.total_slots && pool.owners[si] == Some(id) {
+                        if let Some((buf, off)) = pool.locate(si) {
+                            pinned_locs[l * n_exp + e] = Some((buf, off, pool.lens[si]));
+                        }
+                    }
+                }
+            }
+        }
+
+        let shared = Arc::new(DoorbellShared {
+            phase: AtomicU8::new(DB_IDLE),
+            state: Mutex::new(DoorbellWorkState {
+                slot_table: exec.scheduler.cache.gpu_slot_table().to_vec(),
+                lru_ticks: vec![0; n_phys * n_exp],
+                lru_clock: exec.scheduler.cache.lru_clock(),
+                vram_pool_nvfp4: exec.vram_pool_nvfp4,
+                vram_pool_mxfp8: exec.vram_pool_mxfp8,
+                pending_admissions: Vec::with_capacity(64),
+            }),
+            arm_cvar: Condvar::new(),
+            idle_cvar: Condvar::new(),
+        });
+
+        let backend = exec.backend.clone();
+        let copy_stream = exec.copy_stream;
+        let nvfp4_stride = exec.nvfp4_layout.aligned_slab_bytes;
+        let mxfp8_stride = exec.mxfp8_layout.aligned_slab_bytes;
+        let shared_w = shared.clone();
+
+        let worker = std::thread::Builder::new()
+            .name("inkling2-doorbell".into())
+            .spawn(move || {
+                let slots_ptr = host_ptr_usize as *mut Ink2DoorbellSlot;
+                let mut last_seq = [0u32; INK2_DB_SLOTS];
+                loop {
+                    // Sleep cleanly while IDLE (0.0% CPU between requests/steps).
+                    let mut st = shared_w.state.lock().unwrap();
+                    while shared_w.phase.load(Ordering::Acquire) == DB_IDLE {
+                        st = shared_w.arm_cvar.wait(st).unwrap();
+                    }
+                    if shared_w.phase.load(Ordering::Acquire) == DB_SHUTDOWN {
+                        break;
+                    }
+                    // Armed: spin tightly across 48 slots until DISARMING or SHUTDOWN.
+                    let mut spin_idle: u32 = 0;
+                    loop {
+                        let mut did_work = false;
+                        for il in 0..INK2_DB_SLOTS {
+                            let slot_p = unsafe { slots_ptr.add(il) };
+                            let req = unsafe { std::ptr::read_volatile(&(*slot_p).req_seq) };
+                            if req != last_seq[il] {
+                                std::sync::atomic::fence(Ordering::Acquire);
+                                did_work = true;
+                                spin_idle = 0;
+                                let phys = unsafe { std::ptr::read_volatile(&(*slot_p).phys_layer) } as usize;
+                                let mc = (unsafe { std::ptr::read_volatile(&(*slot_p).miss_count) } as usize).min(64);
+                                let mut active = [0u32; 4];
+                                for w in 0..4 {
+                                    active[w] = unsafe { std::ptr::read_volatile(&(*slot_p).active[w]) };
+                                }
+                                let is_active = |e: usize| -> bool {
+                                    ((active[e >> 5] >> (e & 31)) & 1) != 0
+                                };
+                                st.lru_clock += 1;
+                                let tick = st.lru_clock;
+                                let base = phys * n_exp;
+                                for e in 0..n_exp {
+                                    if is_active(e) {
+                                        st.lru_ticks[base + e] = tick;
+                                    }
+                                }
+                                let is_mx = is_mx_layer[phys];
+                                let dst_pool = if is_mx { st.vram_pool_mxfp8 } else { st.vram_pool_nvfp4 };
+                                let stride = if is_mx { mxfp8_stride } else { nvfp4_stride };
+                                let mut any_dma = false;
+                                let mut ring_flags = [0u32; 8];
+
+                                for i in 0..mc {
+                                    let e = unsafe { std::ptr::read_volatile(&(*slot_p).miss_ids[i]) } as usize;
+                                    if e >= n_exp {
+                                        unsafe {
+                                            std::ptr::write_volatile(&mut (*slot_p).new_slots[i], u32::MAX);
+                                            std::ptr::write_volatile(&mut (*slot_p).evict_ids[i], u32::MAX);
+                                            std::ptr::write_volatile(&mut (*slot_p).evict_layers[i], 0);
+                                        }
+                                        continue;
+                                    }
+                                    // If already admitted in an earlier logical pass of this step, reuse it.
+                                    let cur_slot = st.slot_table[base + e];
+                                    if cur_slot != u32::MAX {
+                                        unsafe {
+                                            std::ptr::write_volatile(&mut (*slot_p).new_slots[i], cur_slot);
+                                            std::ptr::write_volatile(&mut (*slot_p).evict_ids[i], u32::MAX);
+                                            std::ptr::write_volatile(&mut (*slot_p).evict_layers[i], 0);
+                                        }
+                                        continue;
+                                    }
+                                    // Pick coldest non-active same-layer LRU victim first (guaranteed zero race with Pass-1!).
+                                    let mut best_v: Option<(usize, usize, u64)> = None;
+                                    for ve in 0..n_exp {
+                                        if st.slot_table[base + ve] != u32::MAX && !is_active(ve) {
+                                            let t = st.lru_ticks[base + ve];
+                                            if best_v.map_or(true, |b| t < b.2) {
+                                                best_v = Some((phys, ve, t));
+                                            }
+                                        }
+                                    }
+                                    // Fallback: coldest cross-layer same-class victim (only from partially-resident layers, prefer non-LoopCore).
+                                    if best_v.is_none() {
+                                        let mut best_x: Option<(u8, u64, usize, usize)> = None;
+                                        for l in 0..n_phys {
+                                            if l == phys || is_mx_layer[l] != is_mx {
+                                                continue;
+                                            }
+                                            let lb = l * n_exp;
+                                            // Preserve layers that are 100% VRAM-resident (their graph path skips doorbell).
+                                            if !st.slot_table[lb..lb + n_exp].iter().any(|&s| s == u32::MAX) {
+                                                continue;
+                                            }
+                                            let tier = u8::from(is_core_layer[l]);
+                                            for ve in 0..n_exp {
+                                                if st.slot_table[lb + ve] != u32::MAX {
+                                                    let t = st.lru_ticks[lb + ve];
+                                                    if best_x.map_or(true, |b| (tier, t) < (b.0, b.1)) {
+                                                        best_x = Some((tier, t, l, ve));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some((_, t, vl, ve)) = best_x {
+                                            best_v = Some((vl, ve, t));
+                                        }
+                                    }
+                                    if let (Some((vl, ve, _)), Some((pbuf, src_off, slab_len))) =
+                                        (best_v, pinned_locs[base + e])
+                                    {
+                                        let vslot = st.slot_table[vl * n_exp + ve];
+                                        st.slot_table[vl * n_exp + ve] = u32::MAX;
+                                        st.slot_table[base + e] = vslot;
+                                        st.lru_ticks[base + e] = tick;
+                                        let dst_off = (vslot as usize) * stride;
+                                        let _ = backend.memcpy_h2d_async(
+                                            dst_pool,
+                                            dst_off,
+                                            pbuf,
+                                            src_off,
+                                            slab_len,
+                                            copy_stream,
+                                        );
+                                        any_dma = true;
+                                        unsafe {
+                                            std::ptr::write_volatile(&mut (*slot_p).new_slots[i], vslot);
+                                            std::ptr::write_volatile(&mut (*slot_p).evict_ids[i], ve as u32);
+                                            std::ptr::write_volatile(&mut (*slot_p).evict_layers[i], vl as u32);
+                                        }
+                                        st.pending_admissions.push(DoorbellAdmission {
+                                            logical_layer: il,
+                                            victim: Some(ExpertId {
+                                                layer: PhysicalLayerId(vl as u16),
+                                                expert: ve as u16,
+                                            }),
+                                            admitted: ExpertId {
+                                                layer: PhysicalLayerId(phys as u16),
+                                                expert: e as u16,
+                                            },
+                                            slot: vslot,
+                                            slab_len,
+                                        });
+                                    } else {
+                                        ring_flags[i >> 5] |= 1u32 << (i & 31);
+                                        unsafe {
+                                            std::ptr::write_volatile(&mut (*slot_p).new_slots[i], u32::MAX);
+                                            std::ptr::write_volatile(&mut (*slot_p).evict_ids[i], u32::MAX);
+                                            std::ptr::write_volatile(&mut (*slot_p).evict_layers[i], 0);
+                                        }
+                                    }
+                                }
+                                if any_dma {
+                                    let _ = backend.sync_stream(copy_stream);
+                                }
+                                for w in 0..8 {
+                                    unsafe { std::ptr::write_volatile(&mut (*slot_p).ring_flags[w], ring_flags[w]) };
+                                }
+                                std::sync::atomic::fence(Ordering::Release);
+                                unsafe { std::ptr::write_volatile(&mut (*slot_p).ack_seq, req) };
+                                last_seq[il] = req;
+                            }
+                        }
+                        let ph = shared_w.phase.load(Ordering::Acquire);
+                        if ph != DB_ARMED {
+                            if ph == DB_DISARMING {
+                                shared_w.phase.store(DB_IDLE, Ordering::Release);
+                                shared_w.idle_cvar.notify_all();
+                            }
+                            break;
+                        }
+                        if !did_work {
+                            spin_idle = spin_idle.saturating_add(1);
+                            if spin_idle < 2048 {
+                                std::hint::spin_loop();
+                            } else {
+                                std::thread::yield_now();
+                                spin_idle = 0;
+                            }
+                        }
+                    }
+                    if shared_w.phase.load(Ordering::Acquire) == DB_SHUTDOWN {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| SmallTideError::Backend {
+                backend: "tide",
+                message: format!("spawn inkling2-doorbell thread: {e}"),
+            })?;
+
+        Ok(Self {
+            dev_ring,
+            host_ring,
+            d_mc_vram,
+            d_seq_vram,
+            shared,
+            worker: Some(worker),
+            armed_by_main: false,
+        })
+    }
+
+    fn disarm_and_wait_idle(&mut self) {
+        if !self.armed_by_main {
+            return;
+        }
+        self.shared.phase.store(DB_DISARMING, Ordering::Release);
+        let mut st = self.shared.state.lock().unwrap();
+        while self.shared.phase.load(Ordering::Acquire) != DB_IDLE {
+            st = self.shared.idle_cvar.wait(st).unwrap();
+        }
+        drop(st);
+        self.armed_by_main = false;
+    }
+
+    fn shutdown<B: ComputeBackend>(mut self, backend: &B) {
+        self.shared.phase.store(DB_SHUTDOWN, Ordering::Release);
+        self.shared.arm_cvar.notify_all();
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+        let _ = backend.free_device(self.d_seq_vram);
+        let _ = backend.free_device(self.d_mc_vram);
+        let _ = backend.free_device(self.dev_ring);
+        let _ = backend.free_pinned(self.host_ring);
+    }
 }
 
 impl<B: ComputeBackend> Drop for TideExecutor<B> {
     fn drop(&mut self) {
         let _ = self.backend.sync_stream(self.copy_stream);
         let _ = self.backend.sync_stream(self.compute_stream);
+        if let Some(db) = self.doorbell.take() {
+            db.shutdown(self.backend.as_ref());
+        }
         for (ev, _) in self.pending_batches.drain(..) {
             let _ = self.backend.destroy_event(ev);
         }
@@ -1274,12 +2277,20 @@ impl<B: ComputeBackend> Drop for TideExecutor<B> {
         if let Some((_, ev, _)) = self.copy_stall.take() {
             let _ = self.backend.destroy_event(ev);
         }
+        let _ = self.backend.destroy_event(self.compute_kick_event);
+        let _ = self.backend.destroy_event(self.rescue_done_event);
+        let _ = self.backend.destroy_event(self.route_ready_event);
         let _ = self.backend.destroy_event(self.kick_event);
         let _ = self.backend.destroy_event(self.compute_fence);
         let _ = self.backend.destroy_event(self.dma_event);
         let _ = self.backend.destroy_stream(self.copy_stream);
         let _ = self.backend.destroy_stream(self.compute_stream);
+        self.pinned_nvfp4.free_all(self.backend.as_ref());
+        self.pinned_mxfp8.free_all(self.backend.as_ref());
+        let _ = self.backend.free_pinned(self.split_st_pinned);
         let _ = self.backend.free_pinned(self.pinned_staging);
+        let _ = self.backend.free_device(self.merged_st_gpu);
+        let _ = self.backend.free_device(self.rescue_only_st_gpu);
         let _ = self.backend.free_device(self.gpu_slot_table);
         let _ = self.backend.free_device(self.vram_pool_mxfp8);
         if let Some(h) = self.mxfp8_host.take() {
