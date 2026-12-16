@@ -3124,7 +3124,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         }
         self.split_overlap_active = false;
         let on = self.dump.is_none()
-            && matches!(self.tide.scheduler.tide_cfg.rescue_policy, smalltide_core::RescuePolicy::Threshold(_))
+            && matches!(
+                self.tide.scheduler.tide_cfg.rescue_policy,
+                smalltide_core::RescuePolicy::Threshold(_) | smalltide_core::RescuePolicy::Exact
+            )
             && std::env::var_os("SMALLTIDE_VERIFY_NO_RESCUE").is_none()
             && self.rescue_wait_mode()? != RescueWaitMode::Off;
         if !on {
