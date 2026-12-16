@@ -1676,8 +1676,10 @@ extern "C" __global__ void smalltide_qwen4_hc_down_inj_fp8_f32(
     if (rows == 2u) { hc_down_inj_row_block_hip<2u>(y_down, y_inj, x, wp, sc, is_inj, row_w, n_down, n_inj, k_cols); return; }
     if (rows == 3u) { hc_down_inj_row_block_hip<3u>(y_down, y_inj, x, wp, sc, is_inj, row_w, n_down, n_inj, k_cols); return; }
     if (rows == 4u) { hc_down_inj_row_block_hip<4u>(y_down, y_inj, x, wp, sc, is_inj, row_w, n_down, n_inj, k_cols); return; }
-    if (rows == 5u) { hc_down_inj_row_block_hip<5u>(y_down, y_inj, x, wp, sc, is_inj, row_w, n_down, n_inj, k_cols); return; }
-    if (rows == 8u) { hc_down_inj_row_block_hip<8u>(y_down, y_inj, x, wp, sc, is_inj, row_w, n_down, n_inj, k_cols); return; }
+    // rows>=5 intentionally take the generic acc[8] path below: on gfx1200 the
+    // <5>/<6>/<7>/<8> template instantiations measured 2-5x SLOWER than generic
+    // (register-pressure cliff in accum_w; bench/rdna4/hc_down_bench.hip, see
+    // docs/rdna4/benchmark-results.md). Revisit only with VGPR/spill evidence.
 
     uint32_t tid = threadIdx.x;
     uint32_t wid = tid >> 5;
@@ -2551,7 +2553,8 @@ extern "C" __global__ void smalltide_qwen4_doorbell_publish_f32(
     uint32_t layer,
     uint32_t rows,
     uint32_t hidden,
-    uint64_t step_seq
+    uint64_t step_seq,
+    uint32_t* __restrict__ d_mc_vram
 ) {
     if (rows == 0u || rows > 8u || hidden > 2048u) return;
     uint32_t tid = threadIdx.x;
@@ -2597,6 +2600,10 @@ extern "C" __global__ void smalltide_qwen4_doorbell_publish_f32(
         }
         *reinterpret_cast<uint32_t*>(slot + 16u) = mc;
         *reinterpret_cast<uint32_t*>(slot + 20u) = rows;
+        // Mirror miss_count into VRAM (same `desc+4092` word the fused router path uses)
+        // so `doorbell_wait_scatter` can exit on zero-miss layers with ZERO PCIe reads,
+        // also on the unfused/single-row path. Written unconditionally every layer/step.
+        if (d_mc_vram != nullptr) *d_mc_vram = mc;
         s_miss_cnt = mc;
         s_n_act = n_act;
     }

@@ -71,11 +71,11 @@ impl GpuBackend {
         }
     }
 
-    /// CUDA auto-graph counters: (graph replays, kernels replayed, argument updates, kernels
-    /// launched eagerly, graphs built).
+    /// Auto-graph counters: (graph replays, kernels replayed, argument updates, kernels
+    /// launched eagerly, graphs built). HIP reports them when `SMALLTIDE_HIP_GRAPH=1`.
     pub fn auto_graph_stats(&self) -> Option<(u64, u64, u64, u64, u64)> {
         match self {
-            Self::Hip(_) => None,
+            Self::Hip(b) => b.auto_graph_enabled().then(|| b.auto_graph_stats()),
             Self::Cuda(b) => Some(b.auto_graph_stats()),
         }
     }
@@ -193,8 +193,8 @@ impl ComputeBackend for GpuBackend {
         fwd!(self, qwen4_publish_route_mapped(route, mapped_step, layer, rows, seq, stream))
     }
     #[allow(clippy::too_many_arguments)]
-    fn qwen4_doorbell_publish(&self, mapped_ring: DeviceBuf, route: DeviceBuf, slot_table: DeviceBuf, x_mixed: DeviceBuf, layer: usize, rows: usize, hidden: usize, step_seq: u64, stream: Stream) -> Result<()> {
-        fwd!(self, qwen4_doorbell_publish(mapped_ring, route, slot_table, x_mixed, layer, rows, hidden, step_seq, stream))
+    fn qwen4_doorbell_publish(&self, mapped_ring: DeviceBuf, route: DeviceBuf, slot_table: DeviceBuf, x_mixed: DeviceBuf, d_mc_vram: Option<DeviceBuf>, layer: usize, rows: usize, hidden: usize, step_seq: u64, stream: Stream) -> Result<()> {
+        fwd!(self, qwen4_doorbell_publish(mapped_ring, route, slot_table, x_mixed, d_mc_vram, layer, rows, hidden, step_seq, stream))
     }
     #[allow(clippy::too_many_arguments)]
     fn qwen4_doorbell_wait_scatter(&self, moe_tmp: DeviceBuf, mapped_ring: DeviceBuf, d_mc_vram: Option<DeviceBuf>, layer: usize, hidden: usize, step_seq: u64, stream: Stream) -> Result<()> {
@@ -360,6 +360,12 @@ impl ComputeBackend for GpuBackend {
     fn qwen4_shared_gate_add(&self, out: DeviceBuf, routed: DeviceBuf, shared: DeviceBuf, gate_scalar: DeviceBuf, rows: usize, hidden: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_shared_gate_add(out, routed, shared, gate_scalar, rows, hidden, stream)) }
     fn set_small_rows_split_warps(&self, warps: u32) { fwd!(self, set_small_rows_split_warps(warps)) }
     fn tag_auto_graph(&self, stream: Stream, tag: u64) { fwd!(self, tag_auto_graph(stream, tag)) }
+    fn auto_graph_stats(&self) -> Option<(u64, u64, u64, u64, u64)> {
+        match self {
+            GpuBackend::Hip(b) => ComputeBackend::auto_graph_stats(b),
+            GpuBackend::Cuda(b) => ComputeBackend::auto_graph_stats(b),
+        }
+    }
     fn qwen4_moe_group_prefill_256(&self, desc: DeviceBuf, route: DeviceBuf, slot_table: DeviceBuf, rows: usize, item_pairs: usize, pairs_off_bytes: usize, max_work: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_moe_group_prefill_256(desc, route, slot_table, rows, item_pairs, pairs_off_bytes, max_work, stream)) }
     fn qwen4_hc_up_mix_reduce_fp8(&self, x_mixed: DeviceBuf, x16_out: Option<DeviceBuf>, hc_down: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf, h_norm: DeviceBuf, rows: usize, hc_count: usize, hidden: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_hc_up_mix_reduce_fp8(x_mixed, x16_out, hc_down, w_fp8, row_scales, h_norm, rows, hc_count, hidden, stream)) }
     fn qwen4_hc_down_inj_fp8(&self, y_down: DeviceBuf, y_inj: DeviceBuf, x: DeviceBuf, w_down: DeviceBuf, sc_down: DeviceBuf, w_inj: DeviceBuf, sc_inj: DeviceBuf, rows: usize, n_down: usize, n_inj: usize, k_cols: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_hc_down_inj_fp8(y_down, y_inj, x, w_down, sc_down, w_inj, sc_inj, rows, n_down, n_inj, k_cols, stream)) }

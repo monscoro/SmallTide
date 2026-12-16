@@ -827,6 +827,9 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
         spec_info,
         ple_info,
     );
+    if let Some((runs, nodes, upd, eager, built)) = engine.backend.auto_graph_stats() {
+        eprintln!("[auto graphs] {runs} replays of {nodes} kernels ({upd} argument updates), {eager} kernels launched eagerly, {built} graphs built");
+    }
     if perf_stats {
         let (launches, launch_ms, syncs, sync_wait_ms) = engine.backend.take_host_stats();
         let n = gen_dec.max(1) as f64;

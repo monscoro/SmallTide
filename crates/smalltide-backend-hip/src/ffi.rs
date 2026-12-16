@@ -18,6 +18,20 @@ pub type HipModule = *mut c_void;
 pub type HipFunction = *mut c_void;
 pub type HipGraph = *mut c_void;
 pub type HipGraphExec = *mut c_void;
+pub type HipGraphNode = *mut c_void;
+
+/// Layout mirrors `hipKernelNodeParams` in `hip_runtime_api.h` (ROCm 7.2):
+/// `dim3 blockDim; void** extra; void* func; dim3 gridDim; void** kernelParams;
+/// unsigned int sharedMemBytes;` (`dim3` = 3 × u32).
+#[repr(C)]
+pub struct HipKernelNodeParams {
+    pub block_dim: [c_uint; 3],
+    pub extra: *mut *mut c_void,
+    pub func: *mut c_void,
+    pub grid_dim: [c_uint; 3],
+    pub kernel_params: *mut *mut c_void,
+    pub shared_mem_bytes: c_uint,
+}
 
 pub const HIP_SUCCESS: HipError = 0;
 pub const HIP_MEMCPY_HOST_TO_DEVICE: c_int = 1;
@@ -120,6 +134,19 @@ type FnHipGraphInstantiate = unsafe extern "C" fn(
     usize,
 ) -> HipError;
 type FnHipGraphLaunch = unsafe extern "C" fn(HipGraphExec, HipStream) -> HipError;
+type FnHipGraphCreate = unsafe extern "C" fn(*mut HipGraph, c_uint) -> HipError;
+type FnHipGraphAddKernelNode = unsafe extern "C" fn(
+    *mut HipGraphNode,
+    HipGraph,
+    *const HipGraphNode,
+    usize,
+    *const HipKernelNodeParams,
+) -> HipError;
+type FnHipGraphExecKernelNodeSetParams = unsafe extern "C" fn(
+    HipGraphExec,
+    HipGraphNode,
+    *const HipKernelNodeParams,
+) -> HipError;
 type FnHipGraphExecDestroy = unsafe extern "C" fn(HipGraphExec) -> HipError;
 type FnHipGraphDestroy = unsafe extern "C" fn(HipGraph) -> HipError;
 
@@ -387,6 +414,10 @@ pub struct HipRuntime {
     pub hip_graph_launch: FnHipGraphLaunch,
     pub hip_graph_exec_destroy: FnHipGraphExecDestroy,
     pub hip_graph_destroy: FnHipGraphDestroy,
+    /// Optional (AutoGraph): manual graph construction + exec node param updates.
+    pub hip_graph_create: Option<FnHipGraphCreate>,
+    pub hip_graph_add_kernel_node: Option<FnHipGraphAddKernelNode>,
+    pub hip_graph_exec_kernel_node_set_params: Option<FnHipGraphExecKernelNodeSetParams>,
 }
 
 unsafe impl Send for HipRuntime {}
@@ -538,6 +569,11 @@ impl HipRuntime {
             hip_graph_launch: load_sym!(b"hipGraphLaunch\0", FnHipGraphLaunch),
             hip_graph_exec_destroy: load_sym!(b"hipGraphExecDestroy\0", FnHipGraphExecDestroy),
             hip_graph_destroy: load_sym!(b"hipGraphDestroy\0", FnHipGraphDestroy),
+            hip_graph_create: unsafe { lib.get::<FnHipGraphCreate>(b"hipGraphCreate\0").ok().map(|f| *f) },
+            hip_graph_add_kernel_node: unsafe { lib.get::<FnHipGraphAddKernelNode>(b"hipGraphAddKernelNode\0").ok().map(|f| *f) },
+            hip_graph_exec_kernel_node_set_params: unsafe {
+                lib.get::<FnHipGraphExecKernelNodeSetParams>(b"hipGraphExecKernelNodeSetParams\0").ok().map(|f| *f)
+            },
             _lib: lib,
             loaded_dll,
         })

@@ -1027,11 +1027,21 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                     stream,
                 )?;
             } else {
+                // RDNA4 opt (SMALLTIDE_DOORBELL_VRAM_MC=1, default on): mirror miss_count
+                // into VRAM at `desc+4092` (same word the fused path uses) so the
+                // wait_scatter below exits on zero-miss layers with 0 PCIe reads instead
+                // of a volatile host-ring read per layer. Publish writes it every layer.
+                static VRAM_MC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let vram_mc = *VRAM_MC.get_or_init(|| {
+                    std::env::var("SMALLTIDE_DOORBELL_VRAM_MC").map(|v| v.trim() != "0").unwrap_or(true)
+                });
+                let mc_vram = vram_mc.then(|| sc.moe_desc.slice(4092, 4));
                 backend.qwen4_doorbell_publish(
                     db_ring,
                     sc.route,
                     st_gpu,
                     sc.x_mixed,
+                    mc_vram,
                     layer_idx,
                     rows,
                     h,
@@ -1077,7 +1087,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                         stream,
                     )?;
                 }
-                backend.qwen4_doorbell_wait_scatter(sc.moe_tmp, db_ring, None, layer_idx, h, 0, stream)?;
+                backend.qwen4_doorbell_wait_scatter(sc.moe_tmp, db_ring, mc_vram, layer_idx, h, 0, stream)?;
             }
         } else if use_cpu_miss {
             // CPU AVX2 NVFP4 miss path (adapted from Basalt):
