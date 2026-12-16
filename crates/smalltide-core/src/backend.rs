@@ -293,6 +293,10 @@ pub trait ComputeBackend: Send + Sync {
     fn vmm_unmap(&self, _va: DeviceBuf, _offset: usize, _size: usize) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("vmm".into()))
     }
+    /// Releases a physical allocation handle created by `vmm_create` (must be unmapped first).
+    fn vmm_release(&self, _handle: u64) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("vmm".into()))
+    }
 
     /// GPU-side wait: `stream` stalls until the u32 at `flag` (device view of mapped host memory)
     /// is >= `value`. Unsupported backends return an error.

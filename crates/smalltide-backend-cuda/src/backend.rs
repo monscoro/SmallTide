@@ -2984,6 +2984,18 @@ impl ComputeBackend for CudaBackend {
         check_cu(unsafe { f(base + offset as u64, size) }, "cuMemUnmap")
     }
 
+    fn vmm_release(&self, handle: u64) -> Result<()> {
+        let f = self
+            .rt
+            .cu_mem_release
+            .ok_or_else(|| SmallTideError::Unsupported("cuda vmm release".into()))?;
+        self.bind();
+        if let Some((h, _size)) = self.vmm_handles.lock().unwrap().remove(&handle) {
+            check_cu(unsafe { f(h) }, "cuMemRelease")?;
+        }
+        Ok(())
+    }
+
     fn stream_wait_value_ge(&self, stream: Stream, flag: DeviceBuf, value: u32) -> Result<()> {
         let f = self
             .rt

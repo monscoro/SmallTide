@@ -221,6 +221,7 @@ impl ComputeBackend for GpuBackend {
     fn vmm_create(&self, size: usize) -> Result<u64> { fwd!(self, vmm_create(size)) }
     fn vmm_map(&self, va: DeviceBuf, offset: usize, handle: u64) -> Result<()> { fwd!(self, vmm_map(va, offset, handle)) }
     fn vmm_unmap(&self, va: DeviceBuf, offset: usize, size: usize) -> Result<()> { fwd!(self, vmm_unmap(va, offset, size)) }
+    fn vmm_release(&self, handle: u64) -> Result<()> { fwd!(self, vmm_release(handle)) }
     fn stream_wait_value_ge(&self, stream: Stream, flag: DeviceBuf, value: u32) -> Result<()> { fwd!(self, stream_wait_value_ge(stream, flag, value)) }
     fn alloc_host_signal(&self, size_bytes: usize) -> Result<(DeviceBuf, PinnedBuf)> { fwd!(self, alloc_host_signal(size_bytes)) }
     fn rescue_write_route(&self, dst: DeviceBuf, src: DeviceBuf, n_words: usize, sentinel_idx: usize, ticket: u32, stream: Stream) -> Result<()> { fwd!(self, rescue_write_route(dst, src, n_words, sentinel_idx, ticket, stream)) }

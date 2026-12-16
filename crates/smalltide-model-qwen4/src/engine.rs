@@ -748,13 +748,25 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             .unwrap_or(0);
 
         let t0 = std::time::Instant::now();
-        // 1. Release expert pool first (Windows WDDM allocation-order invariant & zero peak VRAM spike).
-        let ranked = self.pager.release_pool_for_resize(self.compute_stream)?;
-        // 2. Resize shared FP8 KV pool buffers (stages live pages, frees old, allocates new, restores).
-        self.kv_pool
-            .resize_buffers(new_pages, live_pages_bound, self.compute_stream)?;
-        // 3. Reallocate expert pool at new capacity & refill hottest experts.
-        self.pager.restore_pool_after_resize(new_vram_cap, &ranked)?;
+        if self.pager.supports_fast_vmm_resize() {
+            if new_vram_cap < cur_vram_cap {
+                // Shrink tail VMM expert chunks in-place first so KV growth has zero peak VRAM spike.
+                self.pager.resize_pool_fast(self.compute_stream, new_vram_cap)?;
+                self.kv_pool
+                    .resize_buffers(new_pages, live_pages_bound, self.compute_stream)?;
+            } else {
+                // Shrink KV pool first to free VRAM, then regrow tail VMM expert chunks in-place.
+                self.kv_pool
+                    .resize_buffers(new_pages, live_pages_bound, self.compute_stream)?;
+                self.pager.resize_pool_fast(self.compute_stream, new_vram_cap)?;
+            }
+        } else {
+            // Fallback (non-VMM): release expert pool first, resize KV, then restore expert pool.
+            let ranked = self.pager.release_pool_for_resize(self.compute_stream)?;
+            self.kv_pool
+                .resize_buffers(new_pages, live_pages_bound, self.compute_stream)?;
+            self.pager.restore_pool_after_resize(new_vram_cap, &ranked)?;
+        }
 
         eprintln!(
             "[qwen4-kv-elastic] {} KV pool: {} -> {} pages ({} -> {} tok, {:.0} -> {:.0} MiB), experts {} -> {} ({:.0} ms)",
@@ -878,8 +890,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 return Ok(false);
             }
             let t0 = std::time::Instant::now();
-            let ranked = self.pager.release_pool_for_resize(self.compute_stream)?;
-            self.pager.restore_pool_after_resize(new_vram_cap, &ranked)?;
+            self.pager.resize_pool_fast(self.compute_stream, new_vram_cap)?;
             self.vram_pressure.over_since = None;
             self.vram_pressure.shrinks += 1;
             eprintln!(
@@ -943,8 +954,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         }
 
         let t0 = std::time::Instant::now();
-        let ranked = self.pager.release_pool_for_resize(self.compute_stream)?;
-        self.pager.restore_pool_after_resize(new_vram_cap, &ranked)?;
+        self.pager.resize_pool_fast(self.compute_stream, new_vram_cap)?;
         self.vram_pressure.clear_since = None;
         self.vram_pressure.regrows += 1;
         eprintln!(
