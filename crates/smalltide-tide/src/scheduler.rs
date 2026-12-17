@@ -2670,4 +2670,86 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn in_place_nvfp4_shrink_and_grow_preserve_hot_slots_and_per_layer_floor() {
+        let model_cfg = Inkling2Config::default();
+        let tide_cfg = TideConfig::default();
+        let mut sched = TideScheduler::new(model_cfg.clone(), tide_cfg, 16 * GIB, 16 * GIB);
+        // Install priors so pre-prefill guarantees >= 8 slots per NVFP4 layer (matching real startup).
+        let mut priors = crate::priors::TidePriors::new(
+            "inkling2",
+            model_cfg.num_physical_layers,
+            model_cfg.n_routed_experts,
+        );
+        let demand = vec![0.1f32; model_cfg.num_physical_layers * model_cfg.n_routed_experts];
+        priors.merge_demand(&demand, 1.0);
+        sched.install_priors(PriorsStore {
+            priors,
+            path: None,
+            newest_share: 0.25,
+            prior_weight: 1.0,
+            update: false,
+        });
+        // 400 NVFP4 resident slots + 64 MXFP8 resident slots, 8 scratch ring.
+        sched.cache.configure_scratch_rings(400, 64, 8, 8);
+        let _ = sched.plan_pre_prefill(None);
+        sched.cache.publish_all_pending();
+
+        let count_classes = |sched: &TideScheduler| -> (usize, usize) {
+            let mut nvfp4 = 0usize;
+            let mut mxfp8 = 0usize;
+            for l in 0..model_cfg.num_physical_layers {
+                for e in 0..model_cfg.n_routed_experts {
+                    let id = ExpertId {
+                        layer: PhysicalLayerId(l as u16),
+                        expert: e as u16,
+                    };
+                    let ent = sched.cache.entry(id);
+                    if !ent.vram_slot.is_missing() && !ent.is_scratch_slot {
+                        if model_cfg.is_mxfp8_layer(l) {
+                            mxfp8 += 1;
+                        } else {
+                            nvfp4 += 1;
+                        }
+                    }
+                }
+            }
+            (nvfp4, mxfp8)
+        };
+
+        let (nv0, mx0) = count_classes(&sched);
+        assert_eq!(nv0, 400, "all 400 NVFP4 slots populated");
+        assert_eq!(mx0, 64, "all 64 MXFP8 slots populated");
+
+        // Shrink NVFP4 in-place from 400 -> 240 slots (keeping >=8 per NVFP4 layer = 160 min across 20 NVFP4 layers).
+        let s4 = 4_800_000usize;
+        let s8 = 9_600_000usize;
+        let plan = sched.cache.apply_in_place_nvfp4_shrink(240, 8, 240 * s4 + 64 * s8);
+        let (nv1, mx1) = count_classes(&sched);
+        assert_eq!(nv1, 240, "exactly 240 NVFP4 experts kept");
+        assert_eq!(mx1, 64, "MXFP8 experts untouched");
+        assert_eq!(plan.low_evict.len() + plan.tail_evict.len(), 160, "160 NVFP4 experts evicted");
+        assert_eq!(plan.low_evict.len(), plan.d2d_moves.len(), "every tail keep compacted into a vacated low slot");
+        // Verify every surviving NVFP4 expert sits strictly inside [0..240) and every NVFP4 layer has >= 8 residents.
+        for l in 0..model_cfg.mxfp8_start_layer {
+            let mut layer_res = 0usize;
+            for e in 0..model_cfg.n_routed_experts {
+                let id = ExpertId { layer: PhysicalLayerId(l as u16), expert: e as u16 };
+                let ent = sched.cache.entry(id);
+                if !ent.vram_slot.is_missing() {
+                    assert!(ent.vram_slot.0 < 240, "slot {} out of shrunk range 240", ent.vram_slot.0);
+                    layer_res += 1;
+                }
+            }
+            assert!(layer_res >= 8, "NVFP4 layer {l} dropped below 8 resident slots ({layer_res})");
+        }
+
+        // Grow back to 400 slots in-place: all 240 existing slots stay untouched, candidates returned for refill.
+        let cands = sched.cache.prepare_in_place_nvfp4_grow(400, 8, 400 * s4 + 64 * s8);
+        assert!(cands.len() >= 160);
+        let (nv2, mx2) = count_classes(&sched);
+        assert_eq!(nv2, 240, "existing 240 residents untouched by prepare_in_place_nvfp4_grow");
+        assert_eq!(mx2, 64);
+    }
 }

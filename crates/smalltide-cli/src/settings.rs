@@ -616,6 +616,7 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
             );
         }
     }
+    engine.init_vram_pressure();
     let _ = &resident_split;
     if let Some(p) = priors {
         engine.tide.scheduler.install_priors(PriorsStore {

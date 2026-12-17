@@ -1188,18 +1188,29 @@ fn engine_worker_loop(
         let mut cmds = Vec::new();
         if !idle {
             idle_since = None;
+            if let Err(e) = engine.maybe_adapt_vram_pressure(false) {
+                eprintln!("[inkling2-pressure] adapt error: {e}");
+            }
         } else if idle_shrink_secs > 0 && engine.kv_is_expanded() {
+            if let Err(e) = engine.maybe_adapt_vram_pressure(true) {
+                eprintln!("[inkling2-pressure] idle adapt error: {e}");
+            }
             let since = *idle_since.get_or_insert_with(Instant::now);
             let wait = Duration::from_secs(idle_shrink_secs).saturating_sub(since.elapsed());
+            let poll_wait = if engine.vram_pressure_enabled() {
+                wait.min(Duration::from_secs(1))
+            } else {
+                wait
+            };
             let timed_out = if wait.is_zero() {
                 true
             } else {
-                match cmd_rx.recv_timeout(wait) {
+                match cmd_rx.recv_timeout(poll_wait) {
                     Ok(c) => {
                         cmds.push(c);
                         false
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => true,
+                    Err(mpsc::RecvTimeoutError::Timeout) => since.elapsed() >= Duration::from_secs(idle_shrink_secs),
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
             };
@@ -1259,12 +1270,25 @@ fn engine_worker_loop(
                         continue;
                     }
                 }
+            } else if cmds.is_empty() {
+                continue;
             }
         } else {
             idle_since = None;
-            match cmd_rx.recv() {
-                Ok(c) => cmds.push(c),
-                Err(_) => return,
+            if engine.vram_pressure_enabled() {
+                if let Err(e) = engine.maybe_adapt_vram_pressure(true) {
+                    eprintln!("[inkling2-pressure] idle adapt error: {e}");
+                }
+                match cmd_rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(c) => cmds.push(c),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            } else {
+                match cmd_rx.recv() {
+                    Ok(c) => cmds.push(c),
+                    Err(_) => return,
+                }
             }
         }
         while let Ok(c) = cmd_rx.try_recv() {
@@ -1323,6 +1347,7 @@ fn engine_worker_loop(
                         "snapshot_mib": engine.snapshot_bytes() as f64 / (1024.0 * 1024.0),
                         "disk": disk_json,
                     });
+                    let vp = engine.vram_pressure_stats();
                     let stats = json!({
                         "model": SERVED_MODEL_NAME,
                         "rescue_policy": format!("{:?}", engine.tide.scheduler.tide_cfg.rescue_policy),
@@ -1362,6 +1387,16 @@ fn engine_worker_loop(
                             "pool_bw_gbs": engine.tide.last_pool_bw_gbs,
                             "dxgi_usage_gib": dxgi.map(|(u, _)| u as f64 / (1024.0 * 1024.0 * 1024.0)),
                             "dxgi_budget_gib": dxgi.map(|(_, b)| b as f64 / (1024.0 * 1024.0 * 1024.0)),
+                        },
+                        "vram_pressure": {
+                            "enabled": vp.enabled,
+                            "baseline_nvfp4_slots": vp.baseline_nvfp4_slots,
+                            "current_nvfp4_slots": vp.current_nvfp4_slots,
+                            "yielded_slots": vp.yielded_slots,
+                            "shrinks": vp.shrinks,
+                            "regrows": vp.regrows,
+                            "usage_mib": vp.last_usage_mib,
+                            "budget_mib": vp.last_budget_mib,
                         },
                         "rescue": crate::expert_map::rescue_json(&engine.tide.scheduler.rescue_snapshot()),
                         "kv_pool": engine.kv_pool_info().map(|(pages, free, per, _)| json!({"pages": pages, "free": free, "positions_per_page": per})),

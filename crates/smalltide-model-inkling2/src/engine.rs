@@ -216,6 +216,63 @@ unsafe fn store_signal_u32(ptr: *mut u32, val: u32) {
     std::arch::x86_64::_mm_sfence();
 }
 
+/// Snapshot of Inkling-2 live OS VRAM-pressure adaptation (`/v1/tide/stats`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Inkling2VramPressureStats {
+    pub enabled: bool,
+    pub baseline_nvfp4_slots: usize,
+    pub current_nvfp4_slots: usize,
+    pub yielded_slots: usize,
+    pub shrinks: u64,
+    pub regrows: u64,
+    pub last_usage_mib: u64,
+    pub last_budget_mib: u64,
+}
+
+struct Inkling2VramPressureState {
+    enabled: bool,
+    baseline_nvfp4_slots: usize,
+    min_nvfp4_slots: usize,
+    step_bytes: usize,
+    target_margin_bytes: i64,
+    shrink_trigger_bytes: i64,
+    urgent_trigger_bytes: i64,
+    shrink_delay: std::time::Duration,
+    regrow_delay: std::time::Duration,
+    budget_override_bytes: u64,
+    last_check: Option<Instant>,
+    over_since: Option<Instant>,
+    clear_since: Option<Instant>,
+    shrinks: u64,
+    regrows: u64,
+    last_usage_bytes: u64,
+    last_budget_bytes: u64,
+}
+
+impl Default for Inkling2VramPressureState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            baseline_nvfp4_slots: 0,
+            min_nvfp4_slots: 144,
+            step_bytes: 512 * 1024 * 1024,
+            target_margin_bytes: 640 * 1024 * 1024,
+            shrink_trigger_bytes: 256 * 1024 * 1024,
+            urgent_trigger_bytes: 0,
+            shrink_delay: std::time::Duration::from_secs(2),
+            regrow_delay: std::time::Duration::from_secs(12),
+            budget_override_bytes: 0,
+            last_check: None,
+            over_since: None,
+            clear_since: None,
+            shrinks: 0,
+            regrows: 0,
+            last_usage_bytes: 0,
+            last_budget_bytes: 0,
+        }
+    }
+}
+
 /// Fault diagnostics of the verify pass's GPU-side rescue waits (`rescue_state_report`): the last
 /// serviced pass and the longest waits since the start. A wait kernel spins on the GPU until the
 /// host releases it, and Windows resets the GPU when one job runs for about 2 s.
@@ -295,6 +352,7 @@ pub struct Inkling2Engine<B: ComputeBackend> {
     kv_pool: Option<(crate::kv_pager::KvPool, KvPoolBufs)>,
     /// Elastic KV bounds `(init_pages, max_pages, max_nvfp4_slots)` when dynamic KV growth is enabled.
     elastic_kv: Option<(usize, usize, usize)>,
+    vram_pressure: Inkling2VramPressureState,
     map_last_tok: Option<(usize, usize, u32)>,
     map_batch_rows: Vec<(usize, usize, u32)>,
     pub(crate) route_log_inflight: bool,
@@ -645,6 +703,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             routes: smalltide_tide::expert_map::RouteLog::default(),
             kv_pool,
             elastic_kv: None,
+            vram_pressure: Inkling2VramPressureState::default(),
             map_last_tok: None,
             map_batch_rows: Vec::new(),
             last_tap_rows: 0,
@@ -2684,9 +2743,18 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         };
 
         let t0 = Instant::now();
-        // 1. Quiesce GPU and release NVFP4 pool first so grown KV buffers are allocated in fast
-        //    resident VRAM before reallocating NVFP4 last (Windows WDDM allocation-order invariant).
-        let ranked_nvfp4 = self.tide.release_nvfp4_pool_for_resize()?;
+        let fast_vmm = self.tide.supports_fast_vmm_nvfp4_resize();
+        let ranked_nvfp4 = if fast_vmm {
+            if new_n4 < cur_n4 {
+                // Shrink tail VMM NVFP4 chunks in-place first so KV growth has zero peak VRAM spike.
+                self.tide.resize_nvfp4_pool_fast(new_n4)?;
+            }
+            Vec::new()
+        } else {
+            // 1. Quiesce GPU and release NVFP4 pool first so grown KV buffers are allocated in fast
+            //    resident VRAM before reallocating NVFP4 last (Windows WDDM allocation-order invariant).
+            self.tide.release_nvfp4_pool_for_resize()?
+        };
 
         // 2. Stage live KV pages [0..min(old, new)) into temporary host memory and FREE `old_bufs`
         //    BEFORE allocating `new_bufs` so old + new KV buffers never coexist in VRAM (avoids
@@ -2748,8 +2816,14 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         }
         self.sync_kv_pool_handles();
 
-        // 3. Reallocate NVFP4 pool at the new slot count and refill hottest experts.
-        self.tide.restore_nvfp4_pool_after_resize(new_n4, &ranked_nvfp4)?;
+        // 3. Reallocate/regrow NVFP4 pool at the new slot count and refill hottest experts.
+        if fast_vmm {
+            if new_n4 > cur_n4 {
+                self.tide.resize_nvfp4_pool_fast(new_n4)?;
+            }
+        } else {
+            self.tide.restore_nvfp4_pool_after_resize(new_n4, &ranked_nvfp4)?;
+        }
 
         eprintln!(
             "[kv-elastic] {} unified KV pool: {} -> {} pages ({:.0} -> {:.0} MiB), nvfp4 slots {} -> {} ({:.0} ms)",
@@ -2800,6 +2874,247 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             return Ok(false);
         }
         self.resize_kv_pool(init_pages)
+    }
+
+    /// Initializes the live OS VRAM-pressure monitor (`SMALLTIDE_VRAM_PRESSURE=1`, default ON)
+    /// against the finalized NVFP4 expert pool size (call once after `fit_pools_to_resident` /
+    /// `configure_elastic_kv`).
+    pub fn init_vram_pressure(&mut self) {
+        let enabled_env = std::env::var("SMALLTIDE_VRAM_PRESSURE")
+            .ok()
+            .map(|v| {
+                let s = v.trim().to_ascii_lowercase();
+                !(s == "0" || s == "false" || s == "off" || s == "no")
+            })
+            .unwrap_or(true);
+        let total_vram_bytes = self
+            .backend
+            .device_info()
+            .map(|d| d.total_vram_bytes)
+            .unwrap_or(16usize << 30);
+        let default_trigger_mib: i64 = (((total_vram_bytes as f64) * 0.022) as i64 / (1024 * 1024))
+            .clamp(256, 2048);
+        let trigger_mib: i64 = std::env::var("SMALLTIDE_VRAM_PRESSURE_TRIGGER_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default_trigger_mib)
+            .max(64);
+        let step_mib: usize = std::env::var("SMALLTIDE_VRAM_PRESSURE_STEP_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(512)
+            .max(128);
+        let regrow_secs: u64 = std::env::var("SMALLTIDE_VRAM_PRESSURE_REGROW_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(12)
+            .max(1);
+        let budget_override_mb: u64 = std::env::var("SMALLTIDE_VRAM_PRESSURE_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        let baseline_n4 = self.tide.pool_slots().0;
+        let nvfp4_layers = (0..self.cfg.num_physical_layers)
+            .filter(|&l| !self.cfg.is_mxfp8_layer(l))
+            .count();
+        let min_nvfp4_slots = (nvfp4_layers * 8).max(baseline_n4 / 4).min(baseline_n4.max(1));
+        let shrink_trigger_bytes = trigger_mib * 1024 * 1024;
+        let target_margin_bytes = shrink_trigger_bytes + 384i64 * 1024 * 1024;
+        let urgent_trigger_bytes = if cfg!(windows) {
+            0i64
+        } else {
+            (shrink_trigger_bytes / 2).max(64i64 * 1024 * 1024)
+        };
+        let enabled = enabled_env && self.backend.resident_vram_info().is_some();
+        self.vram_pressure = Inkling2VramPressureState {
+            enabled,
+            baseline_nvfp4_slots: baseline_n4,
+            min_nvfp4_slots,
+            step_bytes: step_mib * 1024 * 1024,
+            target_margin_bytes,
+            shrink_trigger_bytes,
+            urgent_trigger_bytes,
+            shrink_delay: std::time::Duration::from_secs(2),
+            regrow_delay: std::time::Duration::from_secs(regrow_secs),
+            budget_override_bytes: budget_override_mb.saturating_mul(1024 * 1024),
+            last_check: None,
+            over_since: None,
+            clear_since: None,
+            shrinks: 0,
+            regrows: 0,
+            last_usage_bytes: 0,
+            last_budget_bytes: 0,
+        };
+        if enabled {
+            if let Some((u, c)) = self.query_pressure_vram() {
+                self.vram_pressure.last_usage_bytes = u;
+                self.vram_pressure.last_budget_bytes = c;
+                eprintln!(
+                    "[inkling2-pressure] Active ({}): usage={:.2} GiB / budget={:.2} GiB, baseline={} nvfp4 slots, trigger={} MiB, step={} MiB, regrow={}s",
+                    if self.tide.supports_fast_vmm_nvfp4_resize() { "vmm-64MiB" } else { "fallback" },
+                    u as f64 / (1024.0 * 1024.0 * 1024.0),
+                    c as f64 / (1024.0 * 1024.0 * 1024.0),
+                    baseline_n4,
+                    trigger_mib,
+                    step_mib,
+                    regrow_secs,
+                );
+            }
+        }
+    }
+
+    pub fn vram_pressure_enabled(&self) -> bool {
+        self.vram_pressure.enabled
+    }
+
+    fn query_pressure_vram(&self) -> Option<(u64, u64)> {
+        let (used, cap) = self.backend.resident_vram_info()?;
+        let eff_cap = if self.vram_pressure.budget_override_bytes > 0 {
+            cap.min(self.vram_pressure.budget_override_bytes)
+        } else {
+            cap
+        };
+        Some((used, eff_cap))
+    }
+
+    fn configured_max_nvfp4_slots(&self) -> usize {
+        let kv_borrowed = self
+            .elastic_kv
+            .and_then(|(init_pages, _, _)| {
+                let cur_pages = self.kv_pool.as_ref()?.0.pages_total();
+                let extra = cur_pages.saturating_sub(init_pages) * self.elastic_bytes_per_kv_page();
+                Some(extra.div_ceil(self.tide.nvfp4_layout.aligned_slab_bytes.max(1)))
+            })
+            .unwrap_or(0);
+        self.vram_pressure
+            .baseline_nvfp4_slots
+            .saturating_sub(kv_borrowed)
+    }
+
+    pub fn vram_pressure_stats(&self) -> Inkling2VramPressureStats {
+        let cur_n4 = self.tide.pool_slots().0;
+        let max_allowed = self.configured_max_nvfp4_slots();
+        Inkling2VramPressureStats {
+            enabled: self.vram_pressure.enabled,
+            baseline_nvfp4_slots: self.vram_pressure.baseline_nvfp4_slots,
+            current_nvfp4_slots: cur_n4,
+            yielded_slots: max_allowed.saturating_sub(cur_n4),
+            shrinks: self.vram_pressure.shrinks,
+            regrows: self.vram_pressure.regrows,
+            last_usage_mib: self.vram_pressure.last_usage_bytes / (1024 * 1024),
+            last_budget_mib: self.vram_pressure.last_budget_bytes / (1024 * 1024),
+        }
+    }
+
+    /// Live OS VRAM-pressure monitor for Inkling-2 (Windows WDDM DXGI/`D3DKMTQueryStatistics` &
+    /// Linux `amdgpu` sysfs). Polls at most once per second (~5 us):
+    /// - Under external VRAM pressure, yields tail NVFP4 expert slots mid-decode via fast VMM
+    ///   in-place shrink (or fallback), preventing WDDM Shared GPU Memory spillover.
+    /// - Once pressure clears and the server is idle for `regrow_delay`, regrows smoothly back
+    ///   up to `baseline_nvfp4_slots - elastic_kv_borrowed`.
+    pub fn maybe_adapt_vram_pressure(&mut self, is_idle: bool) -> Result<bool> {
+        if !self.vram_pressure.enabled {
+            return Ok(false);
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.vram_pressure.last_check {
+            if now.duration_since(prev) < std::time::Duration::from_secs(1) {
+                return Ok(false);
+            }
+        }
+        self.vram_pressure.last_check = Some(now);
+
+        let Some((used, cap)) = self.query_pressure_vram() else {
+            return Ok(false);
+        };
+        self.vram_pressure.last_usage_bytes = used;
+        self.vram_pressure.last_budget_bytes = cap;
+
+        let headroom: i64 = (cap as i64) - (used as i64);
+        let slab_bytes = self.tide.nvfp4_layout.aligned_slab_bytes.max(1);
+        let cur_n4 = self.tide.pool_slots().0;
+        let min_n4 = self.vram_pressure.min_nvfp4_slots;
+        let step_bytes = self.vram_pressure.step_bytes;
+
+        // 1. Pressure SHRINK
+        if headroom < self.vram_pressure.shrink_trigger_bytes && cur_n4 > min_n4 {
+            self.vram_pressure.clear_since = None;
+            let since = *self.vram_pressure.over_since.get_or_insert(now);
+            let urgent = headroom < self.vram_pressure.urgent_trigger_bytes;
+            if !urgent && now.duration_since(since) < self.vram_pressure.shrink_delay {
+                return Ok(false);
+            }
+            let raw_need =
+                (self.vram_pressure.target_margin_bytes - headroom).max(step_bytes as i64) as usize;
+            let quantized = raw_need.div_ceil(step_bytes) * step_bytes;
+            let shrink_slots = quantized.div_ceil(slab_bytes);
+            let new_n4 = cur_n4.saturating_sub(shrink_slots).max(min_n4);
+            if new_n4 >= cur_n4 {
+                self.vram_pressure.over_since = None;
+                return Ok(false);
+            }
+            let t0 = Instant::now();
+            self.tide.resize_nvfp4_pool_fast(new_n4)?;
+            self.vram_pressure.over_since = None;
+            self.vram_pressure.shrinks += 1;
+            if let Some((u2, c2)) = self.query_pressure_vram() {
+                self.vram_pressure.last_usage_bytes = u2;
+                self.vram_pressure.last_budget_bytes = c2;
+            }
+            eprintln!(
+                "[inkling2-pressure] OS VRAM pressure (usage={:.2} GiB / budget={:.2} GiB): yielded nvfp4 slots {} -> {} ({:.0} ms)",
+                used as f64 / (1024.0 * 1024.0 * 1024.0),
+                cap as f64 / (1024.0 * 1024.0 * 1024.0),
+                cur_n4,
+                self.tide.pool_slots().0,
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
+            return Ok(true);
+        }
+
+        self.vram_pressure.over_since = None;
+
+        // 2. Idle REGROW
+        let max_allowed = self.configured_max_nvfp4_slots();
+        if !is_idle || cur_n4 >= max_allowed {
+            self.vram_pressure.clear_since = None;
+            return Ok(false);
+        }
+        let avail_bytes = headroom - self.vram_pressure.target_margin_bytes;
+        let missing_slots = max_allowed - cur_n4;
+        let missing_bytes = missing_slots * slab_bytes;
+        let min_trigger = (step_bytes.min(missing_bytes)) as i64;
+        if avail_bytes < min_trigger {
+            self.vram_pressure.clear_since = None;
+            return Ok(false);
+        }
+        let since = *self.vram_pressure.clear_since.get_or_insert(now);
+        if now.duration_since(since) < self.vram_pressure.regrow_delay {
+            return Ok(false);
+        }
+        let grow_slots = (avail_bytes as usize) / slab_bytes;
+        let new_n4 = (cur_n4 + grow_slots).min(max_allowed);
+        if new_n4 <= cur_n4 {
+            self.vram_pressure.clear_since = None;
+            return Ok(false);
+        }
+        let t0 = Instant::now();
+        self.tide.resize_nvfp4_pool_fast(new_n4)?;
+        self.vram_pressure.clear_since = None;
+        self.vram_pressure.regrows += 1;
+        if let Some((u2, c2)) = self.query_pressure_vram() {
+            self.vram_pressure.last_usage_bytes = u2;
+            self.vram_pressure.last_budget_bytes = c2;
+        }
+        eprintln!(
+            "[inkling2-pressure] OS VRAM pressure cleared (usage={:.2} GiB / budget={:.2} GiB): regrew nvfp4 slots {} -> {} ({:.0} ms)",
+            used as f64 / (1024.0 * 1024.0 * 1024.0),
+            cap as f64 / (1024.0 * 1024.0 * 1024.0),
+            cur_n4,
+            self.tide.pool_slots().0,
+            t0.elapsed().as_secs_f64() * 1000.0,
+        );
+        Ok(true)
     }
 
     /// Like `kv_ensure`, but returns false instead of failing (the server stops that request).

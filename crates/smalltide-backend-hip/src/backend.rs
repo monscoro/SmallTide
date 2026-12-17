@@ -25,6 +25,8 @@ struct DeviceAlloc {
     size_bytes: usize,
     /// Device view of host-mapped pinned memory (owned by a PinnedBuf; never hipFree'd).
     borrowed: bool,
+    /// Virtual address range reserved via `hipMemAddressReserve` (freed via `hipMemAddressFree`).
+    vmm_reserved: bool,
 }
 unsafe impl Send for DeviceAlloc {}
 
@@ -274,7 +276,7 @@ impl HipBackend {
         unsafe { check_hip(map(&mut dptr, ext, &bd), "hipExternalMemoryGetMappedBuffer")? };
         let size_bytes = buf.size as usize;
         let did = self.next_handle();
-        self.dev_bufs.lock().unwrap().insert(did, DeviceAlloc { ptr: dptr, size_bytes, borrowed: true });
+        self.dev_bufs.lock().unwrap().insert(did, DeviceAlloc { ptr: dptr, size_bytes, borrowed: true, vmm_reserved: false });
         Ok(DeviceBuf { id: did, offset_bytes: 0, size_bytes })
     }
 
@@ -652,8 +654,17 @@ impl Drop for HipBackend {
         for (_, p) in self.pinned_bufs.get_mut().unwrap().drain() {
             unsafe { let _ = (self.rt.hip_host_free)(p.ptr); }
         }
+        if let Some(rel) = self.rt.vmm.and_then(|v| v.release) {
+            for (_, (h, _)) in self.vmm_handles.get_mut().unwrap().drain() {
+                unsafe { let _ = rel(h as *mut c_void); }
+            }
+        }
         for (_, d) in self.dev_bufs.get_mut().unwrap().drain() {
-            if !d.borrowed {
+            if d.vmm_reserved {
+                if let Some(f) = self.rt.vmm.and_then(|v| v.address_free) {
+                    unsafe { let _ = f(d.ptr, d.size_bytes); }
+                }
+            } else if !d.borrowed {
                 unsafe { let _ = (self.rt.hip_free)(d.ptr); }
             }
         }
@@ -690,7 +701,7 @@ impl ComputeBackend for HipBackend {
         self.dev_bufs
             .lock()
             .unwrap()
-            .insert(id, DeviceAlloc { ptr, size_bytes, borrowed: false });
+            .insert(id, DeviceAlloc { ptr, size_bytes, borrowed: false, vmm_reserved: false });
         let buf = DeviceBuf { id, offset_bytes: 0, size_bytes };
         if size_bytes >= 4 && self.touch_on_alloc.load(Ordering::Relaxed) {
             self.zero_f32(buf, size_bytes / 4, Stream(0))?;
@@ -707,7 +718,11 @@ impl ComputeBackend for HipBackend {
             });
         }
         if let Some(a) = self.dev_bufs.lock().unwrap().remove(&buf.id) {
-            if !a.borrowed {
+            if a.vmm_reserved {
+                if let Some(f) = self.rt.vmm.and_then(|v| v.address_free) {
+                    unsafe { check_hip(f(a.ptr, a.size_bytes), "hipMemAddressFree")? };
+                }
+            } else if !a.borrowed {
                 unsafe { check_hip((self.rt.hip_free)(a.ptr), "hipFree")? };
             }
         }
@@ -732,8 +747,8 @@ impl ComputeBackend for HipBackend {
         let mut ptr: *mut c_void = ptr::null_mut();
         unsafe { check_hip((v.reserve)(&mut ptr, size, 0, ptr::null_mut(), 0), "hipMemAddressReserve")? };
         let id = self.next_handle();
-        // Address space only: never hipFree'd (it lives as long as the process).
-        self.dev_bufs.lock().unwrap().insert(id, DeviceAlloc { ptr, size_bytes: size, borrowed: true });
+        // Virtual address reservation: freed via `hipMemAddressFree` (never `hipFree`).
+        self.dev_bufs.lock().unwrap().insert(id, DeviceAlloc { ptr, size_bytes: size, borrowed: false, vmm_reserved: true });
         Ok(DeviceBuf { id, offset_bytes: 0, size_bytes: size })
     }
 
@@ -767,6 +782,19 @@ impl ComputeBackend for HipBackend {
         let v = self.rt.vmm.ok_or_else(|| SmallTideError::Unsupported("hip vmm".into()))?;
         let base = self.dev_ptr(va)? as usize + offset;
         unsafe { check_hip((v.unmap)(base as *mut c_void, size), "hipMemUnmap") }
+    }
+
+    fn vmm_release(&self, handle: u64) -> Result<()> {
+        let f = self
+            .rt
+            .vmm
+            .and_then(|v| v.release)
+            .ok_or_else(|| SmallTideError::Unsupported("hip vmm release".into()))?;
+        self.bind();
+        if let Some((h, _size)) = self.vmm_handles.lock().unwrap().remove(&handle) {
+            unsafe { check_hip(f(h as *mut c_void), "hipMemRelease")? };
+        }
+        Ok(())
     }
 
     fn stream_wait_value_ge(&self, stream: Stream, flag: DeviceBuf, value: u32) -> Result<()> {
@@ -814,7 +842,7 @@ impl ComputeBackend for HipBackend {
         self.dev_bufs
             .lock()
             .unwrap()
-            .insert(did, DeviceAlloc { ptr: dptr, size_bytes, borrowed: true });
+            .insert(did, DeviceAlloc { ptr: dptr, size_bytes, borrowed: true, vmm_reserved: false });
         Ok((DeviceBuf { id: did, offset_bytes: 0, size_bytes }, PinnedBuf { id: pid, size_bytes }))
     }
 
@@ -923,7 +951,7 @@ impl ComputeBackend for HipBackend {
         self.dev_bufs
             .lock()
             .unwrap()
-            .insert(did, DeviceAlloc { ptr: dptr, size_bytes, borrowed: true });
+            .insert(did, DeviceAlloc { ptr: dptr, size_bytes, borrowed: true, vmm_reserved: false });
         Ok((DeviceBuf { id: did, offset_bytes: 0, size_bytes }, PinnedBuf { id: pid, size_bytes }))
     }
 

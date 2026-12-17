@@ -81,6 +81,18 @@ pub enum TransferOp {
     },
 }
 
+/// Physical GPU data-movement plan returned by `TideCache::apply_in_place_nvfp4_shrink`.
+/// Ordering on `copy_stream`: D2H `low_evict` -> D2D `d2d_moves` -> D2H `tail_evict` -> sync -> unmap tail VMM.
+#[derive(Debug, Default)]
+pub struct Nvfp4ShrinkPlan {
+    /// Cold experts evicted from low slots `[0..new_n4)` (must D2H before `d2d_moves` overwrite their slots).
+    pub low_evict: Vec<(ExpertId, usize)>,
+    /// Hot surviving experts compacted from tail slots `[new_n4..)` into vacated low slots `[0..new_n4)`.
+    pub d2d_moves: Vec<(ExpertId, usize, usize)>,
+    /// Cold experts evicted from tail slots `[new_n4..)` (must D2H before unmapping tail VMM chunks).
+    pub tail_evict: Vec<(ExpertId, usize)>,
+}
+
 /// Manages Tier 0 (VRAM) and Tier 1 (Host RAM) slot tables with byte-exact budgeting
 /// and Elastic KV <-> Expert Pool sharing.
 pub struct TideCache {
@@ -478,6 +490,184 @@ impl TideCache {
         self.scratch_ring_nvfp4 = nvfp4_ring.max(1);
         self.scratch_cursor_nvfp4 = 0;
         self.scratch_occupants_nvfp4 = vec![None; self.scratch_ring_nvfp4 as usize];
+    }
+
+    /// Clears only transient NVFP4 scratch-ring entries (leaving resident NVFP4 slots and all MXFP8 untouched).
+    fn clear_nvfp4_scratch_ring(&mut self) {
+        for slot in 0..self.scratch_occupants_nvfp4.len() {
+            if let Some(id) = self.scratch_occupants_nvfp4[slot].take() {
+                let idx = self.flat_index(id);
+                let e = &mut self.entries[idx];
+                if e.is_scratch_slot && !e.vram_slot.is_missing() {
+                    e.vram_slot = SlotIndex::MISSING;
+                    e.vram_pending = false;
+                    e.is_scratch_slot = false;
+                    self.gpu_slot_table[idx] = SlotIndex::MISSING.0;
+                    self.dirty_gpu_indices.insert(idx);
+                }
+            }
+        }
+        self.scratch_cursor_nvfp4 = 0;
+    }
+
+    /// Shrinks NVFP4 VRAM residency in-place from the current pool to `new_n4` slots:
+    /// - Preserves every kept expert already in `[0..new_n4)` with zero data movement.
+    /// - Packs kept tail experts `[new_n4..)` into vacated low slots via `d2d_moves`.
+    /// - Preserves at least 8 experts per NVFP4 layer (when `new_n4` allows) for In-Place LRU.
+    /// - Updates all `TideCache` slot tables, free lists, and scratch base atomically.
+    pub fn apply_in_place_nvfp4_shrink(
+        &mut self,
+        new_n4: usize,
+        ring4: usize,
+        unified_vram_budget_bytes: usize,
+    ) -> Nvfp4ShrinkPlan {
+        self.clear_nvfp4_scratch_ring();
+
+        // Gather all currently resident NVFP4 experts by physical layer.
+        let n_phys = self.model_cfg.num_physical_layers;
+        let mut by_layer: Vec<Vec<(usize, ExpertId, usize, bool, f64)>> = vec![Vec::new(); n_phys];
+        for i in 0..self.entries.len() {
+            let id = self.expert_from_flat(i);
+            if self.expert_class(id) != ExpertClass::Nvfp4 {
+                continue;
+            }
+            let e = self.entries[i];
+            if !e.vram_slot.is_missing() && !e.is_scratch_slot {
+                by_layer[id.layer.0 as usize].push((
+                    i,
+                    id,
+                    e.vram_slot.0 as usize,
+                    e.vram_pinned,
+                    self.value(id),
+                ));
+            }
+        }
+
+        // Rank: keep top-8 per NVFP4 layer first, then highest (pinned, value) globally up to `new_n4`.
+        let mut kept_flat = HashSet::with_capacity(new_n4);
+        let mut rest: Vec<(usize, ExpertId, usize, bool, f64)> = Vec::new();
+        for layer_list in &mut by_layer {
+            if layer_list.is_empty() {
+                continue;
+            }
+            layer_list.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.4.total_cmp(&a.4)));
+            for (rank, &item) in layer_list.iter().enumerate() {
+                if rank < 8 && kept_flat.len() < new_n4 {
+                    kept_flat.insert(item.0);
+                } else {
+                    rest.push(item);
+                }
+            }
+        }
+        rest.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.4.total_cmp(&a.4)));
+        for item in rest {
+            if kept_flat.len() >= new_n4 {
+                break;
+            }
+            kept_flat.insert(item.0);
+        }
+
+        // Partition residents into low_keep, low_evict, tail_keep, tail_evict.
+        let mut low_occupied = vec![false; new_n4];
+        let mut low_evict: Vec<(ExpertId, usize)> = Vec::new();
+        let mut tail_keep: Vec<(usize, ExpertId, usize)> = Vec::new();
+        let mut tail_evict: Vec<(ExpertId, usize)> = Vec::new();
+
+        for i in 0..self.entries.len() {
+            let id = self.expert_from_flat(i);
+            if self.expert_class(id) != ExpertClass::Nvfp4 {
+                continue;
+            }
+            let e = self.entries[i];
+            if e.vram_slot.is_missing() || e.is_scratch_slot {
+                continue;
+            }
+            let slot = e.vram_slot.0 as usize;
+            let is_keep = kept_flat.contains(&i);
+            if slot < new_n4 {
+                if is_keep {
+                    low_occupied[slot] = true;
+                } else {
+                    low_evict.push((id, slot));
+                }
+            } else if is_keep {
+                tail_keep.push((i, id, slot));
+            } else {
+                tail_evict.push((id, slot));
+            }
+        }
+
+        let free_low_slots: Vec<usize> = low_occupied
+            .iter()
+            .enumerate()
+            .filter_map(|(s, &occ)| (!occ).then_some(s))
+            .collect();
+        debug_assert!(free_low_slots.len() >= tail_keep.len());
+
+        // Apply evictions in cache metadata.
+        for &(id, _old_slot) in low_evict.iter().chain(tail_evict.iter()) {
+            let idx = self.flat_index(id);
+            let bytes = self.model_cfg.expert_bytes(id.layer.0 as usize);
+            self.vram_used_bytes = self.vram_used_bytes.saturating_sub(bytes);
+            self.used_vram_slots_nvfp4 = self.used_vram_slots_nvfp4.saturating_sub(1);
+            let e = &mut self.entries[idx];
+            e.vram_slot = SlotIndex::MISSING;
+            e.vram_pinned = false;
+            e.vram_pending = false;
+            e.is_scratch_slot = false;
+            self.gpu_slot_table[idx] = SlotIndex::MISSING.0;
+            self.dirty_gpu_indices.insert(idx);
+        }
+
+        // Pair tail_keep into vacated low slots.
+        let mut d2d_moves = Vec::with_capacity(tail_keep.len());
+        for (&dst_slot, &(idx, id, src_slot)) in free_low_slots.iter().zip(tail_keep.iter()) {
+            let e = &mut self.entries[idx];
+            e.vram_slot = SlotIndex(dst_slot as u32);
+            e.vram_pending = false;
+            e.is_scratch_slot = false;
+            self.gpu_slot_table[idx] = dst_slot as u32;
+            self.dirty_gpu_indices.insert(idx);
+            d2d_moves.push((id, src_slot, dst_slot));
+        }
+
+        // Rebuild exact free-slot list in `[0..new_n4)`.
+        self.free_vram_slots_nvfp4.clear();
+        for &slot in &free_low_slots[tail_keep.len()..] {
+            self.free_vram_slots_nvfp4.push(SlotIndex(slot as u32));
+        }
+        self.next_vram_slot_nvfp4 = new_n4 as u32;
+        self.reconfigure_nvfp4_capacity(new_n4 as u32, ring4 as u32, unified_vram_budget_bytes);
+
+        Nvfp4ShrinkPlan {
+            low_evict,
+            d2d_moves,
+            tail_evict,
+        }
+    }
+
+    /// Expands NVFP4 capacity in-place to `new_n4` slots (keeping all existing resident slots
+    /// untouched) and returns non-VRAM NVFP4 experts ranked RAM-warm first, then by `value(id)` desc.
+    pub fn prepare_in_place_nvfp4_grow(
+        &mut self,
+        new_n4: usize,
+        ring4: usize,
+        unified_vram_budget_bytes: usize,
+    ) -> Vec<ExpertId> {
+        self.clear_nvfp4_scratch_ring();
+        self.reconfigure_nvfp4_capacity(new_n4 as u32, ring4 as u32, unified_vram_budget_bytes);
+        let mut cands: Vec<(bool, f64, ExpertId)> = Vec::new();
+        for i in 0..self.entries.len() {
+            let id = self.expert_from_flat(i);
+            if self.expert_class(id) != ExpertClass::Nvfp4 {
+                continue;
+            }
+            if self.entries[i].vram_slot.is_missing() {
+                cands.push((self.is_ram_ready(id), self.value(id), id));
+            }
+        }
+        cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+        cands.into_iter().map(|(_, _, id)| id).collect()
     }
 
     pub fn has_free_vram_room_for(&self, id: ExpertId) -> bool {
