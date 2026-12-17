@@ -2595,8 +2595,8 @@ extern "C" __global__ void smalltide_qwen4_doorbell_publish_f32(
                 s_act_rows[n_act++] = static_cast<uint8_t>(r);
             }
         }
-        *reinterpret_cast<uint32_t*>(slot + 16u) = mc;
-        *reinterpret_cast<uint32_t*>(slot + 20u) = rows;
+        __hip_atomic_store(reinterpret_cast<uint32_t*>(slot + 16u), mc, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(reinterpret_cast<uint32_t*>(slot + 20u), rows, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         s_miss_cnt = mc;
         s_n_act = n_act;
     }
@@ -2655,6 +2655,10 @@ extern "C" __global__ void smalltide_qwen4_doorbell_publish_f32(
                 *dst16 = make_uint4(0u, 0u, 0u, 0u);
             }
         }
+        __threadfence_system();
+        __syncthreads();
+    } else {
+        __threadfence_system();
         __syncthreads();
     }
 
@@ -2841,8 +2845,8 @@ extern "C" __global__ void smalltide_qwen4_router_doorbell_group_256(
                 s_act_rows[n_act++] = static_cast<uint8_t>(r);
             }
         }
-        *reinterpret_cast<uint32_t*>(slot_ring + 16u) = mc;
-        *reinterpret_cast<uint32_t*>(slot_ring + 20u) = rows;
+        __hip_atomic_store(reinterpret_cast<uint32_t*>(slot_ring + 16u), mc, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(reinterpret_cast<uint32_t*>(slot_ring + 20u), rows, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         work[1023u] = mc;
         s_miss_cnt = mc;
         s_n_act = n_act;
@@ -2906,6 +2910,10 @@ extern "C" __global__ void smalltide_qwen4_router_doorbell_group_256(
                 *dst16 = make_uint4(0u, 0u, 0u, 0u);
             }
         }
+        __threadfence_system();
+        __syncthreads();
+    } else {
+        __threadfence_system();
         __syncthreads();
     }
     if (tid == 0u) {
@@ -2963,7 +2971,7 @@ extern "C" __global__ void smalltide_qwen4_doorbell_wait_scatter_f32(
     if (tid == 0u) {
         uint32_t mc = (d_mc_vram != nullptr)
             ? *d_mc_vram
-            : *reinterpret_cast<const volatile uint32_t*>(slot + 16u);
+            : __hip_atomic_load(const_cast<uint32_t*>(reinterpret_cast<const uint32_t*>(slot + 16u)), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
         s_mc = mc;
         if (mc > 0u) {
             uint64_t seq = (step_seq != 0ull)
@@ -2972,10 +2980,11 @@ extern "C" __global__ void smalltide_qwen4_doorbell_wait_scatter_f32(
             const uint64_t* done_ptr = reinterpret_cast<const uint64_t*>(slot + 8u);
             const uint32_t* abort_ptr = reinterpret_cast<const uint32_t*>(slot + 24u);
             uint32_t spins = 0u;
+            // Stay safely under Windows WDDM's ~2 s TDR timeout (~0.5-1 us/spin over PCIe).
             while (__hip_atomic_load(const_cast<uint64_t*>(done_ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq) {
                 __builtin_amdgcn_s_sleep(2);
                 if ((++spins & 255u) == 0u) {
-                    if (__hip_atomic_load(const_cast<uint32_t*>(abort_ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u || spins > 20000000u) {
+                    if (__hip_atomic_load(const_cast<uint32_t*>(abort_ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u || spins > 1500000u) {
                         s_mc = 0u;
                         break;
                     }
@@ -2987,6 +2996,10 @@ extern "C" __global__ void smalltide_qwen4_doorbell_wait_scatter_f32(
 
     uint32_t mc = s_mc;
     if (mc == 0u) return;
+    // Ensure every wave invalidates L0 before reading host-written outputs from coherent mapped memory.
+    if ((tid & 31u) == 0u) {
+        (void)__hip_atomic_load(const_cast<uint64_t*>(reinterpret_cast<const uint64_t*>(slot + 8u)), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
     if (tid < mc) {
         s_pairs[tid] = *reinterpret_cast<const volatile uint16_t*>(slot + 448u + tid * 2u);
     }

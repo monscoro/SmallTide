@@ -371,13 +371,23 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         // when the backend supports VMM create/map/unmap/release: eliminates WDDM contiguous-alloc
         // fragmentation AND lets mid-decode OS VRAM-pressure shrink / regrow unmap/map tail chunks
         // in milliseconds without reloading surviving experts from NVMe!
+        //
+        // On Windows AMD HIP (WDDM PAL/CLR), unmapping, releasing, and later remapping VMM chunks
+        // onto the same VA range can trigger stale mappings / `hipError_t=719` (`hipErrorLaunchFailure`)
+        // on RDNA 4 (`gfx1200`/`gfx1201`). Default VMM off on Windows HIP so elastic KV and pressure
+        // resizes use the `hipFree`/`hipMalloc` fallback (explicit `SMALLTIDE_VMM_EXPERTS=1` still opts in).
+        let is_windows_hip = cfg!(windows)
+            && backend
+                .device_info()
+                .map(|d| d.backend_name.eq_ignore_ascii_case("hip"))
+                .unwrap_or(false);
         let vmm_wanted = std::env::var("SMALLTIDE_VMM_EXPERTS")
             .ok()
             .map(|v| {
                 let s = v.trim().to_ascii_lowercase();
                 !(s == "0" || s == "false" || s == "off" || s == "no")
             })
-            .unwrap_or(true);
+            .unwrap_or(!is_windows_hip);
         let vmm_attempt: Option<(DeviceBuf, Option<VmmExpertPool>, bool, usize, usize, usize)> =
             if vmm_wanted {
                 backend.vmm_granularity().and_then(|gran| {
@@ -1681,6 +1691,12 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         }
 
         if !swaps.is_empty() {
+            // If a prior async rebalance is still reading `dma_pinned` / `slot_update_pinned`
+            // on `copy_stream`, finish it before refilling those pinned staging buffers!
+            if self.adapt_in_flight {
+                self.backend.sync_stream(self.copy_stream)?;
+                self.adapt_in_flight = false;
+            }
             // Ensure `compute_stream` has finished reading any VRAM slots we are about to overwrite.
             self.backend.record_event(self.route_ready_event, compute_stream)?;
             self.backend.stream_wait_event(self.copy_stream, self.route_ready_event)?;
@@ -2992,6 +3008,10 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             let rescue_desc_slots = desc_slots.saturating_sub(1);
             let mut pos = 0usize;
             let mut bi = 0usize;
+            // Track `dma_pinned` staging slot usage across ALL batches of this layer so pageable
+            // RAM staging (`ram_pinned_cap == 0` on Windows HIP) never overwrites `dma_pinned[0..]`
+            // on the CPU while `copy_stream` is still asynchronously DMA-ing the prior batch!
+            let mut dma_used = 0usize;
             while pos < gpu_missed.len() {
                 let buf = if use_double_buf { bi & 1 } else { 0 };
                 let slot_base = self.vram_cap + buf * chunk_cap;
@@ -3004,7 +3024,6 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
 
                 let end = (pos + chunk_cap).min(gpu_missed.len());
                 let mut batch_refs: Vec<(u32, &[u32])> = Vec::with_capacity(end - pos);
-                let mut dma_used = 0usize;
                 for (k, (e, plist)) in gpu_missed[pos..end].iter().enumerate() {
                     let ring_slot = (slot_base + k) as u32;
                     let dst_off = (ring_slot as usize) * self.slab_bytes;
@@ -3412,7 +3431,6 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         new_vram_cap: usize,
         ranked: &[(usize, usize)],
     ) -> Result<()> {
-        const RAM_CHUNK_SLOTS: usize = 128;
         let total_experts = self.num_layers * self.num_experts;
         let new_vram_cap = new_vram_cap.clamp(self.num_layers * 8, total_experts);
         let all_resident = new_vram_cap >= total_experts;
@@ -3442,36 +3460,9 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                     &self.stide_path,
                 )?);
             }
-            if self.cfg_ram_budget_mb > 0 {
+            if !self.all_ram_backed {
                 let overflow = total_experts.saturating_sub(new_vram_cap);
-                let max_by_budget = (self.cfg_ram_budget_mb * 1024 * 1024) / self.slab_bytes;
-                let desired_ram_cap = max_by_budget.min(overflow);
-                if desired_ram_cap > self._ram_cap {
-                    let add = desired_ram_cap - self._ram_cap;
-                    if self.ram_pageable.is_empty() {
-                        let mut rem = add;
-                        while rem > 0 {
-                            let take = rem.min(RAM_CHUNK_SLOTS);
-                            match self.backend.alloc_pinned(take * self.slab_bytes) {
-                                Ok(pb) => {
-                                    self.ram_pinned_chunks.push((pb, take));
-                                    self.ram_pinned_cap += take;
-                                    rem -= take;
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        if rem > 0 {
-                            self.ram_pageable.resize(rem * self.slab_bytes, 0);
-                        }
-                    } else {
-                        let new_pageable_slots =
-                            desired_ram_cap.saturating_sub(self.ram_pinned_cap);
-                        self.ram_pageable.resize(new_pageable_slots * self.slab_bytes, 0);
-                    }
-                    self.ram_slot_owner.resize(desired_ram_cap, None);
-                    self._ram_cap = desired_ram_cap;
-                }
+                self.ensure_ram_tier_capacity(overflow)?;
             }
         }
 
@@ -3488,14 +3479,17 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         }
         let mut next_vslot = 0usize;
 
-        // 1. DMA experts already in Tier-1 RAM straight into VRAM, freeing their RAM slots.
+        // 1. DMA experts already in Tier-1 RAM straight into VRAM, freeing their RAM slots
+        //    (except in `all_ram_backed` mode where every expert keeps its permanent RAM backing).
         if !from_ram.is_empty() {
             let mut dma_used = 0usize;
             for &(l, e, rslot) in &from_ram {
                 let vslot = next_vslot;
                 next_vslot += 1;
                 self.dma_ram_slot_to_vram(rslot, vslot * self.slab_bytes, &mut dma_used, self.copy_stream)?;
-                self.ram_slot_owner[rslot] = None;
+                if !self.all_ram_backed {
+                    self.ram_slot_owner[rslot] = None;
+                }
                 self.slot_tables_host[l][e] = vslot as u32;
                 self.vram_slot_owner[vslot] = Some((l, e));
                 self.tier_map[l][e] = ExpertTier::VramResident(vslot as u32);
@@ -3702,7 +3696,8 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
     }
 
     /// Ensures Tier-1 RAM holds at least `desired_ram_cap` slots (capped by `cfg_ram_budget_mb`),
-    /// allocating pinned 128-slab chunks first and falling back to pageable RAM if pinned fails.
+    /// allocating pinned 128-slab chunks first (respecting Windows HIP's pinned-RAM cap) and
+    /// falling back to pageable RAM when pinned memory is capped or exhausted.
     fn ensure_ram_tier_capacity(&mut self, overflow_experts: usize) -> Result<()> {
         const RAM_CHUNK_SLOTS: usize = 128;
         if self.cfg_ram_budget_mb == 0 {
@@ -3713,25 +3708,40 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         if desired_ram_cap <= self._ram_cap {
             return Ok(());
         }
+        let is_windows_hip = cfg!(windows)
+            && self
+                .backend
+                .device_info()
+                .map(|d| d.backend_name.eq_ignore_ascii_case("hip"))
+                .unwrap_or(false);
+        let max_pinned_slots = if is_windows_hip {
+            let gb = std::env::var("SMALLTIDE_RAM_PINNED_GB")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(0.0)
+                .clamp(0.0, 3.0);
+            ((gb * (1u64 << 30) as f64) as usize) / self.slab_bytes
+        } else {
+            desired_ram_cap
+        };
+        let pinned_room = max_pinned_slots.saturating_sub(self.ram_pinned_cap);
         let add = desired_ram_cap - self._ram_cap;
-        if self.ram_pageable.is_empty() {
-            let mut rem = add;
-            while rem > 0 {
-                let take = rem.min(RAM_CHUNK_SLOTS);
+        if self.ram_pageable.is_empty() && pinned_room > 0 {
+            let mut rem_pinned = add.min(pinned_room);
+            while rem_pinned > 0 {
+                let take = rem_pinned.min(RAM_CHUNK_SLOTS);
                 match self.backend.alloc_pinned(take * self.slab_bytes) {
                     Ok(pb) => {
                         self.ram_pinned_chunks.push((pb, take));
                         self.ram_pinned_cap += take;
-                        rem -= take;
+                        rem_pinned -= take;
                     }
                     Err(_) => break,
                 }
             }
-            if rem > 0 {
-                self.ram_pageable.resize(rem * self.slab_bytes, 0);
-            }
-        } else {
-            let new_pageable_slots = desired_ram_cap.saturating_sub(self.ram_pinned_cap);
+        }
+        let new_pageable_slots = desired_ram_cap.saturating_sub(self.ram_pinned_cap);
+        if new_pageable_slots * self.slab_bytes > self.ram_pageable.len() {
             self.ram_pageable
                 .resize(new_pageable_slots * self.slab_bytes, 0);
         }

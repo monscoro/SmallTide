@@ -58,6 +58,34 @@ pub fn is_qwen4_model_dir(dir: &Path) -> bool {
     raw.contains("\"qwen4_moe\"") || raw.contains("\"qwen4_moe_text\"")
 }
 
+/// Detects sticky lost GPU context errors (HIP `719`/`700`/`999`, CUDA `719`/`700`), where
+/// every subsequent kernel launch, copy, and free on the context will fail until process restart.
+/// Exits cleanly with code 2 (matching Inkling-2's `server.rs`) instead of staying wedged forever.
+fn is_gpu_context_lost(msg: &str) -> bool {
+    [
+        "hipError_t=719",
+        "hipError_t=700",
+        "hipError_t=999",
+        "CUDA_ERROR_LAUNCH_FAILED",
+        "CUDA_ERROR_ILLEGAL_ADDRESS",
+        "CUresult=719",
+        "CUresult=700",
+    ]
+    .iter()
+    .any(|c| msg.contains(c))
+}
+
+fn exit_if_gpu_context_lost(msg: &str) {
+    if is_gpu_context_lost(msg) {
+        eprintln!(
+            "[qwen4-server] [fatal] GPU context is lost ({msg}); exiting so the server does not remain wedged"
+        );
+        // Brief grace window so any in-flight SSE/HTTP error frame can flush to the client.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::process::exit(2);
+    }
+}
+
 pub fn run_qwen4_pack(model_dir: &Path, force: bool) {
     match pack_qwen4_model(model_dir, force) {
         Ok(stats) => {
@@ -3550,7 +3578,10 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 Ok(_) => {
                     *stats_json.lock().unwrap() = format_tide_stats(&engine, &pstats, &parked);
                 }
-                Err(e) => eprintln!("[qwen4-pressure] idle adapt failed: {e}"),
+                Err(e) => {
+                    eprintln!("[qwen4-pressure] idle adapt failed: {e}");
+                    exit_if_gpu_context_lost(&e.to_string());
+                }
             }
             if idle_shrink_secs > 0 && engine.kv_is_expanded() {
                 let since = *idle_since.get_or_insert_with(Instant::now);
@@ -3629,7 +3660,10 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                                     format_tide_stats(&engine, &pstats, &parked);
                             }
                             Ok(false) => {}
-                            Err(e) => eprintln!("[qwen4-kv-elastic] idle shrink failed: {e}"),
+                            Err(e) => {
+                                eprintln!("[qwen4-kv-elastic] idle shrink failed: {e}");
+                                exit_if_gpu_context_lost(&e.to_string());
+                            }
                         }
                         idle_since = Some(Instant::now());
                         continue;
@@ -3673,7 +3707,10 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     *stats_json.lock().unwrap() = format_tide_stats(&engine, &pstats, &parked);
                 }
                 Ok(false) => {}
-                Err(e) => eprintln!("[qwen4-pressure] active adapt failed: {e}"),
+                Err(e) => {
+                    eprintln!("[qwen4-pressure] active adapt failed: {e}");
+                    exit_if_gpu_context_lost(&e.to_string());
+                }
             }
         }
         while let Ok(m) = msg_rx.try_recv() {
@@ -3975,6 +4012,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                 );
                 if let Err(e) = engine.reserve_kv_for_prompt(lane, target_len) {
                     eprintln!("[qwen4-kv-elastic] upfront reserve failed: {e}");
+                    exit_if_gpu_context_lost(&e.to_string());
                 }
             }
             if !job.images.is_empty() {
@@ -4236,8 +4274,10 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                             }
                         }
                         Err(e) => {
-                            eprintln!("[qwen4-server] lane={lane} prefill error: {e}");
-                            let _ = act.job.tx.send(TokEvent::Error(format!("{e}")));
+                            let msg = format!("{e}");
+                            eprintln!("[qwen4-server] lane={lane} prefill error: {msg}");
+                            let _ = act.job.tx.send(TokEvent::Error(msg.clone()));
+                            exit_if_gpu_context_lost(&msg);
                             let _ = engine.reset_lane(lane);
                             lane_meta[lane].clear();
                             keep_active = false;
@@ -4544,8 +4584,10 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                         }
                     }
                     Err(e) => {
-                        eprintln!("[qwen4-server] lane={lane} decode error: {e}");
-                        let _ = act.job.tx.send(TokEvent::Error(format!("{e}")));
+                        let msg = format!("{e}");
+                        eprintln!("[qwen4-server] lane={lane} decode error: {msg}");
+                        let _ = act.job.tx.send(TokEvent::Error(msg.clone()));
+                        exit_if_gpu_context_lost(&msg);
                         let _ = engine.reset_lane(lane);
                         lane_meta[lane].clear();
                         lane_meta[lane].last_used_tick = tick;
@@ -4719,13 +4761,17 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                         }
                     }
                     Err(e) => {
-                        eprintln!("[qwen4-server] batched decode error: {e}");
+                        let msg = format!("{e}");
+                        eprintln!("[qwen4-server] batched decode error: {msg}");
                         for (lane, act) in taken {
-                            let _ = act.job.tx.send(TokEvent::Error(format!("{e}")));
-                            let _ = engine.reset_lane(lane);
+                            let _ = act.job.tx.send(TokEvent::Error(msg.clone()));
+                            if !is_gpu_context_lost(&msg) {
+                                let _ = engine.reset_lane(lane);
+                            }
                             lane_meta[lane].clear();
                             lane_meta[lane].last_used_tick = tick;
                         }
+                        exit_if_gpu_context_lost(&msg);
                     }
                 }
             }
@@ -4733,11 +4779,20 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
 
         // Lightweight periodic mid-stream rebalance on paged 16 GB GPUs so even a single long turn
         // adapts VRAM residency in real time when switching topics/domains!
-        if !engine.pager.all_resident && periodic_rebalance_swaps > 0 && !decode_lanes.is_empty() {
+        // (Skipped when mapped doorbell / CPU-miss adaptive windowing is active, as `pager` already
+        // rebalances every `adapt_every` tokens synchronized with `compute_stream`.)
+        if !engine.pager.all_resident
+            && !(engine.pager.doorbell_enabled() || engine.pager.cpu_miss_enabled())
+            && periodic_rebalance_swaps > 0
+            && !decode_lanes.is_empty()
+        {
             decode_steps_since_rebalance += 1;
             if decode_steps_since_rebalance >= 64 {
                 decode_steps_since_rebalance = 0;
-                let _ = engine.adaptive_rebalance(periodic_rebalance_swaps);
+                if let Err(e) = engine.adaptive_rebalance(periodic_rebalance_swaps) {
+                    eprintln!("[qwen4-server] periodic rebalance error: {e}");
+                    exit_if_gpu_context_lost(&e.to_string());
+                }
             }
         }
 

@@ -439,13 +439,22 @@ impl<B: ComputeBackend> TideExecutor<B> {
         let s4 = self.nvfp4_layout.aligned_slab_bytes;
         let (ring4, _) = rescue_ring_slots();
         let bytes = slots_with_ring * s4;
+        // Windows AMD HIP (WDDM PAL/CLR) has known stale-mapping / `hipError_t=719` issues
+        // when unmapping, releasing, and later remapping VMM chunks onto the same VA range.
+        // Default VMM expert pools off on Windows HIP (explicit `SMALLTIDE_VMM_EXPERTS=1` still opts in).
+        let is_windows_hip = cfg!(windows)
+            && self
+                .backend
+                .device_info()
+                .map(|d| d.backend_name.eq_ignore_ascii_case("hip"))
+                .unwrap_or(false);
         let vmm_wanted = std::env::var("SMALLTIDE_VMM_EXPERTS")
             .ok()
             .map(|v| {
                 let s = v.trim().to_ascii_lowercase();
                 !(s == "0" || s == "false" || s == "off" || s == "no")
             })
-            .unwrap_or(true);
+            .unwrap_or(!is_windows_hip);
         if vmm_wanted {
             if let Some(gran) = self.backend.vmm_granularity() {
                 let probe_ok = self

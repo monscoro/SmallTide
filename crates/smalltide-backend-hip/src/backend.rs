@@ -765,6 +765,7 @@ impl ComputeBackend for HipBackend {
 
     fn vmm_map(&self, va: DeviceBuf, offset: usize, handle: u64) -> Result<()> {
         let v = self.rt.vmm.ok_or_else(|| SmallTideError::Unsupported("hip vmm".into()))?;
+        self.bind();
         let (h, size) = *self.vmm_handles.lock().unwrap().get(&handle).ok_or_else(|| SmallTideError::Backend {
             backend: "hip",
             message: format!("vmm_map: unknown handle {handle}"),
@@ -780,6 +781,7 @@ impl ComputeBackend for HipBackend {
 
     fn vmm_unmap(&self, va: DeviceBuf, offset: usize, size: usize) -> Result<()> {
         let v = self.rt.vmm.ok_or_else(|| SmallTideError::Unsupported("hip vmm".into()))?;
+        self.bind();
         let base = self.dev_ptr(va)? as usize + offset;
         unsafe { check_hip((v.unmap)(base as *mut c_void, size), "hipMemUnmap") }
     }
