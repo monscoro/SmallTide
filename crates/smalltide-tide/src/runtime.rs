@@ -1827,10 +1827,12 @@ impl<B: ComputeBackend> TideExecutor<B> {
         }
     }
 
-    /// Helper: D2H-copies an evicted NVFP4 expert from `old_vslot` in VRAM into Tier-1 RAM
-    /// (zero work when already RAM-backed!). Returns `true` if a D2H copy was issued.
+    /// Helper: async-D2H-copies an evicted NVFP4 expert from `old_vslot` in VRAM into a free
+    /// pinned Tier-1 RAM slot (zero work when already RAM-backed, and skips slow pageable sync
+    /// D2H or off-card RAM thrashing when Tier-1 RAM is already full). Returns `true` if a D2H
+    /// copy was issued.
     fn d2h_evict_nvfp4_slot(&mut self, id: ExpertId, old_vslot: usize) -> Result<bool> {
-        if self.scheduler.cache.is_ram_ready(id) {
+        if self.scheduler.cache.is_ram_ready(id) || !self.scheduler.cache.ram_has_room_for(id) {
             return Ok(false);
         }
         let s4 = self.nvfp4_layout.aligned_slab_bytes;
@@ -1840,7 +1842,6 @@ impl<B: ComputeBackend> TideExecutor<B> {
             return Ok(false);
         };
         let si = ram_slot.0 as usize;
-        self.ram_drop(ExpertClass::Nvfp4, ram_slot);
         let loc = self.pinned_nvfp4.ensure_slot(
             self.backend.as_ref(),
             si,
@@ -1848,6 +1849,7 @@ impl<B: ComputeBackend> TideExecutor<B> {
             self.ram_pinned_budget,
         );
         if let Some((buf, off)) = loc {
+            self.ram_drop(ExpertClass::Nvfp4, ram_slot);
             if self.pinned_nvfp4.upload_seq[si] > self.uploads_synced {
                 self.backend.sync_stream(self.copy_stream)?;
                 self.uploads_synced = self.uploads_issued;
@@ -1864,12 +1866,10 @@ impl<B: ComputeBackend> TideExecutor<B> {
             self.pinned_nvfp4.lens[si] = s4;
             return Ok(true);
         }
-        // Pageable RAM fallback: synchronous D2H bounce -> heap slab.
-        let mut raw = vec![0u8; s4];
-        self.backend
-            .memcpy_d2h_sync(&mut raw, self.vram_pool_nvfp4, old_vslot * s4, self.copy_stream)?;
-        self.ram_put(ExpertClass::Nvfp4, ram_slot, id, raw)?;
-        Ok(true)
+        // Pinned RAM pool is full: never stall an emergency VRAM shrink on slow synchronous
+        // pageable D2H copies — roll back the metadata slot cleanly (expert remains on NVMe).
+        self.scheduler.cache.drop_ram_slot(id);
+        Ok(false)
     }
 
     /// Fast in-place VMM shrink of `vram_pool_nvfp4` (`new_n4 < self.pool_slots.0`).

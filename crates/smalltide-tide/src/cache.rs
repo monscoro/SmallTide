@@ -1029,6 +1029,16 @@ impl TideCache {
         slot
     }
 
+    /// Releases a previously allocated RAM slot (e.g. if an async pinned D2H could not acquire
+    /// pinned backing during a fast VRAM shrink).
+    pub fn drop_ram_slot(&mut self, id: ExpertId) {
+        let idx = self.flat_index(id);
+        if !self.entries[idx].ram_slot.is_missing() {
+            self.entries[idx].ram_in_flight = false;
+            self.evict_from_ram(id);
+        }
+    }
+
     fn alloc_vram_slot(&mut self, cls: ExpertClass) -> SlotIndex {
         let (free, next) = match cls {
             ExpertClass::Nvfp4 => (&mut self.free_vram_slots_nvfp4, &mut self.next_vram_slot_nvfp4),
