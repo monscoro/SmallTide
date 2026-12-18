@@ -4,7 +4,7 @@
 use crate::config::Qwen4Config;
 use crate::dream_tap::{
     apply_lora_branch, download_f32, download_u32, stream_target_sketch, upload_u32,
-    value_target_forward_hook, Qwen4DreamHooks, Qwen4StreamOp, QWEN4_ROLE_ATTN_OUT, QWEN4_ROLE_SHARED_DOWN,
+    pre_target_apply, pre_target_stash, value_target_forward_hook, Qwen4PreQsaBufs, Qwen4DreamHooks, Qwen4StreamOp, QWEN4_ROLE_ATTN_OUT, QWEN4_ROLE_SHARED_DOWN,
 };
 use crate::kv_pager::Qwen4KvPool;
 use crate::pager::Qwen4TidePager;
@@ -423,6 +423,10 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                     rows,
                     stream,
                 )?;
+                // Optional Dream hook: experimental gate target (`in_proj_z`)
+                if let Some(ref dh) = dream_hooks {
+                    pre_target_apply(backend, dh, layer_idx, sc.x_mixed, sc.gdn_z, g.in_proj_z.dims().0, rows, stream)?;
+                }
                 let tp_g1 = sync_mark(prof);
                 if prof { t_gdn_proj += tp_g0.elapsed().as_secs_f64() * 1000.0; }
 
@@ -506,6 +510,14 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                 )?;
                 let tp_g2 = sync_mark(prof);
                 if prof { t_gdn_core += tp_g1.elapsed().as_secs_f64() * 1000.0; }
+                if let Some(ref mut dh) = dream_hooks {
+                    let cur_slice = dh.cur_slice;
+                    if let Some(ref mut ctx) = dh.stream_ctx {
+                        pre_target_stash(
+                            backend, ctx, layer_idx, sc.x_mixed, sc.gdn_z, h, g.out_proj.k_cols(), None, pos0, cur_slice, stream,
+                        )?;
+                    }
+                }
                 g.out_proj.matmul_rows(backend, sc.block_out, sc.gdn_out, rows, stream)?;
                 if prof { let _ = backend.sync_stream(stream); t_gdn_proj += tp_g2.elapsed().as_secs_f64() * 1000.0; }
             }
@@ -535,6 +547,11 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                     rows,
                     stream,
                 )?;
+
+                // Optional Dream hook: experimental gate / query target (`q_proj`)
+                if let Some(ref dh) = dream_hooks {
+                    pre_target_apply(backend, dh, layer_idx, sc.x_mixed, sc.qsa_qg, q.q_proj.dims().0, rows, stream)?;
+                }
 
                 // Optional Dream hook 0: `v_proj` F32 LoRA side-branch (before the value is quantized into the KV cache)
                 if let Some(ref mut dh) = dream_hooks {
@@ -638,6 +655,15 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                 if prof { t_qsa_attn += tp_q2.elapsed().as_secs_f64() * 1000.0; }
                 q.o_proj.matmul_rows(backend, sc.block_out, sc.qsa_out, rows, stream)?;
                 if prof { let _ = backend.sync_stream(stream); t_qsa_proj += tp_q3.elapsed().as_secs_f64() * 1000.0; }
+                if let Some(ref mut dh) = dream_hooks {
+                    let cur_slice = dh.cur_slice;
+                    if let Some(ref mut ctx) = dh.stream_ctx {
+                        let bufs = Qwen4PreQsaBufs { qg: sc.qsa_qg, q_rot: sc.qsa_q, topk: topk_opt, budget_groups };
+                        pre_target_stash(
+                            backend, ctx, layer_idx, sc.x_mixed, sc.qsa_gate, h, q.o_proj.k_cols(), Some(bufs), pos0, cur_slice, stream,
+                        )?;
+                    }
+                }
                 // Optional Dream hook: experimental `v_proj` targets (attention pattern held fixed)
                 if let Some(ref mut dh) = dream_hooks {
                     let cur_slice = dh.cur_slice;
@@ -737,6 +763,12 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                             }
                         }
                         Qwen4StreamOp::None => {}
+                    }
+                    if let Some(p) = ctx.pre.as_mut() {
+                        if p.capture_block_out == Some(layer_idx) {
+                            let cap = download_f32(backend, sc.block_out.slice(local_r0 * h * 4, nr * h * 4), nr * h, stream)?;
+                            p.cap_block_out.extend_from_slice(&cap);
+                        }
                     }
                     if let Some(v) = ctx.value.as_mut() {
                         if v.capture_block_out == Some(layer_idx) {

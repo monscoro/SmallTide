@@ -43,6 +43,7 @@ pub const CUDA_SUCCESS: CuResult = 0;
 pub const CUDA_ERROR_NOT_READY: CuResult = 600;
 
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
+pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
@@ -102,6 +103,8 @@ pub struct CudaDeviceSummary {
     pub max_shared_optin: i32,
     pub total_vram_bytes: usize,
     pub supports_vmm: bool,
+    /// True on unified-memory / integrated GPUs (`CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`, e.g. GB10 / Jetson).
+    pub is_integrated: bool,
 }
 
 pub fn check_cu(code: CuResult, what: &str) -> Result<()> {
@@ -344,6 +347,7 @@ impl CudaRuntime {
             let mut cc_minor = 0;
             let mut sm_count = 0;
             let mut vmm = 0;
+            let mut integrated = 0;
             let mut max_shared_optin = 0;
             unsafe {
                 let _ = (self.cu_device_get_attribute)(&mut max_shared_optin, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, dev);
@@ -351,6 +355,7 @@ impl CudaRuntime {
                 let _ = (self.cu_device_get_attribute)(&mut cc_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev);
                 let _ = (self.cu_device_get_attribute)(&mut sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev);
                 let _ = (self.cu_device_get_attribute)(&mut vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, dev);
+                let _ = (self.cu_device_get_attribute)(&mut integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, dev);
             }
             let mut total_vram_bytes = 0usize;
             check_cu(unsafe { (self.cu_device_total_mem)(&mut total_vram_bytes, dev) }, "cuDeviceTotalMem")?;
@@ -364,6 +369,7 @@ impl CudaRuntime {
                 max_shared_optin,
                 total_vram_bytes,
                 supports_vmm: vmm != 0,
+                is_integrated: integrated != 0,
             });
         }
         Ok(out)

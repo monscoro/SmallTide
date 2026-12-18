@@ -195,6 +195,15 @@ pub struct StagedRescues {
     pub n_ring_spill: usize,
 }
 
+/// Segmented CUDA/HIP VMM backing for `expert_pool`: a single contiguous virtual address range
+/// backed by `chunk_bytes`-sized physical handles (`handles[0..mapped]`) so shrinking or regrowing
+/// under OS VRAM pressure or Elastic KV only unmaps/maps tail chunks in milliseconds without
+/// moving surviving experts or changing `expert_pool`'s device pointer.
+struct VmmExpertPool {
+    chunk_bytes: usize,
+    handles: Vec<u64>,
+}
+
 /// 3-Tier TideLM Adaptive NVFP4 Expert Pager (generic over `B: ComputeBackend`).
 pub struct Qwen4TidePager<B: ComputeBackend> {
     backend: Arc<B>,
@@ -209,6 +218,7 @@ pub struct Qwen4TidePager<B: ComputeBackend> {
     pub slab_bytes: usize,
     /// Single contiguous VRAM pool: `[0..vram_cap]` resident + `[vram_cap..vram_cap+ring_cap]` rescue ring!
     pub expert_pool: DeviceBuf,
+    vmm_pool: Option<VmmExpertPool>,
     pub vram_cap: usize,
     pub ring_cap: usize,
     /// Per-layer GPU `slot_table [num_experts]` (`u32`, `MISSING_SLOT` if not in VRAM).
@@ -356,38 +366,162 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         let min_vram_cap = num_layers * 8;
         let backoff_step_bytes: usize = 512 * 1024 * 1024;
         let mut budget_bytes = vram_budget_bytes;
-        let (expert_pool, all_resident, vram_cap, ring_cap, pool_bytes) = loop {
-            let all_res = budget_bytes >= all_bytes;
-            let (cap, ring) = if all_res {
-                (total_experts, 0usize)
-            } else {
-                let ring = pager_cfg.rescue_ring_slots.max(16);
-                let ring_bytes = ring * slab_bytes;
-                let avail_for_res = budget_bytes.saturating_sub(ring_bytes);
-                let cap = (avail_for_res / slab_bytes)
-                    .min(total_experts)
-                    .max(min_vram_cap);
-                (cap, ring)
-            };
-            let pool_slots = cap + ring;
-            let pool_bytes = pool_slots * slab_bytes;
-            match backend.alloc_device(pool_bytes) {
-                Ok(buf) => break (buf, all_res, cap, ring, pool_bytes),
-                Err(err) => {
-                    if cap <= min_vram_cap {
-                        return Err(err);
+
+        // Prefer segmented VMM-backed `expert_pool` (64 MiB physical chunks under one contiguous VA)
+        // when the backend supports VMM create/map/unmap/release: eliminates WDDM contiguous-alloc
+        // fragmentation AND lets mid-decode OS VRAM-pressure shrink / regrow unmap/map tail chunks
+        // in milliseconds without reloading surviving experts from NVMe!
+        //
+        // On Windows AMD HIP (WDDM PAL/CLR), unmapping, releasing, and later remapping VMM chunks
+        // onto the same VA range can trigger stale mappings / `hipError_t=719` (`hipErrorLaunchFailure`)
+        // on RDNA 4 (`gfx1200`/`gfx1201`). Default VMM off on Windows HIP so elastic KV and pressure
+        // resizes use the `hipFree`/`hipMalloc` fallback (explicit `SMALLTIDE_VMM_EXPERTS=1` still opts in).
+        let is_windows_hip = cfg!(windows)
+            && backend
+                .device_info()
+                .map(|d| d.backend_name.eq_ignore_ascii_case("hip"))
+                .unwrap_or(false);
+        let vmm_wanted = std::env::var("SMALLTIDE_VMM_EXPERTS")
+            .ok()
+            .map(|v| {
+                let s = v.trim().to_ascii_lowercase();
+                !(s == "0" || s == "false" || s == "off" || s == "no")
+            })
+            .unwrap_or(!is_windows_hip);
+        let vmm_attempt: Option<(DeviceBuf, Option<VmmExpertPool>, bool, usize, usize, usize)> =
+            if vmm_wanted {
+                backend.vmm_granularity().and_then(|gran| {
+                    // Quick capability probe: verify `vmm_release` is supported (e.g. CUDA yes, HIP fallback).
+                    let probe = backend.vmm_create(gran).ok()?;
+                    if backend.vmm_release(probe).is_err() {
+                        return None;
                     }
-                    let next_budget = pool_bytes.saturating_sub(backoff_step_bytes);
-                    eprintln!(
-                        "[qwen4-tide] VRAM pool alloc ({:.2} GiB, {} slots) failed ({err}); stepping down to {:.2} GiB and retrying...",
-                        pool_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                        pool_slots,
-                        next_budget as f64 / (1024.0 * 1024.0 * 1024.0),
-                    );
-                    budget_bytes = next_budget;
+                    let chunk_bytes = (64 * 1024 * 1024usize).div_ceil(gran) * gran;
+                    let ring_default = pager_cfg.rescue_ring_slots.max(16);
+                    let max_va_bytes =
+                        ((total_experts + ring_default) * slab_bytes).div_ceil(chunk_bytes) * chunk_bytes;
+                    let va = backend.vmm_reserve(max_va_bytes).ok()?;
+
+                    let all_res_target = budget_bytes >= all_bytes;
+                    let (target_cap, target_ring) = if all_res_target {
+                        (total_experts, 0usize)
+                    } else {
+                        let ring_bytes = ring_default * slab_bytes;
+                        let avail_for_res = budget_bytes.saturating_sub(ring_bytes);
+                        let cap = (avail_for_res / slab_bytes)
+                            .min(total_experts)
+                            .max(min_vram_cap);
+                        (cap, ring_default)
+                    };
+                    let target_bytes = (target_cap + target_ring) * slab_bytes;
+                    let target_chunks = target_bytes.div_ceil(chunk_bytes);
+                    let mut handles = Vec::with_capacity(target_chunks);
+                    let mut oom = false;
+                    for i in 0..target_chunks {
+                        match backend.vmm_create(chunk_bytes) {
+                            Ok(h) => {
+                                if let Err(e) = backend.vmm_map(va, i * chunk_bytes, h) {
+                                    let _ = backend.vmm_release(h);
+                                    eprintln!("[qwen4-tide] VMM map failed at chunk {i} ({e}); falling back to alloc_device");
+                                    for (j, old_h) in handles.drain(..).enumerate().rev() {
+                                        let _ = backend.vmm_unmap(va, j * chunk_bytes, chunk_bytes);
+                                        let _ = backend.vmm_release(old_h);
+                                    }
+                                    let _ = backend.free_device(va);
+                                    return None;
+                                }
+                                handles.push(h);
+                            }
+                            Err(_) => {
+                                oom = true;
+                                break;
+                            }
+                        }
+                    }
+                    // If we hit OOM mid-way, step back by 1 chunk (64 MiB) for driver headroom.
+                    if oom && handles.len() > 2 {
+                        if let Some(h) = handles.pop() {
+                            let idx = handles.len();
+                            let _ = backend.vmm_unmap(va, idx * chunk_bytes, chunk_bytes);
+                            let _ = backend.vmm_release(h);
+                        }
+                    }
+                    let mapped_bytes = handles.len() * chunk_bytes;
+                    let mapped_slots = mapped_bytes / slab_bytes;
+                    let (final_res, final_cap, final_ring) = if mapped_slots >= total_experts {
+                        (true, total_experts, 0usize)
+                    } else {
+                        let cap = mapped_slots.saturating_sub(ring_default);
+                        if cap < min_vram_cap {
+                            for (j, old_h) in handles.drain(..).enumerate().rev() {
+                                let _ = backend.vmm_unmap(va, j * chunk_bytes, chunk_bytes);
+                                let _ = backend.vmm_release(old_h);
+                            }
+                            let _ = backend.free_device(va);
+                            return None;
+                        }
+                        (false, cap.min(target_cap), ring_default)
+                    };
+                    // Trim any excess chunks beyond final_cap + final_ring.
+                    let need_chunks = ((final_cap + final_ring) * slab_bytes).div_ceil(chunk_bytes);
+                    while handles.len() > need_chunks {
+                        if let Some(h) = handles.pop() {
+                            let idx = handles.len();
+                            let _ = backend.vmm_unmap(va, idx * chunk_bytes, chunk_bytes);
+                            let _ = backend.vmm_release(h);
+                        }
+                    }
+                    let final_bytes = handles.len() * chunk_bytes;
+                    Some((
+                        va,
+                        Some(VmmExpertPool { chunk_bytes, handles }),
+                        final_res,
+                        final_cap,
+                        final_ring,
+                        final_bytes,
+                    ))
+                })
+            } else {
+                None
+            };
+
+        let (expert_pool, vmm_pool, all_resident, vram_cap, ring_cap, pool_bytes) =
+            if let Some(v) = vmm_attempt {
+                v
+            } else {
+                loop {
+                    let all_res = budget_bytes >= all_bytes;
+                    let (cap, ring) = if all_res {
+                        (total_experts, 0usize)
+                    } else {
+                        let ring = pager_cfg.rescue_ring_slots.max(16);
+                        let ring_bytes = ring * slab_bytes;
+                        let avail_for_res = budget_bytes.saturating_sub(ring_bytes);
+                        let cap = (avail_for_res / slab_bytes)
+                            .min(total_experts)
+                            .max(min_vram_cap);
+                        (cap, ring)
+                    };
+                    let pool_slots = cap + ring;
+                    let pool_bytes = pool_slots * slab_bytes;
+                    match backend.alloc_device(pool_bytes) {
+                        Ok(buf) => break (buf, None, all_res, cap, ring, pool_bytes),
+                        Err(err) => {
+                            if cap <= min_vram_cap {
+                                return Err(err);
+                            }
+                            let next_budget = pool_bytes.saturating_sub(backoff_step_bytes);
+                            eprintln!(
+                                "[qwen4-tide] VRAM pool alloc ({:.2} GiB, {} slots) failed ({err}); stepping down to {:.2} GiB and retrying...",
+                                pool_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                                pool_slots,
+                                next_budget as f64 / (1024.0 * 1024.0 * 1024.0),
+                            );
+                            budget_bytes = next_budget;
+                        }
+                    }
                 }
-            }
-        };
+            };
         let mut vram_bytes = pool_bytes;
 
         let mut slot_tables_gpu = Vec::with_capacity(num_layers);
@@ -592,12 +726,13 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         let mut r_cursor = 0usize;
 
         eprintln!(
-            "[qwen4-tide] Loading experts: Tier-0 VRAM = {}/{} ({:.1}%, {:.2} GiB{}) | Tier-1 RAM = {} ({:.2} GiB, {} pinned{}) | Tier-2 NVMe = {} | rescue={:?}(t={:.2}, must={:.2}, budget={})",
+            "[qwen4-tide] Loading experts: Tier-0 VRAM = {}/{} ({:.1}%, {:.2} GiB{}{}) | Tier-1 RAM = {} ({:.2} GiB, {} pinned{}) | Tier-2 NVMe = {} | rescue={:?}(t={:.2}, must={:.2}, budget={})",
             vram_cap,
             total_experts,
             100.0 * vram_cap as f64 / total_experts as f64,
             pool_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             if ring_cap > 0 { format!(" + {ring_cap} ring") } else { String::new() },
+            if let Some(ref v) = vmm_pool { format!(", vmm={}MiB", v.chunk_bytes / (1024 * 1024)) } else { String::new() },
             ram_cap,
             (ram_cap * slab_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
             ram_pinned_cap,
@@ -608,6 +743,18 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             pager_cfg.rescue_must_threshold,
             pager_cfg.rescue_budget,
         );
+
+        if !all_resident && ram_cap == 0 && vram_cap < total_experts {
+            eprintln!(
+                "[qwen4-tide] WARNING: Only {}/{} ({:.1}%) experts fit in VRAM with Tier-1 RAM disabled (SMALLTIDE_EXPERT_RAM_MB=0) and rescue={:?}. \
+                 Missing experts will fall back to NVMe or be skipped, which can severely degrade output quality. \
+                 Raise SMALLTIDE_EXPERT_VRAM_MB, set SMALLTIDE_EXPERT_RAM_MB > 0, or reduce SMALLTIDE_LANES.",
+                vram_cap,
+                total_experts,
+                100.0 * vram_cap as f64 / total_experts as f64,
+                pager_cfg.rescue_mode,
+            );
+        }
 
         // Seed initial LRU timestamps from prior heat so initial evictions always pick cold tail experts first.
         for l in 0..num_layers {
@@ -1020,6 +1167,7 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             num_experts,
             slab_bytes,
             expert_pool,
+            vmm_pool,
             vram_cap,
             ring_cap,
             slot_tables_gpu,
@@ -1555,6 +1703,12 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         }
 
         if !swaps.is_empty() {
+            // If a prior async rebalance is still reading `dma_pinned` / `slot_update_pinned`
+            // on `copy_stream`, finish it before refilling those pinned staging buffers!
+            if self.adapt_in_flight {
+                self.backend.sync_stream(self.copy_stream)?;
+                self.adapt_in_flight = false;
+            }
             // Ensure `compute_stream` has finished reading any VRAM slots we are about to overwrite.
             self.backend.record_event(self.route_ready_event, compute_stream)?;
             self.backend.stream_wait_event(self.copy_stream, self.route_ready_event)?;
@@ -2866,6 +3020,10 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             let rescue_desc_slots = desc_slots.saturating_sub(1);
             let mut pos = 0usize;
             let mut bi = 0usize;
+            // Track `dma_pinned` staging slot usage across ALL batches of this layer so pageable
+            // RAM staging (`ram_pinned_cap == 0` on Windows HIP) never overwrites `dma_pinned[0..]`
+            // on the CPU while `copy_stream` is still asynchronously DMA-ing the prior batch!
+            let mut dma_used = 0usize;
             while pos < gpu_missed.len() {
                 let buf = if use_double_buf { bi & 1 } else { 0 };
                 let slot_base = self.vram_cap + buf * chunk_cap;
@@ -2878,7 +3036,6 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
 
                 let end = (pos + chunk_cap).min(gpu_missed.len());
                 let mut batch_refs: Vec<(u32, &[u32])> = Vec::with_capacity(end - pos);
-                let mut dma_used = 0usize;
                 for (k, (e, plist)) in gpu_missed[pos..end].iter().enumerate() {
                     let ring_slot = (slot_base + k) as u32;
                     let dst_off = (ring_slot as usize) * self.slab_bytes;
@@ -3255,6 +3412,16 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         self.vram_slot_owner.clear();
 
         if self.expert_pool.id != 0 {
+            if let Some(vmm) = self.vmm_pool.take() {
+                for (idx, h) in vmm.handles.into_iter().enumerate().rev() {
+                    let _ = self.backend.vmm_unmap(
+                        self.expert_pool,
+                        idx * vmm.chunk_bytes,
+                        vmm.chunk_bytes,
+                    );
+                    let _ = self.backend.vmm_release(h);
+                }
+            }
             self.backend.free_device(self.expert_pool)?;
             self.expert_pool = DeviceBuf {
                 id: 0,
@@ -3276,7 +3443,6 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         new_vram_cap: usize,
         ranked: &[(usize, usize)],
     ) -> Result<()> {
-        const RAM_CHUNK_SLOTS: usize = 128;
         let total_experts = self.num_layers * self.num_experts;
         let new_vram_cap = new_vram_cap.clamp(self.num_layers * 8, total_experts);
         let all_resident = new_vram_cap >= total_experts;
@@ -3306,36 +3472,9 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
                     &self.stide_path,
                 )?);
             }
-            if self.cfg_ram_budget_mb > 0 {
+            if !self.all_ram_backed {
                 let overflow = total_experts.saturating_sub(new_vram_cap);
-                let max_by_budget = (self.cfg_ram_budget_mb * 1024 * 1024) / self.slab_bytes;
-                let desired_ram_cap = max_by_budget.min(overflow);
-                if desired_ram_cap > self._ram_cap {
-                    let add = desired_ram_cap - self._ram_cap;
-                    if self.ram_pageable.is_empty() {
-                        let mut rem = add;
-                        while rem > 0 {
-                            let take = rem.min(RAM_CHUNK_SLOTS);
-                            match self.backend.alloc_pinned(take * self.slab_bytes) {
-                                Ok(pb) => {
-                                    self.ram_pinned_chunks.push((pb, take));
-                                    self.ram_pinned_cap += take;
-                                    rem -= take;
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        if rem > 0 {
-                            self.ram_pageable.resize(rem * self.slab_bytes, 0);
-                        }
-                    } else {
-                        let new_pageable_slots =
-                            desired_ram_cap.saturating_sub(self.ram_pinned_cap);
-                        self.ram_pageable.resize(new_pageable_slots * self.slab_bytes, 0);
-                    }
-                    self.ram_slot_owner.resize(desired_ram_cap, None);
-                    self._ram_cap = desired_ram_cap;
-                }
+                self.ensure_ram_tier_capacity(overflow)?;
             }
         }
 
@@ -3352,14 +3491,17 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         }
         let mut next_vslot = 0usize;
 
-        // 1. DMA experts already in Tier-1 RAM straight into VRAM, freeing their RAM slots.
+        // 1. DMA experts already in Tier-1 RAM straight into VRAM, freeing their RAM slots
+        //    (except in `all_ram_backed` mode where every expert keeps its permanent RAM backing).
         if !from_ram.is_empty() {
             let mut dma_used = 0usize;
             for &(l, e, rslot) in &from_ram {
                 let vslot = next_vslot;
                 next_vslot += 1;
                 self.dma_ram_slot_to_vram(rslot, vslot * self.slab_bytes, &mut dma_used, self.copy_stream)?;
-                self.ram_slot_owner[rslot] = None;
+                if !self.all_ram_backed {
+                    self.ram_slot_owner[rslot] = None;
+                }
                 self.slot_tables_host[l][e] = vslot as u32;
                 self.vram_slot_owner[vslot] = Some((l, e));
                 self.tier_map[l][e] = ExpertTier::VramResident(vslot as u32);
@@ -3540,6 +3682,621 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
         Ok(())
     }
 
+    /// True when `expert_pool` is backed by segmented VMM chunks and supports fast in-place
+    /// shrink/regrow (D2H/H2D + tail unmap/map without freeing or reloading surviving experts).
+    pub fn supports_fast_vmm_resize(&self) -> bool {
+        self.vmm_pool.is_some()
+    }
+
+    /// Resizes `expert_pool` to `new_vram_cap` resident slots using fast in-place VMM shrink/regrow
+    /// when available, falling back to full release+restore on non-VMM backends.
+    pub fn resize_pool_fast(&mut self, compute_stream: Stream, new_vram_cap: usize) -> Result<()> {
+        let total_experts = self.num_layers * self.num_experts;
+        let clamped = new_vram_cap.clamp(self.num_layers * 8, total_experts);
+        if clamped == self.vram_cap {
+            return Ok(());
+        }
+        if self.vmm_pool.is_none() {
+            let ranked = self.release_pool_for_resize(compute_stream)?;
+            return self.restore_pool_after_resize(clamped, &ranked);
+        }
+        if clamped < self.vram_cap {
+            self.shrink_pool_in_place(compute_stream, clamped)
+        } else {
+            self.grow_pool_in_place(compute_stream, clamped)
+        }
+    }
+
+    /// Ensures Tier-1 RAM holds at least `desired_ram_cap` slots (capped by `cfg_ram_budget_mb`),
+    /// allocating pinned 128-slab chunks first (respecting Windows HIP's pinned-RAM cap) and
+    /// falling back to pageable RAM when pinned memory is capped or exhausted.
+    fn ensure_ram_tier_capacity(&mut self, overflow_experts: usize) -> Result<()> {
+        const RAM_CHUNK_SLOTS: usize = 128;
+        if self.cfg_ram_budget_mb == 0 {
+            return Ok(());
+        }
+        let max_by_budget = (self.cfg_ram_budget_mb * 1024 * 1024) / self.slab_bytes;
+        let desired_ram_cap = max_by_budget.min(overflow_experts);
+        if desired_ram_cap <= self._ram_cap {
+            return Ok(());
+        }
+        let is_windows_hip = cfg!(windows)
+            && self
+                .backend
+                .device_info()
+                .map(|d| d.backend_name.eq_ignore_ascii_case("hip"))
+                .unwrap_or(false);
+        let max_pinned_slots = if is_windows_hip {
+            let gb = std::env::var("SMALLTIDE_RAM_PINNED_GB")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(0.0)
+                .clamp(0.0, 3.0);
+            ((gb * (1u64 << 30) as f64) as usize) / self.slab_bytes
+        } else {
+            desired_ram_cap
+        };
+        let pinned_room = max_pinned_slots.saturating_sub(self.ram_pinned_cap);
+        let add = desired_ram_cap - self._ram_cap;
+        if self.ram_pageable.is_empty() && pinned_room > 0 {
+            let mut rem_pinned = add.min(pinned_room);
+            while rem_pinned > 0 {
+                let take = rem_pinned.min(RAM_CHUNK_SLOTS);
+                match self.backend.alloc_pinned(take * self.slab_bytes) {
+                    Ok(pb) => {
+                        self.ram_pinned_chunks.push((pb, take));
+                        self.ram_pinned_cap += take;
+                        rem_pinned -= take;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        let new_pageable_slots = desired_ram_cap.saturating_sub(self.ram_pinned_cap);
+        if new_pageable_slots * self.slab_bytes > self.ram_pageable.len() {
+            self.ram_pageable
+                .resize(new_pageable_slots * self.slab_bytes, 0);
+        }
+        self.ram_slot_owner.resize(desired_ram_cap, None);
+        self._ram_cap = desired_ram_cap;
+        Ok(())
+    }
+
+    /// Uploads all layer `slot_tables_gpu` in one batched H2D pass + single sync, updates
+    /// residency stats, and keeps `DoorbellCoordinator`'s RAM slab pointers in sync.
+    fn upload_slot_tables_and_sync_doorbell(&mut self) -> Result<()> {
+        let total_experts = self.num_layers * self.num_experts;
+        let row_bytes = self.num_experts * 4;
+        let total_st_bytes = self.num_layers * row_bytes;
+        if total_st_bytes <= self.dma_pinned.size_bytes {
+            unsafe {
+                let dst = self.backend.pinned_as_mut_slice(self.dma_pinned)?;
+                for l in 0..self.num_layers {
+                    let src = std::slice::from_raw_parts(
+                        self.slot_tables_host[l].as_ptr() as *const u8,
+                        row_bytes,
+                    );
+                    dst[l * row_bytes..(l + 1) * row_bytes].copy_from_slice(src);
+                }
+            }
+            for l in 0..self.num_layers {
+                self.backend.memcpy_h2d_async(
+                    self.slot_tables_gpu[l],
+                    0,
+                    self.dma_pinned,
+                    l * row_bytes,
+                    row_bytes,
+                    self.copy_stream,
+                )?;
+            }
+            self.backend.sync_stream(self.copy_stream)?;
+        } else {
+            for l in 0..self.num_layers {
+                unsafe {
+                    let dst = self.backend.pinned_as_mut_slice(self.slot_update_pinned)?;
+                    let src = std::slice::from_raw_parts(
+                        self.slot_tables_host[l].as_ptr() as *const u8,
+                        row_bytes,
+                    );
+                    dst[..row_bytes].copy_from_slice(src);
+                }
+                self.backend.memcpy_h2d_async(
+                    self.slot_tables_gpu[l],
+                    0,
+                    self.slot_update_pinned,
+                    0,
+                    row_bytes,
+                    self.copy_stream,
+                )?;
+                self.backend.sync_stream(self.copy_stream)?;
+            }
+        }
+
+        let ram_warm = self.ram_slot_owner.iter().filter(|o| o.is_some()).count();
+        self.stats.vram_resident = self.vram_cap;
+        self.stats.ram_warm = ram_warm;
+        self.stats.nvme_cold = total_experts.saturating_sub(self.vram_cap + ram_warm);
+        self.stats.rescue_ring_slots = self.ring_cap;
+        if let Some(ref coord) = self.doorbell_coord {
+            if !self.all_ram_backed {
+                for l in 0..self.num_layers {
+                    for e in 0..self.num_experts {
+                        let ptr = match self.tier_map[l][e] {
+                            ExpertTier::RamWarm(rs) => self.ram_slab_raw_ptr(rs)? as usize,
+                            _ => 0,
+                        };
+                        coord.update_slab_ptr(l, e, ptr);
+                    }
+                }
+            }
+        }
+        if !self.all_ram_backed && self.stats.nvme_cold > 0 {
+            self.doorbell_coord.take();
+        }
+        Ok(())
+    }
+
+    /// Fast in-place VMM shrink (`new_vram_cap < self.vram_cap`):
+    /// 1. Keeps hot experts already at `slot < new_vram_cap` completely untouched (0 bytes copied!).
+    /// 2. D2H-copies evicted VRAM experts straight into Tier-1 Pinned RAM (0 NVMe reads!).
+    /// 3. D2D-compacts hot tail experts (`slot >= new_vram_cap`) into vacated low slots (<2 ms!).
+    /// 4. Unmaps & releases only the tail VMM physical chunks (~5-15 ms!).
+    fn shrink_pool_in_place(&mut self, compute_stream: Stream, new_vram_cap: usize) -> Result<()> {
+        let t_total = std::time::Instant::now();
+        self.backend.sync_stream(compute_stream)?;
+        self.backend.sync_stream(self.copy_stream)?;
+        self.adapt_in_flight = false;
+
+        let total_experts = self.num_layers * self.num_experts;
+        let cur_vram_cap = self.vram_cap;
+        let new_ring_cap = self.cfg_rescue_ring_slots.max(16);
+
+        // Lazily open NVMe DB if transitioning from all-resident baseline.
+        if self.db.is_none() {
+            self.db = Some(Qwen4ExpertDatabase::open_with_layout(
+                self.layout,
+                self.num_layers,
+                self.num_experts,
+                &self.stide_path,
+            )?);
+        }
+
+        // 1. Rank ONLY currently VRAM-resident experts: keep top-8 per layer + hottest globally.
+        let mut by_layer: Vec<Vec<(f32, f64, usize, usize)>> = vec![Vec::new(); self.num_layers];
+        for (slot, owner) in self.vram_slot_owner.iter().take(cur_vram_cap).enumerate() {
+            if let Some((l, e)) = *owner {
+                by_layer[l].push((self.heat[l][e], self.priors_weights[l][e], e, slot));
+            }
+        }
+        let mut keep_mask = vec![false; cur_vram_cap];
+        let mut keep_count = 0usize;
+        let mut rest: Vec<(f32, f64, usize)> = Vec::with_capacity(cur_vram_cap);
+        for l in 0..self.num_layers {
+            by_layer[l].sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+            for (rank, &(h, pw, _e, slot)) in by_layer[l].iter().enumerate() {
+                if rank < 8 && keep_count < new_vram_cap {
+                    keep_mask[slot] = true;
+                    keep_count += 1;
+                } else {
+                    rest.push((h, pw, slot));
+                }
+            }
+        }
+        rest.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+        for &(_, _, slot) in &rest {
+            if keep_count >= new_vram_cap {
+                break;
+            }
+            keep_mask[slot] = true;
+            keep_count += 1;
+        }
+
+        // Partition slots into low_evict, free_low_slots, tail_keep, tail_evict.
+        let mut low_evict: Vec<(usize, usize, usize)> = Vec::new(); // (l, e, slot)
+        let mut free_low_slots: Vec<usize> = Vec::new();
+        for slot in 0..new_vram_cap {
+            if !keep_mask[slot] {
+                if let Some((l, e)) = self.vram_slot_owner[slot] {
+                    low_evict.push((l, e, slot));
+                }
+                free_low_slots.push(slot);
+            }
+        }
+        let mut tail_keep: Vec<(usize, usize, usize)> = Vec::new(); // (l, e, src_slot)
+        let mut tail_evict: Vec<(usize, usize, usize)> = Vec::new(); // (l, e, src_slot)
+        for slot in new_vram_cap..cur_vram_cap {
+            if let Some((l, e)) = self.vram_slot_owner[slot] {
+                if keep_mask[slot] {
+                    tail_keep.push((l, e, slot));
+                } else {
+                    tail_evict.push((l, e, slot));
+                }
+            }
+        }
+        debug_assert!(free_low_slots.len() >= tail_keep.len());
+
+        // 2. Ensure Tier-1 RAM capacity for evicted experts (unless all_ram_backed already holds them).
+        let t_ram = std::time::Instant::now();
+        if !self.all_ram_backed {
+            let overflow = total_experts.saturating_sub(new_vram_cap);
+            self.ensure_ram_tier_capacity(overflow)?;
+        }
+        let ram_alloc_ms = t_ram.elapsed().as_secs_f64() * 1000.0;
+
+        let mut free_ram_slots: Vec<usize> = if self.all_ram_backed {
+            Vec::new()
+        } else {
+            self.ram_slot_owner
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| o.is_none().then_some(i))
+                .collect()
+        };
+
+        let t_dma = std::time::Instant::now();
+        let slab_bytes = self.slab_bytes;
+
+        // Helper closure-style flush for pageable D2H staging (only used if pinned RAM ran out).
+        let mut pageable_batch: Vec<(usize, usize)> = Vec::new(); // (dma_idx, pageable_slot)
+        let flush_pageable = |this: &mut Self, batch: &mut Vec<(usize, usize)>| -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            this.backend.sync_stream(this.copy_stream)?;
+            unsafe {
+                let src = this.backend.pinned_as_mut_slice(this.dma_pinned)?;
+                for &(di, pi) in batch.iter() {
+                    this.ram_pageable[pi * slab_bytes..(pi + 1) * slab_bytes]
+                        .copy_from_slice(&src[di * slab_bytes..(di + 1) * slab_bytes]);
+                }
+            }
+            batch.clear();
+            Ok(())
+        };
+
+        // 3a. Evict LOW slots FIRST via D2H on `copy_stream` (before Step 3b overwrites them via D2D!).
+        let mut d2h_count = 0usize;
+        for &(l, e, old_slot) in &low_evict {
+            self.slot_tables_host[l][e] = MISSING_SLOT;
+            self.vram_slot_owner[old_slot] = None;
+            if self.all_ram_backed {
+                let rb = self.ram_backing[l][e];
+                self.tier_map[l][e] = if rb != MISSING_SLOT {
+                    ExpertTier::RamWarm(rb as usize)
+                } else {
+                    ExpertTier::NvmeCold
+                };
+            } else if let Some(rslot) = free_ram_slots.pop() {
+                if let Some((pb, si)) = self.pinned_ram_loc(rslot) {
+                    self.backend.memcpy_d2h_async(
+                        pb,
+                        si * slab_bytes,
+                        self.expert_pool,
+                        old_slot * slab_bytes,
+                        slab_bytes,
+                        self.copy_stream,
+                    )?;
+                } else {
+                    if pageable_batch.len() >= self.dma_pinned_slots {
+                        flush_pageable(self, &mut pageable_batch)?;
+                    }
+                    let di = pageable_batch.len();
+                    self.backend.memcpy_d2h_async(
+                        self.dma_pinned,
+                        di * slab_bytes,
+                        self.expert_pool,
+                        old_slot * slab_bytes,
+                        slab_bytes,
+                        self.copy_stream,
+                    )?;
+                    pageable_batch.push((di, rslot - self.ram_pinned_cap));
+                }
+                d2h_count += 1;
+                self.ram_slot_owner[rslot] = Some((l, e));
+                self.tier_map[l][e] = ExpertTier::RamWarm(rslot);
+            } else {
+                self.tier_map[l][e] = ExpertTier::NvmeCold;
+            }
+        }
+        flush_pageable(self, &mut pageable_batch)?;
+
+        // 3b. Compact TAIL KEEP experts into vacated LOW slots via D2D on the SAME `copy_stream`
+        // (FIFO ordered strictly after 3a's D2H reads of those low slots!).
+        let d2d_count = tail_keep.len();
+        for (&dst_slot, &(l, e, src_slot)) in free_low_slots.iter().zip(tail_keep.iter()) {
+            self.backend.memcpy_d2d_async(
+                self.expert_pool,
+                dst_slot * slab_bytes,
+                self.expert_pool,
+                src_slot * slab_bytes,
+                slab_bytes,
+                self.copy_stream,
+            )?;
+            self.vram_slot_owner[dst_slot] = Some((l, e));
+            self.slot_tables_host[l][e] = dst_slot as u32;
+            self.tier_map[l][e] = ExpertTier::VramResident(dst_slot as u32);
+        }
+
+        // 3c. Evict TAIL EVICT experts via D2H on `copy_stream`.
+        for &(l, e, old_slot) in &tail_evict {
+            self.slot_tables_host[l][e] = MISSING_SLOT;
+            if self.all_ram_backed {
+                let rb = self.ram_backing[l][e];
+                self.tier_map[l][e] = if rb != MISSING_SLOT {
+                    ExpertTier::RamWarm(rb as usize)
+                } else {
+                    ExpertTier::NvmeCold
+                };
+            } else if let Some(rslot) = free_ram_slots.pop() {
+                if let Some((pb, si)) = self.pinned_ram_loc(rslot) {
+                    self.backend.memcpy_d2h_async(
+                        pb,
+                        si * slab_bytes,
+                        self.expert_pool,
+                        old_slot * slab_bytes,
+                        slab_bytes,
+                        self.copy_stream,
+                    )?;
+                } else {
+                    if pageable_batch.len() >= self.dma_pinned_slots {
+                        flush_pageable(self, &mut pageable_batch)?;
+                    }
+                    let di = pageable_batch.len();
+                    self.backend.memcpy_d2h_async(
+                        self.dma_pinned,
+                        di * slab_bytes,
+                        self.expert_pool,
+                        old_slot * slab_bytes,
+                        slab_bytes,
+                        self.copy_stream,
+                    )?;
+                    pageable_batch.push((di, rslot - self.ram_pinned_cap));
+                }
+                d2h_count += 1;
+                self.ram_slot_owner[rslot] = Some((l, e));
+                self.tier_map[l][e] = ExpertTier::RamWarm(rslot);
+            } else {
+                self.tier_map[l][e] = ExpertTier::NvmeCold;
+            }
+        }
+        flush_pageable(self, &mut pageable_batch)?;
+        self.backend.sync_stream(self.copy_stream)?;
+        let dma_ms = t_dma.elapsed().as_secs_f64() * 1000.0;
+
+        // 4. Unmap & release ONLY tail VMM chunks past `(new_vram_cap + new_ring_cap) * slab_bytes`!
+        let t_unmap = std::time::Instant::now();
+        let needed_bytes = (new_vram_cap + new_ring_cap) * slab_bytes;
+        let mapped_bytes = if let Some(ref mut vmm) = self.vmm_pool {
+            let needed_chunks = needed_bytes.div_ceil(vmm.chunk_bytes);
+            while vmm.handles.len() > needed_chunks {
+                if let Some(h) = vmm.handles.pop() {
+                    let idx = vmm.handles.len();
+                    self.backend.vmm_unmap(
+                        self.expert_pool,
+                        idx * vmm.chunk_bytes,
+                        vmm.chunk_bytes,
+                    )?;
+                    self.backend.vmm_release(h)?;
+                }
+            }
+            vmm.handles.len() * vmm.chunk_bytes
+        } else {
+            needed_bytes
+        };
+        let unmap_ms = t_unmap.elapsed().as_secs_f64() * 1000.0;
+
+        self.vram_cap = new_vram_cap;
+        self.ring_cap = new_ring_cap;
+        self.all_resident = false;
+        self.vram_slot_owner.truncate(new_vram_cap);
+        self.vram_bytes = mapped_bytes + self.num_layers * self.num_experts * 4;
+        self.upload_slot_tables_and_sync_doorbell()?;
+
+        eprintln!(
+            "[qwen4-tide] Fast VMM shrink {} -> {} slots ({:.2} GiB): ram_alloc={:.0} ms, d2h={} + d2d={} ({:.0} ms), unmap={:.1} ms, total={:.0} ms",
+            cur_vram_cap,
+            new_vram_cap,
+            mapped_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            ram_alloc_ms,
+            d2h_count,
+            d2d_count,
+            dma_ms,
+            unmap_ms,
+            t_total.elapsed().as_secs_f64() * 1000.0,
+        );
+        Ok(())
+    }
+
+    /// Fast in-place VMM regrow (`new_vram_cap > self.vram_cap`):
+    /// 1. Keeps all existing VRAM residents untouched in `[0..cur_vram_cap)`.
+    /// 2. Maps only new tail VMM physical chunks (graceful stop on OOM).
+    /// 3. H2D-DMAs the hottest Tier-1 RAM experts straight into new slots (0 NVMe reads when warm!).
+    fn grow_pool_in_place(&mut self, compute_stream: Stream, target_vram_cap: usize) -> Result<()> {
+        let t_total = std::time::Instant::now();
+        self.backend.sync_stream(compute_stream)?;
+        self.backend.sync_stream(self.copy_stream)?;
+        self.adapt_in_flight = false;
+
+        let total_experts = self.num_layers * self.num_experts;
+        let cur_vram_cap = self.vram_cap;
+        let slab_bytes = self.slab_bytes;
+        let ring_default = self.cfg_rescue_ring_slots.max(16);
+
+        let target_all_res = target_vram_cap >= total_experts;
+        let target_ring = if target_all_res { 0 } else { ring_default };
+        let needed_bytes = (target_vram_cap + target_ring) * slab_bytes;
+
+        // 1. Map new tail VMM chunks.
+        let t_map = std::time::Instant::now();
+        let (mapped_bytes, actual_vram_cap, actual_ring_cap, actual_all_res) =
+            if let Some(ref mut vmm) = self.vmm_pool {
+                let target_chunks = needed_bytes.div_ceil(vmm.chunk_bytes);
+                let mut oom = false;
+                while vmm.handles.len() < target_chunks {
+                    let idx = vmm.handles.len();
+                    match self.backend.vmm_create(vmm.chunk_bytes) {
+                        Ok(h) => {
+                            if let Err(e) =
+                                self.backend.vmm_map(self.expert_pool, idx * vmm.chunk_bytes, h)
+                            {
+                                let _ = self.backend.vmm_release(h);
+                                return Err(e);
+                            }
+                            vmm.handles.push(h);
+                        }
+                        Err(_) => {
+                            oom = true;
+                            break;
+                        }
+                    }
+                }
+                let mb = vmm.handles.len() * vmm.chunk_bytes;
+                let max_slots = mb / slab_bytes;
+                if !oom && target_all_res && max_slots >= total_experts {
+                    (mb, total_experts, 0usize, true)
+                } else {
+                    let cap = max_slots
+                        .saturating_sub(ring_default)
+                        .min(target_vram_cap)
+                        .max(cur_vram_cap);
+                    (mb, cap, ring_default, false)
+                }
+            } else {
+                return Ok(());
+            };
+        let map_ms = t_map.elapsed().as_secs_f64() * 1000.0;
+
+        if actual_vram_cap <= cur_vram_cap {
+            return Ok(());
+        }
+
+        // 2. Collect free VRAM slots in `[0..actual_vram_cap)` and rank non-VRAM experts (RAM first!).
+        self.vram_slot_owner.resize(actual_vram_cap, None);
+        let free_vslots: Vec<usize> = self
+            .vram_slot_owner
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| o.is_none().then_some(i))
+            .collect();
+
+        let mut ram_cands: Vec<(f32, f64, usize, usize, usize)> = Vec::new(); // (heat, prior, l, e, rslot)
+        let mut nvme_cands: Vec<(f32, f64, usize, usize)> = Vec::new();
+        for l in 0..self.num_layers {
+            for e in 0..self.num_experts {
+                match self.tier_map[l][e] {
+                    ExpertTier::VramResident(_) => {}
+                    ExpertTier::RamWarm(rslot) => {
+                        ram_cands.push((self.heat[l][e], self.priors_weights[l][e], l, e, rslot));
+                    }
+                    ExpertTier::NvmeCold => {
+                        nvme_cands.push((self.heat[l][e], self.priors_weights[l][e], l, e));
+                    }
+                }
+            }
+        }
+        ram_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+
+        let t_dma = std::time::Instant::now();
+        let mut dma_used = 0usize;
+        let mut h2d_count = 0usize;
+        let mut v_idx = 0usize;
+        for &(_, _, l, e, rslot) in &ram_cands {
+            if v_idx >= free_vslots.len() {
+                break;
+            }
+            let vslot = free_vslots[v_idx];
+            v_idx += 1;
+            self.dma_ram_slot_to_vram(
+                rslot,
+                vslot * slab_bytes,
+                &mut dma_used,
+                self.copy_stream,
+            )?;
+            if !self.all_ram_backed {
+                self.ram_slot_owner[rslot] = None;
+            }
+            self.vram_slot_owner[vslot] = Some((l, e));
+            self.slot_tables_host[l][e] = vslot as u32;
+            self.tier_map[l][e] = ExpertTier::VramResident(vslot as u32);
+            h2d_count += 1;
+        }
+        self.backend.sync_stream(self.copy_stream)?;
+
+        // Fallback: if VRAM grew beyond what Tier-1 RAM held, fill remaining slots from NVMe.
+        let mut disk_count = 0usize;
+        if v_idx < free_vslots.len() && !nvme_cands.is_empty() {
+            nvme_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+            let need = (free_vslots.len() - v_idx).min(nvme_cands.len());
+            let mut from_disk: Vec<(usize, usize)> = nvme_cands[..need]
+                .iter()
+                .map(|&(_, _, l, e)| (l, e))
+                .collect();
+            from_disk.sort_unstable();
+
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            let mut bulk_file = std::fs::File::open(&self.stide_path)?;
+            let mut toc_hdr = vec![0u8; 16 + total_experts * 16];
+            bulk_file.read_exact(&mut toc_hdr)?;
+            let slab_offset = |layer: usize, exp: usize| -> u64 {
+                let idx = layer * self.num_experts + exp;
+                let o = 16 + idx * 16;
+                u64::from_le_bytes(toc_hdr[o..o + 8].try_into().unwrap())
+            };
+            let mut cur_off = toc_hdr.len() as u64;
+            for chunk in from_disk.chunks(self.dma_pinned_slots) {
+                unsafe {
+                    let dst_all = self.backend.pinned_as_mut_slice(self.dma_pinned)?;
+                    for (k, &(l, e)) in chunk.iter().enumerate() {
+                        let off = slab_offset(l, e);
+                        if cur_off != off {
+                            bulk_file.seek(SeekFrom::Start(off))?;
+                            cur_off = off;
+                        }
+                        bulk_file.read_exact(&mut dst_all[k * slab_bytes..(k + 1) * slab_bytes])?;
+                        cur_off += slab_bytes as u64;
+                    }
+                }
+                for (k, &(l, e)) in chunk.iter().enumerate() {
+                    let vslot = free_vslots[v_idx];
+                    v_idx += 1;
+                    self.backend.memcpy_h2d_async(
+                        self.expert_pool,
+                        vslot * slab_bytes,
+                        self.dma_pinned,
+                        k * slab_bytes,
+                        slab_bytes,
+                        self.copy_stream,
+                    )?;
+                    self.vram_slot_owner[vslot] = Some((l, e));
+                    self.slot_tables_host[l][e] = vslot as u32;
+                    self.tier_map[l][e] = ExpertTier::VramResident(vslot as u32);
+                    disk_count += 1;
+                }
+                self.backend.sync_stream(self.copy_stream)?;
+            }
+        }
+        let dma_ms = t_dma.elapsed().as_secs_f64() * 1000.0;
+
+        self.vram_cap = actual_vram_cap;
+        self.ring_cap = actual_ring_cap;
+        self.all_resident = actual_all_res;
+        self.vram_bytes = mapped_bytes + self.num_layers * self.num_experts * 4;
+        self.upload_slot_tables_and_sync_doorbell()?;
+
+        eprintln!(
+            "[qwen4-tide] Fast VMM regrow {} -> {} slots ({:.2} GiB): map={:.1} ms, h2d={} + nvme={} ({:.0} ms), total={:.0} ms",
+            cur_vram_cap,
+            actual_vram_cap,
+            mapped_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            map_ms,
+            h2d_count,
+            disk_count,
+            dma_ms,
+            t_total.elapsed().as_secs_f64() * 1000.0,
+        );
+        Ok(())
+    }
+
     /// Captures a host-only `ExpertMap` snapshot for `GET /v1/expert-map`.
     pub fn snapshot_expert_map(
         &self,
@@ -3632,6 +4389,16 @@ impl<B: ComputeBackend> Drop for Qwen4TidePager<B> {
         let _ = self.backend.destroy_event(self.prefill_dma_events[0]);
         let _ = self.backend.destroy_event(self.prefill_dma_events[1]);
         if self.expert_pool.id != 0 {
+            if let Some(vmm) = self.vmm_pool.take() {
+                for (idx, h) in vmm.handles.into_iter().enumerate().rev() {
+                    let _ = self.backend.vmm_unmap(
+                        self.expert_pool,
+                        idx * vmm.chunk_bytes,
+                        vmm.chunk_bytes,
+                    );
+                    let _ = self.backend.vmm_release(h);
+                }
+            }
             let _ = self.backend.free_device(self.expert_pool);
         }
         for &b in &self.slot_tables_gpu {

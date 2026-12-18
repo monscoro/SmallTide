@@ -748,13 +748,28 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             .unwrap_or(0);
 
         let t0 = std::time::Instant::now();
-        // 1. Release expert pool first (Windows WDDM allocation-order invariant & zero peak VRAM spike).
-        let ranked = self.pager.release_pool_for_resize(self.compute_stream)?;
-        // 2. Resize shared FP8 KV pool buffers (stages live pages, frees old, allocates new, restores).
-        self.kv_pool
-            .resize_buffers(new_pages, live_pages_bound, self.compute_stream)?;
-        // 3. Reallocate expert pool at new capacity & refill hottest experts.
-        self.pager.restore_pool_after_resize(new_vram_cap, &ranked)?;
+        // Drain any asynchronous speculative rollback before resizing KV or unmapping expert VMM chunks.
+        self.join_pending_rollback()?;
+        self.backend.sync_stream(self.rollback_stream)?;
+        if self.pager.supports_fast_vmm_resize() {
+            if new_vram_cap < cur_vram_cap {
+                // Shrink tail VMM expert chunks in-place first so KV growth has zero peak VRAM spike.
+                self.pager.resize_pool_fast(self.compute_stream, new_vram_cap)?;
+                self.kv_pool
+                    .resize_buffers(new_pages, live_pages_bound, self.compute_stream)?;
+            } else {
+                // Shrink KV pool first to free VRAM, then regrow tail VMM expert chunks in-place.
+                self.kv_pool
+                    .resize_buffers(new_pages, live_pages_bound, self.compute_stream)?;
+                self.pager.resize_pool_fast(self.compute_stream, new_vram_cap)?;
+            }
+        } else {
+            // Fallback (non-VMM): release expert pool first, resize KV, then restore expert pool.
+            let ranked = self.pager.release_pool_for_resize(self.compute_stream)?;
+            self.kv_pool
+                .resize_buffers(new_pages, live_pages_bound, self.compute_stream)?;
+            self.pager.restore_pool_after_resize(new_vram_cap, &ranked)?;
+        }
 
         eprintln!(
             "[qwen4-kv-elastic] {} KV pool: {} -> {} pages ({} -> {} tok, {:.0} -> {:.0} MiB), experts {} -> {} ({:.0} ms)",
@@ -878,8 +893,9 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 return Ok(false);
             }
             let t0 = std::time::Instant::now();
-            let ranked = self.pager.release_pool_for_resize(self.compute_stream)?;
-            self.pager.restore_pool_after_resize(new_vram_cap, &ranked)?;
+            self.join_pending_rollback()?;
+            self.backend.sync_stream(self.rollback_stream)?;
+            self.pager.resize_pool_fast(self.compute_stream, new_vram_cap)?;
             self.vram_pressure.over_since = None;
             self.vram_pressure.shrinks += 1;
             eprintln!(
@@ -943,8 +959,9 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         }
 
         let t0 = std::time::Instant::now();
-        let ranked = self.pager.release_pool_for_resize(self.compute_stream)?;
-        self.pager.restore_pool_after_resize(new_vram_cap, &ranked)?;
+        self.join_pending_rollback()?;
+        self.backend.sync_stream(self.rollback_stream)?;
+        self.pager.resize_pool_fast(self.compute_stream, new_vram_cap)?;
         self.vram_pressure.clear_since = None;
         self.vram_pressure.regrows += 1;
         eprintln!(
@@ -1131,7 +1148,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             self.backend
                 .memcpy_d2h_sync(dst, self.sc.logits, 0, self.compute_stream)?;
             // Seed adaptive usage counts from prompt routing histogram and promote hottest prompt experts.
-            let _ = self.pager.on_prompt_finished(self.compute_stream);
+            self.pager.on_prompt_finished(self.compute_stream)?;
             Ok(Some(&self.logits_host))
         } else {
             Ok(None)
@@ -2472,6 +2489,11 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
     }
 
     pub fn adaptive_rebalance(&mut self, max_swaps: usize) -> Result<Qwen4BulkRebalanceReport> {
+        if self.pager.doorbell_enabled() || self.pager.cpu_miss_enabled() {
+            return self
+                .pager
+                .adaptive_global_rebalance_fast(max_swaps, 0.85, self.compute_stream);
+        }
         self.pager
             .adaptive_bulk_rebalance(max_swaps, 1.25, 0.85, self.copy_stream)
     }

@@ -97,25 +97,51 @@ extern "C" __global__ void smalltide_tsuki_logits_logp_ent_top64_f32(
 
     if (need_top64 == 0u || out_top_ids == nullptr || out_top_probs == nullptr) return;
 
-    // Pass 3: collect all active tokens with v > row_max - 12.0 into shared buffer (max 256)
+    // Pass 3: exact top-64 among tokens with v > row_max - 12.0. An unsure row can have thousands of
+    // them, so a histogram of the distance to the max first finds the bin where the count reaches 64.
+    // Bins nearer than it (fewer than 64 tokens) are stored first, then that bin; only near-ties inside
+    // the last bin (0.047 wide) can be dropped when the buffer of 256 is full.
     __shared__ uint32_t s_cnt;
     __shared__ uint32_t s_ids[256];
     __shared__ float s_vals[256];
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_cut;
+    s_hist[tid] = 0u;   // blockDim.x == 256
     if (tid == 0u) s_cnt = 0u;
     __syncthreads();
 
-    float thresh = row_max - 12.0f;
+    const float bins_per_logit = 256.0f / 12.0f;
     for (uint32_t i = tid; i < vocab; i += blockDim.x) {
-        float v = row[i];
-        if (v > thresh) {
-            uint32_t pos = atomicAdd(&s_cnt, 1u);
-            if (pos < 256u) {
-                s_ids[pos] = i;
-                s_vals[pos] = v;
-            }
-        }
+        float d = (row_max - row[i]) * bins_per_logit;
+        if (d < 256.0f) atomicAdd(&s_hist[static_cast<uint32_t>(d)], 1u);
     }
     __syncthreads();
+    if (tid == 0u) {
+        uint32_t cum = 0u, cut = 0u;
+        for (; cut < 255u; ++cut) {
+            cum += s_hist[cut];
+            if (cum >= 64u) break;
+        }
+        s_cut = cut;
+    }
+    __syncthreads();
+    const uint32_t cut = s_cut;
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        for (uint32_t i = tid; i < vocab; i += blockDim.x) {
+            float v = row[i];
+            float d = (row_max - v) * bins_per_logit;
+            if (!(d < 256.0f)) continue;
+            uint32_t bin = static_cast<uint32_t>(d);
+            if (pass == 0u ? (bin < cut) : (bin == cut)) {
+                uint32_t pos = atomicAdd(&s_cnt, 1u);
+                if (pos < 256u) {
+                    s_ids[pos] = i;
+                    s_vals[pos] = v;
+                }
+            }
+        }
+        __syncthreads();
+    }
 
     // Thread 0 selects up to 64 largest candidates (typically 3..40 pass threshold!)
     if (tid == 0u) {
@@ -1004,4 +1030,104 @@ extern "C" __global__ void smalltide_tsuki_axpy_f32(
 ) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = fmaf(a, x[i], y[i]);
+}
+
+// ---------------------------------------------------------------------------
+// Tsuki `--attn-query-targets` (Inkling-2-Mini): VJP of "scale -> per-head L2 clip -> tau -> softmax
+// attention" w.r.t. the raw `wq` output, with the K / V cache, the relative bias and the sinks fixed.
+//    u  [rows, n_q_heads, 128] = cotangent of the attention output before the output gate
+//    dq [rows, n_q_heads, 128] = cotangent of the raw query
+// One block = one (query head, row); 4 warps share the keys, lane = 4 of the 128 dims.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void smalltide_inkling2_query_vjp_f32(
+    float* __restrict__ dq, const float* __restrict__ u, const float* __restrict__ q_raw,
+    const float* __restrict__ q_scale, const uint8_t* __restrict__ k_cache, const float* __restrict__ k_scales,
+    const uint8_t* __restrict__ v_cache, const float* __restrict__ v_scales, const float* __restrict__ rel_table,
+    const float* __restrict__ sinks, const uint32_t* __restrict__ page_table, uint32_t n_q_heads,
+    uint32_t n_kv_heads, uint32_t max_seq, uint32_t window, uint32_t pos0, uint32_t rel_extent,
+    float inv_sqrt_d, uint32_t v_q4, float threshold, float tau_alpha, float tau_floor
+) {
+    uint32_t qh = blockIdx.x, t = blockIdx.y;
+    if (qh >= n_q_heads) return;
+    uint32_t kvh = qh / (n_q_heads / n_kv_heads);
+    uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    uint32_t p = pos0 + t;
+    uint32_t k_start = (window != 0u && p + 1u > window) ? (p + 1u - window) : 0u;
+    const size_t row = (static_cast<size_t>(t) * n_q_heads + qh) * 128u;
+
+    // Same clip + tau as `smalltide_head_l2_clip_rows_f32`.
+    float4 sc4 = reinterpret_cast<const float4*>(q_scale + static_cast<size_t>(qh) * 128u)[lane];
+    float4 v4 = reinterpret_cast<const float4*>(q_raw + row)[lane];
+    v4.x *= sc4.x; v4.y *= sc4.y; v4.z *= sc4.z; v4.w *= sc4.w;
+    float nrm = sqrtf(wave32_sum(v4.x * v4.x + v4.y * v4.y + v4.z * v4.z + v4.w * v4.w));
+    float clip = threshold / (nrm + 1e-6f);
+    bool clipped = clip < 1.0f;
+    float f = clipped ? clip : 1.0f;
+    if (tau_alpha != 0.0f) f *= 1.0f + tau_alpha * logf(fmaxf((static_cast<float>(p) + 1.0f) / tau_floor, 1.0f));
+    float4 u4 = reinterpret_cast<const float4*>(u + row)[lane];
+
+    const float LOG2E = 1.4426950408889634f;
+    const uint8_t* kb = k_cache + static_cast<size_t>(kvh) * 128u;
+    const uint8_t* vb = v_cache + static_cast<size_t>(kvh) * 128u;
+    const size_t kv_stride = static_cast<size_t>(n_kv_heads) * 128u;
+    const float* rel = (rel_table != nullptr) ? rel_table + (static_cast<size_t>(t) * n_q_heads + qh) * rel_extent : nullptr;
+    float m = -1e30f, l = 0.0f, sa = 0.0f;
+    float4 spk = make_float4(0, 0, 0, 0), spa = make_float4(0, 0, 0, 0);
+    for (uint32_t kp = k_start + warp; kp <= p; kp += 4u) {
+        uint32_t slot = kv_phys(page_table, (window != 0u) ? (kp % max_seq) : kp);
+        uint32_t dist = p - kp;
+        size_t si = static_cast<size_t>(slot) * n_kv_heads + kvh;
+        float4 k4 = decode_fp8x4(reinterpret_cast<const uint32_t*>(kb + static_cast<size_t>(slot) * kv_stride)[lane]);
+        float ks = k_scales[si] * inv_sqrt_d;
+        k4.x *= ks; k4.y *= ks; k4.z *= ks; k4.w *= ks;
+        float4 vv;
+        if (v_q4 != 0u) {
+            vv = kv_load_v_q4(v_cache, v_scales, si, lane);
+        } else {
+            vv = decode_fp8x4(reinterpret_cast<const uint32_t*>(vb + static_cast<size_t>(slot) * kv_stride)[lane]);
+            float vs = v_scales[si];
+            vv.x *= vs; vv.y *= vs; vv.z *= vs; vv.w *= vs;
+        }
+        float dots = wave32_sum(k4.x * v4.x + k4.y * v4.y + k4.z * v4.z + k4.w * v4.w) * f;
+        float a = wave32_sum(u4.x * vv.x + u4.y * vv.y + u4.z * vv.z + u4.w * vv.w);
+        float sc = (dots + ((rel != nullptr && dist < rel_extent) ? rel[dist] : 0.0f)) * LOG2E;
+        float mn = fmaxf(m, sc);
+        float al = exp2f(m - mn), pr = exp2f(sc - mn), pa = pr * a;
+        l = l * al + pr; sa = sa * al + pa; m = mn;
+        spk.x = fmaf(k4.x, pr, spk.x * al); spk.y = fmaf(k4.y, pr, spk.y * al);
+        spk.z = fmaf(k4.z, pr, spk.z * al); spk.w = fmaf(k4.w, pr, spk.w * al);
+        spa.x = fmaf(k4.x, pa, spa.x * al); spa.y = fmaf(k4.y, pa, spa.y * al);
+        spa.z = fmaf(k4.z, pa, spa.z * al); spa.w = fmaf(k4.w, pa, spa.w * al);
+    }
+    __shared__ float s_m[4], s_l[4], s_a[4];
+    __shared__ float4 s_k[4][32], s_p[4][32];
+    if (lane == 0u) { s_m[warp] = m; s_l[warp] = l; s_a[warp] = sa; }
+    s_k[warp][lane] = spk;
+    s_p[warp][lane] = spa;
+    __syncthreads();
+    if (warp != 0u) return;
+    // The sink is one more softmax entry with K = 0 and V = 0: it only adds to the denominator.
+    float sink = (sinks != nullptr) ? sinks[static_cast<size_t>(t) * n_q_heads + qh] * LOG2E : -1e30f;
+    float mb = sink;
+    for (uint32_t w = 0u; w < 4u; ++w) if (s_l[w] > 0.0f) mb = fmaxf(mb, s_m[w]);
+    float lb = (sinks != nullptr) ? exp2f(sink - mb) : 0.0f, ab = 0.0f;
+    float4 kk = make_float4(0, 0, 0, 0), pk = make_float4(0, 0, 0, 0);
+    for (uint32_t w = 0u; w < 4u; ++w) {
+        if (!(s_l[w] > 0.0f)) continue;
+        float e = exp2f(s_m[w] - mb);
+        lb += s_l[w] * e; ab += s_a[w] * e;
+        float4 a4 = s_k[w][lane], b4 = s_p[w][lane];
+        kk.x = fmaf(a4.x, e, kk.x); kk.y = fmaf(a4.y, e, kk.y); kk.z = fmaf(a4.z, e, kk.z); kk.w = fmaf(a4.w, e, kk.w);
+        pk.x = fmaf(b4.x, e, pk.x); pk.y = fmaf(b4.y, e, pk.y); pk.z = fmaf(b4.z, e, pk.z); pk.w = fmaf(b4.w, e, pk.w);
+    }
+    float inv = (lb > 1e-30f) ? 1.0f / lb : 0.0f;
+    float am = ab * inv;
+    float4 g = make_float4((pk.x - am * kk.x) * inv, (pk.y - am * kk.y) * inv, (pk.z - am * kk.z) * inv, (pk.w - am * kk.w) * inv);
+    // d(clip)/dv = f (I - v v^T / (n (n + eps))) while the clip is active, f I otherwise.
+    float back = 0.0f;
+    if (clipped) back = wave32_sum(g.x * v4.x + g.y * v4.y + g.z * v4.z + g.w * v4.w) / (nrm * (nrm + 1e-6f));
+    float4 out;
+    out.x = f * (g.x - back * v4.x) * sc4.x; out.y = f * (g.y - back * v4.y) * sc4.y;
+    out.z = f * (g.z - back * v4.z) * sc4.z; out.w = f * (g.w - back * v4.w) * sc4.w;
+    reinterpret_cast<float4*>(dq + row)[lane] = out;
 }

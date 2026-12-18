@@ -78,8 +78,10 @@ pub type FnHipMemCreate = unsafe extern "C" fn(*mut *mut c_void, usize, *const H
 pub type FnHipMemMap = unsafe extern "C" fn(*mut c_void, usize, usize, *mut c_void, u64) -> HipError;
 pub type FnHipMemSetAccess = unsafe extern "C" fn(*mut c_void, usize, *const HipMemAccessDesc, usize) -> HipError;
 pub type FnHipMemUnmap = unsafe extern "C" fn(*mut c_void, usize) -> HipError;
+pub type FnHipMemRelease = unsafe extern "C" fn(*mut c_void) -> HipError;
+pub type FnHipMemAddressFree = unsafe extern "C" fn(*mut c_void, usize) -> HipError;
 
-/// Optional virtual-memory entry points (paged KV); all present or the set is `None`.
+/// Optional virtual-memory entry points (paged KV / VMM expert pools); all core fns present or `None`.
 #[derive(Clone, Copy)]
 pub struct HipVmm {
     pub granularity: FnHipMemGetAllocationGranularity,
@@ -88,6 +90,8 @@ pub struct HipVmm {
     pub map: FnHipMemMap,
     pub set_access: FnHipMemSetAccess,
     pub unmap: FnHipMemUnmap,
+    pub release: Option<FnHipMemRelease>,
+    pub address_free: Option<FnHipMemAddressFree>,
 }
 type FnHipEventElapsedTime = unsafe extern "C" fn(*mut f32, HipEvent, HipEvent) -> HipError;
 type FnHipMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> HipError;
@@ -516,6 +520,8 @@ impl HipRuntime {
                         map: *lib.get::<FnHipMemMap>(b"hipMemMap\0").ok()?,
                         set_access: *lib.get::<FnHipMemSetAccess>(b"hipMemSetAccess\0").ok()?,
                         unmap: *lib.get::<FnHipMemUnmap>(b"hipMemUnmap\0").ok()?,
+                        release: lib.get::<FnHipMemRelease>(b"hipMemRelease\0").ok().map(|f| *f),
+                        address_free: lib.get::<FnHipMemAddressFree>(b"hipMemAddressFree\0").ok().map(|f| *f),
                     })
                 })()
             },
