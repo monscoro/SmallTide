@@ -450,13 +450,18 @@ fn nemochonk_wide_residual_and_clamped_relu2_and_mtp_parity() {
 
 #[test]
 fn nemochonk_gdp_kernels_parity() {
+    check_gdp_rows(4);
+    // Odd-sized prefill exercises the tail of the unrolled recurrence.
+    check_gdp_rows(65);
+}
+
+fn check_gdp_rows(rows: usize) {
     let Ok(b) = CudaBackend::new(0) else { return; };
     let stream = b.create_stream(QueueKind::Compute).unwrap();
     let h = 24usize;
     let p = 3usize;
     let dk = 128usize;
     let dv = 64usize;
-    let rows = 4usize;
     let qkv_stride = h * dk + h * p * dk + h * p * dv; // 16896
 
     let state_init: Vec<f32> = (0..h * dv * dk).map(|i| (((i * 29 + 3) % 199) as f32 - 99.0) * 0.005).collect();
@@ -1071,7 +1076,7 @@ fn nemochonk_router_doorbell_and_mxfp4_moe_parity() {
     let d_pool = b.alloc_device(h_pool.len()).unwrap();
     upload(&b, d_pool, &h_pool, stream);
 
-    let max_m_rows = 32usize;
+    let max_m_rows = 129usize;
     let d_mid = b.alloc_device(max_m_rows * top_k * inter * 4).unwrap();
     let d_tmp = b.alloc_device(max_m_rows * top_k * hidden * 4).unwrap();
     let d_zin = b.alloc_device(max_m_rows * hidden * 4).unwrap();
@@ -1093,7 +1098,7 @@ fn nemochonk_router_doorbell_and_mxfp4_moe_parity() {
     };
 
     // Test rows=1 (np==1), rows=4 (2<=np<=8 + partial miss renorm), rows=32 (np>8 + extra_blocks)
-    for &(rows, test_partial_renorm) in &[(1usize, false), (4usize, true), (32usize, false)] {
+    for &(rows, test_partial_renorm) in &[(1usize, false), (4usize, true), (32usize, false), (max_m_rows, false)] {
         let mut sl_h = vec![0xFFFF_FFFFu32; 512];
         for e in 0..8 {
             sl_h[e] = e as u32;
@@ -1326,7 +1331,7 @@ fn nemochonk_router_doorbell_and_mxfp4_moe_parity() {
         );
     }
 
-    for &rows in &[1usize, 4usize, 32usize] {
+    for &rows in &[1usize, 4usize, 32usize, max_m_rows] {
         let mut sl_h = vec![0xFFFF_FFFFu32; 512];
         for e in 0..8 {
             sl_h[e] = e as u32;

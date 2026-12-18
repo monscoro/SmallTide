@@ -448,6 +448,7 @@ struct KernelTable {
     nemochonk_wide_write_f32: Option<CuFunction>,
     nemochonk_clamped_relu2_f32: Option<CuFunction>,
     nemochonk_gdp_recurrent_f32: Option<CuFunction>,
+    nemochonk_gdp_prefill_f32: Option<CuFunction>,
     nemochonk_gdp_recurrent_rollback_batch_f32: Option<CuFunction>,
     nemochonk_gdp_rmsnorm_gated_f32: Option<CuFunction>,
     nemochonk_layernorm_warp_f32: Option<CuFunction>,
@@ -463,6 +464,7 @@ struct KernelTable {
     nemochonk_moe_group_512: Option<CuFunction>,
     nemochonk_moe_w1_mxfp4_grouped: Option<CuFunction>,
     nemochonk_moe_w2_mxfp4_grouped: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_prefill: Option<CuFunction>,
     nemochonk_moe_reduce_norm_f32: Option<CuFunction>,
     nemochonk_mtp_input_norm_cat_f32: Option<CuFunction>,
 }
@@ -767,6 +769,7 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_nemochonk_wide_write_f32",
     "smalltide_nemochonk_clamped_relu2_f32",
     "smalltide_nemochonk_gdp_recurrent_f32",
+    "smalltide_nemochonk_gdp_prefill_f32",
     "smalltide_nemochonk_gdp_recurrent_rollback_batch_f32",
     "smalltide_nemochonk_gdp_rmsnorm_gated_f32",
     "smalltide_nemochonk_layernorm_warp_f32",
@@ -782,6 +785,7 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_nemochonk_moe_group_512",
     "smalltide_nemochonk_moe_w1_mxfp4_grouped",
     "smalltide_nemochonk_moe_w2_mxfp4_grouped",
+    "smalltide_nemochonk_moe_w2_mxfp4_prefill",
     "smalltide_nemochonk_moe_reduce_norm_f32",
     "smalltide_nemochonk_mtp_input_norm_cat_f32",
 ];
@@ -1425,6 +1429,7 @@ impl CudaBackend {
             nemochonk_wide_write_f32: load_fn("smalltide_nemochonk_wide_write_f32"),
             nemochonk_clamped_relu2_f32: load_fn("smalltide_nemochonk_clamped_relu2_f32"),
             nemochonk_gdp_recurrent_f32: load_fn("smalltide_nemochonk_gdp_recurrent_f32"),
+            nemochonk_gdp_prefill_f32: load_fn("smalltide_nemochonk_gdp_prefill_f32"),
             nemochonk_gdp_recurrent_rollback_batch_f32: load_fn("smalltide_nemochonk_gdp_recurrent_rollback_batch_f32"),
             nemochonk_gdp_rmsnorm_gated_f32: load_fn("smalltide_nemochonk_gdp_rmsnorm_gated_f32"),
             nemochonk_layernorm_warp_f32: load_fn("smalltide_nemochonk_layernorm_warp_f32"),
@@ -1440,6 +1445,7 @@ impl CudaBackend {
             nemochonk_moe_group_512: load_fn("smalltide_nemochonk_moe_group_512"),
             nemochonk_moe_w1_mxfp4_grouped: load_fn("smalltide_nemochonk_moe_w1_mxfp4_grouped"),
             nemochonk_moe_w2_mxfp4_grouped: load_fn("smalltide_nemochonk_moe_w2_mxfp4_grouped"),
+            nemochonk_moe_w2_mxfp4_prefill: load_fn("smalltide_nemochonk_moe_w2_mxfp4_prefill"),
             nemochonk_moe_reduce_norm_f32: load_fn("smalltide_nemochonk_moe_reduce_norm_f32"),
             nemochonk_mtp_input_norm_cat_f32: load_fn("smalltide_nemochonk_mtp_input_norm_cat_f32"),
         };
@@ -7464,14 +7470,12 @@ impl ComputeBackend for CudaBackend {
             arg(&mut par), arg(&mut pbr), arg(&mut pal), arg(&mut pdb),
             arg(&mut nh), arg(&mut np), arg(&mut dlb), arg(&mut r),
         ];
-        self.launch(
-            self.kernels.nemochonk_gdp_recurrent_f32,
-            (nh, 4, 1),
-            128,
-            &mut args,
-            stream,
-            "nemochonk_gdp_recurrent_f32",
-        )
+        let (kernel, name) = if rows > 16 && num_householder == 3 {
+            (self.kernels.nemochonk_gdp_prefill_f32, "nemochonk_gdp_prefill_f32")
+        } else {
+            (self.kernels.nemochonk_gdp_recurrent_f32, "nemochonk_gdp_recurrent_f32")
+        };
+        self.launch(kernel, (nh, 4, 1), 128, &mut args, stream, name)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7999,6 +8003,16 @@ impl ComputeBackend for CudaBackend {
             arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
             arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk),
         ];
+        if rows >= 128 {
+            return self.launch(
+                self.kernels.nemochonk_moe_w2_mxfp4_prefill,
+                (n_launch_work * 4, h.div_ceil(64), 1),
+                256,
+                &mut w2args,
+                stream,
+                "nemochonk_moe_w2_mxfp4_prefill",
+            );
+        }
         self.launch(
             self.kernels.nemochonk_moe_w2_mxfp4_grouped,
             (n_launch_work, h.div_ceil(64), 1),

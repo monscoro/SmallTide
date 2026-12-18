@@ -515,7 +515,8 @@ __device__ __forceinline__ void nc_gdp_step_block(
 }
 
 // Grid: (num_heads, 4, 1), Block: 128 (4 warps/block, 4 v-rows/warp -> 16 v-rows/block).
-extern "C" __global__ void smalltide_nemochonk_gdp_recurrent_f32(
+template<bool Prefill>
+__device__ __forceinline__ void nc_gdp_recurrent_impl(
     float* __restrict__ out,
     float* __restrict__ state_out,
     const float* __restrict__ state_in,
@@ -529,6 +530,9 @@ extern "C" __global__ void smalltide_nemochonk_gdp_recurrent_f32(
     float decay_lower_bound,
     uint32_t rows
 ) {
+    // The prefill entry point is dispatched only for P=3. Expose the constant
+    // so the compiler can overlap independent K, V and beta loads across steps.
+    if constexpr (Prefill) num_householder = 3u;
     uint32_t h = blockIdx.x;
     uint32_t wid = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
@@ -551,6 +555,7 @@ extern "C" __global__ void smalltide_nemochonk_gdp_recurrent_f32(
     size_t qkv_stride = v_off_base + static_cast<size_t>(num_heads) * num_householder * 64u;
     size_t b_stride = static_cast<size_t>(num_heads) * num_householder;
 
+    #pragma unroll (Prefill ? 2 : 1)
     for (uint32_t t = 0u; t < rows; ++t) {
         const float* tok_qkv = qkv_conv + static_cast<size_t>(t) * qkv_stride;
         nc_gdp_step_block(
@@ -588,6 +593,42 @@ extern "C" __global__ void smalltide_nemochonk_gdp_recurrent_f32(
     sout4[(head_v0 + 1u) * 32u + lane] = s1;
     sout4[(head_v0 + 2u) * 32u + lane] = s2;
     sout4[(head_v0 + 3u) * 32u + lane] = s3;
+}
+
+extern "C" __global__ void smalltide_nemochonk_gdp_recurrent_f32(
+    float* __restrict__ out,
+    float* __restrict__ state_out,
+    const float* __restrict__ state_in,
+    const float* __restrict__ qkv_conv,
+    const float* __restrict__ a_raw,
+    const float* __restrict__ b_raw,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    uint32_t num_heads,
+    uint32_t num_householder,
+    float decay_lower_bound,
+    uint32_t rows
+) {
+    nc_gdp_recurrent_impl<false>(out, state_out, state_in, qkv_conv, a_raw, b_raw,
+        a_log, dt_bias, num_heads, num_householder, decay_lower_bound, rows);
+}
+
+extern "C" __global__ void smalltide_nemochonk_gdp_prefill_f32(
+    float* __restrict__ out,
+    float* __restrict__ state_out,
+    const float* __restrict__ state_in,
+    const float* __restrict__ qkv_conv,
+    const float* __restrict__ a_raw,
+    const float* __restrict__ b_raw,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    uint32_t num_heads,
+    uint32_t num_householder,
+    float decay_lower_bound,
+    uint32_t rows
+) {
+    nc_gdp_recurrent_impl<true>(out, state_out, state_in, qkv_conv, a_raw, b_raw,
+        a_log, dt_bias, num_heads, num_householder, decay_lower_bound, rows);
 }
 
 struct GdpRollbackArgs {
@@ -1881,7 +1922,7 @@ extern "C" __global__ void smalltide_nemochonk_moe_group_512(
 // Shared MXFP4 matmul engine (`np == 1` fast warp-dot AND `np >= 2` MMA `D = W @ X^T`).
 // Note: for `np >= 2`, keeping W in raw unscaled E2M1 inside `m16n8k16` and applying each
 // 32-element UE8M0 scale in FP32 prevents FP16 subnormal underflow down to exponent e=1!
-template <bool IS_W1>
+template <bool IS_W1, bool SplitW2 = false>
 __device__ __forceinline__ void nc_moe_mxfp4_body(
     void* __restrict__ out_ptr,
     const __half* __restrict__ x16,
@@ -1893,7 +1934,7 @@ __device__ __forceinline__ void nc_moe_mxfp4_body(
     uint32_t N,
     uint32_t top_k
 ) {
-    uint32_t wi = blockIdx.x;
+    uint32_t wi = SplitW2 ? blockIdx.x / 4u : blockIdx.x;
     uint32_t slot = work[wi * 4u + 0u];
     uint32_t p0 = work[wi * 4u + 1u];
     uint32_t np = work[wi * 4u + 2u];
@@ -2413,6 +2454,36 @@ extern "C" __global__ void smalltide_nemochonk_moe_w2_mxfp4_grouped(
         return;
     }
     nc_moe_mxfp4_body<false>(tmp, mid16, pool, work, pairs, slab_stride, inter, hidden, top_k);
+}
+
+extern "C" __global__ void smalltide_nemochonk_moe_w2_mxfp4_prefill(
+    float* __restrict__ tmp,
+    const __half* __restrict__ mid16,
+    const uint8_t* __restrict__ pool,
+    const uint32_t* __restrict__ work,
+    const uint32_t* __restrict__ pairs,
+    uint64_t slab_stride,
+    uint32_t hidden,
+    uint32_t inter,
+    uint32_t top_k
+) {
+        // Each descriptor spans at most 16 pairs. Schedule adjacent four-row
+    // groups concurrently to reuse the same W2 columns in cache. Each group
+    // retains the original sparse reduction order and owns disjoint outputs.
+    uint32_t wi = blockIdx.x / 4u;
+    uint32_t first = (blockIdx.x % 4u) * 4u;
+    uint32_t np = work[wi * 4u + 2u];
+    if (first >= np) return;
+    uint32_t slot = work[wi * 4u + 0u];
+    const uint8_t* slab = pool + static_cast<size_t>(slot) * slab_stride;
+    const ExpertSlabHeaderGpu* hdr = reinterpret_cast<const ExpertSlabHeaderGpu*>(slab);
+    if (hdr->_reserved[0] == 1u) {
+        uint32_t p0 = work[wi * 4u + 1u];
+        nc_moe_w2_neuron_major_sparse(tmp, mid16, slab, hdr, pairs + p0 + first, min(4u, np - first), hidden, inter);
+        return;
+    }
+    if (first != 0u) return; // Row-major slabs use all pairs in one MMA tile.
+    nc_moe_mxfp4_body<false, true>(tmp, mid16, pool, work, pairs, slab_stride, inter, hidden, top_k);
 }
 
 // Grid: (rows, 1, 1), Block: 256.

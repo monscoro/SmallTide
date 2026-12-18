@@ -294,45 +294,18 @@ fn run_gdp_single<B: ComputeBackend>(
             rows,
             stream,
         )?;
-    } else if rows >= 128 {
-        // Note: `qwen4_gdn_conv1d_silu` with `rows >= 128 && hist.is_none()` uses the 2D-parallel
-        // prefill kernel which requires `out != x`! Use `sc.ffn_inter`? `ffn_inter` is `12288 < 16896`,
-        // so chunk `qwen4_gdn_conv1d_silu` in sub-slices of 64 rows in-place (`< 128` rows -> sequential
-        // per-channel kernel across `16896` channels = 66 blocks = full GPU occupancy AND in-place safe!).
-        let mut r0 = 0usize;
-        while r0 < rows {
-            let take = (rows - r0).min(64);
-            let sl = sc.gdp_qkv.slice(r0 * conv_dim * 4, take * conv_dim * 4);
-            backend.qwen4_gdn_conv1d_silu(
-                sl,
-                state.gdp[gdp_idx].conv,
-                sl,
-                gdp.conv1d_w,
-                None,
-                conv_dim,
-                take,
-                stream,
-            )?;
-            r0 += take;
-        }
-        backend.nemochonk_gdp_recurrent(
-            sc.gdp_out,
-            state.gdp[gdp_idx].recur,
-            state.gdp[gdp_idx].recur,
-            sc.gdp_qkv,
-            a_dst,
-            b_dst,
-            gdp.a_log,
-            gdp.dt_bias,
-            cfg.gdp_heads,
-            cfg.gdp_householder,
-            decay_lb,
-            rows,
-            stream,
-        )?;
     } else {
+        // The MoE intermediate is dead until W1, later on this stream. Borrow it
+        // for out-of-place convolution so large chunks can use the parallel
+        // prefill kernel without growing the scratch allocation.
+        let bytes = rows * conv_dim * 4;
+        let conv_out = if rows >= 128 && sc.moe_mid.size_bytes >= bytes {
+            sc.moe_mid.slice(0, bytes)
+        } else {
+            sc.gdp_qkv
+        };
         backend.qwen4_gdn_conv1d_silu(
-            sc.gdp_qkv,
+            conv_out,
             state.gdp[gdp_idx].conv,
             sc.gdp_qkv,
             gdp.conv1d_w,
@@ -345,7 +318,7 @@ fn run_gdp_single<B: ComputeBackend>(
             sc.gdp_out,
             state.gdp[gdp_idx].recur,
             state.gdp[gdp_idx].recur,
-            sc.gdp_qkv,
+            conv_out,
             a_dst,
             b_dst,
             gdp.a_log,
