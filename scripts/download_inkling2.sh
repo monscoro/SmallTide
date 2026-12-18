@@ -58,7 +58,7 @@ prepare_dir() {
     fi
 }
 
-CURL_ARGS=(-fL -C - --retry 3 --retry-delay 2)
+CURL_ARGS=(-fL -C - --retry 5 --retry-delay 5 --retry-all-errors)
 
 # fetch <url> <out>: resumable download. HF_TOKEN goes to curl on stdin (`-H @-`), never on the
 # command line, where any local user could read it from /proc/<pid>/cmdline.

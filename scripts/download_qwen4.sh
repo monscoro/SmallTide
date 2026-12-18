@@ -61,7 +61,7 @@ prepare_dir() {
     fi
 }
 
-CURL_ARGS=(-fL -C - --retry 3 --retry-delay 2)
+CURL_ARGS=(-fL -C - --retry 5 --retry-delay 5 --retry-all-errors)
 
 fetch() {
     if [[ -n "$HF_TOKEN_VAL" ]]; then
@@ -92,7 +92,7 @@ fetch_batch() {
                 first=0
                 printf 'url = "%s/%s"\n' "$base_url" "$f"
                 printf 'output = "%s"\n' "${out//\"/\\\"}"
-                printf 'location\nfail\ncontinue-at = -\nretry = 3\nretry-delay = 2\n'
+                printf 'location\nfail\ncontinue-at = -\nretry = 5\nretry-delay = 5\nretry-all-errors\n'
                 if [[ -n "$HF_TOKEN_VAL" ]]; then
                     printf 'header = "Authorization: Bearer %s"\n' "${HF_TOKEN_VAL//\"/\\\"}"
                 fi

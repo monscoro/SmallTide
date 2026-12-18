@@ -60,7 +60,7 @@ prepare_dir() {
     fi
 }
 
-CURL_ARGS=(-fL -C - --retry 3 --retry-delay 2)
+CURL_ARGS=(-fL -C - --retry 5 --retry-delay 5 --retry-all-errors)
 
 fetch() {
     if [[ -n "$HF_TOKEN_VAL" ]]; then
@@ -91,7 +91,7 @@ fetch_batch() {
                 first=0
                 printf 'url = "%s/%s"\n' "$base_url" "$f"
                 printf 'output = "%s"\n' "${out//\"/\\\"}"
-                printf 'location\nfail\ncontinue-at = -\nretry = 3\nretry-delay = 2\n'
+                printf 'location\nfail\ncontinue-at = -\nretry = 5\nretry-delay = 5\nretry-all-errors\n'
                 if [[ -n "$HF_TOKEN_VAL" ]]; then
                     printf 'header = "Authorization: Bearer %s"\n' "${HF_TOKEN_VAL//\"/\\\"}"
                 fi
@@ -135,9 +135,19 @@ else
     echo "[Download]      Pass --hf-token hf_... (or set HF_TOKEN) and re-run to resume much faster."
 fi
 
-rc=0
-fetch_batch "$BASE" "$OUT_DIR" "$PARALLEL" "${FILES[@]}" || rc=$?
-[[ "$rc" -eq 0 ]] || die "curl failed while downloading $HF_REPO (exit $rc)"
+# A long download can still die past curl's own retries (e.g. exit 92: an HTTP/2 stream reset by the
+# CDN). Every file resumes with `-C -` and finished ones return 416 (treated as done), so re-run the
+# whole batch a few times before giving up.
+ATTEMPTS="${SMALLTIDE_DOWNLOAD_ATTEMPTS:-10}"
+rc=1
+for ((attempt = 1; attempt <= ATTEMPTS; attempt++)); do
+    rc=0
+    fetch_batch "$BASE" "$OUT_DIR" "$PARALLEL" "${FILES[@]}" || rc=$?
+    [[ "$rc" -eq 0 ]] && break
+    echo "[Download] curl exited $rc (attempt $attempt/$ATTEMPTS); resuming in 15 s..." >&2
+    sleep 15
+done
+[[ "$rc" -eq 0 ]] || die "curl failed while downloading $HF_REPO (exit $rc after $ATTEMPTS attempts)"
 
 for f in "${FILES[@]}"; do
     [[ -s "$OUT_DIR/$f" ]] || die "$f is missing or empty after download"
