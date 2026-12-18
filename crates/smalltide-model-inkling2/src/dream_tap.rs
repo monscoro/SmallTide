@@ -121,6 +121,7 @@ pub struct GpuLoraMatrix {
 pub struct GpuLoraSideBranch {
     pub wo: Vec<Option<GpuLoraMatrix>>,
     pub gate: Vec<Option<GpuLoraMatrix>>,
+    pub query: Vec<Option<GpuLoraMatrix>>,
     pub router: Vec<Option<GpuLoraMatrix>>,
     pub ctrl_mlp_down: Vec<Option<GpuLoraMatrix>>,
     pub ctrl_mlp_gain: Vec<Option<GpuLoraMatrix>>,
@@ -128,6 +129,7 @@ pub struct GpuLoraSideBranch {
     pub scales: Vec<f32>,
     pub router_scales: Vec<f32>,
     pub ctrl_mlp_scales: Vec<f32>,
+    pub query_scales: Vec<f32>,
     pub pass_masks: Vec<u8>,
     pub d_z: DeviceBuf, // [max_chunk, max_rank] f32 scratch (~256 KB)
 }
@@ -135,7 +137,7 @@ pub struct GpuLoraSideBranch {
 /// One GPU target slot for on-GPU streaming Phase 0 / Stage 1 / Stage 2B accumulation.
 #[derive(Debug, Clone, Copy)]
 pub struct GpuTargetSlot {
-    pub role: u8, // 0 = wo_ud, 1 = gate_attn, 2 = router, 3 = ctrl_mlp_down, 4 = ctrl_mlp_gain, 5 = ctrl_mlp_forget
+    pub role: u8, // 0 = wo_ud, 1 = gate_attn, 2 = router, 3 = ctrl_mlp_down, 4 = ctrl_mlp_gain, 5 = ctrl_mlp_forget, 6 = wq_du
     pub out_f: usize,
     pub in_f: usize,
     pub r0: usize,
@@ -174,6 +176,9 @@ pub const RELAY_SLOTS: usize = 8;
 /// Columns of the per-pair alignment partials (`TSUKI_ALIGN_STRIDE` in tsuki_ops.cuh).
 pub const RELAY_ALIGN_STRIDE: usize = 16;
 
+/// `Z` stash slots per logical layer: 0 wo, 1 gate, 2 router, 3 query.
+pub const RELAY_Z: usize = 4;
+
 /// Method-B relay buffers (`Inkling2Engine::alloc_dream_relay`). The stash holds ONE prefill
 /// chunk (`rows_cap` rows) of per-logical-layer state: O(layers x chunk), independent of the
 /// sequence length and of the number of sequences.
@@ -196,8 +201,11 @@ pub struct RelayCtx {
     pub st_state: DeviceBuf,      // [RELAY_SLOTS, rows_cap, H]
     pub g_slot: DeviceBuf,        // [RELAY_SLOTS, rows_cap, H]
     pub st_route: DeviceBuf,      // [n_logical, rows_cap, 16] u32
-    pub st_z: Option<DeviceBuf>,  // [n_logical * 3, rows_cap, rank_max]
+    pub st_z: Option<DeviceBuf>,  // [n_logical * RELAY_Z, rows_cap, rank_max]
     pub st_cg: Option<DeviceBuf>, // [n_logical, rows_cap, q_dim]
+    /// Normed attention input per logical layer, only with query targets: the relay recomputes the
+    /// raw query, gate, sinks and relative bias from it instead of stashing each of them.
+    pub st_nq: Option<DeviceBuf>, // [n_logical, rows_cap, H]
     pub carry: DeviceBuf,         // [rows_cap, H]
     pub g_mid: DeviceBuf,         // [rows_cap, H]
     pub gy: DeviceBuf,            // [rows_cap, H]
@@ -223,10 +231,13 @@ impl RelayCtx {
         self.st_route.slice(il * self.rows_cap * 64, n * 64)
     }
     pub fn z(&self, il: usize, role: usize, n: usize, rank: usize) -> DeviceBuf {
-        self.st_z.expect("relay Z stash").slice((il * 3 + role) * self.rows_cap * self.rank_max * 4, n * rank * 4)
+        self.st_z.expect("relay Z stash").slice((il * RELAY_Z + role) * self.rows_cap * self.rank_max * 4, n * rank * 4)
     }
     pub fn cg(&self, il: usize, n: usize) -> DeviceBuf {
         self.st_cg.expect("relay gate stash").slice(il * self.rows_cap * self.q_dim * 4, n * self.q_dim * 4)
+    }
+    pub fn nq(&self, il: usize, n: usize) -> DeviceBuf {
+        self.st_nq.expect("relay query stash").slice(il * self.rows_cap * self.hidden * 4, n * self.hidden * 4)
     }
     pub fn buffers(&self) -> Vec<DeviceBuf> {
         let mut v = vec![
@@ -235,6 +246,7 @@ impl RelayCtx {
         ];
         v.extend(self.st_z);
         v.extend(self.st_cg);
+        v.extend(self.st_nq);
         v
     }
 }
@@ -273,6 +285,9 @@ pub struct GpuStreamContext {
     pub d_dh_coda: DeviceBuf, // [max_seq_rows, H] f32
     /// Method-B relay buffers (required by `Stage2BRelay` / `RelayOnly`).
     pub relay: Option<RelayCtx>,
+    /// `--attn-query-check`: logical layers whose query VJP is compared with finite differences of
+    /// the real attention kernel inside a `RelayOnly` pass.
+    pub query_check: Vec<usize>,
 }
 
 impl GpuStreamContext {
@@ -283,6 +298,10 @@ impl GpuStreamContext {
             (GpuStreamOp::Stage2BRelay, Some(rl)) if rl.coda_raw && is_coda => GpuStreamOp::Stage2BWoodbury,
             (op, _) => op,
         }
+    }
+    /// Query targets (or the query check) need this layer's K/V pages until the chunk's relay is done.
+    pub fn needs_kv(&self) -> bool {
+        !self.query_check.is_empty() || self.phys_targets.iter().flatten().any(|t| t.role == 6)
     }
     pub fn is_relay(&self) -> bool {
         self.relay.is_some() && matches!(self.op, GpuStreamOp::Stage2BRelay | GpuStreamOp::RelayOnly)
@@ -363,7 +382,7 @@ pub(crate) struct DreamTapState {
     /// Relay: this chunk's routed expert ids per logical layer (`[tapped rows * 8]`).
     pub relay_ids: Vec<Vec<u32>>,
     /// Relay: which target roles stashed a `Z` for this chunk, per logical layer.
-    pub relay_z: Vec<[bool; 3]>,
+    pub relay_z: Vec<[bool; RELAY_Z]>,
 }
 
 // SAFETY: GpuStreamContext is only accessed synchronously during `prefill_with_dream_tap_stream` on the owning thread.
@@ -544,6 +563,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         max_seq_rows: usize,
         with_targets: bool,
         coda_raw: bool,
+        with_query: bool,
     ) -> Result<RelayCtx> {
         let cfg = &self.cfg;
         let (start, end) = (cfg.loop_start_layer, cfg.loop_end_exclusive);
@@ -574,10 +594,11 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         let g_slot = alloc(RELAY_SLOTS * rows_cap * h)?;
         let st_route = alloc(n_logical * rows_cap * 16)?;
         let (st_z, st_cg) = if with_targets {
-            (Some(alloc(n_logical * 3 * rows_cap * rank_max.max(1))?), Some(alloc(n_logical * rows_cap * q_dim)?))
+            (Some(alloc(n_logical * RELAY_Z * rows_cap * rank_max.max(1))?), Some(alloc(n_logical * rows_cap * q_dim)?))
         } else {
             (None, None)
         };
+        let st_nq = if with_query { Some(alloc(n_logical * rows_cap * h)?) } else { None };
         let carry = alloc(rows_cap * h)?;
         let g_mid = alloc(rows_cap * h)?;
         let gy = alloc(rows_cap * h)?;
@@ -600,6 +621,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             st_route,
             st_z,
             st_cg,
+            st_nq,
             carry,
             g_mid,
             gy,
@@ -657,6 +679,24 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             .tsuki_gemm_abt_scale_add(lr.d_z, x, mat.a, m, in_f, mat.rank, 1.0, 0.0, s)?;
         self.backend
             .tsuki_gemm_abt_scale_add(y, lr.d_z, mat.b, m, mat.rank, out_f, sc, 1.0, s)
+    }
+
+    /// `wq_du` side branch: adds to the raw query, before its scale / clip / tau.
+    pub(crate) fn dream_lora_apply_query(&self, il: usize, ip: usize, x: DeviceBuf, y: DeviceBuf, m: usize, in_f: usize, out_f: usize) -> Result<()> {
+        let pass = self.loop_pass_of(il, ip);
+        let Some(ref lr) = self.dream_lora else {
+            return Ok(());
+        };
+        let sc = lr.query_scales[ip];
+        if sc == 0.0 || (lr.pass_masks[ip] & (1u8 << pass)) == 0 {
+            return Ok(());
+        }
+        let Some(mat) = lr.query[ip] else {
+            return Ok(());
+        };
+        let s = self.tide.compute_stream;
+        self.backend.tsuki_gemm_abt_scale_add(lr.d_z, x, mat.a, m, in_f, mat.rank, 1.0, 0.0, s)?;
+        self.backend.tsuki_gemm_abt_scale_add(y, lr.d_z, mat.b, m, mat.rank, out_f, sc, 1.0, s)
     }
 
     pub(crate) fn dream_lora_apply_wo(
@@ -955,6 +995,15 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         if let Some(ptr) = gpu_ptr {
             let ctx = unsafe { &*ptr };
             let targets = &ctx.phys_targets[ip];
+            if ctx.op == GpuStreamOp::RelayOnly && ctx.is_relay() && ctx.query_check.contains(&il) {
+                let pos0 = self.dream_tap.as_ref().unwrap().chunk_pos0 + lo;
+                let (s, rl) = (self.tide.compute_stream, ctx.relay.as_ref().unwrap());
+                let (nq_sl, att_sl) = (nq.slice(lo * h * 4, n_rows * h * 4), attn_out.slice(lo * q_dim * 4, n_rows * q_dim * 4));
+                // Stashed for the same check at the end of the chunk, when the relay reads the K/V pages.
+                self.backend.vec_copy(rl.nq(il, n_rows), nq_sl, n_rows * h, s)?;
+                self.backend.vec_copy(rl.cg(il, n_rows), att_sl, n_rows * q_dim, s)?;
+                return self.dream_query_check(il, ip, nq_sl, att_sl, n_rows, pos0, "forward");
+            }
             if targets.is_empty() {
                 return Ok(());
             }
@@ -973,7 +1022,8 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             };
 
             let op_eff = ctx.op_for(ip >= self.cfg.loop_end_exclusive);
-            let mut z_done = [false; 3];
+            let mut z_done = [false; RELAY_Z];
+            let pos0 = self.dream_tap.as_ref().map(|t| t.chunk_pos0).unwrap_or(0) + lo;
             match op_eff {
                 GpuStreamOp::RelayOnly => {}
                 GpuStreamOp::Stage2BRelay => {
@@ -993,6 +1043,13 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                             b.tsuki_gemm_atb_add(ts.d_g.unwrap(), ctx.d_tmp_proj, ctx.d_tmp_proj, n_rows, ts.rank, ts.rank, s)?;
                             b.vec_copy(rl.z(il, 1, n_rows, ts.rank), ctx.d_tmp_proj.slice(0, n_rows * ts.rank * 4), n_rows * ts.rank, s)?;
                             z_done[1] = true;
+                        } else if ts.role == 6 {
+                            b.tsuki_elem_prep(ctx.d_x_buf, nq_sl, None, None, Some(sw_sl), n_rows, h, 1.0, 1, s)?;
+                            b.tsuki_gemm_ab(ctx.d_tmp_proj, ctx.d_x_buf, ts.d_q.unwrap(), n_rows, h, ts.rank, 0.0, s)?;
+                            b.tsuki_gemm_atb_add(ts.d_g.unwrap(), ctx.d_tmp_proj, ctx.d_tmp_proj, n_rows, ts.rank, ts.rank, s)?;
+                            b.vec_copy(rl.z(il, 3, n_rows, ts.rank), ctx.d_tmp_proj.slice(0, n_rows * ts.rank * 4), n_rows * ts.rank, s)?;
+                            b.vec_copy(rl.nq(il, n_rows), nq_sl, n_rows * h, s)?;
+                            z_done[3] = true;
                         }
                     }
                 }
@@ -1003,8 +1060,8 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                             // wo_ud: x_wo = attn * sig(gate)
                             b.tsuki_elem_prep(ctx.d_x_buf, att_sl, Some(gate_sl), None, None, n_rows, q_dim, 1.0, 0, s)?;
                             b.tsuki_gemm_atb_add(ts.d_sk.unwrap(), ctx.d_x_buf, g_sl, n_rows, q_dim, ts.k_sk, s)?;
-                        } else if ts.role == 1 {
-                            // gate_attn: x = nq
+                        } else if ts.role == 1 || ts.role == 6 {
+                            // gate_attn / wq_du: x = nq
                             b.tsuki_gemm_atb_add(ts.d_sk.unwrap(), nq_sl, g_sl, n_rows, h, ts.k_sk, s)?;
                         }
                     }
@@ -1021,7 +1078,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                             b.tsuki_elem_prep(ctx.d_x_buf, att_sl, Some(gate_sl), None, row_sw_opt, n_rows, q_dim, 1.0, 0, s)?;
                             gpu_proj_null(ctx.d_x_buf, ts.d_u0.unwrap(), q_dim, ts.r0)?;
                             b.tsuki_gemm_atb_add(ts.d_sk.unwrap(), ctx.d_x_buf, g_sl, n_rows, q_dim, ts.k_sk, s)?;
-                        } else if ts.role == 1 {
+                        } else if ts.role == 1 || ts.role == 6 {
                             b.tsuki_elem_prep(ctx.d_x_buf, nq_sl, None, None, row_sw_opt, n_rows, h, 1.0, 1, s)?;
                             gpu_proj_null(ctx.d_x_buf, ts.d_u0.unwrap(), h, ts.r0)?;
                             b.tsuki_gemm_atb_add(ts.d_sk.unwrap(), ctx.d_x_buf, g_sl, n_rows, h, ts.k_sk, s)?;
@@ -1052,17 +1109,30 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                             b.tsuki_gemm_ab(ctx.d_tmp_proj, ctx.d_x_buf, ts.d_q.unwrap(), n_rows, h, ts.rank, 0.0, s)?;
                             b.tsuki_gemm_atb_add(ts.d_g.unwrap(), ctx.d_tmp_proj, ctx.d_tmp_proj, n_rows, ts.rank, ts.rank, s)?;
                             b.tsuki_gemm_atb_add(ts.d_r.unwrap(), ctx.d_tmp_proj, ctx.d_y_buf, n_rows, ts.rank, q_dim, s)?;
+                        } else if ts.role == 6 {
+                            // wq_du: u = (dh_att_raw @ W_o) * sig(gate) * sw, pulled back through the attention.
+                            let wo_buf = self.dense.layers[ip].wo.data;
+                            b.tsuki_bf16_to_f32(ctx.d_wo_f32, wo_buf, h * q_dim, s)?;
+                            b.tsuki_gemm_ab(ctx.d_y_buf, ctx.d_dh_att, ctx.d_wo_f32, n_rows, h, q_dim, 0.0, s)?;
+                            b.tsuki_elem_prep(ctx.d_x_buf, ctx.d_y_buf, Some(gate_sl), None, Some(sw_sl), n_rows, q_dim, 1.0, 0, s)?;
+                            self.dream_query_prep(ip, nq_sl, n_rows, pos0)?;
+                            self.dream_query_vjp(il, ip, ctx.d_y_buf, ctx.d_x_buf, n_rows, pos0)?;
+                            b.tsuki_elem_prep(ctx.d_x_buf, nq_sl, None, None, Some(sw_sl), n_rows, h, 1.0, 1, s)?;
+                            b.tsuki_gemm_ab(ctx.d_tmp_proj, ctx.d_x_buf, ts.d_q.unwrap(), n_rows, h, ts.rank, 0.0, s)?;
+                            b.tsuki_gemm_atb_add(ts.d_g.unwrap(), ctx.d_tmp_proj, ctx.d_tmp_proj, n_rows, ts.rank, ts.rank, s)?;
+                            b.tsuki_gemm_atb_add(ts.d_r.unwrap(), ctx.d_tmp_proj, ctx.d_y_buf, n_rows, ts.rank, q_dim, s)?;
                         }
                     }
                 }
             }
-            if z_done[0] || z_done[1] {
+            if z_done[0] || z_done[1] || z_done[3] {
                 let tap = self.dream_tap.as_mut().unwrap();
                 if tap.relay_z.len() <= il {
-                    tap.relay_z.resize(il + 1, [false; 3]);
+                    tap.relay_z.resize(il + 1, [false; RELAY_Z]);
                 }
                 tap.relay_z[il][0] |= z_done[0];
                 tap.relay_z[il][1] |= z_done[1];
+                tap.relay_z[il][3] |= z_done[3];
             }
             return Ok(());
         }
@@ -1164,7 +1234,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             if z_done {
                 let tap = self.dream_tap.as_mut().unwrap();
                 if tap.relay_z.len() <= il {
-                    tap.relay_z.resize(il + 1, [false; 3]);
+                    tap.relay_z.resize(il + 1, [false; RELAY_Z]);
                 }
                 tap.relay_z[il][2] = true;
             }
@@ -1863,6 +1933,30 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         Ok(())
     }
 
+    /// Updates `attn.wq_du` of physical layer `ip` in-place on GPU.
+    pub fn patch_layer_query_weights(&mut self, ip: usize, wq_bf16: &[u8]) -> Result<()> {
+        let s = self.tide.compute_stream;
+        let b = self.backend.clone();
+        let upload = |dst: DeviceBuf, bytes: &[u8]| -> Result<()> {
+            let p = b.alloc_pinned(bytes.len().max(4))?;
+            let r = (|| -> Result<()> {
+                unsafe { b.pinned_as_mut_slice(p)?[..bytes.len()].copy_from_slice(bytes) };
+                b.memcpy_h2d_async(dst, 0, p, 0, bytes.len(), s)?;
+                b.sync_stream(s)
+            })();
+            let _ = b.free_pinned(p);
+            r
+        };
+        let wq = &self.dense.layers[ip].wq;
+        if wq.is_bf16 {
+            return upload(wq.data, wq_bf16);
+        }
+        let (fp8, scales) = quantize_bf16_bytes_to_fp8_rows(wq_bf16, wq.n_rows, wq.k_cols);
+        upload(wq.data, &fp8)?;
+        let sb: &[u8] = unsafe { std::slice::from_raw_parts(scales.as_ptr() as *const u8, scales.len() * 4) };
+        upload(wq.row_scales, sb)
+    }
+
     /// Updates `controllers.mlp.{down,gain,forget}` of Loop Core physical layer `ip` in-place on GPU.
     pub fn patch_layer_ctrl_mlp_weights(
         &mut self,
@@ -2006,6 +2100,27 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                         std::slice::from_raw_parts(scales.as_ptr() as *const u8, scales.len() * 4)
                     };
                     upload_bytes_into(layer.gate_attn.row_scales, sb)?;
+                }
+                reloaded_targets += 1;
+
+                // 2b. `attn.wq_du.weight` (`tsuki dream --attn-query-targets`)
+                let wq_key = format!("model.llm.layers.{ip}.attn.wq_du.weight");
+                let mut wq_raw = read_raw_bytes(&mut file, &hdr, data_base, &wq_key)?;
+                if let Some(ref ov) = overlay {
+                    if ov.apply_bf16(&wq_key, &mut wq_raw, layer.wq.n_rows, layer.wq.k_cols) {
+                        applied += 1;
+                    }
+                }
+                if layer.wq.is_bf16 {
+                    upload_bytes_into(layer.wq.data, &wq_raw)?;
+                } else {
+                    let (fp8, scales) =
+                        quantize_bf16_bytes_to_fp8_rows(&wq_raw, layer.wq.n_rows, layer.wq.k_cols);
+                    upload_bytes_into(layer.wq.data, &fp8)?;
+                    let sb: &[u8] = unsafe {
+                        std::slice::from_raw_parts(scales.as_ptr() as *const u8, scales.len() * 4)
+                    };
+                    upload_bytes_into(layer.wq.row_scales, sb)?;
                 }
                 reloaded_targets += 1;
 

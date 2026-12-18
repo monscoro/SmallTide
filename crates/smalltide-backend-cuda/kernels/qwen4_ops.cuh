@@ -1400,6 +1400,103 @@ extern "C" __global__ void smalltide_qwen4_qsa_attn_probs_f32(
     }
 }
 
+// Tsuki `--attn-query-targets` helper (dream only, never launched while serving):
+// exact token-local VJP of `smalltide_qwen4_qsa_attn_split_f32` w.r.t. the (normed, rotated) query,
+// with the cached K / V held fixed. `u [rows, n_q_heads, 256]` is the cotangent of the attention
+// output BEFORE the sigmoid gate. With p = softmax(scale * q.k_j) and a_j = <u, v_j>:
+//   dq = scale * (sum_j p_j a_j k_j - (sum_j p_j a_j) (sum_j p_j k_j))
+// Grid: (n_q_heads, rows, 1), Block: 32 (one warp, 8 dims per lane).
+extern "C" __global__ void smalltide_qwen4_qsa_query_vjp_f32(
+    float* __restrict__ dq,
+    const float* __restrict__ u,
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ k_cache,
+    const float* __restrict__ k_scales,
+    const uint8_t* __restrict__ v_cache,
+    const float* __restrict__ v_scales,
+    const uint32_t* __restrict__ page_table,
+    const uint32_t* __restrict__ topk_groups,
+    uint32_t n_q_heads,
+    uint32_t n_kv_heads,
+    uint32_t pos0,
+    uint32_t rows,
+    uint32_t budget_groups
+) {
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t qh = blockIdx.x;
+    uint32_t r = blockIdx.y;
+    if (qh >= n_q_heads || r >= rows) return;
+
+    uint32_t kvh = qh / (n_q_heads / n_kv_heads);
+    uint32_t pos = pos0 + r;
+    uint32_t complete_groups = (pos + 1u) >> 2;
+    bool is_sparse = (topk_groups != nullptr) && (complete_groups > budget_groups);
+    uint32_t tail_start = complete_groups << 2;
+    uint32_t tail_len = (pos + 1u) - tail_start;
+    uint32_t sparse_main = budget_groups * 4u;
+    uint32_t n_keys = is_sparse ? (sparse_main + tail_len) : (pos + 1u);
+    const uint32_t* tg_row = is_sparse ? (topk_groups + static_cast<size_t>(r) * budget_groups) : nullptr;
+
+    size_t row_off = (static_cast<size_t>(r) * n_q_heads + qh) * 256u;
+    const float4 q0 = reinterpret_cast<const float4*>(q + row_off)[lane];
+    const float4 q1 = reinterpret_cast<const float4*>(q + row_off)[lane + 32u];
+    const float4 u0 = reinterpret_cast<const float4*>(u + row_off)[lane];
+    const float4 u1 = reinterpret_cast<const float4*>(u + row_off)[lane + 32u];
+    const float scale = 0.0625f; // 1 / sqrt(256)
+
+    float m_cur = -1e30f, l_cur = 0.0f, a_cur = 0.0f;
+    float sk[8], sak[8]; // sum p k, sum p a k (this lane's 8 dims)
+    for (int d = 0; d < 8; ++d) { sk[d] = 0.0f; sak[d] = 0.0f; }
+
+    for (uint32_t ki = 0u; ki < n_keys; ++ki) {
+        uint32_t kv_pos;
+        if (is_sparse) {
+            kv_pos = (ki < sparse_main) ? ((tg_row[ki >> 2] << 2) | (ki & 3u)) : (tail_start + (ki - sparse_main));
+        } else {
+            kv_pos = ki;
+        }
+        uint32_t phys_pos = page_table[kv_pos / QWEN4_KV_PAGE_POS] * QWEN4_KV_PAGE_POS + (kv_pos % QWEN4_KV_PAGE_POS);
+        size_t head_slot = static_cast<size_t>(phys_pos) * n_kv_heads + kvh;
+        const uint32_t* kp = reinterpret_cast<const uint32_t*>(k_cache + head_slot * 256u);
+        const uint32_t* vp = reinterpret_cast<const uint32_t*>(v_cache + head_slot * 256u);
+        float4 k0 = decode_fp8x4(__ldg(kp + lane));
+        float4 k1 = decode_fp8x4(__ldg(kp + lane + 32u));
+        float4 v0 = decode_fp8x4(__ldg(vp + lane));
+        float4 v1 = decode_fp8x4(__ldg(vp + lane + 32u));
+        float ksc = __ldg(k_scales + head_slot);
+        float vsc = __ldg(v_scales + head_slot);
+
+        float dot = fmaf(q0.x, k0.x, fmaf(q0.y, k0.y, fmaf(q0.z, k0.z, q0.w * k0.w)));
+        dot = fmaf(q1.x, k1.x, fmaf(q1.y, k1.y, fmaf(q1.z, k1.z, fmaf(q1.w, k1.w, dot))));
+        float logit = wave32_sum(dot) * ksc * scale;
+        float av = fmaf(u0.x, v0.x, fmaf(u0.y, v0.y, fmaf(u0.z, v0.z, u0.w * v0.w)));
+        av = fmaf(u1.x, v1.x, fmaf(u1.y, v1.y, fmaf(u1.z, v1.z, fmaf(u1.w, v1.w, av))));
+        float a = wave32_sum(av) * vsc;
+
+        float m_new = fmaxf(m_cur, logit);
+        float alpha = __expf(m_cur - m_new);
+        float p = __expf(logit - m_new);
+        float pk = p * ksc;
+        float pak = pk * a;
+        const float kd[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
+        for (int d = 0; d < 8; ++d) {
+            sk[d] = fmaf(pk, kd[d], sk[d] * alpha);
+            sak[d] = fmaf(pak, kd[d], sak[d] * alpha);
+        }
+        a_cur = fmaf(p, a, a_cur * alpha);
+        l_cur = l_cur * alpha + p;
+        m_cur = m_new;
+    }
+
+    float inv_l = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
+    float a_mean = a_cur * inv_l;
+    float out[8];
+    for (int d = 0; d < 8; ++d) out[d] = scale * inv_l * (sak[d] - a_mean * sk[d]);
+    float4* op = reinterpret_cast<float4*>(dq + row_off);
+    op[lane] = make_float4(out[0], out[1], out[2], out[3]);
+    op[lane + 32u] = make_float4(out[4], out[5], out[6], out[7]);
+}
+
 // =================================================================================================
 // 6. MoE: 256-Expert Softmax Top-8 Router, 256-Expert GPU Row Grouper, Shared Expert Gate Add
 // =================================================================================================

@@ -1692,6 +1692,30 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::SmallTideError::Unsupported("qwen4_qsa_attn_probs".into()))
     }
 
+    /// Tsuki `--attn-query-targets` helper: VJP of [`Self::qwen4_qsa_attn`] w.r.t. the normed + rotated
+    /// query (K / V cache fixed). `u [rows, n_q_heads, 256]` = cotangent of the output before the gate.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_query_vjp(
+        &self,
+        _dq: DeviceBuf,
+        _u: DeviceBuf,
+        _q: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _k_scales: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _v_scales: DeviceBuf,
+        _page_table: DeviceBuf,
+        _topk_groups: Option<DeviceBuf>,
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _pos0: usize,
+        _rows: usize,
+        _budget_groups: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_qsa_query_vjp".into()))
+    }
+
     /// 256-expert Softmax Top-8 router writing `[rows, row_stride_words]` (`8 ids + 8 weights`).
     #[allow(clippy::too_many_arguments)]
     fn qwen4_router_softmax_topk8(
@@ -2149,6 +2173,14 @@ pub trait ComputeBackend: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn tsuki_mix_ptrs_vjp(&self, _g: DeviceBuf, _states: &[DeviceBuf], _grads: &[Option<DeviceBuf>], _query: DeviceBuf, _rows: usize, _hidden: usize, _eps: f32, _stream: Stream) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("tsuki_mix_ptrs_vjp".into()))
+    }
+
+    /// Tsuki `--attn-query-targets` helper for Inkling-2-Mini: pulls `u [rows, n_q_heads, 128]` (cotangent of the
+    /// attention output before the gate) back to the raw `wq` output `q_raw`, through the attention
+    /// softmax, tau, the per-head L2 clip and `q_scale`. K / V cache, relative bias and sinks are fixed.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_query_vjp(&self, _dq: DeviceBuf, _u: DeviceBuf, _q_raw: DeviceBuf, _q_scale: DeviceBuf, _k_cache: DeviceBuf, _k_scales: DeviceBuf, _v_cache: DeviceBuf, _v_scales: DeviceBuf, _rel_table: Option<DeviceBuf>, _sinks: Option<DeviceBuf>, _pp: PrefillAttnParams, _threshold: f32, _tau: Option<(f32, f32)>, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("inkling2_query_vjp".into()))
     }
 
     /// `y[i] += a * x[i]`.

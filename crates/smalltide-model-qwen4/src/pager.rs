@@ -744,6 +744,18 @@ impl<B: ComputeBackend> Qwen4TidePager<B> {
             pager_cfg.rescue_budget,
         );
 
+        if !all_resident && ram_cap == 0 && vram_cap < total_experts {
+            eprintln!(
+                "[qwen4-tide] WARNING: Only {}/{} ({:.1}%) experts fit in VRAM with Tier-1 RAM disabled (SMALLTIDE_EXPERT_RAM_MB=0) and rescue={:?}. \
+                 Missing experts will fall back to NVMe or be skipped, which can severely degrade output quality. \
+                 Raise SMALLTIDE_EXPERT_VRAM_MB, set SMALLTIDE_EXPERT_RAM_MB > 0, or reduce SMALLTIDE_LANES.",
+                vram_cap,
+                total_experts,
+                100.0 * vram_cap as f64 / total_experts as f64,
+                pager_cfg.rescue_mode,
+            );
+        }
+
         // Seed initial LRU timestamps from prior heat so initial evictions always pick cold tail experts first.
         for l in 0..num_layers {
             for e in 0..num_experts {

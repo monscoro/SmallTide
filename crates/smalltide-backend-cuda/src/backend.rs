@@ -396,6 +396,7 @@ struct KernelTable {
     qwen4_qsa_attn_split_f32: Option<CuFunction>,
     qwen4_qsa_attn_reduce_f32: Option<CuFunction>,
     qwen4_qsa_attn_probs_f32: Option<CuFunction>,
+    qwen4_qsa_query_vjp_f32: Option<CuFunction>,
     qwen4_router_softmax_topk8_f32: Option<CuFunction>,
     qwen4_moe_group_rows_256: Option<CuFunction>,
     qwen4_shared_gate_add_f32: Option<CuFunction>,
@@ -434,6 +435,7 @@ struct KernelTable {
     tsuki_moe_vjp_w13t: Option<CuFunction>,
     tsuki_moe_vjp_finish: Option<CuFunction>,
     tsuki_rmsnorm_vjp_f32: Option<CuFunction>,
+    inkling2_query_vjp_f32: Option<CuFunction>,
     tsuki_mix_ptrs_fwd_f32: Option<CuFunction>,
     tsuki_mix_ptrs_vjp_f32: Option<CuFunction>,
     tsuki_axpy_f32: Option<CuFunction>,
@@ -688,6 +690,7 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_qwen4_qsa_attn_split_f32",
     "smalltide_qwen4_qsa_attn_reduce_f32",
     "smalltide_qwen4_qsa_attn_probs_f32",
+    "smalltide_qwen4_qsa_query_vjp_f32",
     "smalltide_qwen4_router_softmax_topk8_f32",
     "smalltide_qwen4_moe_group_rows_256",
     "smalltide_qwen4_shared_gate_add_f32",
@@ -726,6 +729,7 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_tsuki_moe_vjp_w13t",
     "smalltide_tsuki_moe_vjp_finish",
     "smalltide_tsuki_rmsnorm_vjp_f32",
+    "smalltide_inkling2_query_vjp_f32",
     "smalltide_tsuki_mix_ptrs_fwd_f32",
     "smalltide_tsuki_mix_ptrs_vjp_f32",
     "smalltide_tsuki_axpy_f32",
@@ -1319,6 +1323,7 @@ impl CudaBackend {
             qwen4_qsa_attn_split_f32: load_fn("smalltide_qwen4_qsa_attn_split_f32"),
             qwen4_qsa_attn_reduce_f32: load_fn("smalltide_qwen4_qsa_attn_reduce_f32"),
             qwen4_qsa_attn_probs_f32: load_fn("smalltide_qwen4_qsa_attn_probs_f32"),
+            qwen4_qsa_query_vjp_f32: load_fn("smalltide_qwen4_qsa_query_vjp_f32"),
             qwen4_router_softmax_topk8_f32: load_fn("smalltide_qwen4_router_softmax_topk8_f32"),
             qwen4_moe_group_rows_256: load_fn("smalltide_qwen4_moe_group_rows_256"),
             qwen4_shared_gate_add_f32: load_fn("smalltide_qwen4_shared_gate_add_f32"),
@@ -1357,6 +1362,7 @@ impl CudaBackend {
             tsuki_moe_vjp_w13t: load_fn("smalltide_tsuki_moe_vjp_w13t"),
             tsuki_moe_vjp_finish: load_fn("smalltide_tsuki_moe_vjp_finish"),
             tsuki_rmsnorm_vjp_f32: load_fn("smalltide_tsuki_rmsnorm_vjp_f32"),
+            inkling2_query_vjp_f32: load_fn("smalltide_inkling2_query_vjp_f32"),
             tsuki_mix_ptrs_fwd_f32: load_fn("smalltide_tsuki_mix_ptrs_fwd_f32"),
             tsuki_mix_ptrs_vjp_f32: load_fn("smalltide_tsuki_mix_ptrs_vjp_f32"),
             tsuki_axpy_f32: load_fn("smalltide_tsuki_axpy_f32"),
@@ -1496,6 +1502,32 @@ impl CudaBackend {
         self.launch_epoch.load(Ordering::Relaxed)
     }
 
+    /// True when this CUDA device shares unified system memory with the host CPU (e.g. NVIDIA GB10 / DGX Spark).
+    #[allow(dead_code)]
+    fn is_unified_memory(&self) -> bool {
+        self.summary.is_integrated
+            || self.summary.arch_name == "sm_121"
+            || self.summary.name.to_ascii_lowercase().contains("gb10")
+    }
+
+    /// On Linux unified-memory GPUs (e.g. GB10 / DGX Spark), `cuMemGetInfo` only counts `MemFree`
+    /// and excludes reclaimable Linux page cache (`buff/cache`), which can drop below 17 GiB right
+    /// after reading checkpoint files even with 80+ GiB reclaimable — causing `EXPERT_VRAM_MB=0`
+    /// with multi-lane KV allocations (`LANES=8`) to fall out of 100%-resident mode.
+    /// Incorporate `/proc/meminfo`'s `MemAvailable` so auto-sizing reflects actual reclaimable memory.
+    fn effective_free_vram(&self, cu_free: usize, total: usize) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            if self.is_unified_memory() {
+                if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
+                    return adjust_unified_free_vram(cu_free, total, parse_proc_meminfo_available(&txt), true);
+                }
+            }
+        }
+        let _ = total;
+        cu_free
+    }
+
     pub fn resident_vram_info(&self) -> Option<(u64, u64)> {
         #[cfg(windows)]
         if let Some(a) = self.wddm.as_ref() {
@@ -1517,7 +1549,8 @@ impl CudaBackend {
         self.bind();
         let (mut free, mut total) = (0usize, 0usize);
         if unsafe { (self.rt.cu_mem_get_info)(&mut free, &mut total) } == 0 {
-            Some((total.saturating_sub(free) as u64, total as u64))
+            let eff_free = self.effective_free_vram(free, total);
+            Some((total.saturating_sub(eff_free) as u64, total as u64))
         } else {
             None
         }
@@ -2787,6 +2820,7 @@ impl ComputeBackend for CudaBackend {
         self.bind();
         let (mut free, mut total) = (0usize, 0usize);
         check_cu(unsafe { (self.rt.cu_mem_get_info)(&mut free, &mut total) }, "cuMemGetInfo")?;
+        let free = self.effective_free_vram(free, total);
         Ok(DeviceInfo {
             backend_name: "cuda",
             device_name: self.summary.name.clone(),
@@ -5620,6 +5654,47 @@ impl ComputeBackend for CudaBackend {
         self.launch(self.kernels.qwen4_qsa_attn_probs_f32, (nq, r, 1), 32, &mut args, stream, "qwen4_qsa_attn_probs_f32")
     }
 
+    fn qwen4_qsa_query_vjp(
+        &self,
+        dq: DeviceBuf,
+        u: DeviceBuf,
+        q: DeviceBuf,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        v_cache: DeviceBuf,
+        v_scales: DeviceBuf,
+        page_table: DeviceBuf,
+        topk_groups: Option<DeviceBuf>,
+        n_q_heads: usize,
+        n_kv_heads: usize,
+        pos0: usize,
+        rows: usize,
+        budget_groups: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pd, mut pu, mut pq, mut pkc, mut pks, mut pvc, mut pvs, mut ppt, mut ptg) = (
+            self.dev_ptr(dq)?,
+            self.dev_ptr(u)?,
+            self.dev_ptr(q)?,
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(v_scales)?,
+            self.dev_ptr(page_table)?,
+            self.opt_dev_ptr(topk_groups)?,
+        );
+        let (mut nq, mut nkv, mut p0, mut r, mut bg) =
+            (n_q_heads as u32, n_kv_heads as u32, pos0 as u32, rows as u32, budget_groups as u32);
+        let mut args = [
+            arg(&mut pd), arg(&mut pu), arg(&mut pq), arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs),
+            arg(&mut ppt), arg(&mut ptg), arg(&mut nq), arg(&mut nkv), arg(&mut p0), arg(&mut r), arg(&mut bg),
+        ];
+        self.launch(self.kernels.qwen4_qsa_query_vjp_f32, (nq, r, 1), 32, &mut args, stream, "qwen4_qsa_query_vjp_f32")
+    }
+
     fn qwen4_router_softmax_topk8(
         &self,
         route: DeviceBuf,
@@ -6534,6 +6609,26 @@ impl ComputeBackend for CudaBackend {
         let (mut ru, mut hu, mut ep) = (rows as u32, hidden as u32, eps);
         let mut args = [arg(&mut po), arg(&mut pg), arg(&mut px), arg(&mut pw), arg(&mut ru), arg(&mut hu), arg(&mut ep)];
         self.launch(self.kernels.tsuki_rmsnorm_vjp_f32, (ru, 1, 1), 256, &mut args, stream, "tsuki_rmsnorm_vjp_f32")
+    }
+
+    fn inkling2_query_vjp(&self, dq: DeviceBuf, u: DeviceBuf, q_raw: DeviceBuf, q_scale: DeviceBuf, k_cache: DeviceBuf, k_scales: DeviceBuf, v_cache: DeviceBuf, v_scales: DeviceBuf, rel_table: Option<DeviceBuf>, sinks: Option<DeviceBuf>, pp: PrefillAttnParams, threshold: f32, tau: Option<(f32, f32)>, stream: Stream) -> Result<()> {
+        if pp.rows == 0 {
+            return Ok(());
+        }
+        let (mut a0, mut a1, mut a2, mut a3) = (self.dev_ptr(dq)?, self.dev_ptr(u)?, self.dev_ptr(q_raw)?, self.dev_ptr(q_scale)?);
+        let (mut kc, mut ks, mut vc, mut vs) = (self.dev_ptr(k_cache)?, self.dev_ptr(k_scales)?, self.dev_ptr(v_cache)?, self.dev_ptr(v_scales)?);
+        let (mut rt, mut sk, mut pt) = (self.opt_dev_ptr(rel_table)?, self.opt_dev_ptr(sinks)?, self.opt_dev_ptr(pp.page_table)?);
+        let (mut nq, mut nkv, mut ms, mut win, mut p0, mut re, mut isd, mut vq4) = (
+            pp.n_q_heads as u32, pp.n_kv_heads as u32, pp.max_seq as u32, pp.window as u32,
+            pp.pos0 as u32, pp.rel_extent as u32, pp.inv_sqrt_d, pp.v_q4 as u32,
+        );
+        let (mut th, (mut ta, mut tf)) = (threshold, tau.unwrap_or((0.0, 1.0)));
+        let mut args = [
+            arg(&mut a0), arg(&mut a1), arg(&mut a2), arg(&mut a3), arg(&mut kc), arg(&mut ks), arg(&mut vc), arg(&mut vs),
+            arg(&mut rt), arg(&mut sk), arg(&mut pt), arg(&mut nq), arg(&mut nkv), arg(&mut ms), arg(&mut win), arg(&mut p0),
+            arg(&mut re), arg(&mut isd), arg(&mut vq4), arg(&mut th), arg(&mut ta), arg(&mut tf),
+        ];
+        self.launch(self.kernels.inkling2_query_vjp_f32, (nq, pp.rows as u32, 1), 128, &mut args, stream, "inkling2_query_vjp_f32")
     }
 
     fn tsuki_mix_ptrs_fwd(&self, out: DeviceBuf, states: &[DeviceBuf], query: DeviceBuf, rows: usize, hidden: usize, eps: f32, stream: Stream) -> Result<()> {
@@ -9428,9 +9523,57 @@ impl CudaBackend {
     }
 }
 
+/// Parses Linux `/proc/meminfo`'s `MemAvailable:` entry in bytes.
+#[allow(dead_code)]
+fn parse_proc_meminfo_available(txt: &str) -> Option<usize> {
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                return usize::try_from(kb.saturating_mul(1024)).ok();
+            }
+        }
+    }
+    None
+}
+
+/// Adjusts `cuMemGetInfo` free bytes with Linux `MemAvailable` on unified-memory GPUs.
+#[allow(dead_code)]
+fn adjust_unified_free_vram(
+    cu_free: usize,
+    total_vram: usize,
+    mem_available: Option<usize>,
+    is_unified: bool,
+) -> usize {
+    if !is_unified {
+        return cu_free;
+    }
+    match mem_available {
+        Some(avail) => cu_free.max(avail).min(total_vram),
+        None => cu_free,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CudaBackend, EXPECTED_KERNEL_NAMES};
+    use super::{
+        adjust_unified_free_vram, parse_proc_meminfo_available, CudaBackend, EXPECTED_KERNEL_NAMES,
+    };
+
+    #[test]
+    fn unified_memory_free_vram_includes_linux_page_cache() {
+        let meminfo = "MemTotal:       127612340 kB\nMemFree:         8192000 kB\nMemAvailable:   92160000 kB\nBuffers:         1024000 kB\n";
+        let avail = parse_proc_meminfo_available(meminfo);
+        assert_eq!(avail, Some(92_160_000usize * 1024));
+        let total = 121usize * 1024 * 1024 * 1024;
+        let cu_free = 8usize * 1024 * 1024 * 1024;
+        // Unified GPU (GB10): incorporates MemAvailable clamped to total_vram
+        let eff = adjust_unified_free_vram(cu_free, total, avail, true);
+        assert_eq!(eff, 92_160_000usize * 1024);
+        // Clamped when MemAvailable exceeds device total_vram
+        assert_eq!(adjust_unified_free_vram(cu_free, 64usize << 30, avail, true), 64usize << 30);
+        // Discrete GPU: untouched
+        assert_eq!(adjust_unified_free_vram(cu_free, total, avail, false), cu_free);
+    }
     use crate::ffi::EMBEDDED_CUBINS;
     use smalltide_backend_cpu::exl3::{exl3_4bpw_linear_cpu, f32_to_f16_rne, Exl3Codebook};
     use smalltide_core::{ComputeBackend, QueueKind};
