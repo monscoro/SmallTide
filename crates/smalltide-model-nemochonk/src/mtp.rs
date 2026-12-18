@@ -1,0 +1,515 @@
+//! Built-in 1-Layer Multi-Token Prediction (`mtp_layers.0`, `depth = 1..3`) drafter &
+//! teacher-forced KV synchronizer for Mistral 5 Nano (`NemoChonk`).
+//!
+//! Shares:
+//! - `TideExpertPager` at `moe_layer_idx = 28` (`512` MXFP4 routed experts, `top_k = 10`),
+//! - `Fp8KvPool` + `NemoChonkIkPool` at `dsa_layer_idx = 8` (64-token paged KV + FP16 DSA keys!),
+//! - Host-RAM `tok_embeddings` (`0` VRAM) and GPU `output.weight` (`lm_head`, with fused
+//!   `qwen4_lmhead_argmax` for greedy or `logits_filter_rows` for stochastic `q_dists`!).
+
+use crate::config::{NemoChonkConfig, NemoChonkDsaSharing};
+use crate::forward::{finish_routed_moe_experts, run_dsa_mqa_single};
+use crate::state::{NemoChonkIkPool, NemoChonkScratch, NemoChonkSeqState};
+use crate::weights::{matmul_multi_rows, DensePrecision, NemoChonkDenseWeights, NemoChonkLinearWeight, NemoChonkMtpWeights};
+use smalltide_core::{ComputeBackend, DeviceBuf, Result, Stream};
+use smalltide_tide::fp8_kv_pool::Fp8KvPool;
+use smalltide_tide::moe_pager::TideExpertPager;
+use smalltide_tide::sampling::{finalize_scaled_probs_min_p, sample_from_probs};
+use std::sync::OnceLock;
+
+/// Number of leading `lm_head` rows the MTP drafter scores (`SMALLTIDE_MTP_DRAFT_VOCAB`, default
+/// `32768`, clamped to `1024..=full_vocab`; `0` means the full vocab).
+///
+/// Tekken orders ids by BPE frequency after the special tokens, so the head of the vocab covers
+/// nearly every draft. Lossless: the trunk always verifies against the full `lm_head`, so a
+/// restricted draft can only lower acceptance, never change the output distribution.
+fn resolve_mtp_draft_vocab(full_vocab: usize) -> usize {
+    static DRAFT_VOCAB: OnceLock<usize> = OnceLock::new();
+    let requested = *DRAFT_VOCAB.get_or_init(|| {
+        std::env::var("SMALLTIDE_MTP_DRAFT_VOCAB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(32768)
+    });
+    if requested == 0 || requested >= full_vocab {
+        full_vocab
+    } else {
+        requested.clamp(1024.min(full_vocab), full_vocab)
+    }
+}
+
+/// Runs `mtp_layers.0` for `rows` (`1 <= rows <= sc.max_rows`) paired `(tokens, h_in_gpu [rows, 3072])`
+/// starting at `mtp_pos0`, writing post-`mtp_norm` hidden states `[rows, 3072]` into `h_out_gpu`.
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    mtp: &NemoChonkMtpWeights,
+    pager: &mut TideExpertPager<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    state: &mut NemoChonkSeqState<B>,
+    sc: &NemoChonkScratch<B>,
+    tokens: &[u32],
+    h_in_gpu: DeviceBuf,
+    h_out_gpu: DeviceBuf,
+    mtp_pos0: usize,
+    stream: Stream,
+) -> Result<()> {
+    let rows = tokens.len();
+    if rows == 0 {
+        return Ok(());
+    }
+    let h = cfg.hidden_size;
+    state.ensure_pages((mtp_pos0 + rows).max(state.pos), kv_pool, stream)?;
+
+    // 1. Lookup shifted token embeddings in Host RAM -> async H2D into `sc.emb_in`.
+    sc.wait_pinned_uploads()?;
+    let emb_bytes = rows * h * 4;
+    unsafe {
+        let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
+        let dst = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, rows * h);
+        weights.embed_tokens_into_f32(tokens, dst);
+        // MTP row `i` pairs trunk h at `mtp_pos0 + i` with the token at `mtp_pos0 + 1 + i`.
+        state.overlay_image_rows(mtp_pos0 + 1, tokens, h, dst);
+    }
+
+    pager.wait_pending_adapt(stream)?;
+    let doorbell_step = if !pager.all_resident && rows <= 8 {
+        pager.doorbell_begin_step_range(mtp.moe_layer_idx, mtp.moe_layer_idx + 1)
+    } else {
+        None
+    };
+
+    backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
+    sc.mark_pinned_uploads(stream)?;
+
+    // 2. `cat_eh = [RMSNorm(emb_in, norm_e) ; RMSNorm(h_in, norm_h)]` -> `mtp_linear` -> `res0 (sc.mtp_res)`
+    backend.nemochonk_mtp_input_norm_cat(
+        sc.mtp_cat,
+        sc.emb_in,
+        h_in_gpu,
+        mtp.norm_e_w,
+        mtp.norm_h_w,
+        rows,
+        h,
+        cfg.norm_eps,
+        stream,
+    )?;
+    mtp.linear
+        .matmul_rows(backend, sc.mtp_res, sc.mtp_cat, rows, stream)?;
+
+    // 3. Pre-attention norms: BOTH `x_attn` (`sc.x_mix`) AND `x_sc` (`sc.x_sc`) read `res0` (`sc.mtp_res`)!
+    backend.rms_norm(sc.x_mix, sc.mtp_res, mtp.attn_norm_w, rows, h, cfg.norm_eps, stream)?;
+    backend.rms_norm(
+        sc.x_sc,
+        sc.mtp_res,
+        mtp.shortcut_pre_norm_w,
+        rows,
+        h,
+        cfg.norm_eps,
+        stream,
+    )?;
+
+    let mut early_route_recorded = false;
+    if !pager.all_resident && rows <= 16 {
+        matmul_multi_rows(
+            backend,
+            &[
+                (&mtp.gate, sc.x_sc, sc.router_logits),
+                (&mtp.down_proj, sc.x_sc, sc.moe_z_in),
+            ],
+            rows,
+            stream,
+        )?;
+        backend.nemochonk_router_topk10(
+            sc.route,
+            sc.router_logits,
+            mtp.router_biases,
+            cfg.routed_scale,
+            cfg.bias_in_logit_space,
+            cfg.num_experts,
+            rows,
+            stream,
+        )?;
+        if let Some((_seq, db_ring)) = doorbell_step {
+            backend.nemochonk_doorbell_publish(
+                db_ring,
+                Some(sc.d_mc_vram),
+                sc.route,
+                pager.layer_slot_table(mtp.moe_layer_idx),
+                sc.moe_z_in,
+                mtp.moe_layer_idx,
+                rows,
+                cfg.moe_latent_dim,
+                0,
+                stream,
+            )?;
+        } else {
+            backend.record_event(pager.route_ready_event, stream)?;
+            early_route_recorded = true;
+        }
+    }
+
+    let fused_sc_projs = [
+        (&mtp.gate, sc.x_sc, sc.router_logits),
+        (&mtp.down_proj, sc.x_sc, sc.moe_z_in),
+    ];
+    let extra_slice: &[(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)] =
+        if pager.all_resident || rows > 16 {
+            &fused_sc_projs
+        } else {
+            &[]
+        };
+
+    // 4. Sparse MQA + DSA Indexer (`dsa_layer_idx = 8`) -> `sc.u_mix`, then `res1 = res0 + u_mix`
+    let mtp_sharing = if mtp.dsa.indexer.is_some() {
+        NemoChonkDsaSharing::Full
+    } else {
+        NemoChonkDsaSharing::Off
+    };
+    run_dsa_mqa_single(
+        backend,
+        cfg,
+        &mtp.dsa,
+        mtp_sharing,
+        mtp.dsa_layer_idx,
+        cfg.mtp_dsa_topk,
+        cfg.mtp_dsa_norm_eps,
+        kv_pool,
+        ik_pool,
+        state.page_table_gpu,
+        sc,
+        sc.x_mix,
+        sc.u_mix,
+        extra_slice,
+        mtp_pos0,
+        rows,
+        stream,
+    )?;
+    backend.vec_add(sc.mtp_res, sc.mtp_res, sc.u_mix, rows * h, stream)?;
+
+    // 5. Shared Expert (`rms_norm(res1) -> w1 -> clamped_relu2 -> w2`) + Routed MXFP4 MoE (`moe_layer_idx = 28`)
+    if pager.all_resident || rows > 16 {
+        backend.nemochonk_router_topk10(
+            sc.route,
+            sc.router_logits,
+            mtp.router_biases,
+            cfg.routed_scale,
+            cfg.bias_in_logit_space,
+            cfg.num_experts,
+            rows,
+            stream,
+        )?;
+    }
+
+    backend.rms_norm(sc.x_ffn, sc.mtp_res, mtp.ffn_norm_w, rows, h, cfg.norm_eps, stream)?;
+    mtp.shared_w1
+        .matmul_rows(backend, sc.ffn_inter, sc.x_ffn, rows, stream)?;
+    backend.nemochonk_clamped_relu2(
+        sc.ffn_inter,
+        sc.ffn_inter,
+        rows * cfg.moe_intermediate_size,
+        cfg.clamp_scale,
+        stream,
+    )?;
+    mtp.shared_w2
+        .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+
+    finish_routed_moe_experts(
+        backend,
+        cfg,
+        pager,
+        sc,
+        mtp.moe_layer_idx,
+        mtp.routed_norm_w,
+        rows,
+        doorbell_step.map(|(_, r)| r),
+        early_route_recorded,
+        false,
+        stream,
+    )?;
+    mtp.up_proj
+        .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+
+    // `res2 = res1 + u_shared + u_routed` -> `h_out = rms_norm(res2, mtp_norm.weight)`
+    backend.vec_add(sc.mtp_res, sc.mtp_res, sc.u_ffn, rows * h, stream)?;
+    backend.vec_add(sc.mtp_res, sc.mtp_res, sc.u_routed, rows * h, stream)?;
+    backend.rms_norm(h_out_gpu, sc.mtp_res, mtp.final_norm_w, rows, h, cfg.norm_eps, stream)?;
+
+    if let Some((db_seq, _)) = doorbell_step {
+        pager.doorbell_finish_step(db_seq, rows, stream)?;
+    }
+    state.mtp_pos = mtp_pos0 + rows;
+    Ok(())
+}
+
+/// Drafts `depth` (`1..=3`) speculative tokens greedily using `mtp_layers.0` + trunk `lm_head`.
+///
+/// Preconditions: `state.has_last_trunk_h` is true and `state.mtp_pos + 1 == state.pos` (`pos >= 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_mtp_draft_greedy<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    mtp: &NemoChonkMtpWeights,
+    pager: &mut TideExpertPager<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    state: &mut NemoChonkSeqState<B>,
+    sc: &NemoChonkScratch<B>,
+    anchor: u32,
+    depth: usize,
+    use_fused_lmhead: bool,
+    stream: Stream,
+) -> Result<Vec<u32>> {
+    let depth = depth.clamp(1, 3);
+    let base_mtp_pos = state.mtp_pos;
+    let vocab = resolve_mtp_draft_vocab(cfg.vocab_size);
+    let draft_lm_head = weights.lm_head.slice_first_rows(vocab);
+    let h = cfg.hidden_size;
+    let n_chunks = vocab.div_ceil(128);
+    let part_bytes = n_chunks * 4;
+
+    let mut drafts = Vec::with_capacity(depth);
+    let mut cur_tok = anchor;
+
+    for d in 0..depth {
+        let h_in = if d == 0 {
+            state.last_trunk_h
+        } else {
+            sc.mtp_h_in.slice(0, h * 4)
+        };
+        let h_out = sc.mtp_h_in.slice(h * 4, h * 4);
+        nemochonk_mtp_forward_rows(
+            backend,
+            cfg,
+            weights,
+            mtp,
+            pager,
+            kv_pool,
+            ik_pool,
+            state,
+            sc,
+            &[cur_tok],
+            h_in,
+            h_out,
+            base_mtp_pos + d,
+            stream,
+        )?;
+
+        let next_id = if use_fused_lmhead && weights.precision == DensePrecision::Fp8 {
+            if let NemoChonkLinearWeight::Fp8 {
+                w,
+                scales,
+                k_cols,
+                ..
+            } = draft_lm_head
+            {
+                let pv = sc.logits.slice(0, part_bytes);
+                let pi = sc.logits.slice(part_bytes, part_bytes);
+                let ov = sc.logits.slice(part_bytes * 2, 4);
+                backend.qwen4_lmhead_argmax(
+                    sc.argmax_ids,
+                    ov,
+                    pv,
+                    pi,
+                    h_out,
+                    w,
+                    scales,
+                    1,
+                    vocab,
+                    k_cols,
+                    128,
+                    stream,
+                )?;
+            } else {
+                draft_lm_head.matmul_rows(backend, sc.logits, h_out, 1, stream)?;
+                backend.argmax_rows_fast(
+                    sc.argmax_ids,
+                    sc.argmax_scratch,
+                    sc.logits,
+                    1,
+                    vocab,
+                    stream,
+                )?;
+            }
+            let mut raw = [0u8; 4];
+            backend.memcpy_d2h_sync(&mut raw, sc.argmax_ids.slice(0, 4), 0, stream)?;
+            u32::from_le_bytes(raw)
+        } else {
+            draft_lm_head.matmul_rows(backend, sc.logits, h_out, 1, stream)?;
+            backend.argmax_rows_fast(
+                sc.argmax_ids,
+                sc.argmax_scratch,
+                sc.logits,
+                1,
+                vocab,
+                stream,
+            )?;
+            let mut raw = [0u8; 4];
+            backend.memcpy_d2h_sync(&mut raw, sc.argmax_ids.slice(0, 4), 0, stream)?;
+            u32::from_le_bytes(raw)
+        };
+
+        drafts.push(next_id);
+        cur_tok = next_id;
+        if d + 1 < depth {
+            backend.vec_copy(sc.mtp_h_in.slice(0, h * 4), h_out, h, stream)?;
+        }
+    }
+
+    // Rewind `state.mtp_pos` to `base_mtp_pos + 1`: position `base_mtp_pos` (`(anchor, last_trunk_h)`)
+    // ALREADY holds exact trunk-teacher-forced KV! Positions `base_mtp_pos + 1 ..` will be refreshed
+    // with `verify_trunk_h[0..accepted]` after trunk verification!
+    state.mtp_pos = base_mtp_pos + 1;
+    Ok(drafts)
+}
+
+/// Drafts `depth` (`1..=3`) speculative tokens stochastically (`temperature, top_p, top_k, min_p`)
+/// using `mtp_layers.0` + `logits_filter_rows` (`~2 KiB` D2H per draft), returning `(draft_ids, q_dists)`.
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_mtp_draft_sampled<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    mtp: &NemoChonkMtpWeights,
+    pager: &mut TideExpertPager<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    state: &mut NemoChonkSeqState<B>,
+    sc: &NemoChonkScratch<B>,
+    anchor: u32,
+    depth: usize,
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    min_p: f32,
+    use_fused_lmhead: bool,
+    rng_state: &mut u64,
+    stream: Stream,
+) -> Result<(Vec<u32>, Vec<Vec<(u32, f32)>>)> {
+    if temperature <= 1e-4 {
+        let drafts = nemochonk_mtp_draft_greedy(
+            backend,
+            cfg,
+            weights,
+            mtp,
+            pager,
+            kv_pool,
+            ik_pool,
+            state,
+            sc,
+            anchor,
+            depth,
+            use_fused_lmhead,
+            stream,
+        )?;
+        let q_dists = drafts.iter().map(|&t| vec![(t, 1.0f32)]).collect();
+        return Ok((drafts, q_dists));
+    }
+
+    const FILTER_CAP: usize = 256;
+    let depth = depth.clamp(1, 3);
+    let base_mtp_pos = state.mtp_pos;
+    let vocab = resolve_mtp_draft_vocab(cfg.vocab_size);
+    let draft_lm_head = weights.lm_head.slice_first_rows(vocab);
+    let h = cfg.hidden_size;
+
+    let mut drafts = Vec::with_capacity(depth);
+    let mut q_dists = Vec::with_capacity(depth);
+    let mut cur_tok = anchor;
+    let mut raw_filter = vec![0u8; (1 + 2 * FILTER_CAP) * 4];
+    let inv_t = 1.0 / temperature;
+    let margin = (20.0 * temperature.max(0.05)).max(1.0);
+
+    for d in 0..depth {
+        let h_in = if d == 0 {
+            state.last_trunk_h
+        } else {
+            sc.mtp_h_in.slice(0, h * 4)
+        };
+        let h_out = sc.mtp_h_in.slice(h * 4, h * 4);
+        nemochonk_mtp_forward_rows(
+            backend,
+            cfg,
+            weights,
+            mtp,
+            pager,
+            kv_pool,
+            ik_pool,
+            state,
+            sc,
+            &[cur_tok],
+            h_in,
+            h_out,
+            base_mtp_pos + d,
+            stream,
+        )?;
+
+        draft_lm_head.matmul_rows(backend, sc.logits, h_out, 1, stream)?;
+
+        let fbuf = sc.logits_filter_buf;
+        let row_max = fbuf.slice(0, 4);
+        let scratch = fbuf.slice(4, 32 * 4);
+        let d2h_base = 33 * 4;
+        let counts = fbuf.slice(d2h_base, 4);
+        let out_idx = fbuf.slice(d2h_base + 4, FILTER_CAP * 4);
+        let out_val = fbuf.slice(d2h_base + 4 + FILTER_CAP * 4, FILTER_CAP * 4);
+        backend.logits_filter_rows(
+            out_idx,
+            out_val,
+            counts,
+            row_max,
+            scratch,
+            sc.logits,
+            1,
+            vocab,
+            margin,
+            FILTER_CAP,
+            stream,
+        )?;
+        let d2h_len = raw_filter.len();
+        backend.memcpy_d2h_sync(
+            &mut raw_filter,
+            fbuf.slice(d2h_base, d2h_len),
+            0,
+            stream,
+        )?;
+
+        let word = |w: usize| u32::from_le_bytes(raw_filter[w * 4..(w + 1) * 4].try_into().unwrap());
+        let cnt = word(0) as usize;
+        let q = if cnt > 0 && cnt <= FILTER_CAP {
+            let mut cands = Vec::with_capacity(cnt);
+            for j in 0..cnt {
+                let id = word(1 + j);
+                let v = f32::from_bits(word(1 + FILTER_CAP + j));
+                cands.push((id, v * inv_t));
+            }
+            finalize_scaled_probs_min_p(cands, top_p, top_k, min_p)
+        } else {
+            let mut full = vec![0.0f32; vocab];
+            let dst_u8 =
+                unsafe { std::slice::from_raw_parts_mut(full.as_mut_ptr() as *mut u8, vocab * 4) };
+            backend.memcpy_d2h_sync(dst_u8, sc.logits.slice(0, vocab * 4), 0, stream)?;
+            smalltide_tide::sampling::truncated_target_probs_min_p(
+                &full,
+                temperature,
+                top_p,
+                top_k,
+                min_p,
+            )
+        };
+        let next_id = sample_from_probs(&q, rng_state);
+        drafts.push(next_id);
+        q_dists.push(q);
+        cur_tok = next_id;
+        if d + 1 < depth {
+            backend.vec_copy(sc.mtp_h_in.slice(0, h * 4), h_out, h, stream)?;
+        }
+    }
+
+    state.mtp_pos = base_mtp_pos + 1;
+    Ok((drafts, q_dists))
+}

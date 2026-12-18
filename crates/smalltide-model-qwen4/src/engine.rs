@@ -19,6 +19,19 @@ use crate::vision::{Qwen4ImageSpan, Qwen4VisionEncodeStats, Qwen4VisionTower};
 use crate::weights::{DensePrecision, Qwen4DenseWeights, Qwen4OverlayReloadReport};
 use smalltide_core::{ComputeBackend, DeviceBuf, Event, QueueKind, Result, Stream};
 use smalltide_tide::expert_map::ExpertMap;
+use smalltide_tide::sampling::{
+    finalize_scaled_probs, sample_from_probs, truncated_target_probs,
+};
+pub use smalltide_tide::sampling::{
+    argmax_logits, finalize_scaled_probs as finalize_scaled_probs_pub, resolve_kv_pool_tokens,
+    sample_from_logits, sample_from_logits_penalized, sample_from_probs as sample_from_probs_pub,
+    truncated_target_probs as truncated_target_probs_pub, verify_speculative_window_with_phase,
+    BatchDecodeReq, PhaseTempConfig, SpecStats as Qwen4SpecStats,
+};
+pub use smalltide_tide::vram_pressure::{
+    VramPoolSnapshot, VramPressureAction, VramPressureController,
+    VramPressureStats as Qwen4VramPressureStats,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -74,26 +87,6 @@ impl Qwen4EngineConfig {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct Qwen4SpecStats {
-    pub steps: u64,
-    pub drafted: u64,
-    pub accepted: u64,
-    pub draft_ms: f64,
-    pub verify_ms: f64,
-    pub rollback_ms: f64,
-}
-
-impl Qwen4SpecStats {
-    pub fn avg_accept_len(&self) -> f64 {
-        if self.steps == 0 {
-            1.0
-        } else {
-            (self.accepted + self.steps) as f64 / self.steps as f64
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct ElasticKvState {
     init_pages: usize,
@@ -101,116 +94,6 @@ struct ElasticKvState {
     /// Baseline `vram_cap + ring_cap` at `init_pages` so shrink restores exact slot count without drift.
     max_pool_slots: usize,
     vram_headroom_bytes: usize,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Qwen4VramPressureStats {
-    pub enabled: bool,
-    pub baseline_pool_slots: usize,
-    pub current_pool_slots: usize,
-    pub yielded_slots: usize,
-    pub shrinks: u64,
-    pub regrows: u64,
-    pub last_usage_mib: u64,
-    pub last_budget_mib: u64,
-}
-
-struct VramPressureState {
-    enabled: bool,
-    /// Configured initial `vram_cap + ring_cap` ceiling (regrow NEVER exceeds this).
-    baseline_pool_slots: usize,
-    /// Minimum resident expert slots kept even under sustained external VRAM pressure.
-    min_vram_cap: usize,
-    /// Quantization step for shrinks and regrows (default 512 MiB).
-    step_bytes: usize,
-    /// Target headroom after shrinking (Windows: +256 MiB, Linux: +512 MiB).
-    target_margin_bytes: i64,
-    /// Headroom below which shrink debounce starts (Windows: -256 MiB = accepts 256 MiB pressure).
-    shrink_trigger_bytes: i64,
-    /// Headroom below which shrink triggers immediately without debounce (Windows: -1024 MiB).
-    urgent_trigger_bytes: i64,
-    /// Debounce before non-urgent shrink (default 2s).
-    shrink_delay: std::time::Duration,
-    /// Sustained idle hysteresis before regrowing (default 12s).
-    regrow_delay: std::time::Duration,
-    /// Optional budget ceiling override in bytes (`SMALLTIDE_VRAM_PRESSURE_BUDGET_MB`, 0 = OS only).
-    budget_override_bytes: u64,
-    last_check: Option<std::time::Instant>,
-    over_since: Option<std::time::Instant>,
-    clear_since: Option<std::time::Instant>,
-    shrinks: u64,
-    regrows: u64,
-    last_usage_bytes: u64,
-    last_budget_bytes: u64,
-}
-
-impl VramPressureState {
-    fn from_env(
-        backend_has_info: bool,
-        total_vram_bytes: usize,
-        baseline_pool_slots: usize,
-        baseline_vram_cap: usize,
-        num_layers: usize,
-    ) -> Self {
-        let enabled_env = std::env::var("SMALLTIDE_VRAM_PRESSURE")
-            .ok()
-            .map(|v| {
-                let s = v.trim().to_ascii_lowercase();
-                !(s == "0" || s == "false" || s == "off" || s == "no")
-            })
-            .unwrap_or(true);
-        // On Windows WDDM (CUDA/HIP) and Linux amdgpu, `D3DKMTQueryStatistics` / sysfs hits a
-        // ~2% un-allocatable KMD reserve floor (`~350 MiB` on 16 GB, `~2 GiB` on 96 GB) right as
-        // physical GDDR saturates and WDDM begins spilling to Shared System RAM.
-        let default_trigger_mib: i64 = (((total_vram_bytes as f64) * 0.022) as i64 / (1024 * 1024))
-            .clamp(256, 2048);
-        let trigger_mib: i64 = std::env::var("SMALLTIDE_VRAM_PRESSURE_TRIGGER_MIB")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(default_trigger_mib)
-            .max(64);
-        let step_mib: usize = std::env::var("SMALLTIDE_VRAM_PRESSURE_STEP_MIB")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(512)
-            .max(128);
-        let regrow_secs: u64 = std::env::var("SMALLTIDE_VRAM_PRESSURE_REGROW_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(12)
-            .max(1);
-        let budget_override_mb: u64 = std::env::var("SMALLTIDE_VRAM_PRESSURE_BUDGET_MB")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0);
-        let min_vram_cap = (num_layers * 8).max(baseline_vram_cap / 4);
-        let shrink_trigger_bytes = trigger_mib * 1024 * 1024;
-        let target_margin_bytes = shrink_trigger_bytes + 384i64 * 1024 * 1024;
-        let urgent_trigger_bytes = if cfg!(windows) {
-            0i64
-        } else {
-            (shrink_trigger_bytes / 2).max(64i64 * 1024 * 1024)
-        };
-        Self {
-            enabled: enabled_env && backend_has_info,
-            baseline_pool_slots,
-            min_vram_cap,
-            step_bytes: step_mib * 1024 * 1024,
-            target_margin_bytes,
-            shrink_trigger_bytes,
-            urgent_trigger_bytes,
-            shrink_delay: std::time::Duration::from_secs(2),
-            regrow_delay: std::time::Duration::from_secs(regrow_secs),
-            budget_override_bytes: budget_override_mb.saturating_mul(1024 * 1024),
-            last_check: None,
-            over_since: None,
-            clear_since: None,
-            shrinks: 0,
-            regrows: 0,
-            last_usage_bytes: 0,
-            last_budget_bytes: 0,
-        }
-    }
 }
 
 pub struct Qwen4Engine<B: ComputeBackend> {
@@ -222,7 +105,7 @@ pub struct Qwen4Engine<B: ComputeBackend> {
     pub pager: Qwen4TidePager<B>,
     pub kv_pool: Qwen4KvPool<B>,
     elastic_kv: Option<ElasticKvState>,
-    vram_pressure: VramPressureState,
+    vram_pressure: VramPressureController,
     pub lanes: Vec<Qwen4SeqState<B>>,
     pub sc: Qwen4Scratch<B>,
     pub dflash2: Option<Qwen4DFlash2Drafter<B>>,
@@ -396,7 +279,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         );
 
         // 4. Initialize 3-Tier TideLM Expert Pager (NVFP4 or FP8B128)!
-        let pager = Qwen4TidePager::initialize(
+        let pager = crate::pager::init_qwen4_pager(
             Arc::clone(&backend),
             &cfg,
             &stide_path,
@@ -427,7 +310,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
 
         let baseline_pool_slots = pager.vram_cap + pager.ring_cap;
         let total_vram_bytes = backend.device_info().map_or(0, |i| i.total_vram_bytes);
-        let vram_pressure = VramPressureState::from_env(
+        let vram_pressure = VramPressureController::from_env(
             backend.resident_vram_info().is_some(),
             total_vram_bytes,
             baseline_pool_slots,
@@ -793,12 +676,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
 
     fn query_pressure_vram(&self) -> Option<(u64, u64)> {
         let (used, cap) = self.backend.resident_vram_info()?;
-        let eff_cap = if self.vram_pressure.budget_override_bytes > 0 {
-            cap.min(self.vram_pressure.budget_override_bytes)
-        } else {
-            cap
-        };
-        Some((used, eff_cap))
+        Some((used, self.vram_pressure.effective_budget(cap)))
     }
 
     /// Maximum expert pool slots (`vram_cap + ring_cap`) allowed by the startup baseline minus
@@ -822,159 +700,68 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
     pub fn vram_pressure_stats(&self) -> Qwen4VramPressureStats {
         let cur_pool_slots = self.pager.vram_cap + self.pager.ring_cap;
         let max_allowed = self.configured_max_pool_slots();
-        Qwen4VramPressureStats {
-            enabled: self.vram_pressure.enabled,
-            baseline_pool_slots: self.vram_pressure.baseline_pool_slots,
-            current_pool_slots: cur_pool_slots,
-            yielded_slots: max_allowed.saturating_sub(cur_pool_slots),
-            shrinks: self.vram_pressure.shrinks,
-            regrows: self.vram_pressure.regrows,
-            last_usage_mib: self.vram_pressure.last_usage_bytes / (1024 * 1024),
-            last_budget_mib: self.vram_pressure.last_budget_bytes / (1024 * 1024),
-        }
+        self.vram_pressure.stats(cur_pool_slots, max_allowed)
     }
 
-    /// Half-aware OS VRAM-pressure monitor (works on Windows WDDM CUDA/HIP and Linux amdgpu):
-    /// - Accepts small transient pressure (up to `SLACK_MIB`, default 256 MiB on Windows) without
-    ///   resizing so normal desktop activity never causes churn.
-    /// - When another app takes substantial VRAM, yields the coldest tail experts cleanly into
-    ///   Tier-1 Pinned RAM (preventing WDDM / TTM spillover of hot weights).
-    /// - When pressure clears and the server is idle for `REGROW_SECS` (default 12s), regrows
-    ///   smoothly back up to `min(configured_baseline - elastic_kv_borrowed, os_budget)`.
-    ///
-    /// Throttled to at most once per second (~5 us DXGI / sysfs query). Returns `Ok(true)` if
-    /// `expert_pool` was resized.
+    /// Half-aware OS VRAM-pressure monitor (delegated to shared `VramPressureController`).
     pub fn maybe_adapt_vram_pressure(&mut self, is_idle: bool) -> Result<bool> {
-        if !self.vram_pressure.enabled {
+        let now = std::time::Instant::now();
+        if !self.vram_pressure.should_poll(now) {
             return Ok(false);
         }
-        let now = std::time::Instant::now();
-        if let Some(prev) = self.vram_pressure.last_check {
-            if now.duration_since(prev) < std::time::Duration::from_secs(1) {
-                return Ok(false);
-            }
-        }
-        self.vram_pressure.last_check = Some(now);
-
         let Some((used, cap)) = self.query_pressure_vram() else {
             return Ok(false);
         };
-        self.vram_pressure.last_usage_bytes = used;
-        self.vram_pressure.last_budget_bytes = cap;
-
-        let headroom: i64 = (cap as i64) - (used as i64);
         let slab_bytes = self.pager.slab_bytes.max(1);
-        let total_experts = self.cfg.num_hidden_layers * self.cfg.num_experts;
-        let ring_when_paged = self.pager.cfg_rescue_ring_slots.max(16);
         let cur_vram_cap = self.pager.vram_cap;
         let cur_pool_slots = cur_vram_cap + self.pager.ring_cap;
-        let min_vram_cap = self.vram_pressure.min_vram_cap;
-        let step_bytes = self.vram_pressure.step_bytes;
-
-        // 1. Pressure SHRINK: another process pushed us meaningfully over our resident VRAM budget.
-        if headroom < self.vram_pressure.shrink_trigger_bytes && cur_vram_cap > min_vram_cap {
-            self.vram_pressure.clear_since = None;
-            let since = *self.vram_pressure.over_since.get_or_insert(now);
-            let urgent = headroom < self.vram_pressure.urgent_trigger_bytes;
-            if !urgent && now.duration_since(since) < self.vram_pressure.shrink_delay {
-                return Ok(false);
-            }
-            let raw_need = (self.vram_pressure.target_margin_bytes - headroom).max(step_bytes as i64) as usize;
-            let quantized = raw_need.div_ceil(step_bytes) * step_bytes;
-            let shrink_slots = quantized.div_ceil(slab_bytes);
-            let target_pool_slots = cur_pool_slots.saturating_sub(shrink_slots);
-            let new_vram_cap = if target_pool_slots >= total_experts {
-                total_experts
-            } else {
-                target_pool_slots.saturating_sub(ring_when_paged).max(min_vram_cap)
-            };
-            if new_vram_cap >= cur_vram_cap {
-                self.vram_pressure.over_since = None;
-                return Ok(false);
-            }
-            let t0 = std::time::Instant::now();
-            self.join_pending_rollback()?;
-            self.backend.sync_stream(self.rollback_stream)?;
-            self.pager.resize_pool_fast(self.compute_stream, new_vram_cap)?;
-            self.vram_pressure.over_since = None;
-            self.vram_pressure.shrinks += 1;
-            eprintln!(
-                "[qwen4-pressure] OS VRAM pressure (usage={:.2} GiB > budget={:.2} GiB): yielded experts {} -> {} ({:.2} -> {:.2} GiB pool, {:.0} ms)",
-                used as f64 / (1024.0 * 1024.0 * 1024.0),
-                cap as f64 / (1024.0 * 1024.0 * 1024.0),
-                cur_vram_cap,
-                self.pager.vram_cap,
-                (cur_pool_slots * slab_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
-                ((self.pager.vram_cap + self.pager.ring_cap) * slab_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
-                t0.elapsed().as_secs_f64() * 1000.0,
-            );
-            return Ok(true);
-        }
-
-        // Not under shrink pressure.
-        self.vram_pressure.over_since = None;
-
-        // 2. Idle REGROW: once external VRAM pressure is gone, expand smoothly back up to the
-        //    configured ceiling (`baseline_pool_slots - elastic_kv_borrowed`), NEVER above it.
-        let max_allowed_pool_slots = self.configured_max_pool_slots();
-        let max_allowed_vram_cap = if max_allowed_pool_slots >= total_experts {
-            total_experts
-        } else {
-            max_allowed_pool_slots
-                .saturating_sub(ring_when_paged)
-                .max(min_vram_cap)
-        };
-        if !is_idle || cur_vram_cap >= max_allowed_vram_cap {
-            self.vram_pressure.clear_since = None;
-            return Ok(false);
-        }
-
-        let avail_bytes = headroom - self.vram_pressure.target_margin_bytes;
-        let missing_slots = max_allowed_vram_cap - cur_vram_cap;
-        let missing_bytes = missing_slots * slab_bytes;
-        let min_trigger = (step_bytes.min(missing_bytes)) as i64;
-        if avail_bytes < min_trigger {
-            self.vram_pressure.clear_since = None;
-            return Ok(false);
-        }
-
-        let since = *self.vram_pressure.clear_since.get_or_insert(now);
-        if now.duration_since(since) < self.vram_pressure.regrow_delay {
-            return Ok(false);
-        }
-
-        let grow_slots = (avail_bytes as usize) / slab_bytes;
-        let target_pool_slots = (cur_pool_slots + grow_slots).min(max_allowed_pool_slots);
-        let new_vram_cap = if target_pool_slots >= total_experts {
-            total_experts
-        } else {
-            target_pool_slots
-                .saturating_sub(ring_when_paged)
-                .max(min_vram_cap)
-                .min(max_allowed_vram_cap)
-        };
-        if new_vram_cap <= cur_vram_cap {
-            self.vram_pressure.clear_since = None;
-            return Ok(false);
-        }
-
-        let t0 = std::time::Instant::now();
-        self.join_pending_rollback()?;
-        self.backend.sync_stream(self.rollback_stream)?;
-        self.pager.resize_pool_fast(self.compute_stream, new_vram_cap)?;
-        self.vram_pressure.clear_since = None;
-        self.vram_pressure.regrows += 1;
-        eprintln!(
-            "[qwen4-pressure] OS VRAM pressure cleared (usage={:.2} GiB / budget={:.2} GiB): regrew experts {} -> {} ({:.2} -> {:.2} GiB pool, {:.0} ms)",
-            used as f64 / (1024.0 * 1024.0 * 1024.0),
-            cap as f64 / (1024.0 * 1024.0 * 1024.0),
+        let snap = VramPoolSnapshot {
+            total_experts: self.cfg.num_hidden_layers * self.cfg.num_experts,
+            slab_bytes,
             cur_vram_cap,
-            self.pager.vram_cap,
-            (cur_pool_slots * slab_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
-            ((self.pager.vram_cap + self.pager.ring_cap) * slab_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
-            t0.elapsed().as_secs_f64() * 1000.0,
-        );
-        Ok(true)
+            cur_ring_cap: self.pager.ring_cap,
+            ring_when_paged: self.pager.cfg_rescue_ring_slots.max(16),
+            max_allowed_pool_slots: self.configured_max_pool_slots(),
+        };
+        match self.vram_pressure.evaluate(now, used, cap, is_idle, snap) {
+            VramPressureAction::None => Ok(false),
+            VramPressureAction::Shrink { new_vram_cap } => {
+                let t0 = std::time::Instant::now();
+                self.join_pending_rollback()?;
+                self.backend.sync_stream(self.rollback_stream)?;
+                self.pager.resize_pool_fast(self.compute_stream, new_vram_cap)?;
+                self.vram_pressure.record_shrink();
+                eprintln!(
+                    "[qwen4-pressure] OS VRAM pressure (usage={:.2} GiB > budget={:.2} GiB): yielded experts {} -> {} ({:.2} -> {:.2} GiB pool, {:.0} ms)",
+                    used as f64 / (1024.0 * 1024.0 * 1024.0),
+                    cap as f64 / (1024.0 * 1024.0 * 1024.0),
+                    cur_vram_cap,
+                    self.pager.vram_cap,
+                    (cur_pool_slots * slab_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+                    ((self.pager.vram_cap + self.pager.ring_cap) * slab_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                );
+                Ok(true)
+            }
+            VramPressureAction::Regrow { new_vram_cap } => {
+                let t0 = std::time::Instant::now();
+                self.join_pending_rollback()?;
+                self.backend.sync_stream(self.rollback_stream)?;
+                self.pager.resize_pool_fast(self.compute_stream, new_vram_cap)?;
+                self.vram_pressure.record_regrow();
+                eprintln!(
+                    "[qwen4-pressure] OS VRAM pressure cleared (usage={:.2} GiB / budget={:.2} GiB): regrew experts {} -> {} ({:.2} -> {:.2} GiB pool, {:.0} ms)",
+                    used as f64 / (1024.0 * 1024.0 * 1024.0),
+                    cap as f64 / (1024.0 * 1024.0 * 1024.0),
+                    cur_vram_cap,
+                    self.pager.vram_cap,
+                    (cur_pool_slots * slab_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+                    ((self.pager.vram_cap + self.pager.ring_cap) * slab_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                );
+                Ok(true)
+            }
+        }
     }
 
     /// Runs the RAM/file-offloaded vision tower on the engine's compute stream (0 VRAM at rest;
@@ -2517,601 +2304,5 @@ impl<B: ComputeBackend> Drop for Qwen4Engine<B> {
     }
 }
 
-pub fn argmax_logits(logits: &[f32]) -> u32 {
-    let mut best_i = 0usize;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &v) in logits.iter().enumerate() {
-        if v > best_v {
-            best_v = v;
-            best_i = i;
-        }
-    }
-    best_i as u32
-}
-
-#[inline]
-fn next_uniform_f32(rng_state: &mut u64) -> f32 {
-    let mut x = *rng_state;
-    if x == 0 {
-        x = 0x9E37_79B9_7F4A_7C15;
-    }
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    *rng_state = x;
-    ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) / ((1u64 << 24) as f32)
-}
-
-/// Finalizes `(id, (logit - max) / T)` candidates into normalized `(id, prob)` with `top_k` & `top_p`.
-fn finalize_scaled_probs(mut pairs: Vec<(u32, f32)>, top_p: f32, top_k: usize) -> Vec<(u32, f32)> {
-    if pairs.is_empty() {
-        return vec![(0, 1.0)];
-    }
-    let mut max_s = f32::NEG_INFINITY;
-    for &(_, v) in &pairs {
-        if v > max_s {
-            max_s = v;
-        }
-    }
-    let k = if top_k > 0 && top_k < pairs.len() {
-        top_k
-    } else {
-        pairs.len().min(256)
-    };
-    if pairs.len() > k {
-        pairs.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-        pairs.truncate(k);
-    }
-    pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-
-    let mut sum = 0.0f32;
-    for (_, v) in &mut pairs {
-        *v = (*v - max_s).exp();
-        sum += *v;
-    }
-    let inv_sum = 1.0 / sum.max(1e-12);
-    let mut cdf = 0.0f32;
-    let mut cut = pairs.len();
-    for (i, (_, p)) in pairs.iter_mut().enumerate() {
-        *p *= inv_sum;
-        cdf += *p;
-        if top_p < 1.0 && cdf >= top_p {
-            cut = i + 1;
-            break;
-        }
-    }
-    pairs.truncate(cut.max(1));
-    let renorm: f32 = pairs.iter().map(|(_, p)| *p).sum();
-    let inv_r = 1.0 / renorm.max(1e-12);
-    for (_, p) in &mut pairs {
-        *p *= inv_r;
-    }
-    pairs
-}
-
-fn sample_from_probs(probs: &[(u32, f32)], rng_state: &mut u64) -> u32 {
-    let target = next_uniform_f32(rng_state);
-    let mut acc = 0.0f32;
-    for &(id, p) in probs {
-        acc += p;
-        if acc >= target {
-            return id;
-        }
-    }
-    probs.last().map(|&(id, _)| id).unwrap_or(0)
-}
-
-/// Fast O(V) max-filtered truncated `(temperature, top_k, top_p)` probability table (returns normalized `(token_id, prob)`).
-fn truncated_target_probs(logits: &[f32], temperature: f32, top_p: f32, top_k: usize) -> Vec<(u32, f32)> {
-    let mut max_raw = f32::NEG_INFINITY;
-    for &v in logits {
-        if v > max_raw {
-            max_raw = v;
-        }
-    }
-    let inv_t = 1.0 / temperature;
-    let cutoff = max_raw - 18.0 * temperature;
-    let mut pairs: Vec<(u32, f32)> = Vec::with_capacity(128);
-    for (i, &v) in logits.iter().enumerate() {
-        if v >= cutoff {
-            pairs.push((i as u32, (v - max_raw) * inv_t));
-        }
-    }
-    if pairs.is_empty() {
-        return vec![(argmax_logits(logits), 1.0)];
-    }
-    finalize_scaled_probs(pairs, top_p, top_k)
-}
-
-/// One lane's request inside `Qwen4Engine::decode_step_batch`.
-pub struct BatchDecodeReq<'a> {
-    pub lane: usize,
-    pub token: u32,
-    pub temperature: f32,
-    pub top_p: f32,
-    pub top_k: usize,
-    pub repetition_penalty: f32,
-    pub recent_tokens: &'a [u32],
-    pub rng_state: u64,
-}
-
-pub(crate) fn finalize_scaled_probs_pub(
-    pairs: Vec<(u32, f32)>,
-    top_p: f32,
-    top_k: usize,
-) -> Vec<(u32, f32)> {
-    finalize_scaled_probs(pairs, top_p, top_k)
-}
-
-pub(crate) fn sample_from_probs_pub(probs: &[(u32, f32)], rng_state: &mut u64) -> u32 {
-    sample_from_probs(probs, rng_state)
-}
-
-pub(crate) fn truncated_target_probs_pub(
-    logits: &[f32],
-    temperature: f32,
-    top_p: f32,
-    top_k: usize,
-) -> Vec<(u32, f32)> {
-    truncated_target_probs(logits, temperature, top_p, top_k)
-}
-
-pub fn sample_from_logits(
-    logits: &[f32],
-    temperature: f32,
-    top_p: f32,
-    top_k: usize,
-    rng_state: &mut u64,
-) -> u32 {
-    if temperature <= 1e-4 {
-        return argmax_logits(logits);
-    }
-    let probs = truncated_target_probs(logits, temperature, top_p, top_k);
-    sample_from_probs(&probs, rng_state)
-}
-
-/// Samples from `logits` applying standard HuggingFace/llama.cpp `repetition_penalty` over
-/// `recent_tokens` (0 overhead when `repetition_penalty == 1.0`).
-pub fn sample_from_logits_penalized(
-    logits: &[f32],
-    temperature: f32,
-    top_p: f32,
-    top_k: usize,
-    repetition_penalty: f32,
-    recent_tokens: &[u32],
-    rng_state: &mut u64,
-) -> u32 {
-    if (repetition_penalty - 1.0).abs() <= 1e-4 || recent_tokens.is_empty() {
-        return sample_from_logits(logits, temperature, top_p, top_k, rng_state);
-    }
-    let mut adj = logits.to_vec();
-    let p = repetition_penalty.max(1e-3);
-    // Deduplicate recent window (up to last 256 tokens) so repeated tokens aren't double-penalized.
-    let win = if recent_tokens.len() > 256 {
-        &recent_tokens[recent_tokens.len() - 256..]
-    } else {
-        recent_tokens
-    };
-    let mut seen: Vec<u32> = win.to_vec();
-    seen.sort_unstable();
-    seen.dedup();
-    for id in seen {
-        let idx = id as usize;
-        if idx < adj.len() {
-            let v = adj[idx];
-            adj[idx] = if v > 0.0 { v / p } else { v * p };
-        }
-    }
-    sample_from_logits(&adj, temperature, top_p, top_k, rng_state)
-}
-
-/// Phase-aware temperature configuration for lossless mid-window speculative verification.
-///
-/// Tracks `<think>` open/close transitions (plus optional early close on `<tool_call>`) inside a
-/// single DFlash2 / MTP verification window so tokens immediately after `</think>` (or `<tool_call>`)
-/// switch to `answer_temp` on the very next row — including `warm -> greedy` (`>0 -> 0`) and
-/// `greedy -> warm` (`0 -> >0`) transitions.
-#[derive(Debug, Clone, Copy)]
-pub struct PhaseTempConfig {
-    pub in_think: bool,
-    pub think_temp: f32,
-    pub answer_temp: f32,
-    pub think_start_id: u32,
-    pub think_end_id: u32,
-    pub early_close_id: Option<u32>,
-}
-
-impl PhaseTempConfig {
-    /// Constant single-temperature config (zero phase switching).
-    pub fn constant(temperature: f32) -> Self {
-        Self {
-            in_think: false,
-            think_temp: temperature,
-            answer_temp: temperature,
-            think_start_id: u32::MAX,
-            think_end_id: u32::MAX,
-            early_close_id: None,
-        }
-    }
-
-    #[inline]
-    pub fn effective_temp(&self) -> f32 {
-        if self.in_think {
-            self.think_temp
-        } else {
-            self.answer_temp
-        }
-    }
-
-    #[inline]
-    pub fn has_phase_split(&self) -> bool {
-        (self.think_temp - self.answer_temp).abs() > 1e-4
-    }
-
-    #[inline]
-    pub fn max_temp(&self) -> f32 {
-        self.think_temp.max(self.answer_temp)
-    }
-
-    /// Updates `in_think` after emitting `tok`. Returns `true` if the phase flipped.
-    #[inline]
-    pub fn observe(&mut self, tok: u32) -> bool {
-        let prev = self.in_think;
-        if tok == self.think_start_id {
-            self.in_think = true;
-        } else if tok == self.think_end_id || self.early_close_id == Some(tok) {
-            self.in_think = false;
-        }
-        self.in_think != prev
-    }
-}
-
-/// Lossless Leviathan speculative rejection sampling across a verification window with mid-window
-/// phase-aware temperature switching (`warm -> cool`, `warm -> greedy`, `greedy -> warm`).
-///
-/// - `drafts`: proposed draft tokens `d_0 .. d_{k-1}`.
-/// - `q_dists`: draft proposal distributions for each position `i`. For greedy drafts, pass
-///   `vec![(drafts[i], 1.0)]` (exact one-hot proposal).
-/// - `phase`: starting phase before row `0` (already reflects `anchor`); updated in-place for every
-///   emitted token.
-/// - `row_probs_at(row_idx, row_temp)`: returns target distribution `p` for `row_idx` at `row_temp`
-///   (for `row_temp <= 1e-4`, returns one-hot `vec![(argmax, 1.0)]`).
-pub fn verify_speculative_window_with_phase<F>(
-    drafts: &[u32],
-    q_dists: &[Vec<(u32, f32)>],
-    phase: &mut PhaseTempConfig,
-    mut row_probs_at: F,
-    rng_state: &mut u64,
-) -> Result<(Vec<u32>, usize)>
-where
-    F: FnMut(usize, f32) -> Result<Vec<(u32, f32)>>,
-{
-    let n_draft = drafts.len();
-    let mut accepted_drafts = 0usize;
-    let mut emitted = Vec::with_capacity(n_draft + 1);
-    for i in 0..n_draft {
-        let row_temp = phase.effective_temp();
-        let mut probs = row_probs_at(i, row_temp)?;
-        let d_tok = drafts[i];
-        if row_temp <= 1e-4 {
-            // Exact greedy target `p = delta(argmax)`: accept iff draft equals argmax, else emit argmax.
-            let target_id = probs.first().map(|&(id, _)| id).unwrap_or(0);
-            emitted.push(target_id);
-            phase.observe(target_id);
-            if target_id == d_tok {
-                accepted_drafts += 1;
-            } else {
-                break;
-            }
-            continue;
-        }
-        let p_d = probs
-            .iter()
-            .find(|&&(id, _)| id == d_tok)
-            .map(|&(_, p)| p)
-            .unwrap_or(0.0);
-        let q_vec = &q_dists[i];
-        let q_d = q_vec
-            .iter()
-            .find(|&&(id, _)| id == d_tok)
-            .map(|&(_, q)| q)
-            .unwrap_or(1.0);
-        if next_uniform_f32(rng_state) * q_d < p_d {
-            emitted.push(d_tok);
-            phase.observe(d_tok);
-            accepted_drafts += 1;
-        } else {
-            let mut res_sum = 0.0f32;
-            for (id, p) in &mut probs {
-                let q_i = q_vec
-                    .iter()
-                    .find(|&&(qid, _)| qid == *id)
-                    .map(|&(_, q)| q)
-                    .unwrap_or(0.0);
-                *p = (*p - q_i).max(0.0);
-                res_sum += *p;
-            }
-            let picked = if res_sum > 1e-12 {
-                let target = next_uniform_f32(rng_state) * res_sum;
-                let mut acc = 0.0f32;
-                let mut out_id = probs[0].0;
-                for &(id, p) in &probs {
-                    if p <= 0.0 {
-                        continue;
-                    }
-                    acc += p;
-                    out_id = id;
-                    if acc >= target {
-                        break;
-                    }
-                }
-                out_id
-            } else {
-                let fb = row_probs_at(i, row_temp)?;
-                sample_from_probs(&fb, rng_state)
-            };
-            emitted.push(picked);
-            phase.observe(picked);
-            break;
-        }
-    }
-    if accepted_drafts == n_draft {
-        let bonus_temp = phase.effective_temp();
-        let bonus_probs = row_probs_at(n_draft, bonus_temp)?;
-        let bonus_tok = if bonus_temp <= 1e-4 {
-            bonus_probs.first().map(|&(id, _)| id).unwrap_or(0)
-        } else {
-            sample_from_probs(&bonus_probs, rng_state)
-        };
-        emitted.push(bonus_tok);
-        phase.observe(bonus_tok);
-    }
-    Ok((emitted, accepted_drafts))
-}
-
-/// Validates and resolves `SMALLTIDE_KV_POOL_TOKENS` against `SMALLTIDE_MAX_SEQ`.
-/// - `0` (unset) defaults to `max_seq`.
-/// - Values smaller than `max_seq` are rejected with an explicit error.
-pub fn resolve_kv_pool_tokens(kv_pool_tokens: usize, max_seq: usize) -> Result<usize> {
-    if kv_pool_tokens == 0 {
-        Ok(max_seq)
-    } else if kv_pool_tokens < max_seq {
-        Err(smalltide_core::SmallTideError::InvalidModel(format!(
-            "SMALLTIDE_KV_POOL_TOKENS ({kv_pool_tokens}) is smaller than SMALLTIDE_MAX_SEQ ({max_seq}); set SMALLTIDE_KV_POOL_TOKENS >= SMALLTIDE_MAX_SEQ (or 0 to match SMALLTIDE_MAX_SEQ)"
-        )))
-    } else {
-        Ok(kv_pool_tokens)
-    }
-}
-
-#[cfg(test)]
-mod kv_pool_config_tests {
-    use super::{
-        argmax_logits, resolve_kv_pool_tokens, truncated_target_probs,
-        verify_speculative_window_with_phase, PhaseTempConfig,
-    };
-
-    #[test]
-    fn kv_pool_defaults_to_max_seq_and_rejects_smaller() {
-        assert_eq!(resolve_kv_pool_tokens(0, 1_048_576).unwrap(), 1_048_576);
-        assert_eq!(resolve_kv_pool_tokens(1_048_576, 1_048_576).unwrap(), 1_048_576);
-        assert_eq!(resolve_kv_pool_tokens(2_097_152, 1_048_576).unwrap(), 2_097_152);
-        let err = resolve_kv_pool_tokens(524_288, 1_048_576).unwrap_err();
-        assert!(err.to_string().contains("SMALLTIDE_KV_POOL_TOKENS"));
-    }
-
-    fn exact_softmax_row(logits: &[f32], temp: f32) -> Vec<(u32, f32)> {
-        if temp <= 1e-4 {
-            return vec![(argmax_logits(logits), 1.0)];
-        }
-        truncated_target_probs(logits, temp, 1.0, 0)
-    }
-
-    #[test]
-    fn phase_temp_config_transitions_and_early_close() {
-        let mut ph = PhaseTempConfig {
-            in_think: true,
-            think_temp: 0.93,
-            answer_temp: 0.60,
-            think_start_id: 10,
-            think_end_id: 11,
-            early_close_id: Some(12),
-        };
-        assert!(ph.has_phase_split());
-        assert!((ph.effective_temp() - 0.93).abs() < 1e-6);
-        assert!(!ph.observe(99));
-        assert!(ph.in_think);
-        // `</think>` flips immediately to answer_temp
-        assert!(ph.observe(11));
-        assert!(!ph.in_think);
-        assert!((ph.effective_temp() - 0.60).abs() < 1e-6);
-        // `<think>` re-opens thinking
-        assert!(ph.observe(10));
-        assert!(ph.in_think);
-        // `<tool_call>` early-closes thinking
-        assert!(ph.observe(12));
-        assert!(!ph.in_think);
-        assert!((ph.effective_temp() - 0.60).abs() < 1e-6);
-
-        let constant = PhaseTempConfig::constant(0.7);
-        assert!(!constant.has_phase_split());
-        assert!((constant.effective_temp() - 0.7).abs() < 1e-6);
-    }
-
-    #[test]
-    fn verify_window_warm_to_cool_across_think_end() {
-        // Row 0 deterministically prefers `</think>` (id=1); row 1 has close logits [2.0, 1.4, 0.8]
-        // whose softmax at T=0.3 is sharply peaked (~0.87 / 0.12 / 0.01) vs T=1.2 (~0.52 / 0.31 / 0.18).
-        let row0 = [0.0f32, 30.0, 0.0];
-        let row1 = [2.0f32, 1.4, 0.8];
-        let expected_cool = exact_softmax_row(&row1, 0.3);
-        let q1 = vec![(0u32, 0.30), (1, 0.40), (2, 0.30)];
-
-        let mut counts = [0usize; 3];
-        let trials = 40_000usize;
-        let mut rng = 0x1234_5678_9ABC_DEF0u64;
-        for _ in 0..trials {
-            // Sample draft d1 from q1 so Leviathan rejection sampling is exact.
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
-            let d1 = if u < 0.30 {
-                0
-            } else if u < 0.70 {
-                1
-            } else {
-                2
-            };
-            let drafts = [1u32, d1];
-            let q_dists = vec![vec![(1u32, 1.0)], q1.clone()];
-            let mut ph = PhaseTempConfig {
-                in_think: true,
-                think_temp: 1.2,
-                answer_temp: 0.3,
-                think_start_id: 99,
-                think_end_id: 1,
-                early_close_id: None,
-            };
-            let (emitted, _) = verify_speculative_window_with_phase(
-                &drafts,
-                &q_dists,
-                &mut ph,
-                |r, t| {
-                    let logits = if r == 0 { &row0 } else { &row1 };
-                    Ok(exact_softmax_row(logits, t))
-                },
-                &mut rng,
-            )
-            .unwrap();
-            assert_eq!(emitted[0], 1);
-            assert!(!ph.in_think);
-            counts[emitted[1] as usize] += 1;
-        }
-        for &(id, p_exp) in &expected_cool {
-            let emp = counts[id as usize] as f32 / trials as f32;
-            assert!(
-                (emp - p_exp).abs() < 0.015,
-                "token {id}: empirical {emp:.4} vs expected cool {p_exp:.4}"
-            );
-        }
-    }
-
-    #[test]
-    fn verify_window_warm_to_greedy_and_early_close() {
-        let row0_think_end = [0.0f32, 30.0, 0.0];
-        let row0_tool_call = [0.0f32, 0.0, 30.0];
-        let row1 = [1.0f32, 1.8, 1.2]; // exact argmax is 1
-        let q1 = vec![(0u32, 0.45), (1, 0.15), (2, 0.40)];
-        let mut rng = 0xCAFE_BABE_DEAD_BEEFu64;
-
-        for (boundary_tok, row0) in [(1u32, &row0_think_end), (2u32, &row0_tool_call)] {
-            for step in 0..2000usize {
-                let d1 = (step % 3) as u32;
-                let drafts = [boundary_tok, d1];
-                let q_dists = vec![vec![(boundary_tok, 1.0)], q1.clone()];
-                let mut ph = PhaseTempConfig {
-                    in_think: true,
-                    think_temp: 1.2,
-                    answer_temp: 0.0,
-                    think_start_id: 99,
-                    think_end_id: 1,
-                    early_close_id: Some(2),
-                };
-                let (emitted, accepted) = verify_speculative_window_with_phase(
-                    &drafts,
-                    &q_dists,
-                    &mut ph,
-                    |r, t| {
-                        let logits = if r == 0 { row0 } else { &row1 };
-                        Ok(exact_softmax_row(logits, t))
-                    },
-                    &mut rng,
-                )
-                .unwrap();
-                assert_eq!(emitted[0], boundary_tok);
-                assert_eq!(emitted[1], 1, "post-boundary row must emit exact argmax");
-                assert_eq!(accepted, if d1 == 1 { 2 } else { 1 });
-                assert!(!ph.in_think);
-            }
-        }
-    }
-
-    #[test]
-    fn verify_window_greedy_to_warm_across_think_end() {
-        // Row 0 is greedy (`think_temp = 0.0`) and emits `</think>` (id=1);
-        // Row 1 switches immediately to `answer_temp = 0.9` even though draft q1 is greedy one-hot!
-        let row0 = [0.0f32, 10.0, 0.0];
-        let row1 = [2.0f32, 1.5, 0.7];
-        let expected_warm = exact_softmax_row(&row1, 0.9);
-        let mut counts = [0usize; 3];
-        let trials = 40_000usize;
-        let mut rng = 0x0123_4567_89AB_CDEFu64;
-
-        for _ in 0..trials {
-            // Greedy one-hot draft proposes token 0 on row 1 (argmax) with q(0)=1.0.
-            let drafts = [1u32, 0u32];
-            let q_dists = vec![vec![(1u32, 1.0)], vec![(0u32, 1.0)]];
-            let mut ph = PhaseTempConfig {
-                in_think: true,
-                think_temp: 0.0,
-                answer_temp: 0.9,
-                think_start_id: 99,
-                think_end_id: 1,
-                early_close_id: None,
-            };
-            let (emitted, _) = verify_speculative_window_with_phase(
-                &drafts,
-                &q_dists,
-                &mut ph,
-                |r, t| {
-                    let logits = if r == 0 { &row0 } else { &row1 };
-                    Ok(exact_softmax_row(logits, t))
-                },
-                &mut rng,
-            )
-            .unwrap();
-            assert_eq!(emitted[0], 1);
-            counts[emitted[1] as usize] += 1;
-        }
-        for &(id, p_exp) in &expected_warm {
-            let emp = counts[id as usize] as f32 / trials as f32;
-            assert!(
-                (emp - p_exp).abs() < 0.015,
-                "token {id}: empirical {emp:.4} vs expected warm {p_exp:.4}"
-            );
-        }
-    }
-
-    #[test]
-    fn verify_window_bonus_token_uses_post_think_temp() {
-        // Single draft token is `</think>` (accepted at warm temp); bonus row (r=1) must use greedy answer_temp=0.0.
-        let row0 = [0.0f32, 30.0, 0.0];
-        let row1 = [0.5f32, 0.9, 1.5]; // argmax is 2
-        let drafts = [1u32];
-        let q_dists = vec![vec![(1u32, 1.0)]];
-        let mut rng = 42u64;
-        for _ in 0..100 {
-            let mut ph = PhaseTempConfig {
-                in_think: true,
-                think_temp: 1.5,
-                answer_temp: 0.0,
-                think_start_id: 99,
-                think_end_id: 1,
-                early_close_id: None,
-            };
-            let (emitted, accepted) = verify_speculative_window_with_phase(
-                &drafts,
-                &q_dists,
-                &mut ph,
-                |r, t| {
-                    let logits = if r == 0 { &row0 } else { &row1 };
-                    Ok(exact_softmax_row(logits, t))
-                },
-                &mut rng,
-            )
-            .unwrap();
-            assert_eq!(accepted, 1);
-            assert_eq!(emitted, vec![1, 2]);
-            assert!(!ph.in_think);
-        }
-    }
-}
+// Sampling, phase-aware speculative verification, and KV pool sizing now live in
+// `smalltide_tide::sampling` and are re-exported at the top of this module.

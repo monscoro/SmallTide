@@ -383,6 +383,100 @@ pub fn prepare_qwen4(bytes: &[u8], max_tokens: usize) -> Result<Prepared, String
     })
 }
 
+/// Mistral 5 Nano (Pixtral, `tekken.json` `image`: `image_patch_size = 14`, `spatial_merge_size = 2`,
+/// `max_image_size = 1540`) image preprocessor, as mistral_common's `ImageEncoder` makes it:
+/// - RGBA is composited onto white; the image is scaled down (aspect kept) until its longer side is
+///   at most 1540, then `cols = (w - 1) / 28 + 1`, `rows = (h - 1) / 28 + 1`.
+/// - Ours: when `rows * cols > max_tokens` (0: no cap) the image is scaled down further until it fits.
+/// - Resized (antialiased bicubic) to exactly `cols * 28` x `rows * 28`, scaled to 0..1 and
+///   normalized with the CLIP mean / std, rounded to bf16.
+/// - Cut into `[rows * cols * 4][608]` patches, token-major `(tok_r, tok_c, in_r, in_c)`, each patch
+///   `(c, py, px)` (588 values, the `patch_conv` weight's order) then 20 zeros.
+pub fn prepare_nemochonk(bytes: &[u8], max_tokens: usize) -> Result<Prepared, String> {
+    const NC_PATCH: usize = 14;
+    const NC_CELL: usize = 28;
+    const NC_MAX: f64 = 1540.0;
+    const NC_PATCH_K: usize = 608;
+    const MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
+    const STD: [f32; 3] = [0.268_629_54, 0.261_302_58, 0.275_777_1];
+
+    let p = decode(bytes)?;
+    if p.w == 0 || p.h == 0 {
+        return Err("an empty image".into());
+    }
+    if p.w.saturating_mul(p.h) > 64_000_000 {
+        return Err(format!("an image of {} x {} pixels is too large", p.w, p.h));
+    }
+    let rgb = if p.channels == 4 {
+        let mut out = Vec::with_capacity(p.w * p.h * 3);
+        for px in p.px.chunks_exact(4) {
+            let a = px[3] as u32;
+            for &v in &px[..3] {
+                out.push(((v as u32 * a + 255 * (255 - a) + 127) / 255) as u8);
+            }
+        }
+        out
+    } else {
+        p.px
+    };
+
+    let (mut w, mut h) = (p.w as f64, p.h as f64);
+    let ratio = (h / NC_MAX).max(w / NC_MAX);
+    if ratio > 1.0 {
+        w = (w / ratio).round().max(1.0);
+        h = (h / ratio).round().max(1.0);
+    }
+    let grid_of = |w: f64, h: f64| -> (usize, usize) {
+        let (wi, hi) = (w as usize, h as usize);
+        ((hi.max(1) - 1) / NC_CELL + 1, (wi.max(1) - 1) / NC_CELL + 1)
+    };
+    let (mut rows, mut cols) = grid_of(w, h);
+    if max_tokens > 0 {
+        while rows * cols > max_tokens {
+            let s = ((max_tokens as f64) / ((rows * cols) as f64)).sqrt().min(0.99);
+            w = (w * s).floor().max(1.0);
+            h = (h * s).floor().max(1.0);
+            (rows, cols) = grid_of(w, h);
+            if rows * cols <= 1 {
+                break;
+            }
+        }
+    }
+    let (nw, nh) = (cols * NC_CELL, rows * NC_CELL);
+    let resized = if (nw, nh) == (p.w, p.h) { rgb } else { resize(p.w, p.h, &rgb, nw, nh) };
+
+    let mut lut = [[0u16; 256]; 3];
+    for (c, table) in lut.iter_mut().enumerate() {
+        for (v, o) in table.iter_mut().enumerate() {
+            *o = bf16((v as f32 / 255.0 - MEAN[c]) / STD[c]);
+        }
+    }
+    let n_patches = rows * cols * 4;
+    let mut patches = vec![0u16; n_patches * NC_PATCH_K];
+    let plane = NC_PATCH * NC_PATCH;
+    for tr in 0..rows {
+        for tc in 0..cols {
+            for ir in 0..2 {
+                for ic in 0..2 {
+                    let base = (((tr * cols + tc) * 2 + ir) * 2 + ic) * NC_PATCH_K;
+                    let (y0, x0) = (tr * NC_CELL + ir * NC_PATCH, tc * NC_CELL + ic * NC_PATCH);
+                    for py in 0..NC_PATCH {
+                        let row = (y0 + py) * nw + x0;
+                        for pxi in 0..NC_PATCH {
+                            let src = (row + pxi) * 3;
+                            for c in 0..3 {
+                                patches[base + c * plane + py * NC_PATCH + pxi] = lut[c][resized[src + c] as usize];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let dig = digest(rows, cols, &patches);
+    Ok(Prepared { rows, cols, patches, digest: dig })
+}
+
 /// base64 as Python's b64decode reads it: characters outside the alphabet are skipped, missing
 /// padding is tolerated.
 pub fn b64(s: &str) -> Result<Vec<u8>, String> {

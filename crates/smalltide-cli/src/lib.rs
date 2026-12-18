@@ -13,11 +13,14 @@ pub mod glm5_server;
 pub mod gpu;
 pub mod image;
 pub mod lane_prefix_cache;
+pub mod nemochonk_chat;
+pub mod nemochonk_server;
 pub mod prefix_cache;
 pub mod prefix_disk;
 pub mod qwen4_chat;
 pub mod qwen4_server;
 pub mod server;
+pub mod serving_core;
 pub mod settings;
 pub mod spec_cost;
 

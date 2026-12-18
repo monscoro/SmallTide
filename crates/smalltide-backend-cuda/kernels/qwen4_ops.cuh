@@ -3462,7 +3462,7 @@ extern "C" __global__ void smalltide_qwen4_lmhead_argmax_f32(
     uint32_t k_cols,
     uint32_t chunk_cols
 ) {
-    if (rows == 0u || rows > 8u || k_cols == 0u || k_cols > 2048u || (k_cols & 15u) != 0u ||
+    if (rows == 0u || rows > 8u || k_cols == 0u || k_cols > 4096u || (k_cols & 15u) != 0u ||
         chunk_cols < 4u || (chunk_cols & 3u) != 0u) {
         return;
     }
@@ -3486,9 +3486,9 @@ extern "C" __global__ void smalltide_qwen4_lmhead_argmax_f32(
     }
     for (uint32_t v = v_base; v < v_end; ++v) {
         const uint4* w4 = reinterpret_cast<const uint4*>(w_fp8 + static_cast<size_t>(v) * k_cols);
-        uint4 wv[4];
+        uint4 wv[8];
         #pragma unroll
-        for (uint32_t i = 0u; i < 4u; ++i) {
+        for (uint32_t i = 0u; i < 8u; ++i) {
             uint32_t c = lane + i * 32u;
             wv[i] = (c < k16) ? __ldg(w4 + c) : make_uint4(0u, 0u, 0u, 0u);
         }
@@ -3497,7 +3497,7 @@ extern "C" __global__ void smalltide_qwen4_lmhead_argmax_f32(
             const float4* xr = x4 + static_cast<size_t>(r) * (k_cols >> 2);
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             #pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) {
+            for (uint32_t i = 0u; i < 8u; ++i) {
                 uint32_t c = lane + i * 32u;
                 if (c >= k16) break;
                 uint32_t base4 = c << 2;

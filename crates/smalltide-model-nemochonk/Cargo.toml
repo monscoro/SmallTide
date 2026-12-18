@@ -1,0 +1,15 @@
+[package]
+name = "smalltide-model-nemochonk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+smalltide-core = { path = "../smalltide-core" }
+smalltide-io = { path = "../smalltide-io" }
+smalltide-tide = { path = "../smalltide-tide" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+smalltide-backend-cuda = { path = "../smalltide-backend-cuda" }

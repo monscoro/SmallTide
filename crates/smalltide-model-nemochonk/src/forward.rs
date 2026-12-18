@@ -1,0 +1,1581 @@
+//! Trunk forward pass (single-token decode, MTP speculative verify + 0.04 ms rollback, chunked
+//! prefill, and true `c=2..8` multi-lane batched decode) for Mistral 5 Nano (`NemoChonk`).
+//!
+//! Exploits `shortcut_moe_pos1 = true` + 768-dim Latent MoE:
+//! - On every Shortcut MoE block, `shortcut_moe_reader + pre_norm` is fused with `attention_norm` in
+//!   ONE `nemochonk_wide_read_dual_rmsnorm` launch, and `gate + down_proj -> router_topk10` runs
+//!   **before** the GDP / DSA-MQA mixer!
+//! - Mapped Doorbell (`rows <= 8`, `nvme_cold == 0`): publishes `3 KiB` (`768`-dim) cache-miss latent
+//!   vectors to the AVX-512/AVX2 CPU thread pool before the mixer so CPU rescues execute in parallel
+//!   with the entire GDP/DSA mixer + `shared_experts` + VRAM-hit MXFP4 MoE (`0` host syncs!).
+//! - 3-Tier Streaming (`nvme_cold > 0`, 32 GB GPU + limited DRAM): records `route_ready_event` before
+//!   the mixer, queues the entire mixer + `shared_experts` + Pass-1 VRAM-hit MoE on `compute_stream`,
+//!   and concurrently runs Tier-1 RAM / Tier-2 NVMe Direct-IO rescues on `copy_stream`!
+
+use crate::config::{NemoChonkConfig, NemoChonkDsaSharing};
+use crate::state::{
+    NemoChonkIkPool, NemoChonkScratch, NemoChonkSeqState, NC_VERIFY_MAX_ROWS,
+};
+use crate::weights::{
+    matmul_multi_rows, NemoChonkDenseWeights, NemoChonkDsaWeights, NemoChonkFfnWeights,
+    NemoChonkGdpWeights, NemoChonkLinearWeight, NemoChonkMixerWeights,
+};
+use smalltide_core::backend::MoeDispatchParams;
+use smalltide_core::{ComputeBackend, DeviceBuf, Result, Stream};
+use smalltide_tide::fp8_kv_pool::Fp8KvPool;
+use smalltide_tide::moe_pager::{StagedRescues, TideExpertPager, TideRescueMode};
+
+#[inline]
+pub fn choose_dsa_splits(rows: usize, n_keys: usize, max_splits: usize) -> usize {
+    if rows > 8 {
+        return 1;
+    }
+    let n_tiles = n_keys.div_ceil(32).max(1);
+    if rows <= 2 {
+        (n_tiles / 2).clamp(1, max_splits)
+    } else {
+        (n_tiles / 4).clamp(1, (max_splits / 2).max(1))
+    }
+}
+
+pub fn download_u32<B: ComputeBackend>(
+    backend: &B,
+    src: DeviceBuf,
+    pinned: smalltide_core::PinnedBuf,
+    n_u32: usize,
+    stream: Stream,
+) -> Result<Vec<u32>> {
+    let nbytes = n_u32 * 4;
+    backend.memcpy_d2h_async(pinned, 0, src, 0, nbytes, stream)?;
+    backend.sync_stream(stream)?;
+    let mut out = vec![0u32; n_u32];
+    unsafe {
+        let sl = backend.pinned_as_mut_slice(pinned)?;
+        std::ptr::copy_nonoverlapping(sl.as_ptr(), out.as_mut_ptr() as *mut u8, nbytes);
+    }
+    Ok(out)
+}
+
+/// Runs the DSA Lightning Indexer (`pos0 + rows > topk`) in sub-batches of `sc.indexer_max_rows`
+/// so `sc.dsa_scores` never exceeds `8..32 MiB` even at `131,072` context!
+#[allow(clippy::too_many_arguments)]
+pub fn run_dsa_indexer_subbatched<B: ComputeBackend>(
+    backend: &B,
+    sc: &NemoChonkScratch<B>,
+    ik_cache: DeviceBuf,
+    page_table: DeviceBuf,
+    pos0: usize,
+    rows: usize,
+    iq_dim: usize,
+    n_idx_heads: usize,
+    topk: usize,
+    stream: Stream,
+) -> Result<()> {
+    if rows == 0 || topk == 0 || pos0 + rows <= topk {
+        return Ok(());
+    }
+    let step = sc.indexer_max_rows.max(1);
+    let mut r0 = 0usize;
+    while r0 < rows {
+        let take = (rows - r0).min(step);
+        let sub_pos0 = pos0 + r0;
+        if sub_pos0 + take > topk {
+            backend.nemochonk_dsa_indexer_topk(
+                sc.dsa_scores,
+                sc.dsa_topk.slice(r0 * topk * 4, take * topk * 4),
+                sc.dsa_q_idx.slice(r0 * iq_dim * 4, take * iq_dim * 4),
+                sc.dsa_w_idx.slice(r0 * n_idx_heads * 4, take * n_idx_heads * 4),
+                ik_cache,
+                page_table,
+                sub_pos0,
+                take,
+                sc.score_stride,
+                topk,
+                stream,
+            )?;
+        }
+        r0 += take;
+    }
+    Ok(())
+}
+
+/// Runs one DSA + NoPE Sparse MQA mixer (`*` block or `mtp_layers.0.attention`) for a single sequence.
+#[allow(clippy::too_many_arguments)]
+pub fn run_dsa_mqa_single<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    dsa: &NemoChonkDsaWeights,
+    sharing: NemoChonkDsaSharing,
+    dsa_layer_idx: usize,
+    topk: usize,
+    ln_eps: f32,
+    kv_pool: &Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    page_table: DeviceBuf,
+    sc: &NemoChonkScratch<B>,
+    x_in: DeviceBuf,
+    u_out: DeviceBuf,
+    extra_projs: &[(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)],
+    pos0: usize,
+    rows: usize,
+    stream: Stream,
+) -> Result<()> {
+    let mut projs: Vec<(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)> =
+        Vec::with_capacity(6 + extra_projs.len());
+    projs.extend_from_slice(extra_projs);
+    projs.push((&dsa.wq, x_in, sc.dsa_q));
+    projs.push((&dsa.wk, x_in, sc.dsa_k));
+    projs.push((&dsa.wv, x_in, sc.dsa_v));
+    if let Some(ref idx) = dsa.indexer {
+        projs.push((&idx.wk, x_in, sc.dsa_k_idx));
+        projs.push((&idx.weights_proj, x_in, sc.dsa_w_idx));
+    }
+    matmul_multi_rows(backend, &projs, rows, stream)?;
+
+    if let Some(ref idx) = dsa.indexer {
+        backend.nemochonk_dsa_kv_store(
+            kv_pool.k_cache[dsa_layer_idx],
+            kv_pool.k_scales[dsa_layer_idx],
+            kv_pool.v_cache[dsa_layer_idx],
+            kv_pool.v_scales[dsa_layer_idx],
+            ik_pool.ik_cache[dsa_layer_idx],
+            sc.dsa_k,
+            sc.dsa_v,
+            sc.dsa_k_idx,
+            idx.k_ln_w,
+            idx.k_ln_b,
+            page_table,
+            pos0,
+            rows,
+            ln_eps,
+            stream,
+        )?;
+        if pos0 + rows > topk {
+            backend.nemochonk_layernorm(
+                sc.dsa_q_ln,
+                x_in,
+                idx.q_ln_w,
+                idx.q_ln_b,
+                rows,
+                cfg.hidden_size,
+                ln_eps,
+                stream,
+            )?;
+            idx.wq_b
+                .matmul_rows(backend, sc.dsa_q_idx, sc.dsa_q_ln, rows, stream)?;
+            run_dsa_indexer_subbatched(
+                backend,
+                sc,
+                ik_pool.ik_cache[dsa_layer_idx],
+                page_table,
+                pos0,
+                rows,
+                cfg.dsa_n_heads * cfg.dsa_head_dim,
+                cfg.dsa_n_heads,
+                topk,
+                stream,
+            )?;
+        }
+    } else {
+        // `dsa_sharing == Shared`: still stores K/V into this layer's paged FP8 KV cache,
+        // using dummy zero-len ik_raw? No: `dsa_kv_store` always writes `ik_cache[dsa_layer_idx]`
+        // using `k_ln_w`/`k_ln_b`. For `Shared` layers (`indexer == None`), `ik_cache[dsa_layer_idx]`
+        // is unused, so we pass `attn_norm_w` + zeroed `dsa_k_idx` safely!
+        backend.zero_f32(sc.dsa_k_idx, (rows * cfg.dsa_head_dim).max(cfg.dsa_head_dim), stream)?;
+        let dummy_ln = sc.dsa_k_idx.slice(0, cfg.dsa_head_dim * 4);
+        backend.nemochonk_dsa_kv_store(
+            kv_pool.k_cache[dsa_layer_idx],
+            kv_pool.k_scales[dsa_layer_idx],
+            kv_pool.v_cache[dsa_layer_idx],
+            kv_pool.v_scales[dsa_layer_idx],
+            ik_pool.ik_cache[dsa_layer_idx],
+            sc.dsa_k,
+            sc.dsa_v,
+            sc.dsa_k_idx,
+            dummy_ln,
+            dummy_ln,
+            page_table,
+            pos0,
+            rows,
+            ln_eps,
+            stream,
+        )?;
+    }
+
+    let use_sparse = sharing != NemoChonkDsaSharing::Off && (pos0 + rows > topk);
+    let n_keys = if use_sparse {
+        topk
+    } else {
+        pos0 + rows
+    };
+    let num_splits = choose_dsa_splits(rows, n_keys, sc.max_splits);
+    backend.nemochonk_dsa_mqa_attn(
+        sc.dsa_out,
+        sc.dsa_part_o,
+        sc.dsa_part_m,
+        sc.dsa_part_l,
+        sc.dsa_q,
+        kv_pool.k_cache[dsa_layer_idx],
+        kv_pool.k_scales[dsa_layer_idx],
+        kv_pool.v_cache[dsa_layer_idx],
+        kv_pool.v_scales[dsa_layer_idx],
+        page_table,
+        if use_sparse { Some(sc.dsa_topk) } else { None },
+        cfg.n_q_heads,
+        pos0,
+        rows,
+        topk,
+        num_splits,
+        stream,
+    )?;
+
+    dsa.wo.matmul_rows(backend, u_out, sc.dsa_out, rows, stream)
+}
+
+/// Runs one GDP linear-attention mixer (`M` block) for a single sequence.
+#[allow(clippy::too_many_arguments)]
+fn run_gdp_single<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    gdp: &NemoChonkGdpWeights,
+    gdp_idx: usize,
+    state: &mut NemoChonkSeqState<B>,
+    sc: &NemoChonkScratch<B>,
+    extra_projs: &[(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)],
+    rows: usize,
+    is_verify: bool,
+    stream: Stream,
+) -> Result<()> {
+    let conv_dim = cfg.gdp_conv_dim();
+    let decay_lb = cfg.gdp_decay_lower_bound.unwrap_or(-1.0e30);
+
+    // `wqkv = [wq ; wk ; wv]` (`[16896, 3072]`) writes the row-interleaved `[rows, 16896]` layout
+    // directly into `sc.gdp_qkv` for any `rows` (no per-row reassembly copies).
+    let (a_dst, b_dst) = if is_verify {
+        let v = sc.verify.as_ref().expect("verify scratch");
+        (v.gdp_verify_a[gdp_idx], v.gdp_verify_b[gdp_idx])
+    } else {
+        (sc.gdp_a, sc.gdp_b)
+    };
+
+    let mut projs: Vec<(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)> =
+        Vec::with_capacity(4 + extra_projs.len());
+    projs.extend_from_slice(extra_projs);
+    projs.push((&gdp.wqkv, sc.x_mix, sc.gdp_qkv));
+    projs.push((&gdp.wo_gate, sc.x_mix, sc.gdp_z));
+    projs.push((&gdp.w_decay, sc.x_mix, a_dst));
+    projs.push((&gdp.w_beta, sc.x_mix, b_dst));
+    matmul_multi_rows(backend, &projs, rows, stream)?;
+
+    if is_verify {
+        let v = sc.verify.as_ref().expect("verify scratch");
+        backend.qwen4_gdn_conv1d_silu(
+            v.gdp_verify_qkv[gdp_idx],
+            state.gdp[gdp_idx].conv,
+            sc.gdp_qkv,
+            gdp.conv1d_w,
+            Some(v.gdp_conv_hist[gdp_idx]),
+            conv_dim,
+            rows,
+            stream,
+        )?;
+        backend.nemochonk_gdp_recurrent(
+            sc.gdp_out,
+            v.gdp_recur_snap[gdp_idx],
+            state.gdp[gdp_idx].recur,
+            v.gdp_verify_qkv[gdp_idx],
+            a_dst,
+            b_dst,
+            gdp.a_log,
+            gdp.dt_bias,
+            cfg.gdp_heads,
+            cfg.gdp_householder,
+            decay_lb,
+            rows,
+            stream,
+        )?;
+    } else if rows >= 128 {
+        // Note: `qwen4_gdn_conv1d_silu` with `rows >= 128 && hist.is_none()` uses the 2D-parallel
+        // prefill kernel which requires `out != x`! Use `sc.ffn_inter`? `ffn_inter` is `12288 < 16896`,
+        // so chunk `qwen4_gdn_conv1d_silu` in sub-slices of 64 rows in-place (`< 128` rows -> sequential
+        // per-channel kernel across `16896` channels = 66 blocks = full GPU occupancy AND in-place safe!).
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let take = (rows - r0).min(64);
+            let sl = sc.gdp_qkv.slice(r0 * conv_dim * 4, take * conv_dim * 4);
+            backend.qwen4_gdn_conv1d_silu(
+                sl,
+                state.gdp[gdp_idx].conv,
+                sl,
+                gdp.conv1d_w,
+                None,
+                conv_dim,
+                take,
+                stream,
+            )?;
+            r0 += take;
+        }
+        backend.nemochonk_gdp_recurrent(
+            sc.gdp_out,
+            state.gdp[gdp_idx].recur,
+            state.gdp[gdp_idx].recur,
+            sc.gdp_qkv,
+            a_dst,
+            b_dst,
+            gdp.a_log,
+            gdp.dt_bias,
+            cfg.gdp_heads,
+            cfg.gdp_householder,
+            decay_lb,
+            rows,
+            stream,
+        )?;
+    } else {
+        backend.qwen4_gdn_conv1d_silu(
+            sc.gdp_qkv,
+            state.gdp[gdp_idx].conv,
+            sc.gdp_qkv,
+            gdp.conv1d_w,
+            None,
+            conv_dim,
+            rows,
+            stream,
+        )?;
+        backend.nemochonk_gdp_recurrent(
+            sc.gdp_out,
+            state.gdp[gdp_idx].recur,
+            state.gdp[gdp_idx].recur,
+            sc.gdp_qkv,
+            a_dst,
+            b_dst,
+            gdp.a_log,
+            gdp.dt_bias,
+            cfg.gdp_heads,
+            cfg.gdp_householder,
+            decay_lb,
+            rows,
+            stream,
+        )?;
+    }
+
+    backend.nemochonk_gdp_rmsnorm_gated(
+        sc.gdp_out,
+        sc.gdp_out,
+        sc.gdp_z,
+        gdp.o_norm_w,
+        cfg.gdp_heads,
+        cfg.gdp_v_dim,
+        rows,
+        cfg.norm_eps,
+        stream,
+    )?;
+    gdp.wo
+        .matmul_rows(backend, sc.u_mix, sc.gdp_out, rows, stream)
+}
+
+/// Dispatches routed MXFP4 experts for `moe_layer_idx` (`0..28` trunk or `28` MTP) after
+/// `sc.moe_z_in` (`[rows, 768]`) and `sc.route` (`[rows, 20]`) have already been computed
+/// (and optionally after `doorbell_publish` or `route_ready_event` was already issued pre-mixer!).
+///
+/// Produces `sc.moe_z_norm [rows, 768]` (post-`routed_expert_norm`).
+#[allow(clippy::too_many_arguments)]
+pub fn finish_routed_moe_experts<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    pager: &mut TideExpertPager<B>,
+    sc: &NemoChonkScratch<B>,
+    moe_layer_idx: usize,
+    routed_norm_w: DeviceBuf,
+    rows: usize,
+    doorbell_ring: Option<DeviceBuf>,
+    pre_recorded_route_event: bool,
+    watch_this: bool,
+    stream: Stream,
+) -> Result<()> {
+    let latent = cfg.moe_latent_dim;
+    let top_k = cfg.num_experts_per_tok;
+    let stride_words = top_k * 2;
+    let moe_params = MoeDispatchParams {
+        batch_size: rows,
+        hidden_size: latent,
+        intermediate_size: cfg.moe_intermediate_size,
+        top_k,
+        weight_dtype: pager.expert_dtype,
+        expert_stride_bytes: pager.slab_bytes,
+    };
+
+    if pager.all_resident {
+        if watch_this && rows == 1 {
+            let r_host = download_u32(backend, sc.route, sc.pinned_route, stride_words, stream)?;
+            pager.record_layer_route(moe_layer_idx, &r_host);
+        }
+        if pager.priors_update {
+            let r_host =
+                download_u32(backend, sc.route, sc.pinned_route, rows * stride_words, stream)?;
+            let copy_s = pager.copy_stream;
+            let _ = pager.try_stage_rescues_split(moe_layer_idx, &r_host, rows, copy_s)?;
+        }
+        backend.nemochonk_moe_mxfp4_grouped(
+            sc.moe_mid,
+            sc.moe_tmp,
+            sc.moe_z_in,
+            sc.moe_x16,
+            sc.route,
+            pager.layer_slot_table(moe_layer_idx),
+            pager.expert_pool,
+            sc.moe_desc,
+            rows,
+            moe_params,
+            stream,
+        )?;
+        backend.nemochonk_moe_reduce_norm(
+            sc.moe_z_norm,
+            sc.moe_tmp,
+            sc.route,
+            None,
+            routed_norm_w,
+            rows,
+            latent,
+            top_k,
+            cfg.norm_eps,
+            stream,
+        )?;
+        return Ok(());
+    }
+
+    if let Some(db_ring) = doorbell_ring {
+        // Mapped Doorbell path (`rows <= 8`, `nvme_cold == 0`):
+        // `nemochonk_doorbell_publish` ALREADY ran BEFORE the mixer!
+        // Run VRAM-hit MXFP4 experts on GPU, then wait/scatter CPU-computed misses & reduce+norm!
+        backend.nemochonk_moe_mxfp4_grouped(
+            sc.moe_mid,
+            sc.moe_tmp,
+            sc.moe_z_in,
+            sc.moe_x16,
+            sc.route,
+            pager.layer_slot_table(moe_layer_idx),
+            pager.expert_pool,
+            sc.moe_desc,
+            rows,
+            moe_params,
+            stream,
+        )?;
+        backend.nemochonk_doorbell_wait_scatter(
+            sc.moe_tmp,
+            db_ring,
+            Some(sc.d_mc_vram),
+            moe_layer_idx,
+            latent,
+            0,
+            stream,
+        )?;
+        backend.nemochonk_moe_reduce_norm(
+            sc.moe_z_norm,
+            sc.moe_tmp,
+            sc.route,
+            None,
+            routed_norm_w,
+            rows,
+            latent,
+            top_k,
+            cfg.norm_eps,
+            stream,
+        )?;
+        if watch_this && rows == 1 {
+            let r_host = download_u32(backend, sc.route, sc.pinned_route, stride_words, stream)?;
+            pager.record_layer_route(moe_layer_idx, &r_host);
+        }
+        return Ok(());
+    }
+
+    // 3-Tier Paged Streaming (`VRAM -> RAM -> NVMe`, including 32 GB GPU + limited DRAM!):
+    // For `rows <= 16`: overlap `copy_stream` route D2H + RAM/NVMe rescue DMAs with Pass-1 VRAM-hit MoE
+    // (AND with the entire preceding mixer + shared expert when `pre_recorded_route_event == true`!).
+    if rows <= 16 {
+        if !pre_recorded_route_event {
+            backend.record_event(pager.route_ready_event, stream)?;
+        }
+        // Queue Pass-1 VRAM-Hit MoE on `compute_stream` immediately (`0` wait on `copy_stream`!).
+        backend.nemochonk_moe_mxfp4_grouped(
+            sc.moe_mid,
+            sc.moe_tmp,
+            sc.moe_z_in,
+            sc.moe_x16,
+            sc.route,
+            pager.layer_slot_table(moe_layer_idx),
+            pager.expert_pool,
+            sc.moe_desc,
+            rows,
+            moe_params,
+            stream,
+        )?;
+
+        // Concurrently on `copy_stream`, read back `sc.route` and stage RAM/NVMe rescues!
+        backend.stream_wait_event(pager.copy_stream, pager.route_ready_event)?;
+        let r_host = download_u32(
+            backend,
+            sc.route,
+            sc.pinned_route,
+            rows * stride_words,
+            pager.copy_stream,
+        )?;
+        if watch_this && rows == 1 {
+            pager.record_layer_route(moe_layer_idx, &r_host);
+        }
+        let copy_s = pager.copy_stream;
+        let staged: StagedRescues = pager
+            .try_stage_rescues_split(moe_layer_idx, &r_host, rows, copy_s)?
+            .unwrap_or_default();
+        if staged.n_mapped > 0 {
+            backend.record_event(pager.rescue_done_event, pager.copy_stream)?;
+            backend.stream_wait_event(stream, pager.rescue_done_event)?;
+            backend.nemochonk_moe_mxfp4_grouped(
+                sc.moe_mid,
+                sc.moe_tmp,
+                sc.moe_z_in,
+                sc.moe_x16,
+                sc.route,
+                pager.rescue_only_st_gpu,
+                pager.expert_pool,
+                sc.moe_desc,
+                rows,
+                moe_params,
+                stream,
+            )?;
+            backend.nemochonk_moe_reduce_norm(
+                sc.moe_z_norm,
+                sc.moe_tmp,
+                sc.route,
+                Some(pager.merged_st_gpu),
+                routed_norm_w,
+                rows,
+                latent,
+                top_k,
+                cfg.norm_eps,
+                stream,
+            )?;
+            pager.commit_in_place_lru(moe_layer_idx, staged, stream)?;
+        } else {
+            backend.nemochonk_moe_reduce_norm(
+                sc.moe_z_norm,
+                sc.moe_tmp,
+                sc.route,
+                Some(pager.layer_slot_table(moe_layer_idx)),
+                routed_norm_w,
+                rows,
+                latent,
+                top_k,
+                cfg.norm_eps,
+                stream,
+            )?;
+        }
+        return Ok(());
+    }
+
+    // Chunked prefill (`rows > 16`) on non-resident GPUs:
+    // Slice into `sub_cap` rows (`4` in `Exact` mode so `4 * 10 = 40 <= ring_cap` NEVER overflows even
+    // at 0% hit rate; `16` in `Threshold`/`Disabled` mode!) and run 2-pass Hit + Rescue per sub-slice.
+    let r_all = download_u32(
+        backend,
+        sc.route,
+        sc.pinned_route,
+        rows * stride_words,
+        stream,
+    )?;
+    let sub_cap = if pager.rescue_mode == TideRescueMode::Exact {
+        (pager.ring_cap / top_k).clamp(1, 16)
+    } else {
+        16usize
+    };
+
+    let mut r0 = 0usize;
+    while r0 < rows {
+        let take = (rows - r0).min(sub_cap);
+        let z_in_sl = sc.moe_z_in.slice(r0 * latent * 4, take * latent * 4);
+        let z_norm_sl = sc.moe_z_norm.slice(r0 * latent * 4, take * latent * 4);
+        let route_sl = sc
+            .route
+            .slice(r0 * stride_words * 4, take * stride_words * 4);
+        let r_host_sl = &r_all[r0 * stride_words..(r0 + take) * stride_words];
+        let sub_params = MoeDispatchParams {
+            batch_size: take,
+            ..moe_params
+        };
+
+        backend.nemochonk_moe_mxfp4_grouped(
+            sc.moe_mid,
+            sc.moe_tmp,
+            z_in_sl,
+            sc.moe_x16,
+            route_sl,
+            pager.layer_slot_table(moe_layer_idx),
+            pager.expert_pool,
+            sc.moe_desc,
+            take,
+            sub_params,
+            stream,
+        )?;
+
+        let copy_s = pager.copy_stream;
+        let staged = pager
+            .try_stage_rescues_split(moe_layer_idx, r_host_sl, take, copy_s)?
+            .unwrap_or_default();
+        if staged.n_mapped > 0 {
+            backend.record_event(pager.rescue_done_event, pager.copy_stream)?;
+            backend.stream_wait_event(stream, pager.rescue_done_event)?;
+            backend.nemochonk_moe_mxfp4_grouped(
+                sc.moe_mid,
+                sc.moe_tmp,
+                z_in_sl,
+                sc.moe_x16,
+                route_sl,
+                pager.rescue_only_st_gpu,
+                pager.expert_pool,
+                sc.moe_desc,
+                take,
+                sub_params,
+                stream,
+            )?;
+            backend.nemochonk_moe_reduce_norm(
+                z_norm_sl,
+                sc.moe_tmp,
+                route_sl,
+                Some(pager.merged_st_gpu),
+                routed_norm_w,
+                take,
+                latent,
+                top_k,
+                cfg.norm_eps,
+                stream,
+            )?;
+            pager.commit_in_place_lru(moe_layer_idx, staged, stream)?;
+        } else {
+            backend.nemochonk_moe_reduce_norm(
+                z_norm_sl,
+                sc.moe_tmp,
+                route_sl,
+                Some(pager.layer_slot_table(moe_layer_idx)),
+                routed_norm_w,
+                take,
+                latent,
+                top_k,
+                cfg.norm_eps,
+                stream,
+            )?;
+        }
+        r0 += take;
+    }
+    Ok(())
+}
+
+/// Runs `tokens` (`1 <= tokens.len() <= sc.max_rows`) through all 40 fused trunk blocks + `final_norm`,
+/// optionally computing `lm_head` for the last `compute_logits_rows` tokens into `sc.logits`.
+///
+/// Updates `state.last_trunk_h` (when `is_verify == false`) or `sc.verify.verify_trunk_h` (when `is_verify == true`).
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_forward_rows<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    pager: &mut TideExpertPager<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    state: &mut NemoChonkSeqState<B>,
+    sc: &NemoChonkScratch<B>,
+    tokens: &[u32],
+    compute_logits_rows: usize,
+    is_verify: bool,
+    stream: Stream,
+) -> Result<()> {
+    let rows = tokens.len();
+    if rows == 0 {
+        return Ok(());
+    }
+    assert!(rows <= sc.max_rows, "rows ({rows}) > sc.max_rows ({})", sc.max_rows);
+    if is_verify {
+        assert!(rows <= NC_VERIFY_MAX_ROWS && sc.verify.is_some());
+    }
+
+    let h = cfg.hidden_size;
+    let pos0 = state.pos;
+    state.ensure_pages(pos0 + rows, kv_pool, stream)?;
+
+    // 1. Host-RAM BF16 embedding lookup (`0` VRAM!) -> async H2D -> 3-stream Wide Residual init.
+    sc.wait_pinned_uploads()?;
+    let emb_bytes = rows * h * 4;
+    unsafe {
+        let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
+        let dst = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, rows * h);
+        weights.embed_tokens_into_f32(tokens, dst);
+        state.overlay_image_rows(pos0, tokens, h, dst);
+    }
+
+    pager.begin_step_rescues(rows);
+    pager.wait_pending_adapt(stream)?;
+    let watch_this = pager.watch_routes && rows == 1;
+    if watch_this {
+        pager.begin_watched_route();
+    }
+    let doorbell_step = if !pager.all_resident
+        && rows <= NC_VERIFY_MAX_ROWS
+        && !watch_this
+        && cfg.num_trunk_moe_blocks > 0
+    {
+        pager.doorbell_begin_step_range(0, cfg.num_trunk_moe_blocks)
+    } else {
+        None
+    };
+
+    backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
+    sc.mark_pinned_uploads(stream)?;
+    backend.qwen4_repeat_hc(sc.streams, sc.emb_in, rows, cfg.num_residuals, h, stream)?;
+
+    for bw in &weights.blocks {
+        // ---- Step 1: Pre-Mixer Read (+ Fused Shortcut MoE Read & Early Router/Doorbell!) ----
+        let mut early_route_recorded = false;
+        if let NemoChonkFfnWeights::ShortcutMoe(ref moe) = bw.ffn {
+            backend.nemochonk_wide_read_dual_rmsnorm(
+                sc.x_mix,
+                sc.x_sc,
+                sc.streams,
+                bw.attn_conn.read_alpha,
+                bw.attn_norm_w,
+                moe.shortcut_alpha,
+                moe.shortcut_pre_norm_w,
+                rows,
+                h,
+                cfg.norm_eps,
+                stream,
+            )?;
+
+            if !pager.all_resident && rows <= 16 {
+                // Non-resident streaming / Doorbell mode: launch `gate + down_proj -> router`
+                // BEFORE the mixer so CPU/PCIe/NVMe rescues overlap with the ENTIRE mixer + shared expert!
+                matmul_multi_rows(
+                    backend,
+                    &[
+                        (&moe.gate, sc.x_sc, sc.router_logits),
+                        (&moe.down_proj, sc.x_sc, sc.moe_z_in),
+                    ],
+                    rows,
+                    stream,
+                )?;
+                backend.nemochonk_router_topk10(
+                    sc.route,
+                    sc.router_logits,
+                    moe.router_biases,
+                    cfg.routed_scale,
+                    cfg.bias_in_logit_space,
+                    cfg.num_experts,
+                    rows,
+                    stream,
+                )?;
+                if let Some((_seq, db_ring)) = doorbell_step {
+                    backend.nemochonk_doorbell_publish(
+                        db_ring,
+                        Some(sc.d_mc_vram),
+                        sc.route,
+                        pager.layer_slot_table(moe.moe_layer_idx),
+                        sc.moe_z_in,
+                        moe.moe_layer_idx,
+                        rows,
+                        cfg.moe_latent_dim,
+                        0,
+                        stream,
+                    )?;
+                } else {
+                    backend.record_event(pager.route_ready_event, stream)?;
+                    early_route_recorded = true;
+                }
+            }
+        } else {
+            backend.nemochonk_wide_read_rmsnorm(
+                sc.x_mix,
+                sc.streams,
+                bw.attn_conn.read_alpha,
+                Some(bw.attn_norm_w),
+                rows,
+                h,
+                cfg.norm_eps,
+                stream,
+            )?;
+        }
+
+        // When `pager.all_resident` (or `rows > 16`), fuse `moe.gate + moe.down_proj` directly into
+        // the mixer's multi-projection launch to save a kernel launch!
+        let fused_sc_projs: [(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf); 2];
+        let extra_slice: &[(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)] =
+            if let NemoChonkFfnWeights::ShortcutMoe(ref moe) = bw.ffn {
+                if pager.all_resident || rows > 16 {
+                    fused_sc_projs = [
+                        (&moe.gate, sc.x_sc, sc.router_logits),
+                        (&moe.down_proj, sc.x_sc, sc.moe_z_in),
+                    ];
+                    &fused_sc_projs
+                } else {
+                    &[]
+                }
+            } else {
+                &[]
+            };
+
+        // ---- Step 2: GDP or DSA-MQA Mixer ----
+        match bw.mixer {
+            NemoChonkMixerWeights::Gdp(ref gdp) => {
+                run_gdp_single(
+                    backend,
+                    cfg,
+                    gdp,
+                    bw.spec.mixer_type_idx,
+                    state,
+                    sc,
+                    extra_slice,
+                    rows,
+                    is_verify,
+                    stream,
+                )?;
+            }
+            NemoChonkMixerWeights::Dsa(ref dsa) => {
+                run_dsa_mqa_single(
+                    backend,
+                    cfg,
+                    dsa,
+                    bw.spec.dsa_sharing,
+                    bw.spec.mixer_type_idx,
+                    cfg.dsa_topk,
+                    cfg.dsa_norm_eps,
+                    kv_pool,
+                    ik_pool,
+                    state.page_table_gpu,
+                    sc,
+                    sc.x_mix,
+                    sc.u_mix,
+                    extra_slice,
+                    pos0,
+                    rows,
+                    stream,
+                )?;
+            }
+        }
+
+        // Write mixer update -> `streams_mid`
+        backend.nemochonk_wide_write(
+            sc.streams,
+            sc.u_mix,
+            None,
+            bw.attn_conn.write_gamma,
+            bw.attn_conn.write_w,
+            rows,
+            h,
+            stream,
+        )?;
+
+        // ---- Step 3: Optional Dense FFN or Shortcut MoE + Shared Expert ----
+        match bw.ffn {
+            NemoChonkFfnWeights::None => {}
+            NemoChonkFfnWeights::Dense(ref ffn) => {
+                backend.nemochonk_wide_read_rmsnorm(
+                    sc.x_ffn,
+                    sc.streams,
+                    ffn.conn.read_alpha,
+                    Some(ffn.ffn_norm_w),
+                    rows,
+                    h,
+                    cfg.norm_eps,
+                    stream,
+                )?;
+                ffn.w1
+                    .matmul_rows(backend, sc.ffn_inter, sc.x_ffn, rows, stream)?;
+                backend.nemochonk_clamped_relu2(
+                    sc.ffn_inter,
+                    sc.ffn_inter,
+                    rows * cfg.dense_inter_size,
+                    cfg.clamp_scale,
+                    stream,
+                )?;
+                ffn.w2
+                    .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+                backend.nemochonk_wide_write(
+                    sc.streams,
+                    sc.u_ffn,
+                    None,
+                    ffn.conn.write_gamma,
+                    ffn.conn.write_w,
+                    rows,
+                    h,
+                    stream,
+                )?;
+            }
+            NemoChonkFfnWeights::ShortcutMoe(ref moe) => {
+                if pager.all_resident || rows > 16 {
+                    backend.nemochonk_router_topk10(
+                        sc.route,
+                        sc.router_logits,
+                        moe.router_biases,
+                        cfg.routed_scale,
+                        cfg.bias_in_logit_space,
+                        cfg.num_experts,
+                        rows,
+                        stream,
+                    )?;
+                }
+
+                // Queue `shared_experts` BEFORE waiting on doorbell / copy_stream rescues so
+                // `shared_experts` (`3072 -> 4096 -> 3072`) ALSO overlaps with cache-miss rescues!
+                backend.nemochonk_wide_read_rmsnorm(
+                    sc.x_ffn,
+                    sc.streams,
+                    moe.ffn_conn.read_alpha,
+                    Some(moe.ffn_norm_w),
+                    rows,
+                    h,
+                    cfg.norm_eps,
+                    stream,
+                )?;
+                moe.shared_w1
+                    .matmul_rows(backend, sc.ffn_inter, sc.x_ffn, rows, stream)?;
+                backend.nemochonk_clamped_relu2(
+                    sc.ffn_inter,
+                    sc.ffn_inter,
+                    rows * cfg.moe_intermediate_size,
+                    cfg.clamp_scale,
+                    stream,
+                )?;
+                moe.shared_w2
+                    .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+
+                // Finish routed MXFP4 MoE -> `sc.moe_z_norm` -> `up_proj` -> `sc.u_routed`
+                finish_routed_moe_experts(
+                    backend,
+                    cfg,
+                    pager,
+                    sc,
+                    moe.moe_layer_idx,
+                    moe.routed_norm_w,
+                    rows,
+                    doorbell_step.map(|(_, r)| r),
+                    early_route_recorded,
+                    watch_this,
+                    stream,
+                )?;
+                moe.up_proj
+                    .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+
+                // Fused `u_ffn (shared) + u_routed` 3-stream Wide Residual write!
+                backend.nemochonk_wide_write(
+                    sc.streams,
+                    sc.u_ffn,
+                    Some(sc.u_routed),
+                    moe.ffn_conn.write_gamma,
+                    moe.ffn_conn.write_w,
+                    rows,
+                    h,
+                    stream,
+                )?;
+            }
+        }
+    }
+
+    if doorbell_step.is_none() && rows <= 16 && !pager.all_resident {
+        pager.maybe_adapt_after_decode_window(rows, stream)?;
+    }
+
+    // ---- Final Wide-Residual Readout + Final RMSNorm (`sc.final_h [rows, 3072]`) ----
+    backend.nemochonk_wide_read_rmsnorm(
+        sc.final_h,
+        sc.streams,
+        weights.readout_alpha,
+        Some(weights.final_norm_w),
+        rows,
+        h,
+        cfg.norm_eps,
+        stream,
+    )?;
+
+    if is_verify {
+        let v = sc.verify.as_ref().expect("verify scratch");
+        backend.vec_copy(v.verify_trunk_h, sc.final_h, rows * h, stream)?;
+    } else {
+        backend.vec_copy(
+            state.last_trunk_h,
+            sc.final_h.slice((rows - 1) * h * 4, h * 4),
+            h,
+            stream,
+        )?;
+        state.has_last_trunk_h = true;
+    }
+
+    if compute_logits_rows > 0 {
+        let lr = compute_logits_rows.min(rows).min(NC_VERIFY_MAX_ROWS);
+        let start_row = rows - lr;
+        let h_tail = sc.final_h.slice(start_row * h * 4, lr * h * 4);
+        weights
+            .lm_head
+            .matmul_rows(backend, sc.logits, h_tail, lr, stream)?;
+    }
+
+    if let Some((db_seq, _)) = doorbell_step {
+        if pager.defer_doorbell_finish {
+            pager.set_pending_doorbell(db_seq, rows);
+        } else {
+            pager.doorbell_finish_step(db_seq, rows, stream)?;
+        }
+    }
+
+    state.pos = pos0 + rows;
+    Ok(())
+}
+
+/// Commits `keep_rows` (`1 <= keep_rows <= verify_rows`) accepted tokens after speculative verify:
+/// - `keep_rows == verify_rows` (full accept): 0.000 ms pointer swap on all 32 GDP recurrent states!
+/// - `keep_rows < verify_rows` (partial accept): rewinds `conv` from `gdp_conv_hist` + replays `keep_rows`
+///   across all 32 GDP layers in ONE `nemochonk_gdp_recurrent_rollback_batch` launch (`< 0.04 ms`),
+///   truncates excess KV pages, and updates `state.last_trunk_h` to row `keep_rows - 1`!
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_commit_or_rollback_verify<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    state: &mut NemoChonkSeqState<B>,
+    sc: &mut NemoChonkScratch<B>,
+    pos0: usize,
+    verify_rows: usize,
+    keep_rows: usize,
+    stream: Stream,
+) -> Result<()> {
+    assert!(keep_rows >= 1 && keep_rows <= verify_rows);
+    let h = cfg.hidden_size;
+    let conv_dim = cfg.gdp_conv_dim();
+    let decay_lb = cfg.gdp_decay_lower_bound.unwrap_or(-1.0e30);
+    let v = sc.verify.as_mut().expect("verify scratch");
+
+    if keep_rows == verify_rows {
+        for (g, snap) in state.gdp.iter_mut().zip(v.gdp_recur_snap.iter_mut()) {
+            std::mem::swap(&mut g.recur, snap);
+        }
+    } else {
+        for (i, g) in state.gdp.iter().enumerate() {
+            backend.vec_copy(
+                g.conv,
+                v.gdp_conv_hist[i].slice(keep_rows * conv_dim * 4, 3 * conv_dim * 4),
+                3 * conv_dim,
+                stream,
+            )?;
+        }
+        let mut rb_layers = Vec::with_capacity(cfg.num_gdp_blocks);
+        for bw in &weights.blocks {
+            if let NemoChonkMixerWeights::Gdp(ref gdp) = bw.mixer {
+                let gi = bw.spec.mixer_type_idx;
+                rb_layers.push((
+                    state.gdp[gi].recur,
+                    v.gdp_verify_qkv[gi],
+                    v.gdp_verify_a[gi],
+                    v.gdp_verify_b[gi],
+                    gdp.a_log,
+                    gdp.dt_bias,
+                ));
+            }
+        }
+        backend.nemochonk_gdp_recurrent_rollback_batch(
+            &rb_layers,
+            cfg.gdp_heads,
+            cfg.gdp_householder,
+            decay_lb,
+            keep_rows,
+            stream,
+        )?;
+    }
+
+    backend.vec_copy(
+        state.last_trunk_h,
+        v.verify_trunk_h.slice((keep_rows - 1) * h * 4, h * 4),
+        h,
+        stream,
+    )?;
+    state.has_last_trunk_h = true;
+    state.pos = pos0 + keep_rows;
+    state.truncate_pages_to(state.pos.max(state.mtp_pos), kv_pool, stream)?;
+    Ok(())
+}
+
+/// True hardware-batched multi-lane decode forward pass (`1 <= batch.len() <= 8`).
+///
+/// Shares 100% of dense GEMM, router, grouped MXFP4 MoE, shared expert, and `lm_head` weight reads
+/// across all `C` active lanes simultaneously, looping only over per-lane stateful GDP recurrence /
+/// DSA KV+attention slices, and keeps every lane's `last_trunk_h` synced for instant `c=1` MTP resume!
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    pager: &mut TideExpertPager<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    lanes: &mut [NemoChonkSeqState<B>],
+    sc: &NemoChonkScratch<B>,
+    batch: &[(usize, u32)],
+    stream: Stream,
+) -> Result<()> {
+    let rows = batch.len();
+    if rows == 0 {
+        return Ok(());
+    }
+    assert!(rows <= NC_VERIFY_MAX_ROWS && rows <= sc.max_rows);
+
+    let h = cfg.hidden_size;
+    let conv_dim = cfg.gdp_conv_dim();
+    let gdp_v_tot = cfg.gdp_out_dim();
+    let gdp_b_dim = cfg.gdp_beta_dim();
+    let decay_lb = cfg.gdp_decay_lower_bound.unwrap_or(-1.0e30);
+
+    let q_dsa = cfg.n_q_heads * cfg.head_dim;
+    let kv_dsa = cfg.n_kv_heads * cfg.head_dim;
+    let iq_dim = cfg.dsa_n_heads * cfg.dsa_head_dim;
+
+    let mut pos_list = [0usize; NC_VERIFY_MAX_ROWS];
+    let mut tok_list = [0u32; NC_VERIFY_MAX_ROWS];
+    for (b, &(lane_idx, tok)) in batch.iter().enumerate() {
+        pos_list[b] = lanes[lane_idx].pos;
+        tok_list[b] = tok;
+        lanes[lane_idx].ensure_pages(pos_list[b] + 1, kv_pool, stream)?;
+    }
+
+    sc.wait_pinned_uploads()?;
+    let emb_bytes = rows * h * 4;
+    unsafe {
+        let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
+        let dst = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, rows * h);
+        weights.embed_tokens_into_f32(&tok_list[..rows], dst);
+    }
+
+    pager.begin_step_rescues(rows);
+    pager.wait_pending_adapt(stream)?;
+    let doorbell_step = if !pager.all_resident && cfg.num_trunk_moe_blocks > 0 {
+        pager.doorbell_begin_step_range(0, cfg.num_trunk_moe_blocks)
+    } else {
+        None
+    };
+
+    backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
+    sc.mark_pinned_uploads(stream)?;
+    backend.qwen4_repeat_hc(sc.streams, sc.emb_in, rows, cfg.num_residuals, h, stream)?;
+
+    // Track per-lane `dsa_topk` validity for `Shared` DSA blocks (`[max_rows, topk]`: row `b` owns lane `b`!).
+    for bw in &weights.blocks {
+        let mut early_route_recorded = false;
+        if let NemoChonkFfnWeights::ShortcutMoe(ref moe) = bw.ffn {
+            backend.nemochonk_wide_read_dual_rmsnorm(
+                sc.x_mix,
+                sc.x_sc,
+                sc.streams,
+                bw.attn_conn.read_alpha,
+                bw.attn_norm_w,
+                moe.shortcut_alpha,
+                moe.shortcut_pre_norm_w,
+                rows,
+                h,
+                cfg.norm_eps,
+                stream,
+            )?;
+
+            if !pager.all_resident {
+                matmul_multi_rows(
+                    backend,
+                    &[
+                        (&moe.gate, sc.x_sc, sc.router_logits),
+                        (&moe.down_proj, sc.x_sc, sc.moe_z_in),
+                    ],
+                    rows,
+                    stream,
+                )?;
+                backend.nemochonk_router_topk10(
+                    sc.route,
+                    sc.router_logits,
+                    moe.router_biases,
+                    cfg.routed_scale,
+                    cfg.bias_in_logit_space,
+                    cfg.num_experts,
+                    rows,
+                    stream,
+                )?;
+                if let Some((_seq, db_ring)) = doorbell_step {
+                    backend.nemochonk_doorbell_publish(
+                        db_ring,
+                        Some(sc.d_mc_vram),
+                        sc.route,
+                        pager.layer_slot_table(moe.moe_layer_idx),
+                        sc.moe_z_in,
+                        moe.moe_layer_idx,
+                        rows,
+                        cfg.moe_latent_dim,
+                        0,
+                        stream,
+                    )?;
+                } else {
+                    backend.record_event(pager.route_ready_event, stream)?;
+                    early_route_recorded = true;
+                }
+            }
+        } else {
+            backend.nemochonk_wide_read_rmsnorm(
+                sc.x_mix,
+                sc.streams,
+                bw.attn_conn.read_alpha,
+                Some(bw.attn_norm_w),
+                rows,
+                h,
+                cfg.norm_eps,
+                stream,
+            )?;
+        }
+
+        let fused_sc_projs: [(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf); 2];
+        let extra_slice: &[(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)] =
+            if let NemoChonkFfnWeights::ShortcutMoe(ref moe) = bw.ffn {
+                if pager.all_resident {
+                    fused_sc_projs = [
+                        (&moe.gate, sc.x_sc, sc.router_logits),
+                        (&moe.down_proj, sc.x_sc, sc.moe_z_in),
+                    ];
+                    &fused_sc_projs
+                } else {
+                    &[]
+                }
+            } else {
+                &[]
+            };
+
+        match bw.mixer {
+            NemoChonkMixerWeights::Gdp(ref gdp) => {
+                let gi = bw.spec.mixer_type_idx;
+                let mut projs: Vec<(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)> =
+                    Vec::with_capacity(4 + extra_slice.len());
+                projs.extend_from_slice(extra_slice);
+                // `[lanes, 16896]` row-interleaved straight into `gdp_qkv`.
+                projs.push((&gdp.wqkv, sc.x_mix, sc.gdp_qkv));
+                projs.push((&gdp.wo_gate, sc.x_mix, sc.gdp_z));
+                projs.push((&gdp.w_decay, sc.x_mix, sc.gdp_a));
+                projs.push((&gdp.w_beta, sc.x_mix, sc.gdp_b));
+                matmul_multi_rows(backend, &projs, rows, stream)?;
+
+                for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+                    let row_qkv = sc.gdp_qkv.slice(b * conv_dim * 4, conv_dim * 4);
+                    backend.qwen4_gdn_conv1d_silu(
+                        row_qkv,
+                        lanes[lane_idx].gdp[gi].conv,
+                        row_qkv,
+                        gdp.conv1d_w,
+                        None,
+                        conv_dim,
+                        1,
+                        stream,
+                    )?;
+                    backend.nemochonk_gdp_recurrent(
+                        sc.gdp_out.slice(b * gdp_v_tot * 4, gdp_v_tot * 4),
+                        lanes[lane_idx].gdp[gi].recur,
+                        lanes[lane_idx].gdp[gi].recur,
+                        row_qkv,
+                        sc.gdp_a.slice(b * cfg.gdp_heads * 4, cfg.gdp_heads * 4),
+                        sc.gdp_b.slice(b * gdp_b_dim * 4, gdp_b_dim * 4),
+                        gdp.a_log,
+                        gdp.dt_bias,
+                        cfg.gdp_heads,
+                        cfg.gdp_householder,
+                        decay_lb,
+                        1,
+                        stream,
+                    )?;
+                }
+
+                backend.nemochonk_gdp_rmsnorm_gated(
+                    sc.gdp_out,
+                    sc.gdp_out,
+                    sc.gdp_z,
+                    gdp.o_norm_w,
+                    cfg.gdp_heads,
+                    cfg.gdp_v_dim,
+                    rows,
+                    cfg.norm_eps,
+                    stream,
+                )?;
+                gdp.wo
+                    .matmul_rows(backend, sc.u_mix, sc.gdp_out, rows, stream)?;
+            }
+            NemoChonkMixerWeights::Dsa(ref dsa) => {
+                let di = bw.spec.mixer_type_idx;
+                let topk = cfg.dsa_topk;
+                let mut projs: Vec<(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)> =
+                    Vec::with_capacity(5 + extra_slice.len());
+                projs.extend_from_slice(extra_slice);
+                projs.push((&dsa.wq, sc.x_mix, sc.dsa_q));
+                projs.push((&dsa.wk, sc.x_mix, sc.dsa_k));
+                projs.push((&dsa.wv, sc.x_mix, sc.dsa_v));
+                if let Some(ref idx) = dsa.indexer {
+                    projs.push((&idx.wk, sc.x_mix, sc.dsa_k_idx));
+                    projs.push((&idx.weights_proj, sc.x_mix, sc.dsa_w_idx));
+                }
+                matmul_multi_rows(backend, &projs, rows, stream)?;
+
+                if let Some(ref idx) = dsa.indexer {
+                    let any_long = (0..rows).any(|b| pos_list[b] + 1 > topk);
+                    if any_long {
+                        backend.nemochonk_layernorm(
+                            sc.dsa_q_ln,
+                            sc.x_mix,
+                            idx.q_ln_w,
+                            idx.q_ln_b,
+                            rows,
+                            h,
+                            cfg.dsa_norm_eps,
+                            stream,
+                        )?;
+                        idx.wq_b
+                            .matmul_rows(backend, sc.dsa_q_idx, sc.dsa_q_ln, rows, stream)?;
+                    }
+                    for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+                        let pb = pos_list[b];
+                        let pt = lanes[lane_idx].page_table_gpu;
+                        backend.nemochonk_dsa_kv_store(
+                            kv_pool.k_cache[di],
+                            kv_pool.k_scales[di],
+                            kv_pool.v_cache[di],
+                            kv_pool.v_scales[di],
+                            ik_pool.ik_cache[di],
+                            sc.dsa_k.slice(b * kv_dsa * 4, kv_dsa * 4),
+                            sc.dsa_v.slice(b * kv_dsa * 4, kv_dsa * 4),
+                            sc.dsa_k_idx
+                                .slice(b * cfg.dsa_head_dim * 4, cfg.dsa_head_dim * 4),
+                            idx.k_ln_w,
+                            idx.k_ln_b,
+                            pt,
+                            pb,
+                            1,
+                            cfg.dsa_norm_eps,
+                            stream,
+                        )?;
+                        if pb + 1 > topk {
+                            backend.nemochonk_dsa_indexer_topk(
+                                sc.dsa_scores,
+                                sc.dsa_topk.slice(b * topk * 4, topk * 4),
+                                sc.dsa_q_idx.slice(b * iq_dim * 4, iq_dim * 4),
+                                sc.dsa_w_idx
+                                    .slice(b * cfg.dsa_n_heads * 4, cfg.dsa_n_heads * 4),
+                                ik_pool.ik_cache[di],
+                                pt,
+                                pb,
+                                1,
+                                sc.score_stride,
+                                topk,
+                                stream,
+                            )?;
+                        }
+                    }
+                } else {
+                    backend.zero_f32(
+                        sc.dsa_k_idx,
+                        (rows * cfg.dsa_head_dim).max(cfg.dsa_head_dim),
+                        stream,
+                    )?;
+                    let dummy_ln = sc.dsa_k_idx.slice(0, cfg.dsa_head_dim * 4);
+                    for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+                        backend.nemochonk_dsa_kv_store(
+                            kv_pool.k_cache[di],
+                            kv_pool.k_scales[di],
+                            kv_pool.v_cache[di],
+                            kv_pool.v_scales[di],
+                            ik_pool.ik_cache[di],
+                            sc.dsa_k.slice(b * kv_dsa * 4, kv_dsa * 4),
+                            sc.dsa_v.slice(b * kv_dsa * 4, kv_dsa * 4),
+                            sc.dsa_k_idx
+                                .slice(b * cfg.dsa_head_dim * 4, cfg.dsa_head_dim * 4),
+                            dummy_ln,
+                            dummy_ln,
+                            lanes[lane_idx].page_table_gpu,
+                            pos_list[b],
+                            1,
+                            cfg.dsa_norm_eps,
+                            stream,
+                        )?;
+                    }
+                }
+
+                for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+                    let pb = pos_list[b];
+                    let use_sparse =
+                        bw.spec.dsa_sharing != NemoChonkDsaSharing::Off && (pb + 1 > topk);
+                    let n_keys = if use_sparse { topk } else { pb + 1 };
+                    let num_splits = choose_dsa_splits(1, n_keys, sc.max_splits);
+                    backend.nemochonk_dsa_mqa_attn(
+                        sc.dsa_out.slice(b * q_dsa * 4, q_dsa * 4),
+                        sc.dsa_part_o,
+                        sc.dsa_part_m,
+                        sc.dsa_part_l,
+                        sc.dsa_q.slice(b * q_dsa * 4, q_dsa * 4),
+                        kv_pool.k_cache[di],
+                        kv_pool.k_scales[di],
+                        kv_pool.v_cache[di],
+                        kv_pool.v_scales[di],
+                        lanes[lane_idx].page_table_gpu,
+                        if use_sparse {
+                            Some(sc.dsa_topk.slice(b * topk * 4, topk * 4))
+                        } else {
+                            None
+                        },
+                        cfg.n_q_heads,
+                        pb,
+                        1,
+                        topk,
+                        num_splits,
+                        stream,
+                    )?;
+                }
+                dsa.wo
+                    .matmul_rows(backend, sc.u_mix, sc.dsa_out, rows, stream)?;
+            }
+        }
+
+        backend.nemochonk_wide_write(
+            sc.streams,
+            sc.u_mix,
+            None,
+            bw.attn_conn.write_gamma,
+            bw.attn_conn.write_w,
+            rows,
+            h,
+            stream,
+        )?;
+
+        match bw.ffn {
+            NemoChonkFfnWeights::None => {}
+            NemoChonkFfnWeights::Dense(ref ffn) => {
+                backend.nemochonk_wide_read_rmsnorm(
+                    sc.x_ffn,
+                    sc.streams,
+                    ffn.conn.read_alpha,
+                    Some(ffn.ffn_norm_w),
+                    rows,
+                    h,
+                    cfg.norm_eps,
+                    stream,
+                )?;
+                ffn.w1
+                    .matmul_rows(backend, sc.ffn_inter, sc.x_ffn, rows, stream)?;
+                backend.nemochonk_clamped_relu2(
+                    sc.ffn_inter,
+                    sc.ffn_inter,
+                    rows * cfg.dense_inter_size,
+                    cfg.clamp_scale,
+                    stream,
+                )?;
+                ffn.w2
+                    .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+                backend.nemochonk_wide_write(
+                    sc.streams,
+                    sc.u_ffn,
+                    None,
+                    ffn.conn.write_gamma,
+                    ffn.conn.write_w,
+                    rows,
+                    h,
+                    stream,
+                )?;
+            }
+            NemoChonkFfnWeights::ShortcutMoe(ref moe) => {
+                if pager.all_resident {
+                    backend.nemochonk_router_topk10(
+                        sc.route,
+                        sc.router_logits,
+                        moe.router_biases,
+                        cfg.routed_scale,
+                        cfg.bias_in_logit_space,
+                        cfg.num_experts,
+                        rows,
+                        stream,
+                    )?;
+                }
+                backend.nemochonk_wide_read_rmsnorm(
+                    sc.x_ffn,
+                    sc.streams,
+                    moe.ffn_conn.read_alpha,
+                    Some(moe.ffn_norm_w),
+                    rows,
+                    h,
+                    cfg.norm_eps,
+                    stream,
+                )?;
+                moe.shared_w1
+                    .matmul_rows(backend, sc.ffn_inter, sc.x_ffn, rows, stream)?;
+                backend.nemochonk_clamped_relu2(
+                    sc.ffn_inter,
+                    sc.ffn_inter,
+                    rows * cfg.moe_intermediate_size,
+                    cfg.clamp_scale,
+                    stream,
+                )?;
+                moe.shared_w2
+                    .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+
+                finish_routed_moe_experts(
+                    backend,
+                    cfg,
+                    pager,
+                    sc,
+                    moe.moe_layer_idx,
+                    moe.routed_norm_w,
+                    rows,
+                    doorbell_step.map(|(_, r)| r),
+                    early_route_recorded,
+                    false,
+                    stream,
+                )?;
+                moe.up_proj
+                    .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+                backend.nemochonk_wide_write(
+                    sc.streams,
+                    sc.u_ffn,
+                    Some(sc.u_routed),
+                    moe.ffn_conn.write_gamma,
+                    moe.ffn_conn.write_w,
+                    rows,
+                    h,
+                    stream,
+                )?;
+            }
+        }
+    }
+
+    if doorbell_step.is_none() && !pager.all_resident {
+        pager.maybe_adapt_after_decode_window(rows, stream)?;
+    }
+
+    backend.nemochonk_wide_read_rmsnorm(
+        sc.final_h,
+        sc.streams,
+        weights.readout_alpha,
+        Some(weights.final_norm_w),
+        rows,
+        h,
+        cfg.norm_eps,
+        stream,
+    )?;
+    weights
+        .lm_head
+        .matmul_rows(backend, sc.logits, sc.final_h, rows, stream)?;
+
+    if let Some((db_seq, _)) = doorbell_step {
+        pager.doorbell_finish_step(db_seq, rows, stream)?;
+    }
+
+    for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+        backend.vec_copy(
+            lanes[lane_idx].last_trunk_h,
+            sc.final_h.slice(b * h * 4, h * 4),
+            h,
+            stream,
+        )?;
+        lanes[lane_idx].has_last_trunk_h = true;
+        lanes[lane_idx].pos = pos_list[b] + 1;
+    }
+    Ok(())
+}

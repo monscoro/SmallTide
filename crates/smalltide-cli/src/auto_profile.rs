@@ -863,12 +863,266 @@ pub fn render_qwen4_dotenv(hw: &HardwareSpec, p: &Qwen4Profile) -> String {
     s
 }
 
+#[derive(Debug, Clone)]
+pub struct NemoChonkProfile {
+    pub tier_label: &'static str,
+    pub backend: BackendKind,
+    pub model_dir: String,
+    pub mtp_depth: usize,
+    pub mtp_draft_vocab: usize,
+    pub dense_prec: &'static str,
+    pub max_seq: usize,
+    pub kv_initial_tokens: usize,
+    pub kv_elastic: bool,
+    pub lanes: usize,
+    pub prefill_chunk: usize,
+    pub expert_vram_mb: usize,
+    pub expert_ram_mb: usize,
+    pub prefix_cache_mib: usize,
+    pub prefix_cache_convs: usize,
+}
+
+/// All 14,848 MXFP4 routed-expert slots (`29 x 512`, ~3.19 MiB each) plus ~1.1 GiB RAM-tier slack.
+const NEMOCHONK_ALL_EXPERTS_PLUS_SLACK_MB: usize = 48_500;
+/// VRAM kept back from `usable` before experts when `SMALLTIDE_EXPERT_VRAM_MB=0` auto-fills:
+/// FP8 trunk ~4.16 GiB + KV/scratch ~0.5 GiB + pager `vram_headroom_mb` (1 GiB) margin.
+const NEMOCHONK_AUTO_FILL_RESERVE_MB: usize = 5_120;
+/// Fixed non-expert VRAM for the 16 GB tiers (FP8 trunk + 4-8K KV + 256-chunk scratch ~4.55 GiB).
+const NEMOCHONK_TIGHT_RESERVE_MB: usize = 4_864;
+
+pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonkProfile {
+    let usable_vram_gib = hw.usable_vram_bytes as f64 / GIB;
+    let avail_ram_gib = hw.avail_ram_bytes as f64 / GIB;
+    let usable_vram_mb = (usable_vram_gib * 1024.0) as usize;
+    // NemoChonk-Nano-95B-A7B:
+    // - FP8 dense + shared experts + lm_head + MTP: ~4.16 GiB VRAM (`tok_embeddings` 1.50 GiB stays in Host RAM)
+    // - BF16 dense: ~4 GiB more (opt-in via SMALLTIDE_NEMOCHONK_DENSE=bf16 on 96 GB / Spark)
+    // - MXFP4 routed experts (`29 x 512`): 46.28 GiB (`~47,390 MiB`)
+    // - Paged FP8 KV + FP16 DSA indexer keys: 6.82 KiB/token (`4K = 27 MiB`, `128K = 873 MiB`, `1M = 6.82 GiB`)
+    // - GDP recurrent + WideRes state: ~30.2 MiB/lane
+    //
+    // Host-RAM tier for the experts that miss VRAM: the whole overflow when RAM allows (no NVMe reads
+    // during decode), otherwise whatever is safe and the pager streams the rest from NVMe (3-tier).
+    let max_safe_ram_mb = ((avail_ram_gib - 4.5).max(4.0) * 1024.0) as usize;
+    let plan_ram = |est_vram_experts_mb: usize| -> (usize, bool) {
+        let need_ram_mb = NEMOCHONK_ALL_EXPERTS_PLUS_SLACK_MB.saturating_sub(est_vram_experts_mb);
+        let expert_ram_mb = need_ram_mb.min(max_safe_ram_mb);
+        (expert_ram_mb, expert_ram_mb >= need_ram_mb)
+    };
+
+    if is_dgx_spark(hw) {
+        // 128 GB unified LPDDR5X: everything resident, no separate VRAM to defend.
+        NemoChonkProfile {
+            tier_label: "100% Unified-Memory Resident (DGX Spark GB10, MTP d=3, 4 Lanes, 256K ctx)",
+            backend: hw.backend,
+            model_dir,
+            mtp_depth: 3,
+            mtp_draft_vocab: 32_768,
+            dense_prec: "fp8",
+            max_seq: 262_144,
+            kv_initial_tokens: 65_536,
+            kv_elastic: true,
+            lanes: 4,
+            prefill_chunk: 1024,
+            expert_vram_mb: 0,
+            expert_ram_mb: 0,
+            prefix_cache_mib: 4096,
+            prefix_cache_convs: 8,
+        }
+    } else if usable_vram_gib >= 60.0 {
+        // ~51.3 GiB at start (FP8 trunk + all experts + 64K KV + scratch). Native 1M context per lane
+        // needs ~27.3 GiB more KV when 4 lanes fully grow, so only 80+ GiB cards get 1M.
+        let (tier_label, max_seq) = if usable_vram_gib >= 80.0 {
+            ("100% VRAM Resident (80+ GiB GPU, MTP d=3, 4 Lanes, 1M ctx)", 1_048_576)
+        } else {
+            ("100% VRAM Resident (60-80 GiB GPU, MTP d=3, 4 Lanes, 256K ctx)", 262_144)
+        };
+        NemoChonkProfile {
+            tier_label,
+            backend: hw.backend,
+            model_dir,
+            mtp_depth: 3,
+            mtp_draft_vocab: 32_768,
+            dense_prec: "fp8",
+            max_seq,
+            kv_initial_tokens: 65_536,
+            kv_elastic: true,
+            lanes: 4,
+            prefill_chunk: if hw.backend == BackendKind::Hip { 512 } else { 1024 },
+            expert_vram_mb: 0,
+            expert_ram_mb: 0,
+            prefix_cache_mib: 4096,
+            prefix_cache_convs: 8,
+        }
+    } else if usable_vram_gib >= 25.0 {
+        // 32 GB tier (RTX 5090 / RTX PRO 5000 / Radeon AI PRO R9700): auto-fill leaves ~26.5 GiB
+        // (~57%) of experts in VRAM on a headless card.
+        let est_vram_experts_mb = usable_vram_mb
+            .saturating_sub(NEMOCHONK_AUTO_FILL_RESERVE_MB)
+            .clamp(18_432, 28_672);
+        let (expert_ram_mb, full_ram) = plan_ram(est_vram_experts_mb);
+        NemoChonkProfile {
+            tier_label: if full_ram {
+                "32 GB GPU (~57% VRAM Resident) + Full Tier-1 RAM"
+            } else {
+                "32 GB GPU (~57% VRAM Resident) + Limited DRAM 3-Tier NVMe Streaming"
+            },
+            backend: hw.backend,
+            model_dir,
+            mtp_depth: if full_ram { 2 } else { 1 },
+            mtp_draft_vocab: 65_536,
+            dense_prec: "fp8",
+            max_seq: 131_072,
+            kv_initial_tokens: 16_384,
+            kv_elastic: true,
+            lanes: 2,
+            prefill_chunk: 512,
+            expert_vram_mb: 0,
+            expert_ram_mb,
+            prefix_cache_mib: if avail_ram_gib >= 32.0 { 1024 } else { 256 },
+            prefix_cache_convs: 4,
+        }
+    } else if usable_vram_gib >= 18.5 {
+        // 24 GB tier (RTX 4090 / 3090 / 3090 Ti / RTX PRO 4000 / RX 7900 XTX): auto-fill leaves
+        // ~18.0-18.5 GiB (~39%) of experts in VRAM.
+        let est_vram_experts_mb = usable_vram_mb
+            .saturating_sub(NEMOCHONK_AUTO_FILL_RESERVE_MB)
+            .clamp(12_288, 20_480);
+        let (expert_ram_mb, full_ram) = plan_ram(est_vram_experts_mb);
+        NemoChonkProfile {
+            tier_label: if full_ram {
+                "24 GB GPU (~39% VRAM Resident) + Full Tier-1 RAM"
+            } else {
+                "24 GB GPU (~39% VRAM Resident) + Limited DRAM 3-Tier NVMe Streaming"
+            },
+            backend: hw.backend,
+            model_dir,
+            mtp_depth: if full_ram { 2 } else { 1 },
+            mtp_draft_vocab: 65_536,
+            dense_prec: "fp8",
+            max_seq: 131_072,
+            kv_initial_tokens: 16_384,
+            kv_elastic: true,
+            lanes: 1,
+            prefill_chunk: 512,
+            expert_vram_mb: 0,
+            expert_ram_mb,
+            prefix_cache_mib: if avail_ram_gib >= 32.0 { 512 } else { 256 },
+            prefix_cache_convs: 2,
+        }
+    } else if usable_vram_gib >= 13.8 {
+        // 16 GB headless / secondary GPU: ~10.25 GiB (~22%) of experts in VRAM. The explicit pager
+        // budget is not clamped to free VRAM, so never ask for more than fits after the fixed ~4.75 GiB.
+        let expert_vram_mb = 10_496usize.min(usable_vram_mb.saturating_sub(NEMOCHONK_TIGHT_RESERVE_MB));
+        let (expert_ram_mb, full_ram) = plan_ram(expert_vram_mb);
+        NemoChonkProfile {
+            tier_label: if full_ram {
+                "16 GB Headless GPU (~22% VRAM Resident) + Full Tier-1 RAM"
+            } else {
+                "16 GB Headless GPU (~22% VRAM Resident) + Limited DRAM 3-Tier NVMe Streaming"
+            },
+            backend: hw.backend,
+            model_dir,
+            mtp_depth: 1,
+            mtp_draft_vocab: 65_536,
+            dense_prec: "fp8",
+            max_seq: 65_536,
+            kv_initial_tokens: 8_192,
+            kv_elastic: true,
+            lanes: 1,
+            prefill_chunk: 256,
+            expert_vram_mb,
+            expert_ram_mb,
+            prefix_cache_mib: 256,
+            prefix_cache_convs: 2,
+        }
+    } else {
+        // 16 GB monitor-attached / tight VRAM: fixed ~4.55 GiB + 5-8.5 GiB of prior-pinned experts,
+        // leaving the rest for Windows DWM; the VRAM-pressure controller handles desktop spikes.
+        let expert_vram_mb = usable_vram_mb
+            .saturating_sub(NEMOCHONK_TIGHT_RESERVE_MB)
+            .clamp(5_120, 8_704);
+        let (expert_ram_mb, full_ram) = plan_ram(expert_vram_mb);
+        NemoChonkProfile {
+            tier_label: if full_ram {
+                "16 GB Monitor-Attached / Tight VRAM (~16% VRAM Resident) + Full Tier-1 RAM"
+            } else {
+                "16 GB Monitor-Attached / Tight VRAM (~16% VRAM Resident) + Limited DRAM 3-Tier NVMe Streaming"
+            },
+            backend: hw.backend,
+            model_dir,
+            mtp_depth: 1,
+            mtp_draft_vocab: 32_768,
+            dense_prec: "fp8",
+            max_seq: 32_768,
+            kv_initial_tokens: 4_096,
+            kv_elastic: true,
+            lanes: 1,
+            prefill_chunk: 256,
+            expert_vram_mb,
+            expert_ram_mb,
+            prefix_cache_mib: 128,
+            prefix_cache_convs: 1,
+        }
+    }
+}
+
+pub fn render_nemochonk_dotenv(hw: &HardwareSpec, p: &NemoChonkProfile) -> String {
+    let mut s = String::with_capacity(1600);
+    let _ = writeln!(s, "# SmallTide auto-generated configuration for Mistral 5 Nano (NemoChonk-Nano-95B-A7B)");
+    let _ = writeln!(s, "# Detected GPU  : {} ({})", hw.gpu_name, p.backend.as_str());
+    let _ = writeln!(
+        s,
+        "# Detected VRAM : {:.2} GiB usable / {:.2} GiB total",
+        hw.usable_vram_bytes as f64 / GIB,
+        hw.total_vram_bytes as f64 / GIB
+    );
+    let _ = writeln!(
+        s,
+        "# Detected RAM  : {:.1} GiB available / {:.1} GiB total",
+        hw.avail_ram_bytes as f64 / GIB,
+        hw.total_ram_bytes as f64 / GIB
+    );
+    let _ = writeln!(s, "# Profile tier  : {}", p.tier_label);
+    let _ = writeln!(s);
+    let _ = writeln!(s, "SMALLTIDE_ENGINE=nemochonk");
+    let _ = writeln!(s, "SMALLTIDE_MODEL_ID=mistral-nano");
+    let _ = writeln!(s, "SMALLTIDE_BACKEND={}", p.backend.as_str());
+    let _ = writeln!(s, "SMALLTIDE_MODEL_DIR={}", p.model_dir);
+    let _ = writeln!(s, "SMALLTIDE_NEMOCHONK_DENSE={}", p.dense_prec);
+    let _ = writeln!(s, "SMALLTIDE_MTP_DEPTH={}", p.mtp_depth);
+    let _ = writeln!(s, "SMALLTIDE_MTP_DRAFT_VOCAB={}", p.mtp_draft_vocab);
+    let _ = writeln!(s, "SMALLTIDE_MAX_SEQ={}", p.max_seq);
+    let _ = writeln!(s, "SMALLTIDE_KV_INITIAL_TOKENS={}", p.kv_initial_tokens);
+    let _ = writeln!(s, "SMALLTIDE_KV_ELASTIC={}", u8::from(p.kv_elastic));
+    let _ = writeln!(s, "SMALLTIDE_LANES={}", p.lanes);
+    let _ = writeln!(s, "SMALLTIDE_PREFILL_CHUNK={}", p.prefill_chunk);
+    let _ = writeln!(s, "SMALLTIDE_EXPERT_VRAM_MB={}", p.expert_vram_mb);
+    let _ = writeln!(s, "SMALLTIDE_EXPERT_RAM_MB={}", p.expert_ram_mb);
+    let _ = writeln!(s, "SMALLTIDE_PREFIX_CACHE=1");
+    let _ = writeln!(s, "SMALLTIDE_PREFIX_CACHE_MIB={}", p.prefix_cache_mib);
+    let _ = writeln!(s, "SMALLTIDE_PREFIX_CACHE_CONVS={}", p.prefix_cache_convs);
+    if is_dgx_spark(hw) {
+        let _ = writeln!(s, "SMALLTIDE_VRAM_PRESSURE=0");
+    }
+    if p.expert_vram_mb > 0 || p.expert_ram_mb > 0 {
+        let _ = writeln!(s, "SMALLTIDE_RESCUE_MODE=threshold");
+        let _ = writeln!(s, "SMALLTIDE_RESCUE_THRESHOLD=0.10");
+        let _ = writeln!(s, "SMALLTIDE_RESCUE_MUST_THRESHOLD=0.25");
+        let _ = writeln!(s, "SMALLTIDE_RESCUE_BUDGET=160");
+    }
+    let _ = writeln!(s, "SMALLTIDE_HOST=127.0.0.1");
+    let _ = writeln!(s, "SMALLTIDE_PORT=8000");
+    s
+}
+
 pub fn run_auto_profile(args: &[String]) {
     let mut out_path: Option<PathBuf> = None;
     let mut force = false;
     let mut dry_run = false;
     let mut stock = false;
     let mut qwen4 = false;
+    let mut nemochonk = false;
     let mut skip_dflash2 = false;
     let mut model_dir: Option<String> = None;
     let mut dflash2_dir: Option<String> = None;
@@ -887,19 +1141,36 @@ pub fn run_auto_profile(args: &[String]) {
             "--force" | "-f" => force = true,
             "--dry-run" => dry_run = true,
             "--stock" => stock = true,
-            "--qwen4" => qwen4 = true,
+            "--qwen4" => {
+                qwen4 = true;
+                nemochonk = false;
+            }
+            "--nemochonk" | "--mistral5" => {
+                nemochonk = true;
+                qwen4 = false;
+            }
             "--skip-dflash2" => skip_dflash2 = true,
             "--engine" => {
                 i += 1;
                 let Some(e) = args.get(i) else {
-                    eprintln!("error: --engine requires inkling2 or qwen4");
+                    eprintln!("error: --engine requires inkling2, qwen4, or nemochonk");
                     std::process::exit(2);
                 };
                 match e.trim().to_ascii_lowercase().as_str() {
-                    "qwen4" | "qwen" => qwen4 = true,
-                    "inkling2" | "inkling" => qwen4 = false,
+                    "qwen4" | "qwen" => {
+                        qwen4 = true;
+                        nemochonk = false;
+                    }
+                    "nemochonk" | "mistral5" | "mistral5-nano" => {
+                        nemochonk = true;
+                        qwen4 = false;
+                    }
+                    "inkling2" | "inkling" => {
+                        qwen4 = false;
+                        nemochonk = false;
+                    }
                     other => {
-                        eprintln!("error: unsupported --engine {other:?} (expected inkling2 or qwen4)");
+                        eprintln!("error: unsupported --engine {other:?} (expected inkling2, qwen4, or nemochonk)");
                         std::process::exit(2);
                     }
                 }
@@ -921,8 +1192,8 @@ pub fn run_auto_profile(args: &[String]) {
                 dflash2_dir = Some(d.clone());
             }
             "--help" | "-h" => {
-                println!("Usage: smalltide-cli auto-profile [--qwen4 | --engine inkling2|qwen4] [--out <path>] [--force] [--dry-run] [--stock] [--skip-dflash2] [--model-dir <dir>] [--dflash2-dir <dir>]");
-                println!("Probes the GPU, remaining resident VRAM, and available host RAM, then generates an optimal .env for Inkling-2-Mini or Qwen4-35B-A3B-NVFP4.");
+                println!("Usage: smalltide-cli auto-profile [--qwen4 | --nemochonk | --engine inkling2|qwen4|nemochonk] [--out <path>] [--force] [--dry-run] [--stock] [--skip-dflash2] [--model-dir <dir>] [--dflash2-dir <dir>]");
+                println!("Probes the GPU, remaining resident VRAM, and available host RAM, then generates an optimal .env for Inkling-2-Mini, Qwen4-35B-A3B-NVFP4, or Mistral 5 Nano (--nemochonk, writes .env.nemochonk).");
                 return;
             }
             other => {
@@ -933,7 +1204,9 @@ pub fn run_auto_profile(args: &[String]) {
         i += 1;
     }
     let out_path = out_path.unwrap_or_else(|| {
-        if qwen4 {
+        if nemochonk {
+            PathBuf::from(".env.nemochonk")
+        } else if qwen4 {
             PathBuf::from(".env.qwen4")
         } else {
             PathBuf::from(".env")
@@ -959,7 +1232,17 @@ pub fn run_auto_profile(args: &[String]) {
         );
     }
 
-    let (backend_str, tier_label, content) = if qwen4 {
+    let (backend_str, tier_label, content) = if nemochonk {
+        let resolved_model_dir = model_dir.unwrap_or_else(|| {
+            std::env::var("SMALLTIDE_MODEL_DIR")
+                .ok()
+                .filter(|s| s.to_ascii_lowercase().contains("nemochonk") || s.to_ascii_lowercase().contains("mistral"))
+                .unwrap_or_else(|| "models/NemoChonk-Nano-95B-A7B-Preview".to_string())
+        });
+        let profile = plan_nemochonk_profile(&hw, resolved_model_dir);
+        let content = render_nemochonk_dotenv(&hw, &profile);
+        (profile.backend.as_str(), profile.tier_label, content)
+    } else if qwen4 {
         let (resolved_model_dir, resolved_dflash2_dir) = resolve_qwen4_dirs(
             model_dir,
             std::env::var("SMALLTIDE_MODEL_DIR")
@@ -1355,15 +1638,27 @@ mod tests {
 
     #[test]
     fn qwen4_dirs_follow_custom_model_location() {
+        #[cfg(windows)]
+        let custom_dir = r"D:\strata-models\smalltide-models\Qwen4-35B-A3B-Unbound-NVFP4";
+        #[cfg(not(windows))]
+        let custom_dir = "/mnt/strata-models/smalltide-models/Qwen4-35B-A3B-Unbound-NVFP4";
         let (model, df) = resolve_qwen4_dirs(
             None,
-            Some(r"D:\strata-models\smalltide-models\Qwen4-35B-A3B-Unbound-NVFP4".to_string()),
+            Some(custom_dir.to_string()),
             None,
             None,
             false,
         );
-        assert!(model.starts_with(r"D:\strata-models"));
-        assert!(df.starts_with(r"D:\strata-models\smalltide-models"));
+        #[cfg(windows)]
+        {
+            assert!(model.starts_with(r"D:\strata-models"));
+            assert!(df.starts_with(r"D:\strata-models\smalltide-models"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(model.starts_with("/mnt/strata-models"));
+            assert!(df.starts_with("/mnt/strata-models/smalltide-models"));
+        }
         assert!(df.ends_with("Qwen4-35B-A3B-Dflash2"));
 
         // Another engine's .env (loaded into the process env by main) must not
@@ -1389,5 +1684,117 @@ mod tests {
         );
         assert_eq!(model3, "E:/models/custom-35b");
         assert_eq!(df3, "F:/custom-dflash2");
+    }
+
+    fn nemo_hw(name: &str, total_vram: f64, usable_vram: f64, total_ram: f64, avail_ram: f64) -> HardwareSpec {
+        HardwareSpec {
+            backend: BackendKind::Cuda,
+            gpu_name: name.into(),
+            total_vram_bytes: gb(total_vram),
+            usable_vram_bytes: gb(usable_vram),
+            total_ram_bytes: gb(total_ram),
+            avail_ram_bytes: gb(avail_ram),
+        }
+    }
+
+    #[test]
+    fn plans_expected_nemochonk_tiers_across_gpus_and_ram() {
+        let model = "models/NemoChonk-Nano-95B-A7B-Preview".to_string();
+
+        // 96 GB RTX PRO 6000: 100% resident, native 1M context, no RAM tier, no rescue.
+        let hw96 = nemo_hw("NVIDIA RTX PRO 6000 Blackwell", 96.0, 93.0, 128.0, 100.0);
+        let p96 = plan_nemochonk_profile(&hw96, model.clone());
+        assert!(p96.tier_label.contains("1M ctx"), "{}", p96.tier_label);
+        assert_eq!(p96.dense_prec, "fp8");
+        assert_eq!(p96.max_seq, 1_048_576);
+        assert_eq!(p96.kv_initial_tokens, 65_536);
+        assert_eq!(p96.lanes, 4);
+        assert_eq!(p96.mtp_depth, 3);
+        assert_eq!(p96.prefill_chunk, 1024);
+        assert_eq!((p96.expert_vram_mb, p96.expert_ram_mb), (0, 0));
+        let env96 = render_nemochonk_dotenv(&hw96, &p96);
+        assert!(env96.contains("SMALLTIDE_MAX_SEQ=1048576\n"));
+        assert!(env96.contains("SMALLTIDE_MTP_DRAFT_VOCAB=32768\n"));
+        assert!(!env96.contains("SMALLTIDE_VRAM_PRESSURE"));
+        assert!(!env96.contains("SMALLTIDE_RESCUE_MODE"));
+
+        // DGX Spark GB10 (128 GB unified): resident, 256K context, VRAM pressure off.
+        let hw_spark = nemo_hw("NVIDIA GB10", 128.0, 110.0, 128.0, 110.0);
+        let spark = plan_nemochonk_profile(&hw_spark, model.clone());
+        assert!(spark.tier_label.contains("DGX Spark"), "{}", spark.tier_label);
+        assert_eq!(spark.max_seq, 262_144);
+        assert_eq!(spark.lanes, 4);
+        assert_eq!(spark.mtp_depth, 3);
+        assert_eq!((spark.expert_vram_mb, spark.expert_ram_mb), (0, 0));
+        assert!(render_nemochonk_dotenv(&hw_spark, &spark).contains("SMALLTIDE_VRAM_PRESSURE=0\n"));
+
+        // 32 GB RTX 5090 headless + 64 GB RAM: auto-fill VRAM, full RAM tier.
+        let p32 = plan_nemochonk_profile(&nemo_hw("NVIDIA GeForce RTX 5090", 32.0, 30.5, 64.0, 48.0), model.clone());
+        assert!(p32.tier_label.starts_with("32 GB"), "{}", p32.tier_label);
+        assert_eq!(p32.expert_vram_mb, 0);
+        assert_eq!(p32.expert_ram_mb, 48_500 - (31_232 - 5_120));
+        assert_eq!(p32.max_seq, 131_072);
+        assert_eq!(p32.kv_initial_tokens, 16_384);
+        assert_eq!(p32.lanes, 2);
+        assert_eq!(p32.mtp_depth, 2);
+        assert_eq!(p32.mtp_draft_vocab, 65_536);
+
+        // 24 GB RTX 4090 + 64 GB RAM.
+        let p24 = plan_nemochonk_profile(&nemo_hw("NVIDIA GeForce RTX 4090", 24.0, 22.75, 64.0, 50.0), model.clone());
+        assert!(p24.tier_label.starts_with("24 GB"), "{}", p24.tier_label);
+        assert!(p24.tier_label.contains("Full Tier-1 RAM"), "{}", p24.tier_label);
+        assert_eq!(p24.expert_vram_mb, 0);
+        assert_eq!(p24.expert_ram_mb, 48_500 - (23_296 - 5_120));
+        assert_eq!(p24.max_seq, 131_072);
+        assert_eq!(p24.kv_initial_tokens, 16_384);
+        assert_eq!(p24.lanes, 1);
+        assert_eq!(p24.prefill_chunk, 512);
+        assert_eq!(p24.mtp_depth, 2);
+
+        // 24 GB with 32 GB RAM: limited DRAM drops MTP depth to 1.
+        let p24l = plan_nemochonk_profile(&nemo_hw("NVIDIA GeForce RTX 3090", 24.0, 22.75, 32.0, 20.0), model.clone());
+        assert!(p24l.tier_label.contains("3-Tier NVMe"), "{}", p24l.tier_label);
+        assert_eq!(p24l.expert_ram_mb, 15_872);
+        assert_eq!(p24l.mtp_depth, 1);
+
+        // 16 GB RTX 5080 headless + 64 GB RAM.
+        let p16h = plan_nemochonk_profile(&nemo_hw("NVIDIA GeForce RTX 5080", 16.0, 15.25, 64.0, 50.0), model.clone());
+        assert!(p16h.tier_label.starts_with("16 GB Headless"), "{}", p16h.tier_label);
+        assert!(p16h.tier_label.contains("Full Tier-1 RAM"), "{}", p16h.tier_label);
+        assert_eq!(p16h.expert_vram_mb, 10_496);
+        assert_eq!(p16h.expert_ram_mb, 48_500 - 10_496);
+        assert_eq!(p16h.max_seq, 65_536);
+        assert_eq!(p16h.kv_initial_tokens, 8_192);
+        assert_eq!(p16h.lanes, 1);
+        assert_eq!(p16h.prefill_chunk, 256);
+        assert_eq!(p16h.mtp_depth, 1);
+        assert_eq!(p16h.mtp_draft_vocab, 65_536);
+
+        // Low end of the headless tier: the explicit budget never exceeds usable minus the fixed trunk.
+        let p16e = plan_nemochonk_profile(&nemo_hw("AMD Radeon RX 9070 XT", 16.0, 14.0, 64.0, 50.0), model.clone());
+        assert!(p16e.tier_label.starts_with("16 GB Headless"), "{}", p16e.tier_label);
+        assert_eq!(p16e.expert_vram_mb, 14_336 - 4_864);
+
+        // 16 GB monitor-attached + 32 GB RAM: tight explicit cap, limited RAM 3-tier NVMe.
+        let hw16m = nemo_hw("NVIDIA GeForce RTX 5070 Ti", 16.0, 12.5, 32.0, 20.0);
+        let p16m = plan_nemochonk_profile(&hw16m, model.clone());
+        assert!(p16m.tier_label.starts_with("16 GB Monitor"), "{}", p16m.tier_label);
+        assert!(p16m.tier_label.contains("3-Tier NVMe"), "{}", p16m.tier_label);
+        assert_eq!(p16m.expert_vram_mb, 12_800 - 4_864);
+        assert_eq!(p16m.expert_ram_mb, 15_872);
+        assert_eq!(p16m.max_seq, 32_768);
+        assert_eq!(p16m.kv_initial_tokens, 4_096);
+        assert_eq!(p16m.lanes, 1);
+        assert_eq!(p16m.prefill_chunk, 256);
+        assert_eq!(p16m.mtp_depth, 1);
+        assert_eq!(p16m.mtp_draft_vocab, 32_768);
+        assert_eq!(p16m.prefix_cache_mib, 128);
+        let env16m = render_nemochonk_dotenv(&hw16m, &p16m);
+        assert!(env16m.contains("SMALLTIDE_EXPERT_VRAM_MB=7936\n"));
+        assert!(env16m.contains("SMALLTIDE_RESCUE_MODE=threshold\n"));
+
+        // Very tight VRAM clamps to the 5 GiB expert floor.
+        let p_tiny = plan_nemochonk_profile(&nemo_hw("NVIDIA GeForce RTX 4060 Ti", 16.0, 9.0, 32.0, 20.0), model);
+        assert_eq!(p_tiny.expert_vram_mb, 5_120);
     }
 }
