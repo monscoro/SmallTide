@@ -56,7 +56,7 @@ Once running:
 <details>
 <summary><strong>Manual Setup (Release Zip / Source Checkout / Docker)</strong></summary>
 
-If you prefer to download a release archive manually from [GitHub Releases](../../releases) (`smalltide-v0.4.0-windows-x64-cuda.zip` for Windows NVIDIA, `smalltide-v0.4.0-windows-x64-gfx1201.zip` for Windows AMD RDNA 4, or the Linux `.tar.gz` bundles) — or clone this repo — setup and launch is still one command inside the folder:
+If you prefer to download a release archive manually from [GitHub Releases](../../releases) (`smalltide-v0.4.1-windows-x64-cuda.zip` for Windows NVIDIA, `smalltide-v0.4.1-windows-x64-gfx1201.zip` for Windows AMD RDNA 4, or the Linux `.tar.gz` bundles) — or clone this repo — setup and launch is still one command inside the folder:
 
 ```powershell
 # Windows (PowerShell or Command Prompt):
