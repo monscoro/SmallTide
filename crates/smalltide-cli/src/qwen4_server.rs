@@ -733,6 +733,14 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
             let _ = engine.backend.take_kernel_times();
         }
     }
+    // Coarse in-stream segment timing (SMALLTIDE_QWEN4_SEGPROF=1): seg_marks at
+    // subsystem boundaries in forward.rs; events are recorded in-stream, so the
+    // queue stays saturated (unlike per-kernel timers / sync-based profiling).
+    let segprof = std::env::var("SMALLTIDE_QWEN4_SEGPROF").map(|v| v.trim() == "1").unwrap_or(false);
+    if segprof {
+        let _ = engine.backend.set_segment_timing(true);
+        let _ = engine.backend.take_segment_times();
+    }
     let t_dec = Instant::now();
     let mut cur = first_tok;
     let use_dflash = engine.dflash2.is_some() || engine.mtp.is_some();
@@ -829,6 +837,24 @@ fn run_qwen4_generate_with<B: ComputeBackend>(
     );
     if let Some((runs, nodes, upd, eager, built)) = engine.backend.auto_graph_stats() {
         eprintln!("[auto graphs] {runs} replays of {nodes} kernels ({upd} argument updates), {eager} kernels launched eagerly, {built} graphs built");
+    }
+    if segprof {
+        let segs = engine.backend.take_segment_times();
+        let total: f64 = segs.iter().map(|s| s.2).sum();
+        let n_tok = gen_dec.max(1) as f64;
+        eprintln!("[segprof] GPU segment time total {total:.1} ms over {gen_dec} tok ({:.2} ms/tok):", total / n_tok);
+        for (name, count, ms) in &segs {
+            eprintln!(
+                "[segprof]   {:<16} {:>8.1} ms ({:4.1}%, {:.2} ms/tok, x{} = {:.1} us/seg)",
+                name,
+                ms,
+                100.0 * ms / total.max(1e-9),
+                ms / n_tok,
+                count,
+                1000.0 * ms / (*count as f64)
+            );
+        }
+        let _ = engine.backend.set_segment_timing(false);
     }
     if perf_stats {
         let (launches, launch_ms, syncs, sync_wait_ms) = engine.backend.take_host_stats();

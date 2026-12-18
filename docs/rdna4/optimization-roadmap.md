@@ -6,6 +6,12 @@ darf durch neue Profiling-Daten kippen.
 
 ## Erledigt auf diesem Branch
 
+- **Schritt 0 Profiling** (2026-12-18): `seg_mark`-Segmentierung in Qwen4
+  (`SMALLTIDE_QWEN4_SEGPROF=1`) + Doorbell-/Host-/Prefill-Messungen.
+  Ergebnis und Prioritäten s. `benchmark-results.md` §6. Wichtigster
+  Methodenbefund: Per-Kernel-Timer verzerrt auf HIP/WDDM massiv
+  (20 statt 56 tok/s) — Segment-Timing + Burst-Mikrobenchmarks verwenden.
+
 - **P1a Doorbell VRAM-Miss-Counter** (`SMALLTIDE_DOORBELL_VRAM_MC`, Default an):
   unfused Pfad spiegelt `mc` nach `desc+4092`; CUDA-Parität. Kein zusätzlicher
   Launch/Readback. E2E neutral-validiert.
@@ -16,6 +22,14 @@ darf durch neue Profiling-Daten kippen.
   Trait-Stats (`auto_graph_stats`) verdrahtet, Qwen4- und CLI-Ausgabe ergänzt.
 
 ## P1 (nächste Schritte, kleiner Hebel, klar messbar)
+
+0. **LM-Head-Argmax-Kernel** (neu nach Schritt 0, ~15 % der Tokenzeit):
+   Standalone 1,69 ms bei 184 GB/s, in Engine 2,80 ms. Ansatz:
+   Software-Pipelining (nächste Zeile laden, während gerechnet wird) und/
+   oder 2 Zeilen/Warp interleaved; Chunk-Geometrie ist egal (±3 % gemessen).
+   Messlatte `bench/rdna4/lmhead_bench.hip`; Ziel ≥250 GB/s eff. im
+   Mikrobench, danach E2E A/B. Numerik: Reihenfolge der FMA-Akkumulation
+   pro Zeile unverändert lassen (bitnahe Parität bleibt prüfbar).
 
 1. **Doorbell-Instrumentierung D2**: `s_sleep(2)`-Varianten (konstant/adaptiv)
    als env-Wahl im `wait_scatter` (HIP+CUDA), Messung über getrennte

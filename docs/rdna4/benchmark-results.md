@@ -115,6 +115,93 @@ Updates. Inkling2-Validierung steht aus (Gewichte lokal nicht gepackt).
   Linux-Toolchain oder `amd-llvm` nötig).
 - PCIe-Gen/Bandbreite, Leistungsaufnahme (keine Windows-Messmöglichkeit im Stack).
 
+## 6. Schritt 0: Profiling (2026-12-18, greedy, 384 tok Decode, .env.qwen4)
+
+Methodik-Messeinrichtungen auf diesem Branch: `seg_mark`-Grenzen in
+`qwen4_forward_rows_inner` (hc_pre_attn, attn_block, hc_inject_attn,
+hc_pre_mlp, shared_router, moe_doorbell, moe_post_inject, final_hc_lmhead,
+tail_end) + `engine_lmhead`/`engine_tail` in `decode_step_greedy_lane`,
+aktiviert per `SMALLTIDE_QWEN4_SEGPROF=1` (In-Stream-Events, kein Sync).
+HIP-Segment-Eventpool auf 65536 erhöht (Flush-Syncs verzerren sonst).
+
+### Baselines (rows=1, DFlash aus)
+
+| Lauf | tok/s | ms/tok | Hit | Bemerkung |
+|---|---|---|---|---|
+| clean | 56,5 | 17,7 | 88,2 % | |
+| PERF=host | 54,6 | 18,3 | 88,7 % | 783 Launches/tok, 1,9 µs/Launch = 1,47 ms/tok Host (8 %), 40 Syncs gesamt |
+| SEGPROF | 55,0 | 18,2 | 86,7 % | Segment-Summe = Wall |
+| PERF=1 (Kernel-Timer) | 20,3 | 49,3 | 87,3 % | **stark verzerrt** (s.u.) |
+
+### Segmentanteile (SEGPROF, ms/tok, % der Segment-Summe)
+
+| Segment | ms/tok | % |
+|---|---|---|
+| attn_block (GDN/QSA inkl. Projektionen) | 5,47 | 30,1 |
+| moe_doorbell (Publish + W13/W2 decode + Wait/Spin) | 4,01 | 22,1 |
+| engine_lmhead (fused FP8-Argmax) | 2,80 | 15,4 |
+| engine_tail + tail_end (Host/Syncs/Inter-Token-Lücken) | 1,96 | 10,8 |
+| HC-Segmente gesamt (pre_attn .32, inject_attn .96, pre_mlp .80, post_inject .89) | 2,97 | 16,3 |
+| shared_router | 0,94 | 5,2 |
+| final_hc_lmhead | 0,01 | 0,1 |
+
+### Kernel-Timer-Verzerrung (wichtig)
+
+Per-Kernel-Timing (`PERF=1`) läuft bei **20,3 statt ~56 tok/s**: 2 Events je
+Launch + Flush-Syncs alle 4096 Launches (8192er-Pool) → Host bei
+10 µs/Launch, GPU-Takt-/Queue-Hunger, GPU-Summe 32,8 ms/tok statt real
+~16 ms. Relative Buckets (other/GEMV-dense 45 %, HC 23 %, MoE 15 %,
+Argmax 8,6 %) sind nur qualitativ brauchbar; absolute µs nicht. Für
+Kernel-Einzelzeiten Mikrobenchmarks (Burst-Timing) oder Segment-Timing
+verwenden. `SMALLTIDE_QWEN4_PROFILE=1` (Sync pro Segment) ist aus
+demselben Grund nicht für quantitative Aussagen geeignet.
+
+### Doorbell (clean, `SMALLTIDE_DOORBELL_PROF=1`, 59,2 tok/s Lauf)
+
+Gesampte Schritte (alle 16 seq): Coordinator-Gesamtzeit 10,8–13,7 ms/Token,
+davon `cpu_moe` typ. 0,3–1,7 ms (Ausreißer 4,4 ms bei 82 Pairs),
+`wait_gpu` 9–12 ms (CPU wartet auf GPU-Publikation). Pairs/Token 2–82,
+CPU-Kosten ~55–70 µs pro uniquem Miss-Experiment. Bei 87–89 % Hit-Rate ist
+der Decoder GPU-gebunden; die sichtbare Stallzeit steckt im
+`moe_doorbell`-Segment (Publish-Quantisierung + kurze Overlap-Fenster +
+Wait-Spin), nicht in der reinen CPU-Rechenzeit. Overlap-Fenster zwischen
+Publish und Wait ist bei rows=1 nur der Shared-Down-Kernel (D3-Adresse).
+
+### LM-Head (eigenständiger Mikrobenchmark, `bench/rdna4/lmhead_bench.hip`)
+
+Echte Shapes (vocab 151936 × 2048 FP8 = 311 MB), Burst-Timing, CPU-Check OK:
+**1,69 ms = 184 GB/s effektiv** (rows=1), rows=4 praktisch gleich (1,55 ms).
+In der Engine gemessen 2,80 ms (Takt-/Queue-Zustand, kalte Caches).
+Chunk-Geometrie 64/128/256 ändert ±3 % — der Kernel ist latenzgebunden
+(serielle Zeilen-Schleife pro Warp + `wave32_sum` je Zeile), nicht
+grid-gebunden. Zielgröße für eine Neufassung: ≥250 GB/s ≈ 1,24 ms →
+~9 % End-to-End bei rows=1.
+
+### DFlash2
+
+Clean (384 tok): 57,6 tok/s, AL=1,90 (126 Steps, 114/203 Drafts) — auf
+diesem Prompt nur marginal über rows=1 clean (56,5). Segment-Profil mit
+DFlash ist nur eingeschränkt interpretierbar (Drafter-Forwards ohne Marks
+landen im tail_end-Segment); für D2/D3-Messungen Drafter-Marks nachrüsten.
+
+### Prefill (`--bench-prefill 4096`, Kernel-Timer an)
+
+Cold 501 tok/s, warm 582 tok/s. GPU-Kernel-Summe (cold+warm) 7,74 s vs.
+Wall 15,21 s → **nur ~51 % GPU-Busy**; Host-Syncs pro Chunk (Route-D2H +
+TideLM-Planung im nicht-residenten Pfad) dominieren. Größte GPU-Kernel:
+`moe_w2_grouped_wmma_m64` 1,95 s, `gemm_fp8_rows_wmma_x16` 1,43 s,
+`qwen4_qsa_attn_split` 1,10 s (skalarer HIP-Pfad; CUDA hat WMMA-Prefill),
+`gemm_fp8_rows_wmma_x16_m64` 1,08 s, `moe_w13_grouped_wmma_m64` 0,89 s,
+`qwen4_gdn_recurrent` 0,46 s (skalar seriell; CUDA: Chunked-WY).
+
+### Schritt-0-Fazit (Prioritäten danach)
+
+1. **LM-Head-Argmax-Kernel** (15 % eines Tokens, Standalone-Messlatte da).
+2. **Attn-Block dichte GEMVs** (30 %; `gemv_multi`/`gemv_fp8` rows=1-Pfade je Projektion aufschlüsseln).
+3. **moe_doorbell-Segment zerlegen** (Seg-Marks um Publish/Wait oder D2/D3-Experimente).
+4. **Prefill-Host-Syncs** (GPU 51 % busy).
+5. Inter-Token-Hostlücken (~11 %) — AutoGraph mit reduzierten Updates oder Async-Readback.
+
 ## 5. Verworfene Hypothesen
 
 - „Template-Spezialisierung rows 5–8 ist schneller" — widerlegt (§1).

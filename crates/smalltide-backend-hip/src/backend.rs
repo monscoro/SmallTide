@@ -453,8 +453,11 @@ impl HipBackend {
         self.flush_all_streams()?;
         let mut g = self.seg_timer.lock().unwrap();
         if on && g.is_none() {
-            let mut events = Vec::with_capacity(4096);
-            for _ in 0..4096 {
+            // Sized for long profiling runs (Qwen4 emits ~320 marks/token); the
+            // flush-on-full path syncs the stream, which distorts the profile.
+            let n_events = 65536usize;
+            let mut events = Vec::with_capacity(n_events);
+            for _ in 0..n_events {
                 let mut e: HipEvent = ptr::null_mut();
                 unsafe { check_hip((self.rt.hip_event_create_with_flags)(&mut e, 0), "hipEventCreateWithFlags")? };
                 events.push(e);

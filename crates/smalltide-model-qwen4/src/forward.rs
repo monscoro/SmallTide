@@ -390,6 +390,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
         }
 
         // ---- Sub-block 1: Attention Hyper-Connection + GDN / QSA ----
+        backend.seg_mark("hc_pre_attn", stream);
         let tp0 = sync_mark(prof);
         let _ = run_hc_pre(backend, cfg, &lw.attn_hc, sc, rows, h_norm_ready, None, stream)?;
         if prof { let _ = backend.sync_stream(stream); t_hc += tp0.elapsed().as_secs_f64() * 1000.0; }
@@ -406,6 +407,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
             }
         }
 
+        backend.seg_mark("attn_block", stream);
         match &lw.attn {
             Qwen4AttnWeights::Gdn(g) => {
                 let tp_g0 = sync_mark(prof);
@@ -749,6 +751,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
         }
 
         // Fused inject attention output into 4 hyper-streams + compute `mlp_hc.hc_norm` in 1 pass!
+        backend.seg_mark("hc_inject_attn", stream);
         let tp_i0 = sync_mark(prof);
         backend.qwen4_hc_inject(
             sc.hyper,
@@ -765,6 +768,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
         if prof { t_inject += tp_i0.elapsed().as_secs_f64() * 1000.0; }
 
         // ---- Sub-block 2: MLP Hyper-Connection + Sparse MoE + Shared Expert ----
+        backend.seg_mark("hc_pre_mlp", stream);
         let moe_x16_opt = if rows >= 2 && rows <= 8 { Some(sc.moe_x16) } else { None };
         let moe_x16_ready = run_hc_pre(backend, cfg, &lw.mlp_hc, sc, rows, true, moe_x16_opt, stream)?;
         if prof { let _ = backend.sync_stream(stream); t_hc += tp_i1.elapsed().as_secs_f64() * 1000.0; }
@@ -819,6 +823,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
         }
 
         // Fuse Shared Expert (gate, up, gate_scalar) + Router logits into 1 multi-GEMV launch!
+        backend.seg_mark("shared_router", stream);
         let tp_sr0 = sync_mark(prof);
         matmul_multi_rows(
             backend,
@@ -979,6 +984,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
         let mut overlapped_rescued: Option<crate::pager::StagedRescues> = None;
         let mut overlapped_overflow: Option<Vec<u32>> = None;
         let mut cpu_miss_pairs: usize = 0;
+        backend.seg_mark("moe_doorbell", stream);
         if let Some((_db_seq, db_ring)) = doorbell_step {
             // GPU-side mapped DoorbellRing path (adapted from Basalt):
             // ZERO host syncs, ZERO events, ZERO copy_stream waits, ZERO changing kernel args
@@ -1560,6 +1566,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
             }
         }
 
+        backend.seg_mark("moe_post_inject", stream);
         let tp_m1 = sync_mark(prof);
         if prof { t_moe += tp_m0.elapsed().as_secs_f64() * 1000.0; }
         // Fuse moe_post_rows + gated shared expert add directly into `qwen4_hc_inject_moe` (+ precompute NEXT hc_norm)!
@@ -1650,6 +1657,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
             dh.cap_final_hyper.extend_from_slice(&hyp);
         }
     }
+    backend.seg_mark("final_hc_lmhead", stream);
     let _ = run_hc_pre(backend, cfg, &weights.final_hc_mixer, sc, rows, h_norm_ready, None, stream)?;
     if let Some(ref mut dh) = dream_hooks {
         let (local_r0, _resp_r0, nr) = dh.cur_slice;
@@ -1688,6 +1696,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
         weights.lm_head.matmul_rows(backend, sc.logits, x_tail, lr, stream)?;
     }
 
+    backend.seg_mark("tail_end", stream);
     // Flush AutoGraph's captured 40-layer + lm_head graph immediately (or defer so speculative
     // verify can append `logits_filter_rows` / `argmax` into the exact same CUDA/HIP Graph!).
     if let Some((db_seq, _)) = doorbell_step {
