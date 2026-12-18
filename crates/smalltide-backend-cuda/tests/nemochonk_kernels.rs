@@ -539,6 +539,20 @@ fn check_gdp_rows(rows: usize) {
         let (ds, cs) = metrics(&format!("gdp_recurrent_state(lb={lb:.0e})"), &got_s, &ref_s);
         assert!(do_ < 1e-5 && co > 0.9999999);
         assert!(ds < 1e-5 && cs > 0.9999999);
+        if rows > 16 {
+            // Match both the emitted vectors and the state consumed by later decode.
+            for t in 0..rows {
+                let row = |buf: DeviceBuf, width: usize| buf.slice(t * width * 4, width * 4);
+                b.nemochonk_gdp_recurrent(
+                    row(d_out, h * dv), d_sin, d_sin, row(d_qkv, qkv_stride),
+                    row(d_ar, h), row(d_br, h * p), d_al, d_db, h, p, lb, 1, stream,
+                ).unwrap();
+            }
+            let step_o = download_f32(&b, d_out, got_o.len(), stream);
+            let step_s = download_f32(&b, d_sin, got_s.len(), stream);
+            assert_eq!(as_bytes(&got_o), as_bytes(&step_o), "prefill output differs from decode");
+            assert_eq!(as_bytes(&got_s), as_bytes(&step_s), "prefill state differs from decode");
+        }
     }
 
     // Rollback batch (3 layers simultaneously)

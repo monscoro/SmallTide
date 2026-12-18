@@ -7470,7 +7470,7 @@ impl ComputeBackend for CudaBackend {
             arg(&mut par), arg(&mut pbr), arg(&mut pal), arg(&mut pdb),
             arg(&mut nh), arg(&mut np), arg(&mut dlb), arg(&mut r),
         ];
-        let (kernel, name) = if rows > 16 && num_householder == 3 {
+        let (kernel, name) = if rows > 16 && num_heads == 24 && num_householder == 3 {
             (self.kernels.nemochonk_gdp_prefill_f32, "nemochonk_gdp_prefill_f32")
         } else {
             (self.kernels.nemochonk_gdp_recurrent_f32, "nemochonk_gdp_recurrent_f32")

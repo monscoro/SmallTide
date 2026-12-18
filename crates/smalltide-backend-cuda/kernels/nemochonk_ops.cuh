@@ -515,8 +515,7 @@ __device__ __forceinline__ void nc_gdp_step_block(
 }
 
 // Grid: (num_heads, 4, 1), Block: 128 (4 warps/block, 4 v-rows/warp -> 16 v-rows/block).
-template<bool Prefill>
-__device__ __forceinline__ void nc_gdp_recurrent_impl(
+extern "C" __global__ void smalltide_nemochonk_gdp_recurrent_f32(
     float* __restrict__ out,
     float* __restrict__ state_out,
     const float* __restrict__ state_in,
@@ -530,9 +529,6 @@ __device__ __forceinline__ void nc_gdp_recurrent_impl(
     float decay_lower_bound,
     uint32_t rows
 ) {
-    // The prefill entry point is dispatched only for P=3. Expose the constant
-    // so the compiler can overlap independent K, V and beta loads across steps.
-    if constexpr (Prefill) num_householder = 3u;
     uint32_t h = blockIdx.x;
     uint32_t wid = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
@@ -555,7 +551,6 @@ __device__ __forceinline__ void nc_gdp_recurrent_impl(
     size_t qkv_stride = v_off_base + static_cast<size_t>(num_heads) * num_householder * 64u;
     size_t b_stride = static_cast<size_t>(num_heads) * num_householder;
 
-    #pragma unroll (Prefill ? 2 : 1)
     for (uint32_t t = 0u; t < rows; ++t) {
         const float* tok_qkv = qkv_conv + static_cast<size_t>(t) * qkv_stride;
         nc_gdp_step_block(
@@ -595,22 +590,35 @@ __device__ __forceinline__ void nc_gdp_recurrent_impl(
     sout4[(head_v0 + 3u) * 32u + lane] = s3;
 }
 
-extern "C" __global__ void smalltide_nemochonk_gdp_recurrent_f32(
-    float* __restrict__ out,
-    float* __restrict__ state_out,
-    const float* __restrict__ state_in,
-    const float* __restrict__ qkv_conv,
-    const float* __restrict__ a_raw,
-    const float* __restrict__ b_raw,
-    const float* __restrict__ a_log,
-    const float* __restrict__ dt_bias,
-    uint32_t num_heads,
-    uint32_t num_householder,
-    float decay_lower_bound,
-    uint32_t rows
-) {
-    nc_gdp_recurrent_impl<false>(out, state_out, state_in, qkv_conv, a_raw, b_raw,
-        a_log, dt_bias, num_heads, num_householder, decay_lower_bound, rows);
+// Nano prefill only (24 heads, 3 Householder steps). One warp owns four
+// value rows. Stage the next two tokens in registers while consuming the
+// current pair. The state updates keep the decode kernel's FP32 order.
+struct NcGdpToken {
+    float4 key[4]; // Three Householder keys followed by the query.
+    float beta[3], value[3][4], decay;
+
+    __device__ __forceinline__ void load(
+        const float* qkv, const float* a, const float* b,
+        uint32_t t, uint32_t h, uint32_t v0, uint32_t lane
+    ) {
+        constexpr uint32_t heads = 24, q_dim = heads * 128;
+        constexpr uint32_t v_offset = q_dim * 4, stride = v_offset + heads * 3 * 64;
+        const float* x = qkv + static_cast<size_t>(t) * stride;
+        decay = a[t * heads + h];
+        key[3] = reinterpret_cast<const float4*>(x)[h * 32 + lane];
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            uint32_t hp = h * 3 + j;
+            key[j] = reinterpret_cast<const float4*>(x + q_dim)[hp * 32 + lane];
+            beta[j] = b[t * heads * 3 + hp];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) value[j][i] = x[v_offset + hp * 64 + v0 + i];
+        }
+    }
+};
+
+__device__ __forceinline__ float nc_gdp_dot(float4 a, float4 b) {
+    return wave32_sum(fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w))));
 }
 
 extern "C" __global__ void smalltide_nemochonk_gdp_prefill_f32(
@@ -627,8 +635,55 @@ extern "C" __global__ void smalltide_nemochonk_gdp_prefill_f32(
     float decay_lower_bound,
     uint32_t rows
 ) {
-    nc_gdp_recurrent_impl<true>(out, state_out, state_in, qkv_conv, a_raw, b_raw,
-        a_log, dt_bias, num_heads, num_householder, decay_lower_bound, rows);
+    const uint32_t h = blockIdx.x, lane = threadIdx.x & 31u;
+    const uint32_t v0 = blockIdx.y * 16u + (threadIdx.x >> 5) * 4u;
+    const uint32_t base = (h * 64u + v0) * 32u + lane;
+    float4 state[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) state[i] = reinterpret_cast<const float4*>(state_in)[base + i * 32];
+
+    const float log_a = expf(a_log[h]), bias = dt_bias[h];
+    NcGdpToken staged[2];
+    #pragma unroll
+    for (int z = 0; z < 2; ++z) staged[z].load(qkv_conv, a_raw, b_raw, z, h, v0, lane);
+    for (uint32_t t = 0; t < rows; t += 2) {
+        #pragma unroll
+        for (uint32_t z = 0; z < 2; ++z) {
+            const NcGdpToken cur = staged[z];
+            // Clamp speculative reads, but never update state for a padded row.
+            staged[z].load(qkv_conv, a_raw, b_raw, min(t + z + 2u, rows - 1u), h, v0, lane);
+            if (t + z >= rows) break;
+            float a = cur.decay + bias;
+            float decay = expf(fmaxf(-log_a * (a > 20.f ? a : log1pf(expf(a))), decay_lower_bound));
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float4& s = state[i];
+                s.x *= decay; s.y *= decay; s.z *= decay; s.w *= decay;
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float4 k = cur.key[j];
+                float inv = rsqrtf(nc_gdp_dot(k, k) + 1e-6f);
+                if (j == 3) inv *= 0.08838834764831845f;
+                k.x *= inv; k.y *= inv; k.z *= inv; k.w *= inv;
+                float beta = j < 3 ? 1.f / (1.f + expf(-cur.beta[j])) : 0.f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float4& s = state[i];
+                    float dot = nc_gdp_dot(s, k);
+                    if (j < 3) {
+                        float d = (cur.value[j][i] - dot) * beta;
+                        s.x = fmaf(d, k.x, s.x); s.y = fmaf(d, k.y, s.y);
+                        s.z = fmaf(d, k.z, s.z); s.w = fmaf(d, k.w, s.w);
+                    } else if (lane == 0) {
+                        out[((t + z) * num_heads + h) * 64 + v0 + i] = dot;
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) reinterpret_cast<float4*>(state_out)[base + i * 32] = state[i];
 }
 
 struct GdpRollbackArgs {
