@@ -584,6 +584,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                         && pf.weights.len() >= usable_layers
                         && pf.weights.iter().take(usable_layers).all(|r| r.len() == num_experts)
                         && pf.tokens > 0
+                        && pf.weights.iter().take(usable_layers).flatten().any(|&w| w > 0.0)
                     {
                         priors_tokens = pf.tokens;
                         for l in 0..usable_layers {
@@ -2234,6 +2235,19 @@ impl<B: ComputeBackend> TideExpertPager<B> {
         let stride = tk * 2;
         if self.all_resident {
             self.stats.vram_hits += (rows * tk) as u64;
+            // Nothing to stage, but a resident card is where seed priors get recorded: without this
+            // `begin_step_rescues` counted the tokens while no weight was ever added (an all-zero file).
+            if self.priors_update {
+                for r in 0..rows {
+                    for k in 0..tk {
+                        let e = route_host[r * stride + k] as usize;
+                        if e < self.num_experts {
+                            let wt = f32::from_bits(route_host[r * stride + tk + k]).max(0.0);
+                            self.priors_weights[layer][e] += wt as f64;
+                        }
+                    }
+                }
+            }
             return Ok(Some(StagedRescues::default()));
         }
 

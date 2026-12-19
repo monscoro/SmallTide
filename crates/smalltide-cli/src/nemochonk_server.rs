@@ -1039,10 +1039,22 @@ pub fn run_nemochonk_serve(args: &[String]) {
         eprintln!("error: failed to initialize GPU backend (CUDA/HIP): {e}");
         std::process::exit(1);
     }));
-    let engine = NemoChonkEngine::load(Arc::clone(&backend), model_path, cli.ecfg).unwrap_or_else(|e| {
+    let mut engine = NemoChonkEngine::load(Arc::clone(&backend), model_path, cli.ecfg).unwrap_or_else(|e| {
         eprintln!("error: failed to load NemoChonkEngine from '{}': {e}", model_path.display());
         std::process::exit(1);
     });
+    // `serve` learns routing priors by default (saved to `tide_priors.json` next to the experts file,
+    // loaded ahead of the bundled seed on the next start), like qwen4. With every expert in VRAM the
+    // placement never changes and recording would read the routes back after every layer, so it stays
+    // off there unless `SMALLTIDE_PRIORS_UPDATE=1` / `--priors-update` asks for it.
+    let explicit_priors = std::env::var_os("SMALLTIDE_PRIORS_UPDATE").is_some()
+        || args.iter().any(|a| a == "--priors-update");
+    if !explicit_priors {
+        engine.pager.priors_update = !engine.pager.all_resident;
+    }
+    if engine.pager.priors_update {
+        eprintln!("[nemochonk-tide] Learning routing priors (saved to tide_priors.json next to the experts file)");
+    }
     let adapter = NemoChonkServingAdapter::with_vision(engine);
     let formatter = Arc::new(NemoChonkFormatter {
         model_id: std::env::var("SMALLTIDE_MODEL_ID")
