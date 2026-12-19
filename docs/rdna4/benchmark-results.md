@@ -287,6 +287,22 @@ Umgebung (Cache-Verdrängung durch Expert-Streaming, Taktzustand,
 Host-Gaps), nicht Kernel-Basisgeschwindigkeit — weiterer Hebel dort
 wäre Queue-Sättigung (AutoGraph mit weniger Updates), kein neuer GEMV.
 
+### D2: Doorbell-Wait-Sleep-Strategien (geprüft, Ist-Wert optimal)
+
+SegProf-Vergleich (`moe_wait` µs/Layer, gleiche Konfiguration sonst):
+
+| Variante | moe_wait µs/Layer |
+|---|---|
+| Busy-Poll (kein s_sleep) | 57,2 |
+| **`s_sleep(2)` (Ist)** | **43–46** |
+| `s_sleep(16)` | 62,6 |
+
+Busy-Poll verschlechtert durch PCIe-Polling-Last (konkurriert mit
+Ring-Traffic), größere Sleeps durch Detektionslatenz (~1 µs/Einheit).
+`SMALLTIDE_CPU_PIN=0/1` ohne Effekt (43,1 vs. 46,4 µs). D2 damit
+abgeschlossen; verbleibender Wait ist echte CPU-Miss-Arbeitszeit
+innerhalb des Overlap-Fensters (s. Zerlegung oben).
+
 ## 5. Verworfene Hypothesen
 
 - „Template-Spezialisierung rows 5–8 ist schneller" — widerlegt (§1).

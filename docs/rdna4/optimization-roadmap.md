@@ -28,10 +28,10 @@ darf durch neue Profiling-Daten kippen.
    Engine-Segment 2,80 → 1,72 ms/tok, E2E +~7 %. Details:
    `benchmark-results.md` (LM-Head-Optimierung).
 
-1. **Doorbell-Instrumentierung D2**: `s_sleep(2)`-Varianten (konstant/adaptiv)
-   als env-Wahl im `wait_scatter` (HIP+CUDA), Messung über getrennte
-   GPU-Wartezeit (Scatter-Latenz), nicht `wait_gpu` des CPU-Profillers.
-   Metrik-Hygiene zuerst: Doorbell-Prof auf beiden Seiten getrennt ausweisen.
+1. ~~**Doorbell-Instrumentierung D2**~~ — **erledigt 2026-12-19**: s_sleep
+   {0,2,16} + CPU-Pinning gemessen; s_sleep(2) optimal, Pinning neutral.
+   Verbleibender moe_wait-Anteil ist CPU-Miss-Arbeit im Overlap-Fenster
+   (P2-Hebel: Coordinator-Job-Latenz / längeres Overlap-Fenster).
 2. **HC WMMA Down+Inject (gfx1200)**: eigener Kernel nach dem Muster des
    vorhandenen `hc_up_mix_reduce_fp8_wmma` (16×16-WMMA, f16-A-Fragmente aus
    FP32-x on the fly, rows 4–8, grid.y-Split wie CUDA). Erfolgskriterium:
