@@ -29,6 +29,24 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const MISSING_SLOT: u32 = 0xFFFF_FFFF;
+/// First `slot_update_pinned` row used by `adaptive_global_rebalance_fast` (rows 0..3 are the
+/// forward pass's rescue staging rows).
+const ADAPT_ST_ROW0: usize = 3;
+
+/// How many Tier-1 RAM slots may be pinned. Windows HIP defaults to 0 (WDDM pinned-memory
+/// limits; `SMALLTIDE_RAM_PINNED_GB` up to 3 opts in); other backends pin all of `ram_cap`.
+/// Setting `SMALLTIDE_RAM_PINNED_GB` on another backend caps it too, which reproduces the
+/// Windows HIP pageable-staging paths on a CUDA card.
+fn pinned_ram_slot_cap(is_windows_hip: bool, slab_bytes: usize, ram_cap: usize) -> usize {
+    let gb = std::env::var("SMALLTIDE_RAM_PINNED_GB")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok());
+    match (is_windows_hip, gb) {
+        (true, gb) => ((gb.unwrap_or(0.0).clamp(0.0, 3.0) * (1u64 << 30) as f64) as usize) / slab_bytes,
+        (false, Some(gb)) => (((gb.max(0.0) * (1u64 << 30) as f64) as usize) / slab_bytes).min(ram_cap),
+        (false, None) => ram_cap,
+    }
+}
 
 // ---- Mapped coherent route/token ring ----
 pub const MAPPED_RING_STEPS: usize = 8;
@@ -247,6 +265,14 @@ pub struct TideExpertPager<B: ComputeBackend> {
     pub adapt_swaps: usize,
     decode_windows_since_adapt: usize,
     adapt_in_flight: bool,
+    /// The last async rebalance's DMAs on `copy_stream` may still read its rows of
+    /// `slot_update_pinned` (and `dma_pinned`, see `adapt_dma_live`): the CPU must not
+    /// rewrite them until `adapt_done_event` has completed on the host.
+    adapt_staging_live: bool,
+    /// The last async rebalance staged pageable Tier-1 slabs through `dma_pinned`. The
+    /// forward pass rewrites `dma_pinned` from the CPU (rescues), so `wait_pending_adapt`
+    /// must wait on the host, not only on the GPU (#18: overwritten slabs -> NaN -> 719).
+    adapt_dma_live: bool,
     adapt_done_event: Event,
     prefill_batch_events: [Event; 2],
     prefill_dma_events: [Event; 2],
@@ -508,16 +534,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
         let lru_clock: u64 = 1000;
         let mut ram_pinned_chunks: Vec<(PinnedBuf, usize)> = Vec::new();
         let mut ram_pinned_cap = 0usize;
-        let max_pinned_slots = if is_windows_hip {
-            let gb = std::env::var("SMALLTIDE_RAM_PINNED_GB")
-                .ok()
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .unwrap_or(0.0)
-                .clamp(0.0, 3.0);
-            ((gb * (1u64 << 30) as f64) as usize) / slab_bytes
-        } else {
-            ram_cap
-        };
+        let max_pinned_slots = pinned_ram_slot_cap(is_windows_hip, slab_bytes, ram_cap);
         let mut rem_ram = ram_cap.min(max_pinned_slots);
         while rem_ram > 0 {
             let take = rem_ram.min(RAM_CHUNK_SLOTS);
@@ -535,7 +552,9 @@ impl<B: ComputeBackend> TideExpertPager<B> {
 
         let dma_pinned_slots = 16usize.max(ring_cap.min(32));
         let dma_pinned = backend.alloc_pinned(dma_pinned_slots * slab_bytes)?;
-        let slot_update_pinned = backend.alloc_pinned(num_layers.max(3) * num_experts * 4)?;
+        // Rows 0..3 belong to the forward pass (rescue / clear / commit); rows
+        // `ADAPT_ST_ROW0 + l` belong to the async rebalance, which may still be reading them.
+        let slot_update_pinned = backend.alloc_pinned((ADAPT_ST_ROW0 + num_layers) * num_experts * 4)?;
         let nvme_buf = AlignedBuffer::alloc(slab_bytes)?;
 
         let mut slot_tables_host = vec![vec![MISSING_SLOT; num_experts]; num_layers];
@@ -1133,6 +1152,8 @@ impl<B: ComputeBackend> TideExpertPager<B> {
             adapt_swaps,
             decode_windows_since_adapt: 0,
             adapt_in_flight: false,
+            adapt_staging_live: false,
+            adapt_dma_live: false,
             adapt_done_event,
             prefill_batch_events,
             prefill_dma_events,
@@ -1713,12 +1734,28 @@ impl<B: ComputeBackend> TideExpertPager<B> {
         }
 
         if !swaps.is_empty() {
-            if self.adapt_in_flight {
+            if self.adapt_in_flight || self.adapt_staging_live {
                 self.backend.sync_stream(self.copy_stream)?;
-                self.adapt_in_flight = false;
+                self.clear_adapt_flags();
             }
             self.backend.record_event(self.route_ready_event, compute_stream)?;
             self.backend.stream_wait_event(self.copy_stream, self.route_ready_event)?;
+            // The stream wait orders the GPU only. Before the CPU refills `dma_pinned` with
+            // pageable slabs or NVMe reads, the compute stream's own queued copies out of
+            // `dma_pinned` (this step's rescues) must have run.
+            let cpu_stages = if self.all_ram_backed {
+                swaps.iter().any(|&(_, _, _, in_l, in_e)| {
+                    self.pinned_ram_loc(self.ram_backing[in_l][in_e] as usize).is_none()
+                })
+            } else {
+                swaps
+                    .iter()
+                    .take(32)
+                    .any(|&(_, _, _, in_l, in_e)| matches!(self.tier_map[in_l][in_e], ExpertTier::NvmeCold))
+            };
+            if cpu_stages {
+                self.backend.sync_event(self.route_ready_event)?;
+            }
 
             let mut dirty_layers = vec![false; self.num_layers];
             let mut dma_used = 0usize;
@@ -1873,25 +1910,28 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                 if !dirty {
                     continue;
                 }
+                let row = (ADAPT_ST_ROW0 + l) * st_bytes;
                 unsafe {
                     let dst = self.backend.pinned_as_mut_slice(self.slot_update_pinned)?;
                     let src = std::slice::from_raw_parts(
                         self.slot_tables_host[l].as_ptr() as *const u8,
                         st_bytes,
                     );
-                    dst[l * st_bytes..(l + 1) * st_bytes].copy_from_slice(src);
+                    dst[row..row + st_bytes].copy_from_slice(src);
                 }
                 self.backend.memcpy_h2d_async(
                     self.slot_tables_gpu[l],
                     0,
                     self.slot_update_pinned,
-                    l * st_bytes,
+                    row,
                     st_bytes,
                     self.copy_stream,
                 )?;
             }
             self.backend.record_event(self.adapt_done_event, self.copy_stream)?;
             self.adapt_in_flight = true;
+            self.adapt_staging_live = true;
+            self.adapt_dma_live = dma_used > 0;
             self.stats.bulk_promotions += rep.promoted as u64;
         }
 
@@ -1909,12 +1949,33 @@ impl<B: ComputeBackend> TideExpertPager<B> {
 
     #[inline]
     pub fn wait_pending_adapt(&mut self, compute_stream: Stream) -> Result<()> {
-        if self.adapt_in_flight {
+        if self.adapt_dma_live {
+            // The forward pass is about to refill `dma_pinned` from the CPU while the rebalance
+            // may still be copying out of it: wait on the host (only in pageable-staging setups,
+            // e.g. Windows HIP with 0 pinned Tier-1 slots; at most ~32 slabs are still queued).
+            self.settle_adapt_staging()?;
+        } else if self.adapt_in_flight {
             self.backend
                 .stream_wait_event(compute_stream, self.adapt_done_event)?;
             self.adapt_in_flight = false;
         }
         Ok(())
+    }
+
+    /// Host-waits for the last async rebalance, after which the CPU may rewrite any staging buffer.
+    fn settle_adapt_staging(&mut self) -> Result<()> {
+        if self.adapt_in_flight || self.adapt_staging_live {
+            self.backend.sync_event(self.adapt_done_event)?;
+            self.clear_adapt_flags();
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn clear_adapt_flags(&mut self) {
+        self.adapt_in_flight = false;
+        self.adapt_staging_live = false;
+        self.adapt_dma_live = false;
     }
 
     /// Triggers periodic cross-layer adaptive swaps every `adapt_every` decoded tokens across ALL
@@ -3282,6 +3343,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
         if self.all_resident || max_swaps == 0 {
             return Ok(rep);
         }
+        self.settle_adapt_staging()?;
         if self.doorbell_enabled() || self.cpu_miss_enabled() || self._ram_cap > 0 {
             return self.adaptive_global_rebalance_fast(max_swaps, decay, stream);
         }
@@ -3425,7 +3487,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
     pub fn release_pool_for_resize(&mut self, compute_stream: Stream) -> Result<Vec<(usize, usize)>> {
         self.backend.sync_stream(compute_stream)?;
         self.backend.sync_stream(self.copy_stream)?;
-        self.adapt_in_flight = false;
+        self.clear_adapt_flags();
 
         let total_experts = self.num_layers * self.num_experts;
         let mut ranked = Vec::with_capacity(total_experts);
@@ -3736,16 +3798,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                 .device_info()
                 .map(|d| d.backend_name.eq_ignore_ascii_case("hip"))
                 .unwrap_or(false);
-        let max_pinned_slots = if is_windows_hip {
-            let gb = std::env::var("SMALLTIDE_RAM_PINNED_GB")
-                .ok()
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .unwrap_or(0.0)
-                .clamp(0.0, 3.0);
-            ((gb * (1u64 << 30) as f64) as usize) / self.slab_bytes
-        } else {
-            desired_ram_cap
-        };
+        let max_pinned_slots = pinned_ram_slot_cap(is_windows_hip, self.slab_bytes, desired_ram_cap);
         let pinned_room = max_pinned_slots.saturating_sub(self.ram_pinned_cap);
         let add = desired_ram_cap - self._ram_cap;
         if self.ram_pageable.is_empty() && pinned_room > 0 {
@@ -3773,6 +3826,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
     }
 
     fn upload_slot_tables_and_sync_doorbell(&mut self) -> Result<()> {
+        self.settle_adapt_staging()?;
         let total_experts = self.num_layers * self.num_experts;
         let row_bytes = self.num_experts * 4;
         let total_st_bytes = self.num_layers * row_bytes;
@@ -3852,7 +3906,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
         let t_total = std::time::Instant::now();
         self.backend.sync_stream(compute_stream)?;
         self.backend.sync_stream(self.copy_stream)?;
-        self.adapt_in_flight = false;
+        self.clear_adapt_flags();
 
         let total_experts = self.num_layers * self.num_experts;
         let cur_vram_cap = self.vram_cap;
@@ -4110,7 +4164,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
         let t_total = std::time::Instant::now();
         self.backend.sync_stream(compute_stream)?;
         self.backend.sync_stream(self.copy_stream)?;
-        self.adapt_in_flight = false;
+        self.clear_adapt_flags();
 
         let total_experts = self.num_layers * self.num_experts;
         let cur_vram_cap = self.vram_cap;

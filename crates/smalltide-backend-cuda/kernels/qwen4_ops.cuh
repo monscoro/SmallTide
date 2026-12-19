@@ -3209,7 +3209,10 @@ extern "C" __global__ void smalltide_qwen4_router_topk8_group_256(
         #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
             uint32_t e = j * 32u + lane;
-            vals[j] = (e < num_experts) ? (vals[j] * inv_s) : -1.0f;
+            float v = (e < num_experts) ? (vals[j] * inv_s) : -1.0f;
+            // NaN-safe (#18): a NaN row would leave `bi = 0xFFFFFFFF`, an out-of-bounds expert id.
+            // Map non-finite weights to 0 so a bad row still routes to valid ids with weight 0.
+            vals[j] = (e < num_experts && !(v >= 0.0f)) ? 0.0f : v;
         }
 
         uint32_t top_i[8];
@@ -3242,7 +3245,7 @@ extern "C" __global__ void smalltide_qwen4_router_topk8_group_256(
             w_tot += bv;
             #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j) {
-                if (j * 32u + lane == bi) vals[j] = -1.0f;
+                if (j * 32u + lane == bi) vals[j] = -3.0f;  // below the -2 start: never re-picked
             }
         }
         if (lane < 8u) {
@@ -3869,7 +3872,10 @@ extern "C" __global__ void smalltide_qwen4_router_doorbell_group_256(
         #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
             uint32_t e = j * 32u + lane;
-            vals[j] = (e < num_experts) ? (vals[j] * inv_s) : -1.0f;
+            float v = (e < num_experts) ? (vals[j] * inv_s) : -1.0f;
+            // NaN-safe (#18): a NaN row would leave `bi = 0xFFFFFFFF`, an out-of-bounds expert id.
+            // Map non-finite weights to 0 so a bad row still routes to valid ids with weight 0.
+            vals[j] = (e < num_experts && !(v >= 0.0f)) ? 0.0f : v;
         }
 
         uint32_t top_i[8];
@@ -3902,7 +3908,7 @@ extern "C" __global__ void smalltide_qwen4_router_doorbell_group_256(
             w_tot += bv;
             #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j) {
-                if (j * 32u + lane == bi) vals[j] = -1.0f;
+                if (j * 32u + lane == bi) vals[j] = -3.0f;  // below the -2 start: never re-picked
             }
         }
         if (lane < 8u) {
