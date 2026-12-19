@@ -78,6 +78,9 @@ pub struct ChatEncodeOptions<'a> {
     pub forced_tool: Option<&'a str>,
     pub require_tool: bool,
     pub response_format: Option<&'a serde_json::Value>,
+    /// The request body as received. `serde_json::Value` sorts object keys, so a formatter that
+    /// must reproduce the client's key order (Mistral's `[AVAILABLE_TOOLS]`) re-reads it from here.
+    pub raw_body: Option<&'a [u8]>,
 }
 
 #[derive(Debug, Clone)]
@@ -1522,6 +1525,7 @@ fn handle_http_client<F: ChatFormatter>(
             forced_tool: forced_tool.as_deref(),
             require_tool,
             response_format: json.get("response_format"),
+            raw_body: Some(&body),
         };
         let enc = match formatter.encode_chat(&tok, &messages, &opts) {
             Ok(v) => v,
@@ -1891,6 +1895,7 @@ fn handle_http_client<F: ChatFormatter>(
         forced_tool: forced_tool.as_deref(),
         require_tool,
         response_format: json.get("response_format"),
+        raw_body: Some(&body),
     };
     let enc = match formatter.encode_chat(&tok, &messages, &opts) {
         Ok(v) => v,

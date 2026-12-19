@@ -13,7 +13,7 @@
 //! - `[THINK]` = 34, `[/THINK]` = 35 (`is_control: false`)
 //! - `[MODEL_SETTINGS]` = 36, `[/MODEL_SETTINGS]` = 37
 
-use crate::chat_format::{parse_json_lenient, py_dumps, OJson};
+use crate::chat_format::{parse_json, parse_json_lenient, py_dumps, OJson};
 use crate::image::Prepared as PreparedImage;
 use crate::serving_core::{
     ChatEncodeOptions, ChatFormatter, ChatMessage, ChatParseEvent, ChatResponseParser,
@@ -135,6 +135,86 @@ fn format_tool_call_arguments(arguments: &JsonValue) -> String {
             }
         }
         other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+    }
+}
+
+/// `serde_json::Value` -> insertion-ordered `OJson` (keys come out sorted: `Value` has already lost
+/// the client's order).
+fn value_to_ojson(v: &JsonValue) -> OJson {
+    serde_json::to_string(v)
+        .ok()
+        .and_then(|s| parse_json(&s).ok())
+        .unwrap_or(OJson::Null)
+}
+
+fn ojson_get<'a>(o: &'a OJson, key: &str) -> Option<&'a OJson> {
+    match o {
+        OJson::Obj(items) => items.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+/// The `function` object of an OpenAI tool (`{"type":"function","function":{..}}` or a bare one).
+fn ojson_tool_function(t: &OJson) -> &OJson {
+    ojson_get(t, "function").filter(|f| matches!(f, OJson::Obj(_))).unwrap_or(t)
+}
+
+/// `[AVAILABLE_TOOLS]` body exactly as mistral-common writes it: `json.dumps([tool.model_dump()
+/// for tool in tools], ensure_ascii=False)` with `Tool(type, function=Function(name, description,
+/// parameters))` and `strict` excluded. Python's `", "` / `": "` spacing, `description` defaulting
+/// to `""`, and `parameters` in the client's own key order (re-read from `raw_body`, since
+/// `serde_json::Value` sorts keys).
+fn mistral_tools_json(tools: &[JsonValue], raw_body: Option<&[u8]>) -> String {
+    let raw_tools: Vec<OJson> = raw_body
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|s| parse_json(s).ok())
+        .and_then(|body| match ojson_get(&body, "tools") {
+            Some(OJson::Arr(a)) => Some(a.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let raw_fn_by_name = |name: &str| -> Option<&OJson> {
+        raw_tools.iter().map(ojson_tool_function).find(|f| {
+            matches!(ojson_get(f, "name"), Some(OJson::Str(n)) if n == name)
+        })
+    };
+    let mut out = Vec::with_capacity(tools.len());
+    for t in tools {
+        let Some(norm) = normalize_tool_spec(t) else { continue };
+        let f = &norm["function"];
+        let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let fallback = value_to_ojson(f);
+        let func = raw_fn_by_name(name).unwrap_or(&fallback);
+        let description = match ojson_get(func, "description") {
+            Some(OJson::Str(s)) => OJson::Str(s.clone()),
+            _ => OJson::Str(String::new()),
+        };
+        let parameters = ojson_get(func, "parameters").cloned().unwrap_or(OJson::Obj(Vec::new()));
+        out.push(OJson::Obj(vec![
+            ("type".into(), OJson::Str("function".into())),
+            (
+                "function".into(),
+                OJson::Obj(vec![
+                    ("name".into(), OJson::Str(name.to_string())),
+                    ("description".into(), description),
+                    ("parameters".into(), parameters),
+                ]),
+            ),
+        ]));
+    }
+    py_dumps(&OJson::Arr(out), false, false)
+}
+
+/// A history call's arguments as mistral-common writes them: `json.dumps(json.loads(arguments),
+/// ensure_ascii=False)`, keeping the client's key order. Text that is not JSON stays as sent.
+fn mistral_history_arguments(arguments: &JsonValue) -> String {
+    match arguments {
+        JsonValue::String(s) if !s.trim().is_empty() => match parse_json(s.trim()) {
+            Ok(v) => py_dumps(&v, false, false),
+            Err(_) => s.clone(),
+        },
+        JsonValue::Null | JsonValue::String(_) => "{}".to_string(),
+        other => py_dumps(&value_to_ojson(other), false, false),
     }
 }
 
@@ -306,15 +386,12 @@ pub fn encode_nemochonk_chat_full(
         ids.push(NC_SYSTEM_PROMPT_END);
     }
 
-    // 2. `[AVAILABLE_TOOLS]<json_array>[/AVAILABLE_TOOLS]`
-    if !opts.tools.is_empty() {
-        let norm: Vec<JsonValue> = opts.tools.iter().filter_map(normalize_tool_spec).collect();
-        if !norm.is_empty() {
-            ids.push(NC_AVAIL_TOOLS);
-            let js = serde_json::to_string(&norm).map_err(|e| format!("serialize tools: {e}"))?;
-            ids.extend_from_slice(&tok.encode_ordinary(&js));
-            ids.push(NC_AVAIL_TOOLS_END);
-        }
+    // 2. `[AVAILABLE_TOOLS]<json_array>[/AVAILABLE_TOOLS]`, written like mistral-common.
+    if opts.tools.iter().any(|t| normalize_tool_spec(t).is_some()) {
+        ids.push(NC_AVAIL_TOOLS);
+        let js = mistral_tools_json(opts.tools, opts.raw_body);
+        ids.extend_from_slice(&tok.encode_ordinary(&js));
+        ids.push(NC_AVAIL_TOOLS_END);
     }
 
     // 3. `[MODEL_SETTINGS]{"reasoning_effort": "<low|high|max>"}[/MODEL_SETTINGS]` (omitted if none).
@@ -364,31 +441,24 @@ pub fn encode_nemochonk_chat_full(
                     }
                 }
                 push_text_or_images(tok, &mut ids, msg);
+                // Mistral v13+ (mistral-common `InstructTokenizerV13`, inherited by V15) never tokenizes
+                // call IDs: a history call is `[TOOL_CALLS]name[ARGS]json`. Writing `[CALL_ID]id` here
+                // teaches the model in-context to emit an ID it was not trained on, and it then garbles
+                // the marker into the name (`run_on_machine$rescall_nc_0000003d`).
                 for tc in &msg.tool_calls {
                     ids.push(NC_TOOL_CALLS);
                     ids.extend_from_slice(&tok.encode_ordinary(&tc.name));
-                    if let Some(ref cid) = tc.id {
-                        if !cid.is_empty() {
-                            ids.push(NC_CALL_ID);
-                            ids.extend_from_slice(&tok.encode_ordinary(cid));
-                        }
-                    }
                     ids.push(NC_ARGS);
-                    let args_str = format_tool_call_arguments(&tc.arguments);
+                    let args_str = mistral_history_arguments(&tc.arguments);
                     ids.extend_from_slice(&tok.encode_ordinary(&args_str));
                 }
                 ids.push(NC_EOS);
             }
             "tool" | "function" => {
                 ended_with_assistant = false;
+                // v13+: `[TOOL_RESULTS]content[/TOOL_RESULTS]`, no call ID; results are matched by order
+                // (`reorder_tool_results` lines them up with the preceding calls).
                 ids.push(NC_TOOL_RESULTS);
-                if let Some(ref cid) = msg.tool_call_id {
-                    if !cid.is_empty() {
-                        ids.push(NC_CALL_ID);
-                        ids.extend_from_slice(&tok.encode_ordinary(cid));
-                        ids.push(NC_TOOL_CONTENT);
-                    }
-                }
                 push_text_or_images(tok, &mut ids, msg);
                 ids.push(NC_TOOL_RESULTS_END);
             }
@@ -641,14 +711,56 @@ pub struct NemoChonkResponseParser {
     has_seen_args: bool,
     tool_index: usize,
     pub emitted_tool_calls: usize,
+    /// Names from the request's `tools`, used to repair a garbled name (see `repair_tool_name`).
+    tool_names: Vec<String>,
+}
+
+/// Cuts a garbled tool name back to the declared one it starts with, when the rest cannot be part
+/// of a name or carries a call ID: `run_on_machine$rescall_nc_0000003d` and
+/// `run_python_ecall_nc_00000019` -> the declared name. Picks the longest such declared name; a
+/// name that is declared, or starts with none, is returned unchanged.
+fn repair_tool_name(name: &str, tool_names: &[String]) -> String {
+    if tool_names.is_empty() || tool_names.iter().any(|t| t == name) {
+        return name.to_string();
+    }
+    let is_name_char = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '.';
+    tool_names
+        .iter()
+        .filter(|t| !t.is_empty() && name.starts_with(t.as_str()))
+        .filter(|t| {
+            let rest = &name[t.len()..];
+            rest.chars().next().map_or(false, |c| !is_name_char(c)) || looks_like_call_id(rest)
+        })
+        .max_by_key(|t| t.len())
+        .map_or_else(|| name.to_string(), |t| t.clone())
+}
+
+/// A leftover that carries a call ID: contains `call`, or ends in `_` + 6 or more hex digits
+/// (`call_nc_0000003d`, `icast_nc_0000005a`).
+fn looks_like_call_id(rest: &str) -> bool {
+    if rest.contains("call") {
+        return true;
+    }
+    let hex = rest.chars().rev().take_while(|c| c.is_ascii_hexdigit()).count();
+    hex >= 6 && rest[..rest.len() - hex].ends_with('_')
 }
 
 impl NemoChonkResponseParser {
     pub fn new(
         started_in_think: bool,
-        _tools: Vec<JsonValue>,
+        tools: Vec<JsonValue>,
         prefilled_tool_prefix: Option<String>,
     ) -> Self {
+        let tool_names: Vec<String> = tools
+            .iter()
+            .filter_map(|t| {
+                t.get("function")
+                    .and_then(|f| f.get("name"))
+                    .or_else(|| t.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+            .collect();
         if let Some(name) = prefilled_tool_prefix {
             Self {
                 state: NcParseState::ToolArgs,
@@ -660,6 +772,7 @@ impl NemoChonkResponseParser {
                 has_seen_args: true,
                 tool_index: 0,
                 emitted_tool_calls: 0,
+                tool_names,
             }
         } else {
             Self {
@@ -676,6 +789,7 @@ impl NemoChonkResponseParser {
                 has_seen_args: false,
                 tool_index: 0,
                 emitted_tool_calls: 0,
+                tool_names,
             }
         }
     }
@@ -717,7 +831,11 @@ impl NemoChonkResponseParser {
 
     fn finalize_pending_tool_call(&mut self, truncated_eof: bool, out: &mut Vec<ChatParseEvent>) {
         self.unpack_inline_tool_markers();
-        let name = self.cur_name.trim().to_string();
+        let raw_name = self.cur_name.trim();
+        let name = repair_tool_name(raw_name, &self.tool_names);
+        if name != raw_name {
+            eprintln!("[nemochonk-chat] WARNING: repaired garbled tool name {raw_name:?} -> {name:?}");
+        }
         let id_raw = self.cur_id.trim().to_string();
         let args_raw = self.cur_args.trim().to_string();
         let seen_args = self.has_seen_args;
@@ -1226,28 +1344,32 @@ mod tests {
             reasoning_effort: Some("max"),
             preserve_thinking: true,
             tools: &tools,
+            // Key order as a client sends it; `serde_json::Value` would sort these.
+            raw_body: Some(br#"{"tools":[{"type":"function","function":{"name":"get_weather","description":"Get current weather.","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}"#),
             ..Default::default()
         };
         let enc = encode_nemochonk_chat_full(&tok, &msgs, &opts).unwrap();
         let rendered = tok.decode(&enc.token_ids);
         let expected_prefix = concat!(
             "<s>[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT]",
-            "[AVAILABLE_TOOLS][{\"function\":{\"description\":\"Get current weather.\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"}},\"type\":\"function\"}][/AVAILABLE_TOOLS]",
+            // Python's `json.dumps(tools, ensure_ascii=False)`, as mistral-common writes it.
+            "[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get current weather.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS]",
             "[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS]",
             "[INST]Weather in Paris and Tokyo?[/INST]",
             "[THINK]Checking both cities.[/THINK]",
-            "[TOOL_CALLS]get_weather[CALL_ID]call_1[ARGS]{\"city\":\"Paris\"}",
-            "[TOOL_CALLS]get_weather[CALL_ID]call_2[ARGS]{\"city\":\"Tokyo\"}</s>",
-            "[TOOL_RESULTS][CALL_ID]call_1[TOOL_CONTENT]Cloudy 15C[/TOOL_RESULTS]",
-            "[TOOL_RESULTS][CALL_ID]call_2[TOOL_CONTENT]Sunny 20C[/TOOL_RESULTS]",
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}",
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Tokyo\"}</s>",
+            "[TOOL_RESULTS]Cloudy 15C[/TOOL_RESULTS]",
+            "[TOOL_RESULTS]Sunny 20C[/TOOL_RESULTS]",
         );
         assert_eq!(rendered, expected_prefix);
         assert_eq!(enc.token_ids[0], NC_BOS);
         assert_eq!(enc.token_ids[1], NC_SYSTEM_PROMPT);
         assert!(enc.token_ids.contains(&NC_AVAIL_TOOLS));
         assert!(enc.token_ids.contains(&NC_MODEL_SETTINGS));
-        assert!(enc.token_ids.contains(&NC_CALL_ID));
-        assert!(enc.token_ids.contains(&NC_TOOL_CONTENT));
+        // Mistral v13+ never tokenizes call IDs in history (mistral-common `InstructTokenizerV13`).
+        assert!(!enc.token_ids.contains(&NC_CALL_ID));
+        assert!(!enc.token_ids.contains(&NC_TOOL_CONTENT));
         assert!(!enc.started_in_think);
 
         // Disabled thinking (`reasoning_effort: "none"`) omits `[MODEL_SETTINGS]` & appends `[THINK][/THINK]`.
@@ -1416,6 +1538,49 @@ mod tests {
         }
         assert_eq!(content, "hi");
         assert_eq!(calls, vec![("call_9".to_string(), "fn".to_string(), "{}".to_string())]);
+    }
+
+    #[test]
+    fn mistral_tools_and_arguments_match_python_json_dumps() {
+        // No raw body: keys come from `serde_json::Value` (sorted), but the layout, the spacing,
+        // the dropped `strict` and the `""` description default still match mistral-common.
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {"name": "ping", "strict": true, "parameters": {"type": "object", "properties": {}}}
+        })];
+        assert_eq!(
+            mistral_tools_json(&tools, None),
+            r#"[{"type": "function", "function": {"name": "ping", "description": "", "parameters": {"properties": {}, "type": "object"}}}]"#
+        );
+        // Raw body: the client's key order and non-ASCII text survive (`ensure_ascii=False`).
+        let raw = r#"{"model":"x","tools":[{"type":"function","function":{"name":"ping","description":"東京 ✓","parameters":{"type":"object","required":["b","a"],"properties":{"b":{"type":"number"},"a":{"type":"string"}}}}}]}"#;
+        assert_eq!(
+            mistral_tools_json(&tools, Some(raw.as_bytes())),
+            r#"[{"type": "function", "function": {"name": "ping", "description": "東京 ✓", "parameters": {"type": "object", "required": ["b", "a"], "properties": {"b": {"type": "number"}, "a": {"type": "string"}}}}}]"#
+        );
+        // History arguments: `json.dumps(json.loads(args))`, client order kept, non-JSON untouched.
+        let args = JsonValue::String(r#"{"z":1,"a":[1.5,true,null],"t":"é"}"#.into());
+        assert_eq!(mistral_history_arguments(&args), r#"{"z": 1, "a": [1.5, true, null], "t": "é"}"#);
+        assert_eq!(mistral_history_arguments(&JsonValue::String("not json".into())), "not json");
+        assert_eq!(mistral_history_arguments(&JsonValue::Null), "{}");
+    }
+
+    #[test]
+    fn repairs_garbled_tool_names_against_declared_tools() {
+        let names: Vec<String> = ["run_on_machine", "run", "use_tool"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(repair_tool_name("run_on_machine$rescall_nc_0000003d", &names), "run_on_machine");
+        assert_eq!(repair_tool_name("run_on_machine irrescall_nc_00000040", &names), "run_on_machine");
+        assert_eq!(repair_tool_name("run_on_machine:selfcall_nc_00000045", &names), "run_on_machine");
+        assert_eq!(repair_tool_name("run_on_machineicast_nc_0000005a", &names), "run_on_machine");
+        assert_eq!(repair_tool_name("run_on_machine\u{1d2}ngcall_nc_00000056", &names), "run_on_machine");
+        assert_eq!(repair_tool_name("run_ecall_nc_00000019", &names), "run");
+        assert_eq!(repair_tool_name("run_on_machine", &names), "run_on_machine");
+        assert!(!looks_like_call_id("_other"));
+        assert!(!looks_like_call_id("_v2"));
+        // A longer real-looking name is not cut: `run_other` stays (unknown, but not garbled).
+        assert_eq!(repair_tool_name("run_other", &names), "run_other");
+        assert_eq!(repair_tool_name("fn", &names), "fn");
+        assert_eq!(repair_tool_name("anything", &[]), "anything");
     }
 
     #[test]
