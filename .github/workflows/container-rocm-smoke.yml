@@ -1,0 +1,111 @@
+# Builds the AMD smoke-test container for Mistral 5 Nano (ROCm HIP runtime, RDNA 4 kernels) and pushes
+# it as ghcr.io/<owner>/smalltide-smoke-amd (Actions tab -> "Container (AMD smoke, Mistral)" -> "Run workflow").
+#
+# GitHub's runners have no AMD GPU: the build checks that kernels were compiled for every requested
+# architecture; the smoke test itself (bench/amd_smoke.sh) runs when the container starts on an AMD host.
+
+name: Container (AMD smoke, Mistral)
+
+on:
+  workflow_dispatch:
+    inputs:
+      archs:
+        description: "GPU kernel architectures to embed, comma-separated"
+        type: string
+        default: "gfx1201,gfx1200"
+        required: true
+      rocm:
+        description: "ROCm release whose HIP runtime the image ships (TheRock packages)"
+        type: string
+        default: "10.2"
+        required: true
+      push:
+        description: "Push the image to ghcr.io (off: build only)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  container:
+    name: Build AMD smoke container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ARCHS: ${{ inputs.archs }}
+      ROCM: ${{ inputs.rocm }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Validate inputs
+        run: |
+          echo "$ARCHS" | grep -Eq '^gfx[0-9a-f]+(,gfx[0-9a-f]+)*$' || { echo "::error::archs must look like gfx1201,gfx1200"; exit 1; }
+          echo "$ROCM" | grep -Eq '^[0-9]+\.[0-9]+$' || { echo "::error::rocm must look like 10.2"; exit 1; }
+
+      - name: Image name and tags
+        id: meta
+        run: |
+          image="ghcr.io/$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/smalltide-smoke-amd"
+          version="$(tr -d '[:space:]' < VERSION)"
+          {
+            echo "image=$image"
+            echo "tags<<EOF"
+            echo "$image:latest"
+            echo "$image:$version-rocm$ROCM"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to ghcr.io
+        if: ${{ inputs.push }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile.rocm.mistral-smoke
+          build-args: |
+            ROCM=${{ env.ROCM }}
+            ARCH=${{ env.ARCHS }}
+            GITHUB_SHA=${{ github.sha }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          push: ${{ inputs.push }}
+          cache-from: type=gha,scope=rocm-smoke
+          cache-to: type=gha,mode=max,scope=rocm-smoke
+
+      - name: Summary
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          PUSHED: ${{ inputs.push }}
+        run: |
+          {
+            echo "### SmallTide AMD smoke container (Mistral 5 Nano)"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Image | \`$IMAGE\` |"
+            echo "| Pushed | $PUSHED |"
+            echo "| ROCm HIP runtime | $ROCM |"
+            echo "| Kernels | \`$ARCHS\` |"
+            echo ""
+            echo "Run on an RDNA 4 host (~115 GB disk on /data, ~48 GB RAM for a 16 GB card):"
+            echo ""
+            echo '```'
+            echo "docker run --rm --device /dev/kfd --device /dev/dri --group-add video --security-opt seccomp=unconfined \\"
+            echo "  -p 127.0.0.1:8000:8000 -v smalltide-data:/data $IMAGE:latest"
+            echo '```'
+            echo ""
+            echo "Kernel checks only (no download): add \`-e SMOKE_KERNELS_ONLY=1 -e SMOKE_KEEP_ALIVE=0\`."
+          } >> "$GITHUB_STEP_SUMMARY"

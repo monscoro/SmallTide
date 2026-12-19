@@ -22,6 +22,7 @@ pub mod qwen4_server;
 pub mod server;
 pub mod serving_core;
 pub mod settings;
+pub mod smoke;
 pub mod spec_cost;
 
 pub use qwen4_server::Qwen4HostJob;
