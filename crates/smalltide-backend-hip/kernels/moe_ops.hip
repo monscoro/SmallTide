@@ -553,6 +553,37 @@ extern "C" __global__ void smalltide_moe_w13_decode3(
     }
 }
 
+// Decode-MoE v4 experiment: v2 grid (one warp per intermediate row) but gate+up
+// computed as an interleaved pair (moe3_row_dot2) so both rows share activation
+// loads. No LDS staging (v3 measured slower on gfx1200 - see docs/rdna4/).
+extern "C" __global__ void smalltide_moe_w13_decode4(
+    float* __restrict__ mid, const float* __restrict__ x, const uint8_t* __restrict__ pool,
+    const uint32_t* __restrict__ slot_table, const uint32_t* __restrict__ topk_ids,
+    uint64_t slab_stride, uint32_t hidden, uint32_t inter, float gate_cap, float up_cap
+) {
+    uint32_t k = blockIdx.y;
+    uint32_t slot = slot_table[topk_ids[k]];
+    if (slot == 0xFFFFFFFFu) return;
+    uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    uint32_t r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= inter) return;
+    const uint8_t* slab = pool + static_cast<size_t>(slot) * slab_stride;
+    const ExpertSlabHeaderGpu* hdr = reinterpret_cast<const ExpertSlabHeaderGpu*>(slab);
+    const uint8_t* w = slab + hdr->w13_weight_offset;
+    const uint8_t* sc = slab + hdr->w13_scale_offset;
+    size_t wrow = (hdr->dtype_tag == 0u) ? (hidden >> 1) : hidden;
+    size_t srow = (hdr->dtype_tag == 0u) ? (hidden >> 4) : (hidden >> 5);
+    float g, u;
+    moe3_row_dot2(hdr->dtype_tag, w + (2u * r) * wrow, sc + (2u * r) * srow,
+                  w + (2u * r + 1u) * wrow, sc + (2u * r + 1u) * srow, x, hidden, lane, &g, &u);
+    if (hdr->dtype_tag == 0u) { g *= hdr->w13_outer_scale; u *= slab_w3_outer(hdr); }
+    if (lane == 0u) {
+        float gc = slab_plain_swiglu(hdr) ? 0.0f : gate_cap;
+        float uc = slab_plain_swiglu(hdr) ? 0.0f : up_cap;
+        mid[static_cast<size_t>(k) * inter + r] = situ_f32(g, u, gc, uc);
+    }
+}
+
 //   Grid: (ceil(H / 32), top_k), Block: 256 (8 warps x 4 output rows, 2 at a time)
 extern "C" __global__ void smalltide_moe_w2_decode3(
     float* __restrict__ tmp, const float* __restrict__ mid, const uint8_t* __restrict__ pool,

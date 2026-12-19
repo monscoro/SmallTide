@@ -303,6 +303,20 @@ Ring-Traffic), größere Sleeps durch Detektionslatenz (~1 µs/Einheit).
 abgeschlossen; verbleibender Wait ist echte CPU-Miss-Arbeitszeit
 innerhalb des Overlap-Fensters (s. Zerlegung oben).
 
+### MoE-Decode-Varianten rows=1 (geprüft, keine Portierung)
+
+SegProf `moe_overlap` µs/Layer (geteilte x-Loads für Gate+Up):
+
+| Variante | µs/Layer | Anmerkung |
+|---|---|---|
+| v2 (Ist, `moe_w13_decode`) | 61–92 (Streuung über Läufe) | Default |
+| v3 (`decode3`, LDS-Staging, 4 Rows/Warp) | 112,8 | langsamer, verworfen |
+| v4 (`decode4`, dot2-Paar wie v2-Grid) | 94,3 | neutral, kein Gewinn |
+
+Beide Varianten bleiben env-gated im Code (`SMALLTIDE_MOE_V3`/`_V4`,
+Default aus = v2). Die Compiler-CSE der x-Loads im dot2-Paar bringt
+offenbar nichts Neues; v3s LDS-Staging kostet mehr als es spart.
+
 ## 5. Verworfene Hypothesen
 
 - „Template-Spezialisierung rows 5–8 ist schneller" — widerlegt (§1).
