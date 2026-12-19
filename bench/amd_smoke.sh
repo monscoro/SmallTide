@@ -84,12 +84,26 @@ log "RAM: $(awk '/MemTotal/ {printf "%.1f GiB total", $2/1048576} /MemAvailable/
 [[ -r /sys/fs/cgroup/memory.max ]] && log "cgroup memory.max: $(cat /sys/fs/cgroup/memory.max)"
 log "Disk free on $DATA: $(df -h "$DATA" | awk 'NR==2 { print $4 " / " $2 }')"
 
+run_probe() {
+    "$CLI" probe 2>&1 | tee "$OUT/probe.txt"
+    rc=${PIPESTATUS[0]}
+    hip_idx="$(sed -n '/=== AMD HIP/,/===/ s/^Device\[\([0-9]*\)\] *: .*/\1/p' "$OUT/probe.txt" | head -n 1)"
+    hip_dev="$(sed -n '/=== AMD HIP/,/===/ s/^Device\[[0-9]*\] *: *//p' "$OUT/probe.txt" | head -n 1)"
+    hip_arch="$(sed -n '/=== AMD HIP/,/===/ s/^Device arch *: *//p' "$OUT/probe.txt" | head -n 1)"
+    hip_skip="$(sed -n 's/^HIP status *: *skipped *//p' "$OUT/probe.txt" | head -n 1)"
+}
+
 log "1/4 GPU probe"
-"$CLI" probe 2>&1 | tee "$OUT/probe.txt"
-rc=${PIPESTATUS[0]}
-hip_dev="$(sed -n '/=== AMD HIP/,/===/ s/^Device\[0\] *: *//p' "$OUT/probe.txt" | head -n 1)"
-hip_arch="$(sed -n '/=== AMD HIP/,/===/ s/^Device arch *: *//p' "$OUT/probe.txt" | head -n 1)"
-hip_skip="$(sed -n 's/^HIP status *: *skipped *//p' "$OUT/probe.txt" | head -n 1)"
+run_probe
+# Hosts with an integrated Radeon can list the discrete card second. A kernel fault on a device
+# other than 0 (seen on WSL2 /dev/dxg nodes) is retried once with only that card visible, so it
+# becomes device 0.
+if [[ "$rc" -ne 0 && -n "$hip_idx" && "$hip_idx" != 0 && -z "${HIP_VISIBLE_DEVICES:-}" ]]; then
+    log "probe failed on Device[$hip_idx] ($hip_dev); retrying with HIP_VISIBLE_DEVICES=$hip_idx"
+    export HIP_VISIBLE_DEVICES="$hip_idx"
+    run_probe
+    [[ "$rc" -eq 0 ]] && log "probe passed with HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES; keeping it for the rest of the test"
+fi
 if [[ "$rc" -ne 0 ]]; then
     result FAIL probe "smalltide-cli probe exited $rc (amdgpu driver? --device /dev/kfd --device /dev/dri?)"
     finish
