@@ -134,7 +134,7 @@ See [Linux Notes](#linux-notes) below for native Linux build details (`./smallti
 
 ## Measured Performance
 
-All numbers below are median decode speeds (**tok/s**, DFlash 2 speculative decoding — built-in MTP for `nemochonk` — `temp=0.6`) measured with `bench/bench.py` (`prose` / `code` / `edit` / `code --thinking` / `random` 8K: 1,024 output tokens, median of 3 runs; `angry-birds` / `mario`: one-shot HTML games, 1 run). Rows marked ***community*** are community-submitted measurements.
+All numbers below are median decode speeds (**tok/s**, DFlash 2 speculative decoding — built-in MTP for `Mistral-5-Nano` — `temp=0.6`) measured with `bench/bench.py` (`prose` / `code` / `edit` / `code --thinking` / `random` 8K: 1,024 output tokens, median of 3 runs; `angry-birds` / `mario`: one-shot HTML games, 1 run). Rows marked ***community*** are community-submitted measurements.
 
 | Engine (ver) | GPU / Setup | `prose` | `code` | `edit` | `thinking` | `random` (8K) | `angry-birds` | `mario` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -153,11 +153,11 @@ All numbers below are median decode speeds (**tok/s**, DFlash 2 speculative deco
 | `inkling2` (`v0.3.3`) | **DGX Spark / GB10** (128 GB unified, CUDA `sm_121`, BF16 dense) *community* | **45.8** | **59.7** | **91.5** | **72.4** | **45.9** | **78.5** | **79.0** |
 | `inkling2` (`v0.3.0`) | **RX 9070 XT** (16 GB, HIP, headless) | **87.0** | **91.0** | **109.1** | **115.2** | 68.8 / **95.0**† | **114.4** | **126.2** |
 | ⚡ `inkling2` (`v0.3.9`) | **RX 9060 XT** (16 GB, HIP `gfx1200`, 32 GB RAM, Win 11, monitor, `threshold`) *community* | **50.1** | **56.7** | **72.4** | **64.6** | **36.3** | **62.8** | **70.4** |
-| ⚡ `nemochonk` (`dev`) | **RTX PRO 6000** (96 GB, CUDA, Resident, FP8 dense, MTP depth 3, 128K ctx) — Mistral 5 Nano | **181.3**‡ | **227.4** | **333.0** | — | — | — | — |
-| ⚡ `nemochonk` (`dev`) | **DGX Spark / GB10** (128 GB unified, CUDA `sm_121`, Resident, FP8 dense, MTP depth 3, 256K ctx) — Mistral 5 Nano | **42.4**‡ | **56.7** | **77.9** | — | — | — | — |
-| ⚡ `nemochonk` (`dev`) | **RTX 5090** (32 GB, CUDA `sm_120`, PCIe 5.0 x16, 52% of experts in VRAM + pinned RAM, FP8 dense, MTP depth 2, 2 lanes, 128K ctx, `0.00%` skip) — Mistral 5 Nano | **167.3**‡ | **199.7** | **264.2** | **199.1** | **126.8** | **169.6** | **200.5** |
-| ⚡ `nemochonk` (`dev`) | **RTX 4090** (24 GB, CUDA `sm_89`, PCIe 4.0 x16, 36% of experts in VRAM + pinned RAM, FP8 dense, MTP depth 2, 128K ctx, ≤`0.04%` skip) — Mistral 5 Nano | **110.2**‡ | **128.9** | **167.4** | **121.0** | **106.1** | **145.8** | **153.0** |
-| ⚡ `nemochonk` (`dev`) | **RTX 5070 Ti** (16 GB, CUDA `sm_120`, PCIe 4.0 x16, 21% of experts in VRAM + pinned RAM, FP8 dense, MTP depth 1, 64K ctx, ≤`0.51%` skip) — Mistral 5 Nano | **48.5**‡ | **52.3** | **61.8** | **54.0** | **48.7** | **50.7** | **59.4** |
+| ⚡ `Mistral-5-Nano` (`v0.4.2`) | **RTX PRO 6000** (96 GB, CUDA, Resident, FP8 dense, MTP depth 3, 128K ctx) | **181.3**‡ | **227.4** | **333.0** | — | — | — | — |
+| ⚡ `Mistral-5-Nano` (`v0.4.2`) | **DGX Spark / GB10** (128 GB unified, CUDA `sm_121`, Resident, FP8 dense, MTP depth 3, 256K ctx) | **42.4**‡ | **56.7** | **77.9** | — | — | — | — |
+| ⚡ `Mistral-5-Nano` (`v0.4.2`) | **RTX 5090** (32 GB, CUDA `sm_120`, PCIe 5.0 x16, 52% of experts in VRAM + pinned RAM, FP8 dense, MTP depth 2, 2 lanes, 128K ctx, `0.00%` skip) | **167.3**‡ | **199.7** | **264.2** | **199.1** | **126.8** | **169.6** | **200.5** |
+| ⚡ `Mistral-5-Nano` (`v0.4.2`) | **RTX 4090** (24 GB, CUDA `sm_89`, PCIe 4.0 x16, 36% of experts in VRAM + pinned RAM, FP8 dense, MTP depth 2, 128K ctx, ≤`0.04%` skip) | **110.2**‡ | **128.9** | **167.4** | **121.0** | **106.1** | **145.8** | **153.0** |
+| ⚡ `Mistral-5-Nano` (`v0.4.2`) | **RTX 5070 Ti** (16 GB, CUDA `sm_120`, PCIe 4.0 x16, 21% of experts in VRAM + pinned RAM, FP8 dense, MTP depth 1, 64K ctx, ≤`0.51%` skip) | **48.5**‡ | **52.3** | **61.8** | **54.0** | **48.7** | **50.7** | **59.4** |
 
 ‡ *Mistral 5 Nano `prose` replies end on their own before the 1,024-token cap (291–653 tokens on RTX PRO 6000, 781–963 on DGX Spark, 334–1,024 on RTX 5090, 524–976 on RTX 4090, 183–604 on RTX 5070 Ti), so the `prose` figures are not like-for-like.*
 
