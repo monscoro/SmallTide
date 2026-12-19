@@ -267,6 +267,26 @@ Befunde:
   größerer Hebel wäre längeres Overlap-Fenster oder schnellere
   Coordinator-Jobs — beides P2.
 
+### GEMV-Varianten (Attn-Projektionen, geprüft und verworfen)
+
+Mikrobench `bench/rdna4/gemv_variants.hip` (FP8, k=2048, Burst-Timing,
+CPU-Check über alle Zeilen, maxdiff ≤8,4e-9):
+
+| Rows | Baseline | U4 (4 Chunks upfront) | Interleave2 | Interleave4 |
+|---|---|---|---|---|
+| 10288 | 33,7 µs | 31,4 µs | 44,0 µs | 53,9 µs |
+| 4096 | 17,0 µs | 17,8 µs | 20,5 µs | 28,5 µs |
+| 2048 | 14,9 µs | 7,0 µs | 7,2 µs | 7,8 µs |
+
+Befund: Die Produktions-Baseline ist standalone bereits stark
+(wiederholte Läufe profitieren von Cache/Takt); Interleaving (x-Reuse)
+ist hier **langsamer** (Registerdruck), U4 nur bei kleinen Row-Zahlen
+besser, bei 4096 schlechter. Keine Portierung. Die Differenz zur
+In-Engine-Segmentzeit (Attn-Projektionen ~108 µs/Layer) ist damit
+Umgebung (Cache-Verdrängung durch Expert-Streaming, Taktzustand,
+Host-Gaps), nicht Kernel-Basisgeschwindigkeit — weiterer Hebel dort
+wäre Queue-Sättigung (AutoGraph mit weniger Updates), kein neuer GEMV.
+
 ## 5. Verworfene Hypothesen
 
 - „Template-Spezialisierung rows 5–8 ist schneller" — widerlegt (§1).
