@@ -456,7 +456,7 @@ run_engine_bench() {
     printf '%s\n' "$vram_delta_gib" > "$vram_meta"
 
     echo "--- Server Startup Summary ($eng) ---"
-    grep -E "Loaded |Runtime VRAM|VRAM residency|Loading experts|Ready in|Listening on|doorbell|In-Place LRU" "$log_file" | head -n 20 || true
+    grep -E "\[smalltide\] build |Loaded |Runtime VRAM|VRAM residency|Loading experts|Ready in|Listening on|doorbell|In-Place LRU" "$log_file" | head -n 20 || true
     log "Measured VRAM delta ($eng): ${vram_delta_mib} MiB (${vram_delta_gib} GiB) [base=${base_vram_mib}, loaded=${loaded_vram_mib}]"
     echo "-------------------------------------"
 

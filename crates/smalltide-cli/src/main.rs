@@ -87,6 +87,11 @@ fn main() {
         args.get(1).map(String::as_str),
         Some("run") | Some("serve") | Some("calibrate-glm5")
     ) {
+        println!(
+            "[smalltide] build {} (v{})",
+            env!("SMALLTIDE_BUILD_COMMIT"),
+            env!("CARGO_PKG_VERSION")
+        );
         settings::describe_source(&env_file);
     }
     match args.get(1).map(String::as_str) {
