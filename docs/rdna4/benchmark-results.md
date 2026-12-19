@@ -232,6 +232,41 @@ Nichtdeterministik (Expert-Adapt-Timing; auch gleiche Binary divergiert
 lauf-zu-lauf) kein geeigneter Paritätsbeleg — der Mikrobench-Vergleich
 gegen CPU-Referenz bzw. Baseline-Kernel ist es.
 
+### Segment-Zerlegung Schritt 0b (2026-12-19, SEGPROF rows=1, 384 tok)
+
+Feinere Marks: `attn_core` (nach In-Projektionen bzw. nach QSA-Indexer),
+`qsa_idx`, `moe_overlap` (nach Publish, vor Dispatch), `moe_wait` (vor
+Wait-Scatter). Zwei Läufe (Pinning an/aus & Variantenrauschen), ms/tok:
+
+| Segment | Lauf K (Pin) | Lauf L (kein Pin) |
+|---|---|---|
+| attn_block (= Projektionen) | 4,31 (21,5 %) | — |
+| attn_core (GDN conv/recurrent bzw. QSA attn+out) | 1,62 (8,1 %) | — |
+| qsa_idx | 0,26 (1,3 %) | — |
+| moe_doorbell (Publish-Kernel) | 1,03 (5,1 %) | 0,68 |
+| moe_overlap (Shared-Down + Hit-MoE-Dispatch) | 3,69 (18,4 %) | 2,44 |
+| moe_wait (Spin + Scatter) | 1,86 (9,2 %) | 1,73 |
+| engine_lmhead (nach Interleave) | 1,70 | — |
+| HC gesamt / shared_router | ~2,9 / 0,62 | — |
+| Inter-Token (tail_end+engine_tail) | ~1,77 | — |
+
+Befunde:
+
+- **Attn-Projektionen (21,5 %) dominieren den Attn-Block**, Kern nur 8,1 %.
+  Nächster Kandidat: dense FP8-GEMV rows=1 (`gemv_multi`/`gemv_fp8_e4m3`)
+  — gleiches Latenzmuster wie LM-Head (x-Wiederverwendung über Zeilen).
+- **Publish-Kernel ~17–26 µs/Layer** für ~2,5 KB PCIe-Stores + Release —
+  Latenz der System-Atomics/PCIe-Schreibsichtbarkeit, kein Durchsatz.
+- **moe_wait ~43–46 µs/Layer** ist miss-getrieben: bei 98,9 % Hit-Rate
+  (Konfiguration mit 14,5-GB-Expert-Pool, allerdings durch VRAM-Spilling
+  konfundiert: 39 tok/s) fällt er auf ~17 µs/Layer. CPU-Pinning
+  (`SMALLTIDE_CPU_PIN`) ist ohne messbaren Effekt (43,1 vs. 46,4 µs).
+  Das Overlap-Fenster (Hit-MoE) beträgt nur ~61–92 µs/Layer; CPU-Missjobs
+  (~55–70 µs/Expert) passen bei ≥2 Experten/Layer nicht mehr hinein.
+  D2 (Sleep-Strategien) adressiert davon nur die Detektionslatenz;
+  größerer Hebel wäre längeres Overlap-Fenster oder schnellere
+  Coordinator-Jobs — beides P2.
+
 ## 5. Verworfene Hypothesen
 
 - „Template-Spezialisierung rows 5–8 ist schneller" — widerlegt (§1).

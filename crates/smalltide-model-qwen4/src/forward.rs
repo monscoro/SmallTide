@@ -425,6 +425,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                     rows,
                     stream,
                 )?;
+                backend.seg_mark("attn_core", stream);
                 let tp_g1 = sync_mark(prof);
                 if prof { t_gdn_proj += tp_g0.elapsed().as_secs_f64() * 1000.0; }
 
@@ -572,6 +573,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                     stream,
                 )?;
 
+                backend.seg_mark("qsa_idx", stream);
                 let tp_q1 = sync_mark(prof);
                 if prof { t_qsa_proj += tp_q0.elapsed().as_secs_f64() * 1000.0; }
                 let budget_groups = cfg.budget_groups();
@@ -594,6 +596,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                     rope_delta_eff,
                     stream,
                 )?;
+                backend.seg_mark("attn_core", stream);
                 let tp_q2 = sync_mark(prof);
                 if prof { t_qsa_idx += tp_q1.elapsed().as_secs_f64() * 1000.0; }
 
@@ -1012,6 +1015,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                     0,
                     stream,
                 )?;
+                backend.seg_mark("moe_overlap", stream);
                 run_shared_down_dream(&mut dream_hooks)?;
                 backend.qwen4_moe_dispatch_grouped_256(
                     sc.moe_mid,
@@ -1023,6 +1027,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                     moe_params,
                     stream,
                 )?;
+                backend.seg_mark("moe_wait", stream);
                 backend.qwen4_doorbell_wait_scatter(
                     sc.moe_tmp,
                     db_ring,
@@ -1054,6 +1059,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                     0,
                     stream,
                 )?;
+                backend.seg_mark("moe_overlap", stream);
                 run_shared_down_dream(&mut dream_hooks)?;
                 if rows == 1 {
                     backend.moe_decode_experts(
@@ -1093,6 +1099,7 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                         stream,
                     )?;
                 }
+                backend.seg_mark("moe_wait", stream);
                 backend.qwen4_doorbell_wait_scatter(sc.moe_tmp, db_ring, mc_vram, layer_idx, h, 0, stream)?;
             }
         } else if use_cpu_miss {
