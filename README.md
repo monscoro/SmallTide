@@ -1,6 +1,6 @@
 # SmallTide
 
-**Adaptive native-weight MoE inference for [Qwen4-35B-A3B-Unbound-NVFP4](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-NVFP4) (35B total / 3B active, native 1M context, text + vision), [Inkling-2-Mini](https://huggingface.co/raspy135/Inkling-2-Mini-Unbound-noloop) (30B total / 3.8B active, text + vision) and [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (95B total / 7B active, MXFP4 experts) on GPUs smaller than the model: 12–16 GB+ NVIDIA CUDA (RTX 50 / 40 / 30 & RTX PRO) and AMD Radeon RDNA 4 (RX 9070 XT / RX 9060 XT 16 GB), on Windows and Linux. Mistral 5 Nano runs on NVIDIA only for now.**
+**Adaptive native-weight MoE inference for [Qwen4-35B-A3B-Unbound-NVFP4](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-NVFP4) (35B total / 3B active, native 1M context, text + vision), [Inkling-2-Mini](https://huggingface.co/raspy135/Inkling-2-Mini-Unbound-noloop) (30B total / 3.8B active, text + vision) and [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (95B total / 7B active, MXFP4 experts) on GPUs smaller than the model: 12–16 GB+ NVIDIA CUDA (RTX 50 / 40 / 30 & RTX PRO) and AMD Radeon RDNA 4 (RX 9070 XT / RX 9060 XT 16 GB), on Windows and Linux. Mistral 5 Nano is smoke-tested on AMD RDNA 4, with no AMD speed numbers yet.**
 
 ![The live expert map while the server decodes at 66 tokens a second: token routes climbing through the 48 layers, resident experts, rescues and background loads](docs/expert-map.png)
 
