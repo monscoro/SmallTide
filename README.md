@@ -46,10 +46,28 @@ irm https://raw.githubusercontent.com/raspy135/SmallTide/main/scripts/install.ps
 curl -fsSL https://raw.githubusercontent.com/raspy135/SmallTide/main/scripts/install.sh | bash
 ```
 
+#### Option C: Mistral 5 Nano (NemoChonk-Nano-95B-A7B, Native MXFP4 MoE + MTP)
+
+Downloads [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (~63 GB, 4 shards, resumable), auto-generates `.env.nemochonk` (and `.env` on fresh installs), packs `experts_mxfp4.stide` (~46 GiB) once, and starts the server. **Plan ~115 GB of free disk** (the shards stay: the dense weights load from them). The auto-profile also has 16/24/32 GB tiers, where the routed experts that miss VRAM come from RAM (all of them with ~48 GB free) and then NVMe; measured so far on RTX PRO 6000 and DGX Spark only.
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/raspy135/SmallTide/main/scripts/install-nano.ps1 | iex
+```
+
+**Linux:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/raspy135/SmallTide/main/scripts/install-nano.sh | bash
+```
+
+*(Or inside an existing SmallTide folder: `.\smalltide.cmd setup-nano --serve` on Windows / `./smalltide.sh setup-nano --serve` on Linux. Keep the checkpoint on another disk with `--model-dir <path>` (or `SMALLTIDE_NANO_MODEL_DIR` for the one-line installer). An existing SmallTide folder from before Nano support is updated in place.)*
+
 Once running:
-- **OpenAI API:** `http://127.0.0.1:8000/v1` (model name: `qwen4-35b-a3b` or `inkling-2-mini`) — works with Open WebUI, Continue, Cline, OpenCode, and any OpenAI-compatible client.
+- **OpenAI API:** `http://127.0.0.1:8000/v1` (model name: `qwen4-35b-a3b`, `inkling-2-mini`, or `mistral-nano`) — works with Open WebUI, Continue, Cline, OpenCode, and any OpenAI-compatible client.
 - **Live Expert Map:** open **`http://127.0.0.1:8000/expert-map`** in your browser to watch routed experts, VRAM residency, inline rescues, and async promotions live.
-- **Next time you want to start it:** run `.\smalltide.cmd serve` (or `.\smalltide.cmd serve .env.qwen4`) on Windows, or `./smalltide.sh serve` (or `./smalltide.sh serve .env.qwen4`) on Linux inside the `SmallTide` folder.
+- **Next time you want to start it:** run `.\smalltide.cmd serve` (or `.\smalltide.cmd serve .env.qwen4` / `.env.nemochonk`) on Windows, or `./smalltide.sh serve` (or `./smalltide.sh serve .env.qwen4` / `.env.nemochonk`) on Linux inside the `SmallTide` folder.
 
 *(Installer options: set `SMALLTIDE_DIR` to change the install directory, `SMALLTIDE_NO_SERVE=1` to stop after setup without starting the server, or `HF_TOKEN` for higher Hugging Face download limits. Prefer the stock Inkling-2 checkpoint? Pass `--stock` to `setup` / `auto-profile` or `install.sh`.)*
 

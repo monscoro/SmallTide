@@ -4,6 +4,7 @@
 
 .DESCRIPTION
     Commands:
+      setup-nano  Auto-profile -> .env.nemochonk, download Mistral 5 Nano, pack experts_mxfp4.stide (see help)
       setup       Copy .env.*.example -> local .env files, verify GPU (CUDA / HIP), download Inkling-2-Mini-Unbound-noloop, pack experts.stide
       serve       Start the OpenAI-compatible HTTP server and /expert-map dashboard
       run ...     Run one-shot generation (forwards all flags to `smalltide-cli run`)
@@ -51,6 +52,15 @@ function Read-DotEnvValue {
         }
     }
     return $Default
+}
+
+# Runs a native command (its output goes to the console; read $LASTEXITCODE after). Windows PowerShell 5.1 turns a native command's
+# stderr into error records when output is redirected (e.g. `setup-nano *> log.txt`), which
+# $ErrorActionPreference = "Stop" would treat as fatal; this scope keeps them as plain output.
+function Invoke-NativeCommand {
+    param([string]$Exe, [string[]]$Arguments)
+    $ErrorActionPreference = "Continue"
+    & $Exe @Arguments
 }
 
 function Resolve-SmallTideExe {
@@ -106,7 +116,8 @@ function Show-Help {
     Write-Host "Commands:"
     Write-Host "  setup [--serve] [--force] [--stock] [--hf-token <tok>] Auto-detect GPU/VRAM/RAM -> .env, download Inkling-2-Mini, pack experts.stide"
     Write-Host "  setup-qwen4 [--serve] [--force] [--stock] [--skip-dflash2] [--hf-token <tok>] Auto-detect GPU/VRAM/RAM -> .env.qwen4, download Qwen4-35B-A3B-Unbound-NVFP4 (+ DFlash 2)"
-    Write-Host "  auto-profile [--qwen4] [--force] [--dry-run] Probe GPU/VRAM/RAM and generate an optimal .env"
+    Write-Host "  setup-nano [--serve] [--force] [--repack] [--model-dir <dir>] [--hf-token <tok>] Auto-detect GPU/VRAM/RAM -> .env.nemochonk, download Mistral 5 Nano, pack experts_mxfp4.stide"
+    Write-Host "  auto-profile [--qwen4 | --nemochonk] [--force] [--dry-run] Probe GPU/VRAM/RAM and generate an optimal .env"
     Write-Host "  serve [env-file]                             Start OpenAI-compatible server (http://127.0.0.1:8000) + /expert-map"
     Write-Host "  run ...     Generate from the CLI (e.g. .\smalltide.cmd run -p `"Hello`" -n 256)"
     Write-Host "  probe       Verify GPU driver (CUDA / HIP), device, embedded kernels, and DMA bandwidth"
@@ -321,6 +332,134 @@ try {
                 Write-Host "[setup-qwen4] 3/3 Done! Start SmallTide Qwen4 anytime with:"
                 Write-Host "  .\smalltide.cmd serve .env.qwen4"
                 Write-Host "Then open http://127.0.0.1:8000/expert-map or connect any OpenAI client to http://127.0.0.1:8000/v1"
+            }
+        }
+
+        { $_ -in @("setup-nano", "setup-nemochonk", "setup-mistral5") } {
+            $exe = Resolve-SmallTideExe
+            $serveAfter = $false
+            $forceProfile = $false
+            $repack = $false
+            $noSpaceCheck = $false
+            $customRepo = ""
+            $hfToken = ""
+            $customModelDir = ""
+            for ($i = 0; $i -lt $Rest.Count; $i++) {
+                switch ($Rest[$i].ToLowerInvariant()) {
+                    { $_ -in @("--serve", "-serve") }                   { $serveAfter = $true }
+                    { $_ -in @("--force", "-force") }                   { $forceProfile = $true }
+                    { $_ -in @("--repack", "-repack") }                 { $repack = $true }
+                    { $_ -in @("--no-space-check", "-nospacecheck") }   { $noSpaceCheck = $true }
+                    { $_ -in @("--repo", "-repo") }                     { if ($i + 1 -lt $Rest.Count) { $i++; $customRepo = $Rest[$i] } }
+                    { $_ -in @("--hf-token", "-hf-token", "-hftoken") } { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
+                    { $_ -in @("--model-dir", "-model-dir") }           { if ($i + 1 -lt $Rest.Count) { $i++; $customModelDir = $Rest[$i] } }
+                    default { throw "unknown setup-nano option: $($Rest[$i])" }
+                }
+            }
+
+            $nanoEnvPath = Join-Path $Root ".env.nemochonk"
+            Write-Host ""
+            Write-Host "[setup-nano] 1/4 Probing GPU, free VRAM, and host RAM to generate .env.nemochonk..."
+            $apArgs = @("auto-profile", "--nemochonk", "--out", $nanoEnvPath)
+            if ($forceProfile) { $apArgs += "--force" }
+            if ($customModelDir -ne "") { $apArgs += @("--model-dir", $customModelDir) }
+            Invoke-NativeCommand $exe $apArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "GPU probe / auto-profile failed. SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, standard GeForce driver) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, Adrenalin 26.10.44+)."
+            }
+
+            # An existing .env.nemochonk is kept as is; regenerate it when --model-dir names another folder,
+            # so `serve .env.nemochonk` loads the checkpoint this setup prepares.
+            if ($customModelDir -ne "" -and -not $forceProfile -and (Read-DotEnvValue -EnvPath $nanoEnvPath -Key "SMALLTIDE_MODEL_DIR" -Default "") -ne $customModelDir) {
+                Write-Host "[setup-nano] --model-dir differs from .env.nemochonk; regenerating it..."
+                Invoke-NativeCommand $exe ($apArgs + "--force")
+                if ($LASTEXITCODE -ne 0) { throw "auto-profile failed with exit code $LASTEXITCODE" }
+            }
+
+            # Fresh installs (no .env yet): copy .env.nemochonk -> .env so plain `.\smalltide.cmd serve` works too.
+            $defaultEnvPath = Join-Path $Root ".env"
+            if (-not (Test-Path $defaultEnvPath)) {
+                Copy-Item -Path $nanoEnvPath -Destination $defaultEnvPath -Force
+                Write-Host "[setup-nano] Also copied .env.nemochonk -> .env (default profile)"
+            }
+
+            $modelDirRel = if ($customModelDir -ne "") { $customModelDir } else { Read-DotEnvValue -EnvPath $nanoEnvPath -Key "SMALLTIDE_MODEL_DIR" -Default "models/NemoChonk-Nano-95B-A7B-Preview" }
+            $modelDir = if ([System.IO.Path]::IsPathRooted($modelDirRel)) { $modelDirRel } else { Join-Path $Root $modelDirRel }
+            New-Item -ItemType Directory -Force -Path $modelDir | Out-Null
+
+            $nanoFiles = @(
+                "params.json", "tekken.json", "consolidated.safetensors.index.json",
+                "consolidated-00001-of-00004.safetensors", "consolidated-00002-of-00004.safetensors",
+                "consolidated-00003-of-00004.safetensors", "consolidated-00004-of-00004.safetensors"
+            )
+            $stidePath = Join-Path $modelDir "experts_mxfp4.stide"
+            $allPresent = $true
+            foreach ($f in $nanoFiles) {
+                $p = Join-Path $modelDir $f
+                if (-not (Test-Path $p) -or (Get-Item $p).Length -eq 0) { $allPresent = $false; break }
+            }
+            # The download script writes the marker only once every file finished. A checkpoint fetched
+            # some other way counts as complete when it was already packed (packing reads every shard).
+            $haveBase = $allPresent -and ((Test-Path (Join-Path $modelDir ".smalltide-download-complete")) -or (Test-Path $stidePath))
+            $havePack = (Test-Path $stidePath) -and -not $repack
+
+            # Shards (~63.3 GB) + experts_mxfp4.stide (~49.7 GB) + ~2 GB slack, minus what is already there.
+            if (-not $noSpaceCheck -and -not ($haveBase -and $havePack)) {
+                try {
+                    $probeDir = $modelDir
+                    $item = Get-Item $probeDir
+                    if ($item.LinkType -and $item.Target) { $probeDir = @($item.Target)[0] }
+                    $drive = New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot((Resolve-Path $probeDir).ProviderPath))
+                    $haveBytes = (Get-ChildItem -Path $modelDir -File -Force -ErrorAction SilentlyContinue | Where-Object { -not ($repack -and $_.Name -eq "experts_mxfp4.stide") } | Measure-Object -Property Length -Sum).Sum
+                    if (-not $haveBytes) { $haveBytes = [double]0 }
+                    $needBytes = [math]::Max([double]0, 115e9 - $haveBytes)
+                    if ($repack) { $needBytes = [math]::Max($needBytes, 50e9) }
+                    if ($drive.AvailableFreeSpace -lt $needBytes) {
+                        throw ("Not enough free disk space on {0}: {1:N1} GB free, about {2:N1} GB more needed for Mistral 5 Nano (shards + packed experts). Free some space or pass --model-dir <folder on another drive> (or --no-space-check to skip this check)." -f $drive.Name, ($drive.AvailableFreeSpace / 1e9), ($needBytes / 1e9))
+                    }
+                } catch {
+                    if ($_.Exception.Message -like "Not enough free disk space*") { throw }
+                    Write-Warning "[setup-nano] Could not check free disk space ($($_.Exception.Message)); continuing."
+                }
+            }
+
+            Write-Host ""
+            if ($haveBase) {
+                Write-Host "[setup-nano] 2/4 Mistral 5 Nano checkpoint already present in $modelDir (skipping download)"
+            } else {
+                Write-Host "[setup-nano] 2/4 Downloading Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, ~63 GB) into $modelDir ..."
+                $dlScript = Join-Path $Root "scripts\download_nemochonk.ps1"
+                if (-not (Test-Path $dlScript)) {
+                    throw "scripts\download_nemochonk.ps1 not found. This SmallTide folder predates Mistral 5 Nano support; update it (re-run the installer with -Force)."
+                }
+                $dlParams = @{ OutDir = $modelDir }
+                if ($customRepo -ne "") { $dlParams["Repo"] = $customRepo }
+                if ($hfToken -ne "") { $dlParams["HfToken"] = $hfToken }
+                & $dlScript @dlParams
+                if ($LASTEXITCODE -ne 0) { throw "Download failed with exit code $LASTEXITCODE" }
+            }
+
+            Write-Host ""
+            if ($havePack) {
+                $packGb = [math]::Round((Get-Item $stidePath).Length / 1GB, 2)
+                Write-Host "[setup-nano] 3/4 Checking packed expert store $stidePath ($packGb GiB)..."
+            } else {
+                Write-Host "[setup-nano] 3/4 Packing 14,848 MXFP4 routed experts into 4KB-aligned $stidePath (~46 GiB, a few minutes)..."
+            }
+            $packArgs = @("pack-nemochonk", $modelDir)
+            if ($repack) { $packArgs += "--force" }
+            Invoke-NativeCommand $exe $packArgs
+            if ($LASTEXITCODE -ne 0) { throw "Packing experts_mxfp4.stide failed with exit code $LASTEXITCODE" }
+
+            Write-Host ""
+            if ($serveAfter) {
+                Write-Host "[setup-nano] 4/4 Starting SmallTide Mistral 5 Nano server using .env.nemochonk ..."
+                Invoke-NativeCommand $exe @("serve", $nanoEnvPath)
+                exit $LASTEXITCODE
+            } else {
+                Write-Host "[setup-nano] 4/4 Done! Start SmallTide Mistral 5 Nano anytime with:"
+                Write-Host "  .\smalltide.cmd serve .env.nemochonk"
+                Write-Host "Then open http://127.0.0.1:8000/expert-map or connect any OpenAI client to http://127.0.0.1:8000/v1 (model: mistral-nano)"
             }
         }
 

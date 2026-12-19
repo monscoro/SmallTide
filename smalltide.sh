@@ -95,7 +95,8 @@ Usage: ./smalltide.sh <command> [args...]
 Commands:
   setup [--serve] [--force] [--stock] [--hf-token TOKEN]      Auto-detect GPU/VRAM/RAM -> .env, download Inkling-2-Mini, pack experts.stide
   setup-qwen4 [--serve] [--force] [--stock] [--skip-dflash2] [--hf-token TOKEN] Auto-detect GPU/VRAM/RAM -> .env.qwen4, download Qwen4-35B-A3B-Unbound-NVFP4 (+ DFlash 2)
-  auto-profile [--qwen4] [--force] [--dry-run]   Probe GPU/VRAM/RAM and generate an optimal .env
+  setup-nano [--serve] [--force] [--repack] [--model-dir DIR] [--hf-token TOKEN] Auto-detect GPU/VRAM/RAM -> .env.nemochonk, download Mistral 5 Nano, pack experts_mxfp4.stide
+  auto-profile [--qwen4 | --nemochonk] [--force] [--dry-run]   Probe GPU/VRAM/RAM and generate an optimal .env
   serve [env-file]                               Start OpenAI-compatible server (http://127.0.0.1:8000) + /expert-map
   run ...     Generate from the CLI (e.g. ./smalltide.sh run -p "Hello" -n 256)
   probe       Verify GPU driver (CUDA / HIP), device, embedded kernels, and DMA bandwidth
@@ -268,6 +269,115 @@ cmd_setup_qwen4() {
     fi
 }
 
+cmd_setup_nano() {
+    local exe serve_after=0 force_profile=0 repack=0 no_space_check=0 custom_repo="" hf_token="" custom_model_dir=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --serve)          serve_after=1 ;;
+            --force)          force_profile=1 ;;
+            --repack)         repack=1 ;;
+            --no-space-check) no_space_check=1 ;;
+            --repo)           shift; custom_repo="${1:?--repo needs a value}" ;;
+            --hf-token)       shift; hf_token="${1:?--hf-token needs a value}" ;;
+            --hf-token=*)     hf_token="${1#*=}" ;;
+            --model-dir)      shift; custom_model_dir="${1:?--model-dir needs a path}" ;;
+            --model-dir=*)    custom_model_dir="${1#*=}" ;;
+            *) die "unknown setup-nano option: $1" ;;
+        esac
+        shift
+    done
+
+    exe="$(resolve_exe)"
+    local nano_env="$ROOT/.env.nemochonk"
+    echo
+    echo "[setup-nano] 1/4 Probing GPU, free VRAM, and host RAM to generate .env.nemochonk..."
+    local ap_args=(auto-profile --nemochonk --out "$nano_env")
+    [[ "$force_profile" -eq 1 ]] && ap_args+=(--force)
+    [[ -n "$custom_model_dir" ]] && ap_args+=(--model-dir "$custom_model_dir")
+    "$exe" "${ap_args[@]}" || die "GPU probe / auto-profile failed. SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, libcuda.so.1) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, ROCm HIP runtime)."
+
+    # An existing .env.nemochonk is kept as is; regenerate it when --model-dir names another folder,
+    # so `serve .env.nemochonk` loads the checkpoint this setup prepares.
+    if [[ -n "$custom_model_dir" && "$force_profile" -eq 0 && "$(read_dotenv_value "$nano_env" SMALLTIDE_MODEL_DIR "")" != "$custom_model_dir" ]]; then
+        echo "[setup-nano] --model-dir differs from .env.nemochonk; regenerating it..."
+        "$exe" "${ap_args[@]}" --force || die "auto-profile failed"
+    fi
+
+    if [[ ! -f "$ROOT/.env" ]]; then
+        cp -p "$nano_env" "$ROOT/.env"
+        echo "[setup-nano] Also copied .env.nemochonk -> .env (default profile)"
+    fi
+
+    local model_rel model_dir
+    model_rel="${custom_model_dir:-$(read_dotenv_value "$nano_env" SMALLTIDE_MODEL_DIR models/NemoChonk-Nano-95B-A7B-Preview)}"
+    if [[ "$model_rel" == /* ]]; then model_dir="$model_rel"; else model_dir="$ROOT/$model_rel"; fi
+    mkdir -p "$model_dir"
+
+    local stide="$model_dir/experts_mxfp4.stide" all_present=1 f have_base=0 have_pack=0
+    for f in params.json tekken.json consolidated.safetensors.index.json \
+        consolidated-00001-of-00004.safetensors consolidated-00002-of-00004.safetensors \
+        consolidated-00003-of-00004.safetensors consolidated-00004-of-00004.safetensors; do
+        [[ -s "$model_dir/$f" ]] || { all_present=0; break; }
+    done
+    # The download script writes the marker only once every file finished. A checkpoint fetched some
+    # other way counts as complete when it was already packed (packing reads every shard).
+    if [[ "$all_present" -eq 1 ]] && [[ -f "$model_dir/.smalltide-download-complete" || -f "$stide" ]]; then
+        have_base=1
+    fi
+    [[ -f "$stide" && "$repack" -eq 0 ]] && have_pack=1
+
+    # Shards (~63.3 GB) + experts_mxfp4.stide (~49.7 GB) + ~2 GB slack, minus what is already there.
+    if [[ "$no_space_check" -eq 0 && ! ( "$have_base" -eq 1 && "$have_pack" -eq 1 ) ]]; then
+        local free_b have_b need_b
+        free_b="$(df -PB1 "$model_dir/" 2>/dev/null | awk 'NR==2 {print $4}')"
+        local skip_name="/"
+        [[ "$repack" -eq 1 ]] && skip_name="experts_mxfp4.stide"
+        have_b="$(find -L "$model_dir" -maxdepth 1 -type f ! -name "$skip_name" -printf '%s\n' 2>/dev/null | awk '{s+=$1} END {print s+0}')"
+        if [[ "$free_b" =~ ^[0-9]+$ ]]; then
+            need_b=$((115000000000 - have_b))
+            [[ "$need_b" -lt 0 ]] && need_b=0
+            [[ "$repack" -eq 1 && "$need_b" -lt 50000000000 ]] && need_b=50000000000
+            if [[ "$free_b" -lt "$need_b" ]]; then
+                die "$(printf 'Not enough free disk space for %s: %.1f GB free, about %.1f GB more needed for Mistral 5 Nano (shards + packed experts). Free some space or pass --model-dir DIR on another disk (or --no-space-check to skip this check).' "$model_dir" "$(awk "BEGIN {print $free_b/1e9}")" "$(awk "BEGIN {print $need_b/1e9}")")"
+            fi
+        else
+            echo "[setup-nano] warning: could not check free disk space for $model_dir; continuing." >&2
+        fi
+    fi
+
+    echo
+    if [[ "$have_base" -eq 1 ]]; then
+        echo "[setup-nano] 2/4 Mistral 5 Nano checkpoint already present in $model_dir (skipping download)"
+    else
+        [[ -f "$ROOT/scripts/download_nemochonk.sh" ]] || die "scripts/download_nemochonk.sh not found. This SmallTide folder predates Mistral 5 Nano support; update it (re-run the installer with --force)."
+        local dl_args=(--out-dir "$model_dir")
+        [[ -n "$custom_repo" ]] && dl_args+=(--repo "$custom_repo")
+        [[ -n "$hf_token" ]] && dl_args+=(--hf-token "$hf_token")
+        echo "[setup-nano] 2/4 Downloading Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, ~63 GB) into $model_dir ..."
+        bash "$ROOT/scripts/download_nemochonk.sh" "${dl_args[@]}" || die "Download failed"
+    fi
+
+    echo
+    if [[ "$have_pack" -eq 1 ]]; then
+        echo "[setup-nano] 3/4 Checking packed expert store $stide ..."
+    else
+        echo "[setup-nano] 3/4 Packing 14,848 MXFP4 routed experts into 4KB-aligned $stide (~46 GiB, a few minutes)..."
+    fi
+    local pack_args=(pack-nemochonk "$model_dir")
+    [[ "$repack" -eq 1 ]] && pack_args+=(--force)
+    "$exe" "${pack_args[@]}" || die "Packing experts_mxfp4.stide failed"
+
+    echo
+    if [[ "$serve_after" -eq 1 ]]; then
+        echo "[setup-nano] 4/4 Starting SmallTide Mistral 5 Nano server using .env.nemochonk ..."
+        exec "$exe" serve "$nano_env"
+    else
+        echo "[setup-nano] 4/4 Done! Start SmallTide Mistral 5 Nano anytime with:"
+        echo "  ./smalltide.sh serve .env.nemochonk"
+        echo "Then open http://127.0.0.1:8000/expert-map or connect any OpenAI client to http://127.0.0.1:8000/v1 (model: mistral-nano)"
+    fi
+}
+
 cmd_update() {
     local local_tar=""
     while [[ $# -gt 0 ]]; do
@@ -335,6 +445,9 @@ main() {
             ;;
         setup-qwen4)
             cmd_setup_qwen4 "$@"
+            ;;
+        setup-nano | setup-nemochonk | setup-mistral5)
+            cmd_setup_nano "$@"
             ;;
         update)
             cmd_update "$@"
