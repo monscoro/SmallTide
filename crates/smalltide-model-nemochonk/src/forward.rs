@@ -421,14 +421,15 @@ pub fn finish_routed_moe_experts<B: ComputeBackend>(
     if let Some((db_seq, db_ring)) = doorbell {
         // Mapped Doorbell path (`rows <= 8`, `nvme_cold == 0`):
         // `nemochonk_doorbell_publish` ALREADY ran BEFORE the mixer!
-        // Run VRAM-hit MXFP4 experts on GPU, then wait/scatter CPU-computed misses & reduce+norm!
+        // The optional copy stream has been staging selected misses during the mixer.
+        // Join it before grouped execution, then scatter the remaining CPU results.
         backend.nemochonk_moe_mxfp4_grouped(
             sc.moe_mid,
             sc.moe_tmp,
             sc.moe_z_in,
             sc.moe_x16,
             sc.route,
-            pager.layer_slot_table(moe_layer_idx),
+            pager.wait_decode_rescue(moe_layer_idx, stream)?,
             pager.expert_pool,
             sc.moe_desc,
             rows,
@@ -750,7 +751,7 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
                         db_ring,
                         Some(sc.d_mc_vram),
                         sc.route,
-                        pager.layer_slot_table(moe.moe_layer_idx),
+                        pager.plan_decode_rescue(moe.moe_layer_idx, sc.route, rows, stream)?,
                         sc.moe_z_in,
                         moe.moe_layer_idx,
                         rows,
@@ -1179,7 +1180,7 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
                         db_ring,
                         Some(sc.d_mc_vram),
                         sc.route,
-                        pager.layer_slot_table(moe.moe_layer_idx),
+                        pager.plan_decode_rescue(moe.moe_layer_idx, sc.route, rows, stream)?,
                         sc.moe_z_in,
                         moe.moe_layer_idx,
                         rows,

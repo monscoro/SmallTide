@@ -1653,6 +1653,71 @@ extern "C" __global__ void smalltide_nemochonk_router_topk10_f32(
     }
 }
 
+// Partition by unique expert across the whole decode batch. The merged table is
+// private to this layer, so a rescued slab never becomes a persistent cache hit.
+extern "C" __global__ void smalltide_nemochonk_plan_rescue(
+    uint32_t* merged, uint64_t* plan, const uint32_t* route,
+    const uint32_t* resident, const uint64_t* host_slabs,
+    uint32_t rows, uint32_t first_slot, uint32_t capacity, uint32_t percent
+) {
+    const uint32_t tid = threadIdx.x;
+    __shared__ uint32_t ids[80];
+    __shared__ uint64_t src[80];
+    __shared__ uint32_t count;
+    merged[tid] = resident[tid];
+    if (tid < rows * 10u) {
+        uint32_t e = route[(tid / 10u) * 20u + tid % 10u];
+        ids[tid] = e;
+        src[tid] = (e < 512u && resident[e] == 0xFFFFFFFFu) ? host_slabs[e] : 0;
+    }
+    if (tid == 0u) count = 0;
+    __syncthreads();
+
+    // Count only the first occurrence of each eligible expert, then distribute
+    // in route order. All occurrences must go to the same device.
+    bool unique = tid < rows * 10u && src[tid] != 0;
+    if (unique) {
+        for (uint32_t i = 0; i < tid; ++i) {
+            if (ids[i] == ids[tid]) { unique = false; break; }
+        }
+    }
+    __shared__ uint32_t masks[3];
+    if (tid < 96u) {
+        uint32_t mask = __ballot_sync(0xFFFFFFFFu, unique);
+        if ((tid & 31u) == 0u) {
+            masks[tid >> 5] = mask;
+            atomicAdd(&count, __popc(mask));
+        }
+    }
+    __syncthreads();
+    uint32_t n = min(capacity, count * percent / 100u);
+    if (tid == 0u) plan[0] = n;
+    if (unique) {
+        uint32_t rank = __popc(masks[tid >> 5] & ((1u << (tid & 31u)) - 1u));
+        if (tid >= 32u) rank += __popc(masks[0]);
+        if (tid >= 64u) rank += __popc(masks[1]);
+        if (rank < n) {
+            plan[rank + 1] = src[tid];
+            merged[ids[tid]] = first_slot + rank;
+        }
+    }
+}
+
+// Run on the copy stream alongside the mixer. Limit the grid so the mixer
+// can run concurrently. Source pointers are device mappings of pinned RAM.
+extern "C" __global__ void smalltide_nemochonk_stage_rescue(
+    uint4* dst, const uint64_t* plan, uint32_t slab_vecs
+) {
+    uint32_t n = static_cast<uint32_t>(plan[0]);
+    for (uint32_t j = 0; j < n; ++j) {
+        const uint4* src = reinterpret_cast<const uint4*>(plan[j + 1]);
+        for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+             i < slab_vecs; i += blockDim.x * gridDim.x) {
+            dst[j * slab_vecs + i] = src[i];
+        }
+    }
+}
+
 // Grid: (1, 1, 1), Block: 256.
 extern "C" __global__ void smalltide_nemochonk_doorbell_publish_f32(
     uint8_t* __restrict__ mapped_ring,

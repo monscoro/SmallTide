@@ -138,7 +138,7 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
                 db_ring,
                 Some(sc.d_mc_vram),
                 sc.route,
-                pager.layer_slot_table(mtp.moe_layer_idx),
+                pager.plan_decode_rescue(mtp.moe_layer_idx, sc.route, rows, stream)?,
                 sc.moe_z_in,
                 mtp.moe_layer_idx,
                 rows,

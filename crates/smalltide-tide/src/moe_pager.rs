@@ -155,6 +155,8 @@ pub struct TidePagerStats {
     pub slab_bytes: usize,
     pub vram_hits: u64,
     pub ram_rescues: u64,
+    /// Subset of doorbell RAM misses assigned to GPU execution.
+    pub gpu_rescue_pairs: u64,
     pub nvme_rescues: u64,
     pub rescues_skipped: u64,
     pub routed_weight_total: f64,
@@ -204,6 +206,23 @@ impl StideExpertDatabase {
     }
 }
 
+// Distribute the two remainders from opposite ends. Giving both to
+// the first layers can leave an unused RAM slot and a cold NVMe expert.
+fn tier_counts(layer: usize, layers: usize, vram: usize, ram: usize, experts: usize) -> (usize, usize) {
+    let hot = vram / layers + usize::from(layer < vram % layers);
+    let warm = ram / layers + usize::from(layer >= layers - ram % layers);
+    (hot, warm.min(experts - hot))
+}
+
+struct DecodeRescue {
+    percent: u32,
+    enabled: bool,
+    // Indexed by RAM slot. Unmapped and newly allocated slots stay CPU-only.
+    addresses: Vec<u64>,
+    // A GPU-readable per-expert pointer table appended to the mapped doorbell.
+    table: DeviceBuf,
+}
+
 /// Result of `try_stage_rescues_split` for one MoE layer.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StagedRescues {
@@ -249,6 +268,7 @@ pub struct TideExpertPager<B: ComputeBackend> {
     doorbell_ring_dev: Option<DeviceBuf>,
     doorbell_ring_pinned: Option<PinnedBuf>,
     doorbell_coord: Option<DoorbellCoordinator>,
+    decode_rescue: Option<DecodeRescue>,
     doorbell_seq: u64,
     doorbell_active_range: (usize, usize),
     pub defer_doorbell_finish: bool,
@@ -649,23 +669,10 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                 }
             }
         } else {
-            let per_layer_vram = vram_cap / num_layers;
-            let extra_vram = vram_cap % num_layers;
-            let per_layer_ram = if num_layers > 0 { ram_cap / num_layers } else { 0 };
-            let extra_ram = if num_layers > 0 { ram_cap % num_layers } else { 0 };
-            let mut v_rem = vram_cap;
-            let mut r_rem = ram_cap;
-            for l in 0..num_layers {
-                let n_v = (per_layer_vram + usize::from(l < extra_vram)).min(v_rem);
-                let n_r = (per_layer_ram + usize::from(l < extra_ram)).min(r_rem);
-                for e in 0..n_v {
-                    planned_tier[l][e] = 0;
-                }
-                for e in n_v..(n_v + n_r).min(num_experts) {
-                    planned_tier[l][e] = 1;
-                }
-                v_rem -= n_v;
-                r_rem -= n_r;
+            for (l, row) in planned_tier.iter_mut().enumerate() {
+                let (hot, warm) = tier_counts(l, num_layers, vram_cap, ram_cap, num_experts);
+                row[..hot].fill(0);
+                row[hot..hot + warm].fill(1);
             }
         }
 
@@ -988,6 +995,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
         };
         let can_doorbell_ram = all_ram_backed || stats.nvme_cold == 0;
         let db_geom = geom.doorbell_geom;
+        let mut decode_rescue = None;
         let (doorbell_ring_dev, doorbell_ring_pinned, doorbell_coord) = if doorbell_wanted
             && can_doorbell_ram
             && !all_resident
@@ -995,7 +1003,26 @@ impl<B: ComputeBackend> TideExpertPager<B> {
             && geom.expert_in_dim <= db_geom.max_hidden
         {
             let ring_bytes = db_geom.header_bytes + num_layers * db_geom.layer_stride;
-            match backend.alloc_host_signal(ring_bytes) {
+            let percent = std::env::var("SMALLTIDE_NEMOCHONK_GPU_RESCUE_PCT")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0)
+                .min(100);
+            let mut addresses = Vec::new();
+            if percent > 0 && expert_dtype == DType::MXFP4 && num_experts == 512 && top_k == 10 {
+                for &(pb, count) in &ram_pinned_chunks {
+                    let addr = backend.pinned_device_address(pb).unwrap_or(0);
+                    addresses.extend((0..count).map(|i| {
+                        if addr == 0 { 0 } else { addr + (i * slab_bytes) as u64 }
+                    }));
+                }
+                if !addresses.iter().any(|&a| a != 0) {
+                    addresses.clear();
+                    eprintln!("[{log_tag}] No GPU-mapped expert RAM, keeping CPU doorbell");
+                }
+            }
+            let table_bytes = if addresses.is_empty() { 0 } else { total_experts * 8 };
+            match backend.alloc_host_signal(ring_bytes + table_bytes) {
                 Ok((dev, pin)) => {
                     let ring_host_ptr = unsafe {
                         let sl = backend.pinned_as_mut_slice(pin)?;
@@ -1024,6 +1051,15 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                                 slab_ptrs[l * num_experts + e] = resolve_rslot(rslot)?;
                             }
                         }
+                    }
+                    if table_bytes != 0 {
+                        decode_rescue = Some(DecodeRescue {
+                            percent,
+                            enabled: true,
+                            addresses,
+                            table: dev.slice(ring_bytes, table_bytes),
+                        });
+                        eprintln!("[{log_tag}] Decode GPU rescue enabled ({percent}% of eligible unique misses)");
                     }
                     let coord = DoorbellCoordinator::spawn_with_geom(
                         ring_host_ptr,
@@ -1108,7 +1144,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
             None
         };
 
-        Ok(Self {
+        let pager = Self {
             backend,
             db,
             stide_path: stide_path.to_path_buf(),
@@ -1137,6 +1173,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
             doorbell_ring_dev,
             doorbell_ring_pinned,
             doorbell_coord,
+            decode_rescue,
             doorbell_seq: 0,
             doorbell_active_range: (0, num_layers),
             defer_doorbell_finish: false,
@@ -1199,7 +1236,81 @@ impl<B: ComputeBackend> TideExpertPager<B> {
             events: EventLog::default(),
             routes: RouteLog::default(),
             pending_route: Vec::new(),
-        })
+        };
+        pager.refresh_rescue_table()?;
+        Ok(pager)
+    }
+
+    // Called at initialization, after synchronized partition swaps, and after a resize.
+    // A full RAM mirror keeps a stable address for every expert even across LRU swaps.
+    fn refresh_rescue_table(&self) -> Result<()> {
+        let Some(split) = &self.decode_rescue else { return Ok(()) };
+        let pin = self.doorbell_ring_pinned.expect("mapped doorbell");
+        let bytes = unsafe { self.backend.pinned_as_mut_slice(pin)? };
+        let table = &mut bytes[split.table.offset_bytes..][..split.table.size_bytes];
+        for (l, layer) in self.tier_map.iter().enumerate() {
+            for (e, tier) in layer.iter().enumerate() {
+                let slot = if self.all_ram_backed {
+                    self.ram_backing[l][e] as usize
+                } else if let ExpertTier::RamWarm(slot) = tier {
+                    *slot
+                } else {
+                    usize::MAX
+                };
+                let addr = split.addresses.get(slot).copied().unwrap_or(0);
+                let offset = (l * self.num_experts + e) * 8;
+                table[offset..offset + 8].copy_from_slice(&addr.to_ne_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    /// Short prompt chunks use the same doorbell as decode. Switch only
+    /// between complete forward calls, never between planning and waiting.
+    pub fn set_decode_rescue_enabled(&mut self, enabled: bool) {
+        if let Some(split) = &mut self.decode_rescue {
+            split.enabled = enabled;
+        }
+    }
+
+    fn active_decode_rescue(&self) -> Option<&DecodeRescue> {
+        self.decode_rescue.as_ref().filter(|split| split.enabled)
+    }
+
+    /// Launch staging before the mixer. Publish and grouped execution must use
+    /// the same transient table so the CPU and GPU own disjoint routed pairs.
+    pub fn plan_decode_rescue(
+        &self, layer: usize, route: DeviceBuf, rows: usize, stream: Stream,
+    ) -> Result<DeviceBuf> {
+        let resident = self.layer_slot_table(layer);
+        let Some(split) = self.active_decode_rescue() else { return Ok(resident) };
+        let table_bytes = self.num_experts * 8;
+        let params = smalltide_core::backend::NemoChonkRescue {
+            route,
+            resident,
+            merged: self.merged_st_gpu,
+            host_slabs: split.table.slice(layer * table_bytes, table_bytes),
+            plan: self.rescue_only_st_gpu,
+            ring: self.expert_pool.slice(self.vram_cap * self.slab_bytes, self.ring_cap * self.slab_bytes),
+            first_slot: self.vram_cap,
+            slab_bytes: self.slab_bytes,
+            rows,
+            percent: split.percent,
+        };
+        self.backend.nemochonk_plan_rescue(params, stream)?;
+        self.backend.record_event(self.route_ready_event, stream)?;
+        self.backend.stream_wait_event(self.copy_stream, self.route_ready_event)?;
+        self.backend.nemochonk_stage_rescue(params, self.copy_stream)?;
+        self.backend.record_event(self.rescue_done_event, self.copy_stream)?;
+        Ok(params.merged)
+    }
+
+    pub fn wait_decode_rescue(&self, layer: usize, stream: Stream) -> Result<DeviceBuf> {
+        if self.active_decode_rescue().is_none() {
+            return Ok(self.layer_slot_table(layer));
+        }
+        self.backend.stream_wait_event(stream, self.rescue_done_event)?;
+        Ok(self.merged_st_gpu)
     }
 
     #[inline]
@@ -1315,8 +1426,8 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                         .try_into()
                         .unwrap(),
                 ) as usize;
-                total_misses += mc as u64;
-                total_hits += np.saturating_sub(mc) as u64;
+                let split = self.active_decode_rescue().is_some();
+                let mut misses = if split { 0 } else { mc };
                 let ids_base = base + g.off_ids;
                 let wts_base = base + g.off_wts;
                 for idx in 0..np {
@@ -1326,6 +1437,9 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                     )
                     .max(0.0);
                     if e < self.num_experts {
+                        if split && self.slot_tables_host[l][e] == MISSING_SLOT {
+                            misses += 1;
+                        }
                         total_wt += wt as f64;
                         self.heat[l][e] += 1.0;
                         if self.priors_update {
@@ -1333,6 +1447,9 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                         }
                     }
                 }
+                total_misses += misses as u64;
+                total_hits += np.saturating_sub(misses) as u64;
+                self.stats.gpu_rescue_pairs += misses.saturating_sub(mc) as u64;
             }
             self.stats.vram_hits += total_hits;
             self.stats.ram_rescues += total_misses;
@@ -1906,6 +2023,9 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                 }
             }
 
+            if !self.all_ram_backed {
+                self.refresh_rescue_table()?;
+            }
             let st_bytes = self.num_experts * 4;
             for (l, &dirty) in dirty_layers.iter().enumerate() {
                 if !dirty {
@@ -3843,12 +3963,12 @@ impl<B: ComputeBackend> TideExpertPager<B> {
         self.settle_adapt_staging()?;
         let total_experts = self.num_layers * self.num_experts;
         let row_bytes = self.num_experts * 4;
+        // A resize can move any layer, even when the last doorbell covered only MTP.
         let total_st_bytes = self.num_layers * row_bytes;
         if total_st_bytes <= self.dma_pinned.size_bytes {
             unsafe {
                 let dst = self.backend.pinned_as_mut_slice(self.dma_pinned)?;
-                let (l_beg, l_end) = self.doorbell_active_range;
-            for l in l_beg..l_end.min(self.num_layers) {
+                for l in 0..self.num_layers {
                     let src = std::slice::from_raw_parts(
                         self.slot_tables_host[l].as_ptr() as *const u8,
                         row_bytes,
@@ -3856,8 +3976,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                     dst[l * row_bytes..(l + 1) * row_bytes].copy_from_slice(src);
                 }
             }
-            let (l_beg, l_end) = self.doorbell_active_range;
-            for l in l_beg..l_end.min(self.num_layers) {
+            for l in 0..self.num_layers {
                 self.backend.memcpy_h2d_async(
                     self.slot_tables_gpu[l],
                     0,
@@ -3869,8 +3988,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
             }
             self.backend.sync_stream(self.copy_stream)?;
         } else {
-            let (l_beg, l_end) = self.doorbell_active_range;
-            for l in l_beg..l_end.min(self.num_layers) {
+            for l in 0..self.num_layers {
                 unsafe {
                     let dst = self.backend.pinned_as_mut_slice(self.slot_update_pinned)?;
                     let src = std::slice::from_raw_parts(
@@ -3898,8 +4016,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
         self.stats.rescue_ring_slots = self.ring_cap;
         if let Some(ref coord) = self.doorbell_coord {
             if !self.all_ram_backed {
-                let (l_beg, l_end) = self.doorbell_active_range;
-            for l in l_beg..l_end.min(self.num_layers) {
+                for l in 0..self.num_layers {
                     for e in 0..self.num_experts {
                         let ptr = match self.tier_map[l][e] {
                             ExpertTier::RamWarm(rs) => self.ram_slab_raw_ptr(rs)? as usize,
@@ -3913,7 +4030,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
         if !self.all_ram_backed && self.stats.nvme_cold > 0 {
             self.doorbell_coord.take();
         }
-        Ok(())
+        self.refresh_rescue_table()
     }
 
     fn shrink_pool_in_place(&mut self, compute_stream: Stream, new_vram_cap: usize) -> Result<()> {
@@ -4491,5 +4608,29 @@ impl<B: ComputeBackend> Drop for TideExpertPager<B> {
         let _ = self.backend.free_pinned(self.dma_pinned);
         let _ = self.backend.free_pinned(self.slot_update_pinned);
         let _ = self.backend.free_pinned(self.route_renorm_pinned);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tier_counts;
+
+    #[test]
+    fn unseeded_placement_uses_every_available_overflow_slot() {
+        for (layers, experts) in [(4, 512), (29, 512), (40, 256)] {
+            for vram in 0..=layers * experts {
+                let overflow = layers * experts - vram;
+                for ram in [overflow, overflow / 2, layers * experts] {
+                    let mut used = (0, 0);
+                    for l in 0..layers {
+                        let (hot, warm) = tier_counts(l, layers, vram, ram, experts);
+                        assert!(hot + warm <= experts);
+                        used.0 += hot;
+                        used.1 += warm;
+                    }
+                    assert_eq!(used, (vram, ram.min(overflow)));
+                }
+            }
+        }
     }
 }

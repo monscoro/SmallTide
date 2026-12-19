@@ -870,6 +870,80 @@ fn nemochonk_dsa_layernorm_kv_indexer_and_mqa_attn_parity() {
 }
 
 #[test]
+fn nemochonk_decode_rescue_stages_unique_mapped_experts() {
+    use smalltide_core::backend::NemoChonkRescue;
+    let Ok(b) = CudaBackend::new(0) else { return };
+    let stream = b.create_stream(QueueKind::Compute).unwrap();
+    let copy = b.create_stream(QueueKind::AsyncCopyH2D).unwrap();
+    let ready = b.create_event().unwrap();
+    let done = b.create_event().unwrap();
+    let alloc = |bytes| b.alloc_device(bytes).unwrap();
+    let slab_bytes = 4096;
+    let src = b.alloc_pinned(80 * slab_bytes).unwrap();
+    let base = b.pinned_device_address(src).unwrap();
+    let mut ptrs = [0u64; 512];
+    let mut slots = [u32::MAX; 512];
+    slots[0] = 7;
+    // Expert 1 is pageable. Expert 0 is resident even with a RAM mirror.
+    for e in 0..80 {
+        let off = e * slab_bytes;
+        if e != 1 {
+            ptrs[e] = base + off as u64;
+        }
+        unsafe { b.pinned_as_mut_slice(src).unwrap()[off..off + slab_bytes].fill(e as u8) };
+    }
+    let mut route = [0u32; 160];
+    for r in 0..8 {
+        for k in 0..10 {
+            // Adjacent rows share one expert, including across warp boundaries.
+            route[r * 20 + k] = (r * 9 + k) as u32;
+        }
+    }
+    let mut p = NemoChonkRescue {
+        route: alloc(640),
+        resident: alloc(2048),
+        merged: alloc(2048),
+        host_slabs: alloc(4096),
+        plan: alloc(2048),
+        ring: alloc(48 * slab_bytes),
+        first_slot: 100,
+        slab_bytes,
+        rows: 8,
+        percent: 40,
+    };
+    upload(&b, p.route, as_bytes(&route), stream);
+    upload(&b, p.resident, as_bytes(&slots), stream);
+    upload(&b, p.host_slabs, as_bytes(&ptrs), stream);
+    for (rows, percent, expected) in [(8, 100, 48), (8, 40, 28), (3, 40, 10), (1, 40, 3), (1, 0, 0)] {
+        p.rows = rows;
+        p.percent = percent;
+        b.nemochonk_plan_rescue(p, stream).unwrap();
+        b.record_event(ready, stream).unwrap();
+        b.stream_wait_event(copy, ready).unwrap();
+        b.nemochonk_stage_rescue(p, copy).unwrap();
+        b.record_event(done, copy).unwrap();
+        b.stream_wait_event(stream, done).unwrap();
+        assert_eq!(download_u32(&b, p.plan, 1, stream)[0] as usize, expected);
+        let mut merged = slots;
+        let bytes = download_u8(&b, p.ring, p.ring.size_bytes, stream);
+        for (i, slab) in bytes.chunks_exact(slab_bytes).take(expected).enumerate() {
+            merged[i + 2] = (100 + i) as u32;
+            assert!(slab.iter().all(|&v| v == (i + 2) as u8));
+        }
+        assert_eq!(download_u32(&b, p.merged, 512, stream), merged);
+        assert_eq!(download_u32(&b, p.resident, 512, stream), slots);
+    }
+    for buf in [p.route, p.resident, p.merged, p.host_slabs, p.plan, p.ring] {
+        b.free_device(buf).unwrap();
+    }
+    b.free_pinned(src).unwrap();
+    b.destroy_event(ready).unwrap();
+    b.destroy_event(done).unwrap();
+    b.destroy_stream(copy).unwrap();
+    b.destroy_stream(stream).unwrap();
+}
+
+#[test]
 fn nemochonk_router_doorbell_and_mxfp4_moe_parity() {
     let Ok(b) = CudaBackend::new(0) else { return; };
     let stream = b.create_stream(QueueKind::Compute).unwrap();

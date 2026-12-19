@@ -1500,6 +1500,20 @@ unsafe fn w2_nm_tile_avx512(
         let mut acc7 = _mm512_setzero_ps();
 
         for g in 0..n_groups {
+            // Each active neuron supplies one cache line to this 128-column tile.
+            // Look two groups ahead to hide the latency of sparse RAM reads.
+            if g + 2 < n_groups {
+                let next = (g + 2) * 32;
+                let lo = _mm512_loadu_ps(mid_ptr.add(next));
+                let hi = _mm512_loadu_ps(mid_ptr.add(next + 16));
+                let mut active = _mm512_cmp_ps_mask(lo, zero512, _CMP_GT_OQ) as u32
+                    | ((_mm512_cmp_ps_mask(hi, zero512, _CMP_GT_OQ) as u32) << 16);
+                while active != 0 {
+                    let k = next + active.trailing_zeros() as usize;
+                    active &= active - 1;
+                    _mm_prefetch(w2_w_ptr.add(k * half_hidden + (c0 >> 1)).cast(), _MM_HINT_T0);
+                }
+            }
             let g_base = g * 32;
             let m_lo = _mm512_cmp_ps_mask(_mm512_loadu_ps(mid_ptr.add(g_base)), zero512, _CMP_GT_OQ) as u32;
             let m_hi = _mm512_cmp_ps_mask(_mm512_loadu_ps(mid_ptr.add(g_base + 16)), zero512, _CMP_GT_OQ) as u32;

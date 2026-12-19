@@ -756,6 +756,19 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         chunk: &[u32],
         return_logits: bool,
     ) -> Result<Option<Vec<f32>>> {
+        // Even a one-token prompt tail and its MTP sync stay on the original path.
+        self.pager.set_decode_rescue_enabled(false);
+        let result = self.prefill_chunk_inner(lane, chunk, return_logits);
+        self.pager.set_decode_rescue_enabled(true);
+        result
+    }
+
+    fn prefill_chunk_inner(
+        &mut self,
+        lane: usize,
+        chunk: &[u32],
+        return_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
         if chunk.is_empty() {
             return Ok(None);
         }

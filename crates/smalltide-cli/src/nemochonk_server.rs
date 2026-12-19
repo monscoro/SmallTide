@@ -363,6 +363,7 @@ impl HybridServingEngine for NemoChonkServingAdapter {
     fn reset_tide_eval_counters(&mut self) {
         self.engine.pager.stats.vram_hits = 0;
         self.engine.pager.stats.ram_rescues = 0;
+        self.engine.pager.stats.gpu_rescue_pairs = 0;
         self.engine.pager.stats.nvme_rescues = 0;
         self.engine.pager.stats.rescues_skipped = 0;
         self.engine.pager.stats.routed_weight_total = 0.0;
@@ -994,7 +995,7 @@ pub fn run_nemochonk_generate(args: &[String]) {
     };
     adapter.engine.pager.maybe_save_priors(1);
     eprintln!(
-        "[nemochonk] Decoded {} tokens in {:.2}s ({:.2} tok/s) | mtp_depth={} (steps={}, acc={}/{} = {:.1}%, al={:.2}) | TideLM hit={:.1}% (ram_rescues={}, nvme_rescues={}, skipped_wt={:.2}%)",
+        "[nemochonk] Decoded {} tokens in {:.2}s ({:.2} tok/s) | mtp_depth={} (steps={}, acc={}/{} = {:.1}%, al={:.2}) | TideLM hit={:.1}% (ram_rescues={}, gpu_rescue_pairs={}, nvme_rescues={}, skipped_wt={:.2}%)",
         dec_toks,
         dec_secs,
         dec_toks as f64 / dec_secs.max(1e-6),
@@ -1011,6 +1012,7 @@ pub fn run_nemochonk_generate(args: &[String]) {
         adapter.engine.spec_stats.avg_accept_len(),
         hit_pct,
         tm.ram_rescues,
+        adapter.engine.pager.stats.gpu_rescue_pairs,
         tm.nvme_rescues,
         if tm.routed_weight_total > 0.0 {
             100.0 * tm.routed_weight_skipped / tm.routed_weight_total

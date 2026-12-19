@@ -49,6 +49,21 @@ pub struct Stream(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Event(pub u64);
 
+/// Per-layer scratch for staging a subset of NemoChonk's CPU misses on the GPU.
+#[derive(Debug, Clone, Copy)]
+pub struct NemoChonkRescue {
+    pub route: DeviceBuf,
+    pub resident: DeviceBuf,
+    pub merged: DeviceBuf,
+    pub host_slabs: DeviceBuf,
+    pub plan: DeviceBuf,
+    pub ring: DeviceBuf,
+    pub first_slot: usize,
+    pub slab_bytes: usize,
+    pub rows: usize,
+    pub percent: u32,
+}
+
 /// Opaque handle to a captured GPU execution graph (e.g., `hipGraphExec_t` / CUDA Graph).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Graph(pub u64);
@@ -2408,6 +2423,19 @@ pub trait ComputeBackend: Send + Sync {
         _stream: Stream,
     ) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("nemochonk_router_topk10".into()))
+    }
+
+    /// Device address for GPU reads of a pinned allocation. Valid until free_pinned.
+    fn pinned_device_address(&self, _buf: PinnedBuf) -> Option<u64> {
+        None
+    }
+
+    fn nemochonk_plan_rescue(&self, _p: NemoChonkRescue, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_plan_rescue".into()))
+    }
+
+    fn nemochonk_stage_rescue(&self, _p: NemoChonkRescue, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_stage_rescue".into()))
     }
 
     #[allow(clippy::too_many_arguments)]

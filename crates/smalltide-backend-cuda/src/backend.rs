@@ -459,6 +459,8 @@ struct KernelTable {
     nemochonk_dsa_mqa_attn_wmma_f32: Option<CuFunction>,
     nemochonk_dsa_mqa_attn_reduce_f32: Option<CuFunction>,
     nemochonk_router_topk10_f32: Option<CuFunction>,
+    nemochonk_plan_rescue: Option<CuFunction>,
+    nemochonk_stage_rescue: Option<CuFunction>,
     nemochonk_doorbell_publish_f32: Option<CuFunction>,
     nemochonk_doorbell_wait_scatter_f32: Option<CuFunction>,
     nemochonk_moe_group_512: Option<CuFunction>,
@@ -780,6 +782,8 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_nemochonk_dsa_mqa_attn_wmma_f32",
     "smalltide_nemochonk_dsa_mqa_attn_reduce_f32",
     "smalltide_nemochonk_router_topk10_f32",
+    "smalltide_nemochonk_plan_rescue",
+    "smalltide_nemochonk_stage_rescue",
     "smalltide_nemochonk_doorbell_publish_f32",
     "smalltide_nemochonk_doorbell_wait_scatter_f32",
     "smalltide_nemochonk_moe_group_512",
@@ -1440,6 +1444,8 @@ impl CudaBackend {
             nemochonk_dsa_mqa_attn_wmma_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_wmma_f32"),
             nemochonk_dsa_mqa_attn_reduce_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_reduce_f32"),
             nemochonk_router_topk10_f32: load_fn("smalltide_nemochonk_router_topk10_f32"),
+            nemochonk_plan_rescue: load_fn("smalltide_nemochonk_plan_rescue"),
+            nemochonk_stage_rescue: load_fn("smalltide_nemochonk_stage_rescue"),
             nemochonk_doorbell_publish_f32: load_fn("smalltide_nemochonk_doorbell_publish_f32"),
             nemochonk_doorbell_wait_scatter_f32: load_fn("smalltide_nemochonk_doorbell_wait_scatter_f32"),
             nemochonk_moe_group_512: load_fn("smalltide_nemochonk_moe_group_512"),
@@ -7836,6 +7842,45 @@ impl ComputeBackend for CudaBackend {
             stream,
             "nemochonk_router_topk10_f32",
         )
+    }
+
+    fn pinned_device_address(&self, buf: PinnedBuf) -> Option<u64> {
+        self.bind();
+        let (ptr, _) = self.pinned_ptr(buf).ok()?;
+        let mut addr = 0;
+        let code = unsafe {
+            (self.rt.cu_mem_host_get_device_pointer)(&mut addr, ptr.cast(), 0)
+        };
+        (code == 0 && addr != 0).then_some(addr)
+    }
+
+    fn nemochonk_plan_rescue(&self, p: smalltide_core::backend::NemoChonkRescue, stream: Stream) -> Result<()> {
+        if !(1..=8).contains(&p.rows) || p.percent > 100 || p.slab_bytes == 0
+            || p.slab_bytes % 16 != 0 || p.host_slabs.size_bytes < 512 * 8
+            || p.resident.size_bytes < 512 * 4 || p.merged.size_bytes < 512 * 4
+            || p.plan.size_bytes < 81 * 8 || p.route.size_bytes < p.rows * 80
+        {
+            return Err(SmallTideError::Unsupported("invalid NemoChonk rescue geometry".into()));
+        }
+        let (mut merged, mut plan, mut route) = (
+            self.dev_ptr(p.merged)?, self.dev_ptr(p.plan)?, self.dev_ptr(p.route)?,
+        );
+        let (mut resident, mut slabs) = (self.dev_ptr(p.resident)?, self.dev_ptr(p.host_slabs)?);
+        let (mut rows, mut first, mut cap, mut pct) = (
+            p.rows as u32, p.first_slot as u32, (p.ring.size_bytes / p.slab_bytes) as u32, p.percent,
+        );
+        let mut args = [
+            arg(&mut merged), arg(&mut plan), arg(&mut route), arg(&mut resident), arg(&mut slabs),
+            arg(&mut rows), arg(&mut first), arg(&mut cap), arg(&mut pct),
+        ];
+        self.launch(self.kernels.nemochonk_plan_rescue, (1, 1, 1), 512, &mut args, stream, "nemochonk_plan_rescue")
+    }
+
+    fn nemochonk_stage_rescue(&self, p: smalltide_core::backend::NemoChonkRescue, stream: Stream) -> Result<()> {
+        let (mut dst, mut plan) = (self.dev_ptr(p.ring)?, self.dev_ptr(p.plan)?);
+        let mut vecs = (p.slab_bytes / 16) as u32;
+        let mut args = [arg(&mut dst), arg(&mut plan), arg(&mut vecs)];
+        self.launch(self.kernels.nemochonk_stage_rescue, (64, 1, 1), 256, &mut args, stream, "nemochonk_stage_rescue")
     }
 
     #[allow(clippy::too_many_arguments)]
