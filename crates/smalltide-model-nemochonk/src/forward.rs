@@ -360,7 +360,9 @@ pub fn finish_routed_moe_experts<B: ComputeBackend>(
     moe_layer_idx: usize,
     routed_norm_w: DeviceBuf,
     rows: usize,
-    doorbell_ring: Option<DeviceBuf>,
+    // `(step_seq, ring)` of this step's doorbell: the kernels get the step number explicitly, never
+    // the ring header, which the host already rewrites when it arms the next step.
+    doorbell: Option<(u64, DeviceBuf)>,
     pre_recorded_route_event: bool,
     watch_this: bool,
     stream: Stream,
@@ -416,7 +418,7 @@ pub fn finish_routed_moe_experts<B: ComputeBackend>(
         return Ok(());
     }
 
-    if let Some(db_ring) = doorbell_ring {
+    if let Some((db_seq, db_ring)) = doorbell {
         // Mapped Doorbell path (`rows <= 8`, `nvme_cold == 0`):
         // `nemochonk_doorbell_publish` ALREADY ran BEFORE the mixer!
         // Run VRAM-hit MXFP4 experts on GPU, then wait/scatter CPU-computed misses & reduce+norm!
@@ -439,7 +441,7 @@ pub fn finish_routed_moe_experts<B: ComputeBackend>(
             Some(sc.d_mc_vram),
             moe_layer_idx,
             latent,
-            0,
+            db_seq,
             stream,
         )?;
         backend.nemochonk_moe_reduce_norm(
@@ -743,7 +745,7 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
                     rows,
                     stream,
                 )?;
-                if let Some((_seq, db_ring)) = doorbell_step {
+                if let Some((db_seq, db_ring)) = doorbell_step {
                     backend.nemochonk_doorbell_publish(
                         db_ring,
                         Some(sc.d_mc_vram),
@@ -753,7 +755,7 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
                         moe.moe_layer_idx,
                         rows,
                         cfg.moe_latent_dim,
-                        0,
+                        db_seq,
                         stream,
                     )?;
                 } else {
@@ -926,7 +928,7 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
                     moe.moe_layer_idx,
                     moe.routed_norm_w,
                     rows,
-                    doorbell_step.map(|(_, r)| r),
+                    doorbell_step,
                     early_route_recorded,
                     watch_this,
                     stream,
@@ -1172,7 +1174,7 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
                     rows,
                     stream,
                 )?;
-                if let Some((_seq, db_ring)) = doorbell_step {
+                if let Some((db_seq, db_ring)) = doorbell_step {
                     backend.nemochonk_doorbell_publish(
                         db_ring,
                         Some(sc.d_mc_vram),
@@ -1182,7 +1184,7 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
                         moe.moe_layer_idx,
                         rows,
                         cfg.moe_latent_dim,
-                        0,
+                        db_seq,
                         stream,
                     )?;
                 } else {
@@ -1497,7 +1499,7 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
                     moe.moe_layer_idx,
                     moe.routed_norm_w,
                     rows,
-                    doorbell_step.map(|(_, r)| r),
+                    doorbell_step,
                     early_route_recorded,
                     false,
                     stream,

@@ -133,7 +133,7 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
             rows,
             stream,
         )?;
-        if let Some((_seq, db_ring)) = doorbell_step {
+        if let Some((db_seq, db_ring)) = doorbell_step {
             backend.nemochonk_doorbell_publish(
                 db_ring,
                 Some(sc.d_mc_vram),
@@ -143,7 +143,7 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
                 mtp.moe_layer_idx,
                 rows,
                 cfg.moe_latent_dim,
-                0,
+                db_seq,
                 stream,
             )?;
         } else {
@@ -225,7 +225,7 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
         mtp.moe_layer_idx,
         mtp.routed_norm_w,
         rows,
-        doorbell_step.map(|(_, r)| r),
+        doorbell_step,
         early_route_recorded,
         false,
         stream,
