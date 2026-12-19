@@ -202,6 +202,36 @@ TideLM-Planung im nicht-residenten Pfad) dominieren. Größte GPU-Kernel:
 4. **Prefill-Host-Syncs** (GPU 51 % busy).
 5. Inter-Token-Hostlücken (~11 %) — AutoGraph mit reduzierten Updates oder Async-Readback.
 
+### LM-Head-Optimierung (P1 #0, umgesetzt 2026-12-19)
+
+Varianten-Mikrobench `bench/rdna4/lmhead_variants.hip` (Burst-Timing,
+rows=1/4/8, Token-Vergleich gegen Baseline-Kernel):
+
+| Variante | rows=1 | rows=4 | rows=8 |
+|---|---|---|---|
+| Baseline (seriell) | 1674 µs / 186 GB/s | 1544 µs | 2439 µs |
+| Prefetch nächste Zeile | 1609 µs | 1462 µs | 2338 µs |
+| **Interleave V=2** | **1051 µs / 296 GB/s** | **1076 µs** | 1663 µs |
+| Interleave V=4 | 1232 µs | 1267 µs | **1417 µs** |
+| Interleave V=8 | 1592 µs | 1652 µs | 1963 µs |
+
+Tokens in allen Varianten identisch zur Baseline; Wertdifferenz rows=1:
+0 (bitidentisch), rows≥4: ≤7,5e-9 (Fast-Math-Umordnung). Umgesetzt:
+`lmhead_argmax_rows_impl<V>` (HIP + CUDA-Parität), Dispatch V=2 für
+rows≤4, V=4 für rows≥5. X wird einmal geladen und V-mal wiederverwendet;
+FMA-Akkumulationsreihenfolge pro Zeile unverändert.
+
+Verifikation im portierten Kernel (`lmhead_bench.hip`, CPU-Check):
+rows=1: 1060 µs OK, rows=4: 1071 µs OK, rows=8: 1505 µs OK.
+
+E2E (SegProf, gleiche Instrumentierung, greedy 384 tok, DFlash aus):
+`engine_lmhead` 2,80 → 1,72 ms/tok (−39 %), Decode 55,0 → 58,6 tok/s.
+Clean-Lauf danach: 62,2 tok/s (Run-Varianz bei Residency 49–62 tok/s
+beachten). Textgleichheit E2E ist wegen inhärenter Engine-
+Nichtdeterministik (Expert-Adapt-Timing; auch gleiche Binary divergiert
+lauf-zu-lauf) kein geeigneter Paritätsbeleg — der Mikrobench-Vergleich
+gegen CPU-Referenz bzw. Baseline-Kernel ist es.
+
 ## 5. Verworfene Hypothesen
 
 - „Template-Spezialisierung rows 5–8 ist schneller" — widerlegt (§1).

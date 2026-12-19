@@ -23,13 +23,10 @@ darf durch neue Profiling-Daten kippen.
 
 ## P1 (nächste Schritte, kleiner Hebel, klar messbar)
 
-0. **LM-Head-Argmax-Kernel** (neu nach Schritt 0, ~15 % der Tokenzeit):
-   Standalone 1,69 ms bei 184 GB/s, in Engine 2,80 ms. Ansatz:
-   Software-Pipelining (nächste Zeile laden, während gerechnet wird) und/
-   oder 2 Zeilen/Warp interleaved; Chunk-Geometrie ist egal (±3 % gemessen).
-   Messlatte `bench/rdna4/lmhead_bench.hip`; Ziel ≥250 GB/s eff. im
-   Mikrobench, danach E2E A/B. Numerik: Reihenfolge der FMA-Akkumulation
-   pro Zeile unverändert lassen (bitnahe Parität bleibt prüfbar).
+0. ~~**LM-Head-Argmax-Kernel**~~ — **erledigt 2026-12-19**: Interleave V=2
+   (rows≤4) / V=4 (rows≥5) in HIP + CUDA. Mikrobench 296 GB/s (rows=1),
+   Engine-Segment 2,80 → 1,72 ms/tok, E2E +~7 %. Details:
+   `benchmark-results.md` (LM-Head-Optimierung).
 
 1. **Doorbell-Instrumentierung D2**: `s_sleep(2)`-Varianten (konstant/adaptiv)
    als env-Wahl im `wait_scatter` (HIP+CUDA), Messung über getrennte
