@@ -1804,6 +1804,12 @@ pub trait ComputeBackend: Send + Sync {
     /// Optional backend hint: tags subsequent auto-captured CUDA/HIP graph launches by lane/key.
     fn tag_auto_graph(&self, _stream: Stream, _tag: u64) {}
 
+    /// Auto-graph counters `(graph replays, kernels replayed, argument updates, kernels
+    /// launched eagerly, graphs built)`; `None` when the backend has no auto-graph.
+    fn auto_graph_stats(&self) -> Option<(u64, u64, u64, u64, u64)> {
+        None
+    }
+
     /// GPU-side 256-expert prefill MoE grouper (`all_resident == true`, zero D2H route sync!).
     #[allow(clippy::too_many_arguments)]
     fn qwen4_moe_group_prefill_256(

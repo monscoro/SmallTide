@@ -4,7 +4,8 @@
 //! internal to this crate behind opaque integer handles (`DeviceBuf`, `PinnedBuf`, `Stream`, `Event`, `Graph`).
 
 use crate::ffi::{
-    check_hip, CoreKernels, HipEvent, HipGraph, HipGraphExec, HipRuntime, HipStream,
+    check_hip, CoreKernels, HipEvent, HipGraph, HipGraphExec, HipGraphNode, HipKernelNodeParams,
+    HipRuntime, HipStream,
     HIP_ERROR_NOT_READY, HIP_EVENT_DISABLE_TIMING, HIP_HOST_MALLOC_DEFAULT,
     HIP_MEMCPY_DEVICE_TO_DEVICE, HIP_MEMCPY_DEVICE_TO_HOST,
     HIP_MEMCPY_HOST_TO_DEVICE, HIP_STREAM_CAPTURE_MODE_GLOBAL, HIP_STREAM_NON_BLOCKING,
@@ -56,6 +57,85 @@ unsafe impl Send for StreamEntry {}
 struct EventEntry(HipEvent);
 unsafe impl Send for EventEntry {}
 
+// Argument sizes by pointee address, as recorded by `p()` (see the CUDA backend's
+// identical registry): deferred (AutoGraph) launches copy argument *values*, so
+// they must know each argument's size. Stack slots are reused across calls, so
+// the most recent registration for an address wins (same assumption as CUDA).
+thread_local! {
+    static ARG_SIZES: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One launch collected for a possible graph replay (arguments live in `PendingRun::blob`).
+struct DeferredLaunch {
+    func: crate::ffi::HipFunction,
+    grid: (u32, u32, u32),
+    block: u32,
+    arg0: u32,
+    n_args: u32,
+}
+
+#[derive(Default)]
+struct PendingRun {
+    items: Vec<DeferredLaunch>,
+    /// (offset in `blob` in 8-byte words, size in bytes) per argument.
+    arg_meta: Vec<(u32, u32)>,
+    blob: Vec<u64>,
+    hash: u64,
+}
+
+impl PendingRun {
+    fn clear(&mut self) {
+        self.items.clear();
+        self.arg_meta.clear();
+        self.blob.clear();
+        self.hash = 0xcbf2_9ce4_8422_2325;
+    }
+}
+
+struct AutoGraphEntry {
+    graph: HipGraph,
+    exec: HipGraphExec,
+    nodes: Vec<HipGraphNode>,
+    arg_meta: Vec<(u32, u32)>,
+    blob: Vec<u64>,
+    /// (grid x, y, z, block) per node at last issue.
+    dims: Vec<[u32; 4]>,
+    last_used: u64,
+    /// Stream this exec was last launched on (null if never launched). Used to
+    /// synchronize before SetParams updates / destruction so an in-flight
+    /// execution is never mutated or freed underneath (review finding).
+    last_stream: HipStream,
+    /// Event recorded right after each launch of this exec (null if creation
+    /// failed): synchronizing it waits only for this graph, not the whole
+    /// stream queue. Falls back to a stream sync when null.
+    done_event: HipEvent,
+    /// Additional distinct launch streams seen for this exec (the done event
+    /// only covers the most recent launch stream). Overflow past the array
+    /// sets `multi_overflow`, which syncs every backend stream instead.
+    alt_streams: [HipStream; 4],
+    n_alt_streams: usize,
+    multi_overflow: bool,
+}
+unsafe impl Send for AutoGraphEntry {}
+
+#[derive(Default)]
+struct AutoGraph {
+    pending: HashMap<u64, PendingRun>,
+    cache: HashMap<u64, AutoGraphEntry>,
+    /// Sightings of a run shape that has no graph (u32::MAX: building one failed).
+    seen: HashMap<u64, u32>,
+    tick: u64,
+    stat_graph_runs: u64,
+    stat_graph_nodes: u64,
+    stat_updates: u64,
+    stat_eager: u64,
+    stat_builds: u64,
+}
+
+/// Minimum collected launches before a run shape is worth graphing (CUDA parity).
+const AUTO_GRAPH_MIN_RUN: usize = 5;
+const AUTO_GRAPH_CACHE: usize = 64;
+
 pub struct HipBackend {
     rt: HipRuntime,
     kernels: CoreKernels,
@@ -80,6 +160,16 @@ pub struct HipBackend {
     stat_syncs: AtomicU64,
     kernel_timer: Mutex<Option<KernelTimer>>,
     seg_timer: Mutex<Option<SegTimer>>,
+    /// HIP AutoGraph (deferred launches replayed as one HIP graph; env
+    /// `SMALLTIDE_HIP_GRAPH=1`, see `docs/rdna4/`).
+    auto_graph_on: bool,
+    auto_graph: Mutex<AutoGraph>,
+    /// A kernel/segment timer is active: counting events per launch is then
+    /// required, so launches are never deferred.
+    has_timers: std::sync::atomic::AtomicBool,
+    /// >0 while an explicit `begin_graph_capture`..`end_graph_capture` span is
+    /// open on any stream (GLOBAL capture mode): launches go straight through.
+    capture_depth: std::sync::atomic::AtomicUsize,
     /// Zero (touch) every new device allocation so it is committed - and counted by the
     /// residency query - right away (load phase; see `set_touch_on_alloc`).
     touch_on_alloc: std::sync::atomic::AtomicBool,
@@ -318,6 +408,12 @@ impl HipBackend {
             stat_syncs: AtomicU64::new(0),
             kernel_timer: Mutex::new(None),
             seg_timer: Mutex::new(None),
+            auto_graph_on: std::env::var("SMALLTIDE_HIP_GRAPH")
+                .map(|v| matches!(v.trim(), "1" | "true" | "on"))
+                .unwrap_or(false),
+            auto_graph: Mutex::new(AutoGraph::default()),
+            has_timers: std::sync::atomic::AtomicBool::new(false),
+            capture_depth: std::sync::atomic::AtomicUsize::new(0),
             touch_on_alloc: std::sync::atomic::AtomicBool::new(true),
             vmm_handles: Mutex::new(HashMap::new()),
             #[cfg(windows)]
@@ -370,17 +466,73 @@ impl HipBackend {
 
     /// Enables coarse segment timing (see `ComputeBackend::seg_mark`).
     pub fn set_segment_timing(&self, on: bool) -> Result<()> {
+        self.flush_all_streams()?;
         let mut g = self.seg_timer.lock().unwrap();
         if on && g.is_none() {
-            let mut events = Vec::with_capacity(4096);
-            for _ in 0..4096 {
+            // Sized for long profiling runs (Qwen4 emits ~320 marks/token); the
+            // flush-on-full path syncs the stream, which distorts the profile.
+            let n_events = 65536usize;
+            let mut events = Vec::with_capacity(n_events);
+            for _ in 0..n_events {
                 let mut e: HipEvent = ptr::null_mut();
                 unsafe { check_hip((self.rt.hip_event_create_with_flags)(&mut e, 0), "hipEventCreateWithFlags")? };
                 events.push(e);
             }
             *g = Some(SegTimer { events, marks: Vec::new(), totals: HashMap::new() });
+        } else if !on {
+            // Teardown (CUDA parity): without this, `set_segment_timing(false)`
+            // left the timer recording forever and `has_timers` stuck at true,
+            // permanently disabling AutoGraph deferral in this process.
+            if let Some(t) = g.take() {
+                for e in t.events {
+                    unsafe { let _ = (self.rt.hip_event_destroy)(e); }
+                }
+            }
         }
+        drop(g);
+        self.refresh_has_timers();
         Ok(())
+    }
+
+    /// Books only the already-completed prefix of segments (binary search over
+    /// event queries; events complete in stream order) without synchronizing
+    /// the stream. Used when the pool fills mid-run so profiling does not drain
+    /// the GPU queue every ~150 tokens; falls back to the syncing flush in
+    /// `seg_mark` if not even one segment is complete yet.
+    fn flush_segments_partial(&self, t: &mut SegTimer) {
+        let n = t.marks.len();
+        if n < 2 {
+            return;
+        }
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let code = unsafe { (self.rt.hip_event_query)(t.events[mid]) };
+            if code == 0 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let done = lo;
+        if done < 2 {
+            return;
+        }
+        for i in 0..done - 1 {
+            let mut ms = 0.0f32;
+            unsafe { let _ = (self.rt.hip_event_elapsed_time)(&mut ms, t.events[i], t.events[i + 1]); }
+            let e = t.totals.entry(t.marks[i]).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += ms as f64;
+        }
+        // Keep the last completed mark as the start of the next open segment.
+        let rem_start = done - 1;
+        let rem = n - rem_start;
+        for i in 0..rem {
+            t.events[i] = t.events[rem_start + i];
+            t.marks[i] = t.marks[rem_start + i];
+        }
+        t.marks.truncate(rem);
     }
 
     fn flush_segments(&self, t: &mut SegTimer) {
@@ -425,6 +577,7 @@ impl HipBackend {
 
     /// Enables/disables per-kernel GPU timing (adds 2 timing events per launch).
     pub fn set_kernel_timing(&self, on: bool) -> Result<()> {
+        self.flush_all_streams()?;
         let mut g = self.kernel_timer.lock().unwrap();
         if on && g.is_none() {
             let mut events = Vec::with_capacity(8192);
@@ -441,6 +594,8 @@ impl HipBackend {
                 }
             }
         }
+        drop(g);
+        self.refresh_has_timers();
         Ok(())
     }
 
@@ -469,6 +624,14 @@ impl HipBackend {
     }
 
     /// Launches `f` with the given argument pointers (each must point at the argument value).
+    ///
+    /// When AutoGraph is on (`SMALLTIDE_HIP_GRAPH=1`), the launch is *collected*
+    /// (argument values copied) instead of issued; the collected run is issued
+    /// (eagerly, or as one graph replay when its shape repeats) at the next
+    /// non-launch operation on the stream — see `raw_stream`, the single flush
+    /// boundary, mirroring the CUDA backend. Launches that bypass this helper
+    /// (`launch_raw` direct callers) obtain their stream via `raw_stream` first,
+    /// which flushes any pending run, preserving order.
     fn launch(
         &self,
         f: crate::ffi::HipFunction,
@@ -478,6 +641,65 @@ impl HipBackend {
         stream: Stream,
         what: &'static str,
     ) -> Result<()> {
+        let timers = self.has_timers.load(Ordering::Relaxed);
+        if self.auto_graph_on
+            && !timers
+            && stream.0 != 0
+            && self.capture_depth.load(Ordering::Relaxed) == 0
+            && args.len() <= 32
+        {
+            let deferred = ARG_SIZES.with(|sz| {
+                let mut sz = sz.borrow_mut();
+                let mut sizes = [0u32; 32];
+                let mut ok = true;
+                for (i, &ptr) in args.iter().enumerate() {
+                    match sz.iter().rev().find(|(a, _)| *a == ptr as usize) {
+                        Some(&(_, n)) => sizes[i] = n,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if sz.len() > 512 {
+                    sz.drain(..256);
+                }
+                if ok {
+                    let mut g = self.auto_graph.lock().unwrap();
+                    let run = g.pending.entry(stream.0).or_default();
+                    if run.items.is_empty() && run.hash == 0 {
+                        run.hash = 0xcbf2_9ce4_8422_2325;
+                    }
+                    let mut h = run.hash;
+                    let mut mix = |v: u64| {
+                        h ^= v;
+                        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                    };
+                    mix(f as usize as u64);
+                    mix(args.len() as u64);
+                    let arg0 = run.arg_meta.len() as u32;
+                    for (i, &ptr) in args.iter().enumerate() {
+                        let bytes = sizes[i] as usize;
+                        let off = run.blob.len().next_multiple_of(2); // 16-byte aligned
+                        run.blob.resize(off + bytes.div_ceil(8).max(1), 0);
+                        unsafe { ptr::copy_nonoverlapping(ptr as *const u8, run.blob.as_mut_ptr().add(off) as *mut u8, bytes) };
+                        run.arg_meta.push((off as u32, bytes as u32));
+                        mix(bytes as u64);
+                    }
+                    run.hash = h;
+                    run.items.push(DeferredLaunch { func: f, grid, block, arg0, n_args: args.len() as u32 });
+                }
+                ok
+            });
+            if deferred {
+                // Counted at flush/launch time instead (single counting site in
+                // launch_raw / graph launch), so stats are not double-counted.
+                return Ok(());
+            }
+            // Unknown argument size: fall through to an eager launch. `launch_raw`
+            // is reached with a stream obtained via `raw_stream` below, which
+            // flushes the pending run first — order is preserved.
+        }
         let s = self.raw_stream(stream)?;
         unsafe {
             check_hip(
@@ -550,6 +772,302 @@ impl HipBackend {
         r
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // HIP AutoGraph: collected launches replayed as one HIP graph (CUDA backend parity).
+    // Enabled by `SMALLTIDE_HIP_GRAPH=1`. A run shape replays only when the manual-graph
+    // symbols exist (`hipGraphCreate`/`hipGraphAddKernelNode`/
+    // `hipGraphExecKernelNodeSetParams`); otherwise runs issue eagerly, still from the
+    // deferred collector (same ordering, one host launch per kernel at flush time).
+    // ---------------------------------------------------------------------------------------------
+
+    fn flush_stream_id(&self, stream_id: u64) -> Result<()> {
+        if !self.auto_graph_on {
+            return Ok(());
+        }
+        let mut guard = self.auto_graph.lock().unwrap();
+        let ag = &mut *guard;
+        let Some(run) = ag.pending.get_mut(&stream_id) else { return Ok(()) };
+        if run.items.is_empty() {
+            return Ok(());
+        }
+        let mut run = std::mem::take(run);
+        let res = self.issue_run(ag, &run, stream_id);
+        run.clear();
+        ag.pending.insert(stream_id, run); // keep the buffers
+        res
+    }
+
+    fn flush_all_streams(&self) -> Result<()> {
+        if !self.auto_graph_on {
+            return Ok(());
+        }
+        let ids: Vec<u64> = {
+            let g = self.auto_graph.lock().unwrap();
+            g.pending.iter().filter(|(_, r)| !r.items.is_empty()).map(|(k, _)| *k).collect()
+        };
+        for id in ids {
+            self.flush_stream_id(id)?;
+        }
+        Ok(())
+    }
+
+    /// Waits until a previously launched exec has finished.
+    /// Must run before `hipGraphExecKernelNodeSetParams` on, or destruction of, that exec.
+    fn ag_sync_entry(&self, e: &AutoGraphEntry) {
+        unsafe {
+            if e.multi_overflow {
+                // Launched on more streams than tracked: sync them all.
+                let handles: Vec<HipStream> = self.streams.lock().unwrap().values().map(|s| s.0).collect();
+                for s in handles {
+                    let _ = (self.rt.hip_stream_synchronize)(s);
+                }
+            } else if e.n_alt_streams > 0 {
+                // The done event covers only the latest launch stream; sync each.
+                if !e.last_stream.is_null() {
+                    let _ = (self.rt.hip_stream_synchronize)(e.last_stream);
+                }
+                for i in 0..e.n_alt_streams {
+                    let _ = (self.rt.hip_stream_synchronize)(e.alt_streams[i]);
+                }
+            } else if !e.done_event.is_null() {
+                let _ = (self.rt.hip_event_synchronize)(e.done_event);
+            } else if !e.last_stream.is_null() {
+                let _ = (self.rt.hip_stream_synchronize)(e.last_stream);
+            }
+        }
+    }
+
+    fn ag_destroy_entry(&self, e: AutoGraphEntry) {
+        self.ag_sync_entry(&e);
+        unsafe {
+            let _ = (self.rt.hip_graph_exec_destroy)(e.exec);
+            let _ = (self.rt.hip_graph_destroy)(e.graph);
+            if !e.done_event.is_null() {
+                let _ = (self.rt.hip_event_destroy)(e.done_event);
+            }
+        }
+    }
+
+    fn ag_record_done(&self, e: &mut AutoGraphEntry, s: HipStream) {
+        if e.last_stream.is_null() {
+            e.last_stream = s;
+        } else if s != e.last_stream && !e.alt_streams[..e.n_alt_streams].contains(&s) {
+            if e.n_alt_streams < e.alt_streams.len() {
+                e.alt_streams[e.n_alt_streams] = s;
+                e.n_alt_streams += 1;
+            } else {
+                e.multi_overflow = true;
+            }
+        }
+        if !e.done_event.is_null() {
+            unsafe {
+                let _ = (self.rt.hip_event_record)(e.done_event, s);
+            }
+        }
+    }
+
+    fn issue_run(&self, ag: &mut AutoGraph, run: &PendingRun, stream_id: u64) -> Result<()> {
+        self.bind();
+        let s = self.raw_stream_nf(Stream(stream_id))?;
+        ag.tick += 1;
+        let mut ptrs: Vec<*mut c_void> = Vec::with_capacity(32);
+        let fill = |ptrs: &mut Vec<*mut c_void>, it: &DeferredLaunch, blob: &[u64], meta: &[(u32, u32)]| {
+            ptrs.clear();
+            for k in 0..it.n_args as usize {
+                let (off, _) = meta[it.arg0 as usize + k];
+                ptrs.push(unsafe { blob.as_ptr().add(off as usize) } as *mut c_void);
+            }
+        };
+        let graphs_ok = run.items.len() >= AUTO_GRAPH_MIN_RUN
+            && self.rt.hip_graph_create.is_some()
+            && self.rt.hip_graph_add_kernel_node.is_some()
+            && self.rt.hip_graph_exec_kernel_node_set_params.is_some();
+        if graphs_ok {
+            let set_params = self.rt.hip_graph_exec_kernel_node_set_params.unwrap();
+            // Replay: same kernels, grids and argument sizes; update the arguments that changed.
+            if let Some(e) = ag.cache.get_mut(&run.hash).filter(|e| e.nodes.len() == run.items.len() && e.arg_meta == run.arg_meta) {
+                let mut updates = 0u64;
+                let mut synced = false;
+                for (i, it) in run.items.iter().enumerate() {
+                    let (a0, n) = (it.arg0 as usize, it.n_args as usize);
+                    let (w0, w1) = if n == 0 {
+                        (0usize, 0usize)
+                    } else {
+                        let (last_off, last_sz) = run.arg_meta[a0 + n - 1];
+                        (run.arg_meta[a0].0 as usize, last_off as usize + (last_sz as usize).div_ceil(8))
+                    };
+                    let dims = [it.grid.0, it.grid.1, it.grid.2, it.block];
+                    if run.blob[w0..w1] != e.blob[w0..w1] || e.dims[i] != dims {
+                        if !synced {
+                            // Never mutate an exec that may still be executing.
+                            self.ag_sync_entry(e);
+                            synced = true;
+                        }
+                        e.dims[i] = dims;
+                        fill(&mut ptrs, it, &run.blob, &run.arg_meta);
+                        let p = HipKernelNodeParams {
+                            block_dim: [it.block, 1, 1],
+                            extra: ptr::null_mut(),
+                            func: it.func,
+                            grid_dim: [it.grid.0, it.grid.1, it.grid.2],
+                            kernel_params: ptrs.as_mut_ptr(),
+                            shared_mem_bytes: 0,
+                        };
+                        check_hip(unsafe { set_params(e.exec, e.nodes[i], &p) }, "hipGraphExecKernelNodeSetParams")?;
+                        e.blob[w0..w1].copy_from_slice(&run.blob[w0..w1]);
+                        updates += 1;
+                    }
+                }
+                e.last_used = ag.tick;
+                ag.stat_graph_runs += 1;
+                ag.stat_graph_nodes += run.items.len() as u64;
+                ag.stat_updates += updates;
+                self.stat_launches.fetch_add(run.items.len() as u64, Ordering::Relaxed);
+                self.launch_epoch.fetch_add(run.items.len() as u64, Ordering::Relaxed);
+                let exec = e.exec;
+                let res = check_hip(unsafe { (self.rt.hip_graph_launch)(exec, s) }, "hipGraphLaunch");
+                if res.is_ok() {
+                    self.ag_record_done(e, s);
+                }
+                return res;
+            }
+            // Second sighting of a shape: build its graph.
+            let seen = ag.seen.entry(run.hash).or_insert(0);
+            if *seen != u32::MAX {
+                *seen += 1;
+                if *seen >= 2 {
+                    match self.build_graph(run, &mut ptrs) {
+                        Some(mut e) => {
+                            // Hash-collision replace: never leak the old exec.
+                            if let Some(old) = ag.cache.remove(&run.hash) {
+                                self.ag_destroy_entry(old);
+                            }
+                            if ag.cache.len() >= AUTO_GRAPH_CACHE {
+                                if let Some((&old, _)) = ag.cache.iter().min_by_key(|(_, e)| e.last_used) {
+                                    if let Some(o) = ag.cache.remove(&old) {
+                                        self.ag_destroy_entry(o);
+                                    }
+                                }
+                            }
+                            e.last_used = ag.tick;
+                            let exec = e.exec;
+                            ag.cache.insert(run.hash, e);
+                            ag.seen.remove(&run.hash);
+                            ag.stat_builds += 1;
+                            ag.stat_graph_runs += 1;
+                            ag.stat_graph_nodes += run.items.len() as u64;
+                            self.stat_launches.fetch_add(run.items.len() as u64, Ordering::Relaxed);
+                            self.launch_epoch.fetch_add(run.items.len() as u64, Ordering::Relaxed);
+                            let res = check_hip(unsafe { (self.rt.hip_graph_launch)(exec, s) }, "hipGraphLaunch");
+                            if res.is_ok() {
+                                if let Some(ce) = ag.cache.get_mut(&run.hash) {
+                                    self.ag_record_done(ce, s);
+                                }
+                            }
+                            return res;
+                        }
+                        None => {
+                            ag.seen.insert(run.hash, u32::MAX);
+                        }
+                    }
+                }
+            }
+        }
+        ag.stat_eager += run.items.len() as u64;
+        for it in &run.items {
+            fill(&mut ptrs, it, &run.blob, &run.arg_meta);
+            check_hip(
+                unsafe { self.launch_raw(it.func, it.grid.0, it.grid.1, it.grid.2, it.block, 1, 1, 0, s, ptrs.as_mut_ptr(), ptr::null_mut()) },
+                "autograph eager launch",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A linear graph of the run's kernels (each node depends on the one before it).
+    fn build_graph(&self, run: &PendingRun, ptrs: &mut Vec<*mut c_void>) -> Option<AutoGraphEntry> {
+        let (create, add) = (self.rt.hip_graph_create?, self.rt.hip_graph_add_kernel_node?);
+        let mut graph: HipGraph = ptr::null_mut();
+        if unsafe { create(&mut graph, 0) } != 0 {
+            return None;
+        }
+        let destroy = |g: HipGraph| unsafe {
+            let _ = (self.rt.hip_graph_destroy)(g);
+        };
+        let mut nodes: Vec<HipGraphNode> = Vec::with_capacity(run.items.len());
+        let mut last: Option<HipGraphNode> = None;
+        for it in &run.items {
+            ptrs.clear();
+            for k in 0..it.n_args as usize {
+                let (off, _) = run.arg_meta[it.arg0 as usize + k];
+                ptrs.push(unsafe { run.blob.as_ptr().add(off as usize) } as *mut c_void);
+            }
+            let p = HipKernelNodeParams {
+                block_dim: [it.block, 1, 1],
+                extra: ptr::null_mut(),
+                func: it.func,
+                grid_dim: [it.grid.0, it.grid.1, it.grid.2],
+                kernel_params: ptrs.as_mut_ptr(),
+                shared_mem_bytes: 0,
+            };
+            let mut node: HipGraphNode = ptr::null_mut();
+            let (dep, n_dep) = match last.as_ref() {
+                Some(prev) => (prev as *const HipGraphNode, 1usize),
+                None => (ptr::null(), 0usize),
+            };
+            if unsafe { add(&mut node, graph, dep, n_dep, &p) } != 0 {
+                destroy(graph);
+                return None;
+            }
+            nodes.push(node);
+            last = Some(node);
+        }
+        let mut exec: HipGraphExec = ptr::null_mut();
+        if unsafe { (self.rt.hip_graph_instantiate)(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0) } != 0 {
+            destroy(graph);
+            return None;
+        }
+        let dims = run.items.iter().map(|it| [it.grid.0, it.grid.1, it.grid.2, it.block]).collect();
+        let mut done_event: HipEvent = ptr::null_mut();
+        unsafe {
+            let _ = (self.rt.hip_event_create_with_flags)(&mut done_event, HIP_EVENT_DISABLE_TIMING);
+        }
+        Some(AutoGraphEntry { graph, exec, nodes, arg_meta: run.arg_meta.clone(), blob: run.blob.clone(), dims, last_used: 0, last_stream: ptr::null_mut(), done_event, alt_streams: [ptr::null_mut(); 4], n_alt_streams: 0, multi_overflow: false })
+    }
+
+    /// Mixes an explicit caller tag into the current AutoGraph run hash so distinct
+    /// shapes (e.g. layers with baked weight pointers) keep independent graphs.
+    pub fn tag_auto_graph(&self, stream: Stream, tag: u64) {
+        if !self.auto_graph_on || stream.0 == 0 {
+            return;
+        }
+        let mut g = self.auto_graph.lock().unwrap();
+        let run = g.pending.entry(stream.0).or_default();
+        if run.items.is_empty() && run.hash == 0 {
+            run.hash = 0xcbf2_9ce4_8422_2325;
+        }
+        run.hash ^= tag.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        run.hash = run.hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    pub fn auto_graph_enabled(&self) -> bool {
+        self.auto_graph_on
+    }
+
+    /// (graph replays, kernels replayed, argument updates, kernels launched eagerly, graphs built).
+    pub fn auto_graph_stats(&self) -> (u64, u64, u64, u64, u64) {
+        let g = self.auto_graph.lock().unwrap();
+        (g.stat_graph_runs, g.stat_graph_nodes, g.stat_updates, g.stat_eager, g.stat_builds)
+    }
+
+    fn refresh_has_timers(&self) {
+        // Scope each lock separately: temporaries in a single expression would
+        // hold both guards at once (ABBA against seg_mark's seg->kernel order).
+        let k_on = { self.kernel_timer.lock().unwrap().is_some() };
+        let s_on = { self.seg_timer.lock().unwrap().is_some() };
+        self.has_timers.store(k_on || s_on, Ordering::Relaxed);
+    }
+
     fn next_handle(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -608,7 +1126,15 @@ impl HipBackend {
             })
     }
 
+    /// The stream's handle for anything but a deferred launch: the launches
+    /// collected for it are issued first, so the caller's operation lands after
+    /// them (the AutoGraph flush boundary; CUDA parity).
     fn raw_stream(&self, stream: Stream) -> Result<HipStream> {
+        self.flush_stream_id(stream.0)?;
+        self.raw_stream_nf(stream)
+    }
+
+    fn raw_stream_nf(&self, stream: Stream) -> Result<HipStream> {
         if stream.0 == 0 {
             return Ok(ptr::null_mut());
         }
@@ -636,6 +1162,20 @@ impl HipBackend {
 
 impl Drop for HipBackend {
     fn drop(&mut self) {
+        // Issue any deferred runs, then wait for cached execs to finish before
+        // destroying them (streams/buffers/module are torn down right after).
+        let _ = self.flush_all_streams();
+        let cached: Vec<AutoGraphEntry> = self.auto_graph.get_mut().unwrap().cache.drain().map(|(_, g)| g).collect();
+        for g in cached {
+            self.ag_destroy_entry(g);
+        }
+        // Explicit-graph execs too: wait for all streams before destroying any.
+        let stream_handles: Vec<HipStream> = self.streams.get_mut().unwrap().values().map(|s| s.0).collect();
+        for s in stream_handles {
+            unsafe {
+                let _ = (self.rt.hip_stream_synchronize)(s);
+            }
+        }
         for (_, g) in self.graphs.get_mut().unwrap().drain() {
             unsafe {
                 let _ = (self.rt.hip_graph_exec_destroy)(g.exec);
@@ -711,6 +1251,7 @@ impl ComputeBackend for HipBackend {
     }
 
     fn free_device(&self, buf: DeviceBuf) -> Result<()> {
+        self.flush_all_streams()?; // a collected launch may still use the buffer
         if buf.offset_bytes != 0 {
             return Err(SmallTideError::Backend {
                 backend: "hip",
@@ -764,6 +1305,7 @@ impl ComputeBackend for HipBackend {
     }
 
     fn vmm_map(&self, va: DeviceBuf, offset: usize, handle: u64) -> Result<()> {
+        self.flush_all_streams()?;
         let v = self.rt.vmm.ok_or_else(|| SmallTideError::Unsupported("hip vmm".into()))?;
         self.bind();
         let (h, size) = *self.vmm_handles.lock().unwrap().get(&handle).ok_or_else(|| SmallTideError::Backend {
@@ -780,6 +1322,7 @@ impl ComputeBackend for HipBackend {
     }
 
     fn vmm_unmap(&self, va: DeviceBuf, offset: usize, size: usize) -> Result<()> {
+        self.flush_all_streams()?;
         let v = self.rt.vmm.ok_or_else(|| SmallTideError::Unsupported("hip vmm".into()))?;
         self.bind();
         let base = self.dev_ptr(va)? as usize + offset;
@@ -975,6 +1518,7 @@ impl ComputeBackend for HipBackend {
     }
 
     fn free_pinned(&self, buf: PinnedBuf) -> Result<()> {
+        self.flush_all_streams()?; // a deferred kernel may still dereference it
         if let Some(a) = self.pinned_bufs.lock().unwrap().remove(&buf.id) {
             unsafe { check_hip((self.rt.hip_host_free)(a.ptr), "hipHostFree")? };
         }
@@ -1001,6 +1545,9 @@ impl ComputeBackend for HipBackend {
     }
 
     fn destroy_stream(&self, stream: Stream) -> Result<()> {
+        // Issue any deferred run first, then drop its (now empty) pending entry.
+        self.flush_stream_id(stream.0)?;
+        self.auto_graph.lock().unwrap().pending.remove(&stream.0);
         if let Some(s) = self.streams.lock().unwrap().remove(&stream.0) {
             unsafe { check_hip((self.rt.hip_stream_destroy)(s.0), "hipStreamDestroy")? };
         }
@@ -1056,12 +1603,25 @@ impl ComputeBackend for HipBackend {
     }
 
     fn seg_mark(&self, label: &'static str, stream: Stream) {
-        let mut g = self.seg_timer.lock().unwrap();
-        let Some(t) = g.as_mut() else { return };
-        if t.marks.len() + 1 >= t.events.len() {
-            self.flush_segments(t);
+        // Fast path when segment timing is off.
+        {
+            let g = self.seg_timer.lock().unwrap();
+            if g.is_none() {
+                return;
+            }
         }
+        // Flush any AutoGraph run BEFORE taking the seg lock: issue_run's eager
+        // path goes through launch_raw, which re-locks seg_timer when
+        // SMALLTIDE_SEGTIME_KERNELS is set (holding it here would self-deadlock).
         if let Ok(s) = self.raw_stream(stream) {
+            let mut g = self.seg_timer.lock().unwrap();
+            let Some(t) = g.as_mut() else { return };
+            if t.marks.len() + 1 >= t.events.len() {
+                self.flush_segments_partial(t);
+                if t.marks.len() + 1 >= t.events.len() {
+                    self.flush_segments(t);
+                }
+            }
             let i = t.marks.len();
             unsafe { let _ = (self.rt.hip_event_record)(t.events[i], s); }
             t.marks.push(label);
@@ -1233,26 +1793,38 @@ impl ComputeBackend for HipBackend {
 
     fn begin_graph_capture(&self, stream: Stream) -> Result<()> {
         self.bind();
-        let s = self.raw_stream(stream)?;
+        // GLOBAL capture mode: flush every stream's collected run first, or a
+        // later flush on another stream would issue work during capture.
+        self.flush_all_streams()?;
+        let s = self.raw_stream_nf(stream)?;
         unsafe {
             check_hip(
                 (self.rt.hip_stream_begin_capture)(s, HIP_STREAM_CAPTURE_MODE_GLOBAL),
                 "hipStreamBeginCapture",
-            )
+            )?;
         }
+        self.capture_depth.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     fn end_graph_capture(&self, stream: Stream) -> Result<Graph> {
-        let s = self.raw_stream(stream)?;
+        let s = self.raw_stream_nf(stream)?;
         let mut graph: HipGraph = ptr::null_mut();
         let mut exec: HipGraphExec = ptr::null_mut();
-        unsafe {
-            check_hip((self.rt.hip_stream_end_capture)(s, &mut graph), "hipStreamEndCapture")?;
-            check_hip(
-                (self.rt.hip_graph_instantiate)(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0),
-                "hipGraphInstantiate",
-            )?;
-        }
+        let res = unsafe {
+            (|| {
+                check_hip((self.rt.hip_stream_end_capture)(s, &mut graph), "hipStreamEndCapture")?;
+                check_hip(
+                    (self.rt.hip_graph_instantiate)(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0),
+                    "hipGraphInstantiate",
+                )
+            })()
+        };
+        // Decrement only after capture actually ended (refcount, not a store):
+        // launches between end-of-capture and here still go eager, never deferred
+        // into a half-open capture.
+        let _ = self.capture_depth.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+        res?;
         let id = self.next_handle();
         self.graphs
             .lock()
@@ -1274,6 +1846,14 @@ impl ComputeBackend for HipBackend {
                 })?
         };
         unsafe { check_hip((self.rt.hip_graph_launch)(exec, s), "hipGraphLaunch") }
+    }
+
+    fn tag_auto_graph(&self, stream: Stream, tag: u64) {
+        HipBackend::tag_auto_graph(self, stream, tag);
+    }
+
+    fn auto_graph_stats(&self) -> Option<(u64, u64, u64, u64, u64)> {
+        self.auto_graph_on.then(|| HipBackend::auto_graph_stats(self))
     }
 
     fn take_host_stats(&self) -> (u64, f64, u64, f64) {
@@ -5483,8 +6063,19 @@ impl ComputeBackend for HipBackend {
     }
 }
 
-/// Kernel-argument pointer helper.
+/// Kernel-argument pointer helper. Also registers the pointee size for the
+/// deferred-launch (AutoGraph) collector, exactly like the CUDA backend's `arg()`.
 #[inline]
 fn p<T>(v: &mut T) -> *mut c_void {
+    ARG_SIZES.with(|s| {
+        let mut s = s.borrow_mut();
+        s.push((v as *mut T as usize, std::mem::size_of::<T>() as u32));
+        // Bound the registry in every mode (AutoGraph off / timers on included);
+        // launches copy at most 32 argument values, so keeping the newest 2048
+        // registrations is far more than any single collect can need.
+        if s.len() > 4096 {
+            s.drain(..2048);
+        }
+    });
     v as *mut T as *mut c_void
 }

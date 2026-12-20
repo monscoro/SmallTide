@@ -1882,7 +1882,7 @@ fn run_generate(args: &[String]) {
     if dec_toks > 0 {
         let n = dec_toks as f64;
         if let Some((runs, nodes, upd, eager, built)) = backend.auto_graph_stats() {
-        println!("[CUDA graphs] {runs} replays of {nodes} kernels ({upd} argument updates), {eager} kernels launched eagerly, {built} graphs built");
+        println!("[auto graphs] {runs} replays of {nodes} kernels ({upd} argument updates), {eager} kernels launched eagerly, {built} graphs built");
     }
     println!(
             "[Host/tok] {:.2} ms total | {:.0} launches ({:.2} ms CPU in hipModuleLaunchKernel) | {:.1} syncs ({:.2} ms blocked) | {:.2} ms other CPU (post-decode Tide {:.2} ms)",
