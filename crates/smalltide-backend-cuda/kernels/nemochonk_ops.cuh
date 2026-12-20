@@ -124,16 +124,13 @@ __device__ __forceinline__ void nc_ldmatrix_x2_trans(
 __device__ __forceinline__ float nc_block256_sum(float v, float* s_warp) {
     uint32_t lane = threadIdx.x & 31u;
     uint32_t wid = threadIdx.x >> 5;
+    uint32_t n_warps = blockDim.x >> 5;
     v = wave32_sum(v);
     if (lane == 0u) s_warp[wid] = v;
     __syncthreads();
-    if (wid == 0u) {
-        float w = (lane < (blockDim.x >> 5)) ? s_warp[lane] : 0.0f;
-        w = wave32_sum(w);
-        if (lane == 0u) s_warp[0] = w;
-    }
-    __syncthreads();
-    return s_warp[0];
+    // Every warp reduces all `n_warps` partials in registers -> eliminates the 2nd `__syncthreads()`!
+    float w = (lane < n_warps) ? s_warp[lane] : 0.0f;
+    return wave32_sum(w);
 }
 
 // ---------------------------------------------------------------------------
@@ -338,15 +335,10 @@ extern "C" __global__ void smalltide_nemochonk_wide_read_dual_rmsnorm_f32(
             s_red[1][wid] = wb;
         }
         __syncthreads();
-        if (wid < 2u) {
-            float v = (lane < 8u) ? s_red[wid][lane] : 0.0f;
-            float tot = wave32_sum(v);
-            if (lane == 0u) s_inv[wid] = rsqrtf(tot / static_cast<float>(hidden) + eps);
-        }
-        __syncthreads();
-
-        float ia = s_inv[0];
-        float ib = s_inv[1];
+        float tot_a = wave32_sum((lane < 8u) ? s_red[0][lane] : 0.0f);
+        float tot_b = wave32_sum((lane < 8u) ? s_red[1][lane] : 0.0f);
+        float ia = rsqrtf(tot_a / static_cast<float>(hidden) + eps);
+        float ib = rsqrtf(tot_b / static_cast<float>(hidden) + eps);
         #pragma unroll
         for (uint32_t k = 0u; k < 3u; ++k) {
             uint32_t i = tid + k * 256u;
@@ -685,15 +677,10 @@ extern "C" __global__ void smalltide_nemochonk_wide_write_read_dual_rmsnorm_f32(
             s_red[1][wid] = wb;
         }
         __syncthreads();
-        if (wid < 2u) {
-            float v = (lane < 8u) ? s_red[wid][lane] : 0.0f;
-            float tot = wave32_sum(v);
-            if (lane == 0u) s_inv[wid] = rsqrtf(tot / static_cast<float>(hidden) + eps);
-        }
-        __syncthreads();
-
-        float ia = s_inv[0];
-        float ib = s_inv[1];
+        float tot_a = wave32_sum((lane < 8u) ? s_red[0][lane] : 0.0f);
+        float tot_b = wave32_sum((lane < 8u) ? s_red[1][lane] : 0.0f);
+        float ia = rsqrtf(tot_a / static_cast<float>(hidden) + eps);
+        float ib = rsqrtf(tot_b / static_cast<float>(hidden) + eps);
         #pragma unroll
         for (uint32_t k = 0u; k < 3u; ++k) {
             uint32_t i = tid + k * 256u;
@@ -757,6 +744,7 @@ extern "C" __global__ void smalltide_nemochonk_clamped_relu2_f32(
     uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t idx4 = tid << 2;
     if (idx4 >= n) return;
+    st_pdl_wait();
 
     bool aligned4 = (idx4 + 3u < n)
         && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u)
@@ -2535,6 +2523,7 @@ extern "C" __global__ void smalltide_nemochonk_dsa_mqa_attn_reduce_f32(
     uint32_t r = blockIdx.y;
     uint32_t tid = threadIdx.x;
     if (h >= n_q_heads || r >= rows || tid >= 64u) return;
+    st_pdl_wait();
 
     __shared__ float s_sc[128];
     __shared__ float s_inv;

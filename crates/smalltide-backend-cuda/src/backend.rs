@@ -3105,6 +3105,16 @@ impl CudaBackend {
                     | "nemochonk_mtp_input_norm_cat_f32"
                     | "nemochonk_embed_from_dev_id_bf16"
                     | "nemochonk_sample_filtered_topp_minp"
+                    | "nemochonk_clamped_relu2_f32"
+                    | "nemochonk_dsa_mqa_attn_reduce_f32"
+                    | "rmsnorm_f32"
+                    | "gemv_fp8_e4m3_f32"
+                    | "vec_add_f32"
+                    | "vec_copy_f32"
+                    | "qwen4_lmhead_argmax_f32"
+                    | "qwen4_argmax_reduce_f32"
+                    | "argmax_rows_part"
+                    | "argmax_rows_reduce"
             )
         };
         let mut events: Vec<CuEvent> = Vec::new();
@@ -8523,13 +8533,23 @@ impl ComputeBackend for CudaBackend {
         rows: usize,
         stream: Stream,
     ) -> Result<()> {
-        let w_bytes = (rows * 3 * 24 * 128 * 2).next_multiple_of(256);
-        let k_bytes = (rows * 3 * 24 * 128 * 2).next_multiple_of(256);
-        let u_bytes = (rows * 3 * 24 * 64 * 4).next_multiple_of(256);
-        let q_bytes = (rows * 24 * 128 * 2).next_multiple_of(256);
-        let qk_bytes = (rows * 24 * 48 * 2).next_multiple_of(256);
-        let gc_bytes = (rows * 24 * 4).next_multiple_of(256);
-        let total_need = w_bytes + k_bytes + u_bytes + q_bytes + qk_bytes + gc_bytes;
+        // Tile into `<= 1024`-row sub-chunks so `wy_scratch` (~62.3 MB) stays 100% L2-resident on
+        // 128 MB Blackwell L2 (avoids 8x V-slice L2 thrashing at `rows=2048` where `wy_scratch=125 MB`!).
+        let sub_cap = env_cached("SMALLTIDE_NC_GDP_WY_SUB")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1024)
+            .clamp(64, 2048);
+        let first_take = rows.min(sub_cap);
+        let calc_need = |n: usize| {
+            let w_b = (n * 3 * 24 * 128 * 2).next_multiple_of(256);
+            let k_b = (n * 3 * 24 * 128 * 2).next_multiple_of(256);
+            let u_b = (n * 3 * 24 * 64 * 4).next_multiple_of(256);
+            let q_b = (n * 24 * 128 * 2).next_multiple_of(256);
+            let qk_b = (n * 24 * 48 * 2).next_multiple_of(256);
+            let gc_b = (n * 24 * 4).next_multiple_of(256);
+            (w_b, k_b, u_b, q_b, qk_b, w_b + k_b + u_b + q_b + qk_b + gc_b)
+        };
+        let (_, _, _, _, _, total_need) = calc_need(first_take);
         if rows < 64
             || num_heads != 24
             || num_householder != 3
@@ -8544,14 +8564,7 @@ impl ComputeBackend for CudaBackend {
             );
         }
         let base = self.dev_ptr(wy_scratch)?;
-        let mut pw16 = base;
-        let mut pk16 = pw16 + w_bytes as u64;
-        let mut pu32 = pk16 + k_bytes as u64;
-        let mut pq16 = pu32 + u_bytes as u64;
-        let mut pqk16 = pq16 + q_bytes as u64;
-        let mut pgc = pqk16 + qk_bytes as u64;
-
-        let (mut po, mut pso, mut psi, mut pqkv, mut par, mut pbr, mut pal, mut pdb) = (
+        let (po_base, mut pso, psi_init, pqkv_base, par_base, pbr_base, mut pal, mut pdb) = (
             self.dev_ptr(out)?,
             self.dev_ptr(state_out)?,
             self.dev_ptr(state_in)?,
@@ -8561,35 +8574,59 @@ impl ComputeBackend for CudaBackend {
             self.dev_ptr(a_log)?,
             self.dev_ptr(dt_bias)?,
         );
-        let (mut dlb, mut r) = (decay_lower_bound, rows as u32);
-        let n_chunks = (rows.div_ceil(16)) as u32;
-        let mut wy_args = [
-            arg(&mut pw16), arg(&mut pk16), arg(&mut pu32), arg(&mut pq16), arg(&mut pqk16), arg(&mut pgc),
-            arg(&mut pqkv), arg(&mut par), arg(&mut pbr), arg(&mut pal), arg(&mut pdb),
-            arg(&mut dlb), arg(&mut r),
-        ];
-        self.launch(
-            self.kernels.nemochonk_gdp_chunk_wy_f32,
-            (24, n_chunks, 1),
-            128,
-            &mut wy_args,
-            stream,
-            "nemochonk_gdp_chunk_wy_f32",
-        )?;
+        let qkv_row_bytes = (24 * 128 * 4 + 24 * 3 * 64) * 4;
+        let out_row_bytes = 24 * 64 * 4;
+        let a_row_bytes = 24 * 4;
+        let b_row_bytes = 24 * 3 * 4;
+        let mut dlb = decay_lower_bound;
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let take = (rows - r0).min(sub_cap);
+            let (w_bytes, k_bytes, u_bytes, q_bytes, qk_bytes, _) = calc_need(take);
+            let mut pw16 = base;
+            let mut pk16 = pw16 + w_bytes as u64;
+            let mut pu32 = pk16 + k_bytes as u64;
+            let mut pq16 = pu32 + u_bytes as u64;
+            let mut pqk16 = pq16 + q_bytes as u64;
+            let mut pgc = pqk16 + qk_bytes as u64;
 
-        let mut rec_args = [
-            arg(&mut po), arg(&mut pso), arg(&mut psi),
-            arg(&mut pw16), arg(&mut pk16), arg(&mut pu32), arg(&mut pq16), arg(&mut pqk16), arg(&mut pgc),
-            arg(&mut r),
-        ];
-        self.launch(
-            self.kernels.nemochonk_gdp_chunk_recur_f32,
-            (24, 8, 1),
-            128,
-            &mut rec_args,
-            stream,
-            "nemochonk_gdp_chunk_recur_f32",
-        )
+            let mut po = po_base + (r0 * out_row_bytes) as u64;
+            let mut psi = if r0 == 0 { psi_init } else { pso };
+            let mut pqkv = pqkv_base + (r0 * qkv_row_bytes) as u64;
+            let mut par = par_base + (r0 * a_row_bytes) as u64;
+            let mut pbr = pbr_base + (r0 * b_row_bytes) as u64;
+            let mut r = take as u32;
+            let n_chunks = take.div_ceil(16) as u32;
+            let mut wy_args = [
+                arg(&mut pw16), arg(&mut pk16), arg(&mut pu32), arg(&mut pq16), arg(&mut pqk16), arg(&mut pgc),
+                arg(&mut pqkv), arg(&mut par), arg(&mut pbr), arg(&mut pal), arg(&mut pdb),
+                arg(&mut dlb), arg(&mut r),
+            ];
+            self.launch(
+                self.kernels.nemochonk_gdp_chunk_wy_f32,
+                (24, n_chunks, 1),
+                128,
+                &mut wy_args,
+                stream,
+                "nemochonk_gdp_chunk_wy_f32",
+            )?;
+
+            let mut rec_args = [
+                arg(&mut po), arg(&mut pso), arg(&mut psi),
+                arg(&mut pw16), arg(&mut pk16), arg(&mut pu32), arg(&mut pq16), arg(&mut pqk16), arg(&mut pgc),
+                arg(&mut r),
+            ];
+            self.launch(
+                self.kernels.nemochonk_gdp_chunk_recur_f32,
+                (24, 8, 1),
+                128,
+                &mut rec_args,
+                stream,
+                "nemochonk_gdp_chunk_recur_f32",
+            )?;
+            r0 += take;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

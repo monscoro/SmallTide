@@ -2638,6 +2638,7 @@ extern "C" __global__ void smalltide_argmax_rows_part(
     const float* row = x + static_cast<size_t>(r) * n;
     uint32_t stride = gridDim.x * blockDim.x;
     uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    st_pdl_wait();
     float bv = -1e30f;
     uint32_t bi = 0xFFFFFFFFu;
     for (uint32_t i = tid; i < n; i += stride) {
@@ -2669,6 +2670,7 @@ extern "C" __global__ void smalltide_argmax_rows_reduce(
     uint32_t* __restrict__ out, const float* __restrict__ pval, const uint32_t* __restrict__ pidx, uint32_t nparts
 ) {
     uint32_t r = blockIdx.x, l = threadIdx.x;
+    st_pdl_wait();
     size_t base = static_cast<size_t>(r) * nparts;
     float bv = (l < nparts) ? pval[base + l] : -1e30f;
     uint32_t bi = (l < nparts) ? pidx[base + l] : 0xFFFFFFFFu;
@@ -2684,6 +2686,7 @@ extern "C" __global__ void smalltide_argmax_rows_reduce_max(
     float* __restrict__ row_max, uint32_t* __restrict__ counts, const float* __restrict__ pval, uint32_t nparts
 ) {
     uint32_t r = blockIdx.x, l = threadIdx.x;
+    st_pdl_wait();
     size_t base = static_cast<size_t>(r) * nparts;
     float bv = (l < nparts) ? pval[base + l] : -1e30f;
     bv = wave32_max(bv);

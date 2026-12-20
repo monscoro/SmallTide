@@ -3498,6 +3498,7 @@ extern "C" __global__ void smalltide_qwen4_lmhead_argmax_f32(
             wv[i] = (c < k16) ? __ldg(w4 + c) : make_uint4(0u, 0u, 0u, 0u);
         }
         float sc_w = __ldg(row_scales + v);
+        if (v == v_base) st_pdl_wait();
         for (uint32_t r = 0u; r < rows; ++r) {
             const float4* xr = x4 + static_cast<size_t>(r) * (k_cols >> 2);
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
@@ -3559,6 +3560,7 @@ extern "C" __global__ void smalltide_qwen4_argmax_reduce_f32(
 ) {
     uint32_t row = blockIdx.x;
     if (row >= rows) return;
+    st_pdl_wait();
     uint32_t lane = threadIdx.x & 31u;
     float best = -3.4028235e38f;
     uint32_t best_idx = 0u;

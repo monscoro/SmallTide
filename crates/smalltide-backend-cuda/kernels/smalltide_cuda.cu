@@ -23,33 +23,64 @@ extern "C" __global__ void smalltide_rmsnorm_f32(
     uint32_t row = blockIdx.x;
     const float* x_row = x + static_cast<size_t>(row) * hidden;
     float* o_row = out + static_cast<size_t>(row) * hidden;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wid  = tid >> 5;
+    uint32_t n_warps = blockDim.x >> 5;
+    __shared__ float warp_sums[32];
 
-    float local_sq = 0.0f;
-    for (uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
-        float v = x_row[i];
-        local_sq += v * v;
+    bool aligned4 = ((hidden & 3u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(weight) & 15u) == 0u);
+    st_pdl_wait();
+
+    if (aligned4 && blockDim.x == 256u && hidden <= 4096u) {
+        uint32_t h4 = hidden >> 2;
+        const float4* px = reinterpret_cast<const float4*>(x_row);
+        const float4* pw = reinterpret_cast<const float4*>(weight);
+        float4* po = reinterpret_cast<float4*>(o_row);
+        float4 vreg[4];
+        float local_sq = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            uint32_t i = tid + k * 256u;
+            if (i < h4) {
+                float4 v = __ldg(px + i);
+                vreg[k] = v;
+                local_sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, local_sq))));
+            }
+        }
+        float wsum = wave32_sum(local_sq);
+        if (lane == 0u) warp_sums[wid] = wsum;
+        __syncthreads();
+        float total_sq = wave32_sum((lane < n_warps) ? warp_sums[lane] : 0.0f);
+        float s = rsqrtf(total_sq / static_cast<float>(hidden) + eps);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            uint32_t i = tid + k * 256u;
+            if (i < h4) {
+                float4 w4 = __ldg(pw + i);
+                float4 v = vreg[k];
+                po[i] = make_float4(v.x * s * w4.x, v.y * s * w4.y, v.z * s * w4.z, v.w * s * w4.w);
+            }
+        }
+        return;
     }
 
-    __shared__ float warp_sums[32];
+    float local_sq = 0.0f;
+    for (uint32_t i = tid; i < hidden; i += blockDim.x) {
+        float v = x_row[i];
+        local_sq = fmaf(v, v, local_sq);
+    }
+
     float wsum = wave32_sum(local_sq);
-    uint32_t lane = threadIdx.x & 31u;
-    uint32_t wid  = threadIdx.x >> 5;
     if (lane == 0u) warp_sums[wid] = wsum;
     __syncthreads();
 
-    float total_sq = 0.0f;
-    if (wid == 0u) {
-        total_sq = (lane < (blockDim.x >> 5)) ? warp_sums[lane] : 0.0f;
-        total_sq = wave32_sum(total_sq);
-    }
-    __shared__ float inv_rms;
-    if (threadIdx.x == 0u) {
-        inv_rms = rsqrtf(total_sq / static_cast<float>(hidden) + eps);
-    }
-    __syncthreads();
-
-    float s = inv_rms;
-    for (uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
+    float total_sq = wave32_sum((lane < n_warps) ? warp_sums[lane] : 0.0f);
+    float s = rsqrtf(total_sq / static_cast<float>(hidden) + eps);
+    for (uint32_t i = tid; i < hidden; i += blockDim.x) {
         o_row[i] = x_row[i] * s * weight[i];
     }
 }
@@ -85,15 +116,30 @@ extern "C" __global__ void smalltide_gemv_fp8_e4m3_f32(
         a3 = fmaf(d3.x, x3.x, a3); a3 = fmaf(d3.y, x3.y, a3); a3 = fmaf(d3.z, x3.z, a3); a3 = fmaf(d3.w, x3.w, a3);
     };
     uint32_t c = lane;
-    for (; c + 96u < k_chunks16; c += 128u) {
+    // Prefetch first 4x16B static weight chunks BEFORE `st_pdl_wait()` to overlap DRAM latency with upstream!
+    if (c + 96u < k_chunks16) {
         uint4 w0 = __ldg(w_vec + c);
         uint4 w1 = __ldg(w_vec + c + 32u);
         uint4 w2 = __ldg(w_vec + c + 64u);
         uint4 w3 = __ldg(w_vec + c + 96u);
+        st_pdl_wait();
         dot16(w0, c);
         dot16(w1, c + 32u);
         dot16(w2, c + 64u);
         dot16(w3, c + 96u);
+        c += 128u;
+        for (; c + 96u < k_chunks16; c += 128u) {
+            uint4 nw0 = __ldg(w_vec + c);
+            uint4 nw1 = __ldg(w_vec + c + 32u);
+            uint4 nw2 = __ldg(w_vec + c + 64u);
+            uint4 nw3 = __ldg(w_vec + c + 96u);
+            dot16(nw0, c);
+            dot16(nw1, c + 32u);
+            dot16(nw2, c + 64u);
+            dot16(nw3, c + 96u);
+        }
+    } else {
+        st_pdl_wait();
     }
     for (; c < k_chunks16; c += 32u) dot16(__ldg(w_vec + c), c);
     float sum = wave32_sum((a0 + a1) + (a2 + a3));
