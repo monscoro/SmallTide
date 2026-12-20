@@ -114,10 +114,10 @@ function Show-Help {
     Write-Host "Usage: .\smalltide.cmd <command> [args...]"
     Write-Host ""
     Write-Host "Commands:"
-    Write-Host "  setup [--serve] [--force] [--stock] [--hf-token <tok>] Auto-detect GPU/VRAM/RAM -> .env, download Inkling-2-Mini, pack experts.stide"
-    Write-Host "  setup-qwen4 [--serve] [--force] [--stock] [--skip-dflash2] [--hf-token <tok>] Auto-detect GPU/VRAM/RAM -> .env.qwen4, download Qwen4-35B-A3B-Unbound-NVFP4 (+ DFlash 2)"
-    Write-Host "  setup-nano [--serve] [--force] [--repack] [--model-dir <dir>] [--hf-token <tok>] Auto-detect GPU/VRAM/RAM -> .env.nemochonk, download Mistral 5 Nano, pack experts_mxfp4.stide"
-    Write-Host "  auto-profile [--qwen4 | --nemochonk] [--force] [--dry-run] Probe GPU/VRAM/RAM and generate an optimal .env"
+    Write-Host "  setup [--serve] [--force] [--stock] [--vram-headroom-gb <gb>] [--no-prompt] [--hf-token <tok>] Auto-detect GPU/VRAM/RAM -> .env, download Inkling-2-Mini, pack experts.stide"
+    Write-Host "  setup-qwen4 [--serve] [--force] [--stock] [--skip-dflash2] [--vram-headroom-gb <gb>] [--no-prompt] [--hf-token <tok>] Auto-detect GPU/VRAM/RAM -> .env.qwen4, download Qwen4-35B-A3B-Unbound-NVFP4 (+ DFlash 2)"
+    Write-Host "  setup-nano [--serve] [--force] [--repack] [--model-dir <dir>] [--vram-headroom-gb <gb>] [--no-prompt] [--hf-token <tok>] Auto-detect GPU/VRAM/RAM -> .env.nemochonk, download Mistral 5 Nano, pack experts_mxfp4.stide"
+    Write-Host "  auto-profile [--qwen4 | --nemochonk] [--vram-headroom-gb <gb>] [--prompt-headroom] [--no-prompt] [--force] [--dry-run] Probe GPU/VRAM/RAM and generate an optimal .env"
     Write-Host "  serve [env-file]                             Start OpenAI-compatible server (http://127.0.0.1:8000) + /expert-map"
     Write-Host "  run ...     Generate from the CLI (e.g. .\smalltide.cmd run -p `"Hello`" -n 256)"
     Write-Host "  probe       Verify GPU driver (CUDA / HIP), device, embedded kernels, and DMA bandwidth"
@@ -156,6 +156,8 @@ try {
             $useStock = $false
             $customRepo = ""
             $hfToken = ""
+            $vramHeadroomGb = if ($env:SMALLTIDE_VRAM_HEADROOM_GB) { $env:SMALLTIDE_VRAM_HEADROOM_GB.Trim() } else { "" }
+            $noPrompt = $false
             for ($i = 0; $i -lt $Rest.Count; $i++) {
                 switch ($Rest[$i].ToLowerInvariant()) {
                     "--serve"    { $serveAfter = $true }
@@ -163,6 +165,13 @@ try {
                     "--force"    { $forceProfile = $true }
                     "-force"     { $forceProfile = $true }
                     "--stock"    { $useStock = $true }
+                    "--no-prompt" { $noPrompt = $true }
+                    "-no-prompt"  { $noPrompt = $true }
+                    "--non-interactive" { $noPrompt = $true }
+                    "-y"         { $noPrompt = $true }
+                    "--yes"      { $noPrompt = $true }
+                    "--vram-headroom-gb" { if ($i + 1 -lt $Rest.Count) { $i++; $vramHeadroomGb = $Rest[$i] } }
+                    "-vram-headroom-gb"  { if ($i + 1 -lt $Rest.Count) { $i++; $vramHeadroomGb = $Rest[$i] } }
                     "--repo"     { if ($i + 1 -lt $Rest.Count) { $i++; $customRepo = $Rest[$i] } }
                     "-repo"      { if ($i + 1 -lt $Rest.Count) { $i++; $customRepo = $Rest[$i] } }
                     "--hf-token" { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
@@ -176,6 +185,9 @@ try {
             $apArgs = @("auto-profile", "--out", (Join-Path $Root ".env"))
             if ($forceProfile) { $apArgs += "--force" }
             if ($useStock) { $apArgs += "--stock" }
+            if ($vramHeadroomGb -ne "") { $apArgs += @("--vram-headroom-gb", $vramHeadroomGb) }
+            elseif ($noPrompt) { $apArgs += "--non-interactive" }
+            else { $apArgs += "--prompt-headroom" }
             & $exe @apArgs
             if ($LASTEXITCODE -ne 0) {
                 throw "GPU probe / auto-profile failed. SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, standard GeForce driver) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, Adrenalin 26.10.44+)."
@@ -244,6 +256,8 @@ try {
             $hfToken = ""
             $customModelDir = ""
             $customDflash2Dir = ""
+            $vramHeadroomGb = if ($env:SMALLTIDE_VRAM_HEADROOM_GB) { $env:SMALLTIDE_VRAM_HEADROOM_GB.Trim() } else { "" }
+            $noPrompt = $false
             for ($i = 0; $i -lt $Rest.Count; $i++) {
                 switch ($Rest[$i].ToLowerInvariant()) {
                     "--serve"        { $serveAfter = $true }
@@ -254,6 +268,13 @@ try {
                     "-stock"         { $useStock = $true }
                     "--skip-dflash2" { $skipDFlash2 = $true }
                     "-skip-dflash2"  { $skipDFlash2 = $true }
+                    "--no-prompt"    { $noPrompt = $true }
+                    "-no-prompt"     { $noPrompt = $true }
+                    "--non-interactive" { $noPrompt = $true }
+                    "-y"             { $noPrompt = $true }
+                    "--yes"          { $noPrompt = $true }
+                    "--vram-headroom-gb" { if ($i + 1 -lt $Rest.Count) { $i++; $vramHeadroomGb = $Rest[$i] } }
+                    "-vram-headroom-gb"  { if ($i + 1 -lt $Rest.Count) { $i++; $vramHeadroomGb = $Rest[$i] } }
                     "--repo"         { if ($i + 1 -lt $Rest.Count) { $i++; $customRepo = $Rest[$i] } }
                     "-repo"          { if ($i + 1 -lt $Rest.Count) { $i++; $customRepo = $Rest[$i] } }
                     "--hf-token"     { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
@@ -275,6 +296,9 @@ try {
             if ($skipDFlash2)  { $apArgs += "--skip-dflash2" }
             if ($customModelDir -ne "")    { $apArgs += @("--model-dir", $customModelDir) }
             if ($customDflash2Dir -ne "")  { $apArgs += @("--dflash2-dir", $customDflash2Dir) }
+            if ($vramHeadroomGb -ne "")    { $apArgs += @("--vram-headroom-gb", $vramHeadroomGb) }
+            elseif ($noPrompt)             { $apArgs += "--non-interactive" }
+            else                           { $apArgs += "--prompt-headroom" }
             & $exe @apArgs
             if ($LASTEXITCODE -ne 0) {
                 throw "GPU probe / auto-profile failed. SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, standard GeForce driver) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, Adrenalin 26.10.44+)."
@@ -344,12 +368,16 @@ try {
             $customRepo = ""
             $hfToken = ""
             $customModelDir = ""
+            $vramHeadroomGb = if ($env:SMALLTIDE_VRAM_HEADROOM_GB) { $env:SMALLTIDE_VRAM_HEADROOM_GB.Trim() } else { "" }
+            $noPrompt = $false
             for ($i = 0; $i -lt $Rest.Count; $i++) {
                 switch ($Rest[$i].ToLowerInvariant()) {
                     { $_ -in @("--serve", "-serve") }                   { $serveAfter = $true }
                     { $_ -in @("--force", "-force") }                   { $forceProfile = $true }
                     { $_ -in @("--repack", "-repack") }                 { $repack = $true }
                     { $_ -in @("--no-space-check", "-nospacecheck") }   { $noSpaceCheck = $true }
+                    { $_ -in @("--no-prompt", "-no-prompt", "--non-interactive", "-y", "--yes") } { $noPrompt = $true }
+                    { $_ -in @("--vram-headroom-gb", "-vram-headroom-gb") } { if ($i + 1 -lt $Rest.Count) { $i++; $vramHeadroomGb = $Rest[$i] } }
                     { $_ -in @("--repo", "-repo") }                     { if ($i + 1 -lt $Rest.Count) { $i++; $customRepo = $Rest[$i] } }
                     { $_ -in @("--hf-token", "-hf-token", "-hftoken") } { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
                     { $_ -in @("--model-dir", "-model-dir") }           { if ($i + 1 -lt $Rest.Count) { $i++; $customModelDir = $Rest[$i] } }
@@ -363,6 +391,9 @@ try {
             $apArgs = @("auto-profile", "--nemochonk", "--out", $nanoEnvPath)
             if ($forceProfile) { $apArgs += "--force" }
             if ($customModelDir -ne "") { $apArgs += @("--model-dir", $customModelDir) }
+            if ($vramHeadroomGb -ne "") { $apArgs += @("--vram-headroom-gb", $vramHeadroomGb) }
+            elseif ($noPrompt) { $apArgs += "--non-interactive" }
+            else { $apArgs += "--prompt-headroom" }
             Invoke-NativeCommand $exe $apArgs
             if ($LASTEXITCODE -ne 0) {
                 throw "GPU probe / auto-profile failed. SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, standard GeForce driver) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, Adrenalin 26.10.44+)."

@@ -2,28 +2,32 @@
 # One-line Linux installer for SmallTide (Qwen4-35B-A3B-NVFP4).
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/raspy135/SmallTide/main/scripts/install-qwen4.sh | bash
-# Options (via `bash -s -- ...` or env vars SMALLTIDE_DIR, SMALLTIDE_NO_SERVE=1, SMALLTIDE_BACKEND, SMALLTIDE_SKIP_DFLASH2=1):
-#   --dir <path>      Install directory (default: ./SmallTide)
-#   --no-serve        Stop after setup without launching the server
-#   --force           Re-download release binaries and overwrite existing .env.qwen4
-#   --skip-dflash2    Skip DFlash 2 drafter download and use Qwen4's built-in MTP drafter
+# Options (via `bash -s -- ...` or env vars SMALLTIDE_DIR, SMALLTIDE_VRAM_HEADROOM_GB, SMALLTIDE_NO_SERVE=1, SMALLTIDE_BACKEND, SMALLTIDE_SKIP_DFLASH2=1):
+#   --dir <path>             Install directory (default: ./SmallTide)
+#   --vram-headroom-gb <gb>  Reserve VRAM free for OS/apps/games (skip interactive prompt)
+#   --no-serve               Stop after setup without launching the server
+#   --force                  Re-download release binaries and overwrite existing .env.qwen4
+#   --skip-dflash2           Skip DFlash 2 drafter download and use Qwen4's built-in MTP drafter
 
 set -euo pipefail
 
 REPO="raspy135/SmallTide"
 DIR="${SMALLTIDE_DIR:-$PWD/SmallTide}"
+VRAM_HEADROOM_GB="${SMALLTIDE_VRAM_HEADROOM_GB:-}"
 NO_SERVE="${SMALLTIDE_NO_SERVE:-0}"
 FORCE=0
 SKIP_DFLASH2="${SMALLTIDE_SKIP_DFLASH2:-0}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --dir)          shift; DIR="${1:?--dir requires a path}" ;;
-        --no-serve)     NO_SERVE=1 ;;
-        --force)        FORCE=1 ;;
-        --skip-dflash2) SKIP_DFLASH2=1 ;;
+        --dir)                shift; DIR="${1:?--dir requires a path}" ;;
+        --vram-headroom-gb)   shift; VRAM_HEADROOM_GB="${1:?--vram-headroom-gb requires a value in GiB}" ;;
+        --vram-headroom-gb=*) VRAM_HEADROOM_GB="${1#*=}" ;;
+        --no-serve)           NO_SERVE=1 ;;
+        --force)              FORCE=1 ;;
+        --skip-dflash2)       SKIP_DFLASH2=1 ;;
         -h|--help)
-            sed -n '2,10p' "$0"
+            sed -n '2,11p' "$0"
             exit 0
             ;;
         *) echo "[install-qwen4] unknown option: $1" >&2; exit 2 ;;
@@ -117,6 +121,7 @@ SETUP_ARGS=(setup-qwen4)
 [[ "$NO_SERVE" -eq 0 ]] && SETUP_ARGS+=(--serve)
 [[ "$FORCE" -eq 1 ]] && SETUP_ARGS+=(--force)
 [[ "$SKIP_DFLASH2" -eq 1 ]] && SETUP_ARGS+=(--skip-dflash2)
+[[ -n "$VRAM_HEADROOM_GB" ]] && SETUP_ARGS+=(--vram-headroom-gb "$VRAM_HEADROOM_GB")
 
 echo "[install-qwen4] Running SmallTide Qwen4 auto-setup..."
 exec "$DIR/smalltide.sh" "${SETUP_ARGS[@]}"

@@ -2,11 +2,12 @@
 # One-line Linux installer for SmallTide (Mistral 5 Nano, NemoChonk-Nano-95B-A7B-Preview).
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/raspy135/SmallTide/main/scripts/install-nano.sh | bash
-# Options (via `bash -s -- ...` or env vars SMALLTIDE_DIR, SMALLTIDE_NANO_MODEL_DIR, SMALLTIDE_NO_SERVE=1, SMALLTIDE_BACKEND, HF_TOKEN):
-#   --dir <path>        Install directory (default: ./SmallTide)
-#   --model-dir <path>  Where to keep the checkpoint (default: <dir>/models/NemoChonk-Nano-95B-A7B-Preview)
-#   --no-serve          Stop after setup without launching the server
-#   --force             Re-download release binaries and overwrite an existing .env.nemochonk
+# Options (via `bash -s -- ...` or env vars SMALLTIDE_DIR, SMALLTIDE_NANO_MODEL_DIR, SMALLTIDE_VRAM_HEADROOM_GB, SMALLTIDE_NO_SERVE=1, SMALLTIDE_BACKEND, HF_TOKEN):
+#   --dir <path>             Install directory (default: ./SmallTide)
+#   --model-dir <path>       Where to keep the checkpoint (default: <dir>/models/NemoChonk-Nano-95B-A7B-Preview)
+#   --vram-headroom-gb <gb>  Reserve VRAM free for OS/apps/games (skip interactive prompt)
+#   --no-serve               Stop after setup without launching the server
+#   --force                  Re-download release binaries and overwrite an existing .env.nemochonk
 # Plan ~115 GB of free disk space: ~63 GB of shards plus the packed experts_mxfp4.stide (~46 GiB).
 
 set -euo pipefail
@@ -14,17 +15,20 @@ set -euo pipefail
 REPO="raspy135/SmallTide"
 DIR="${SMALLTIDE_DIR:-$PWD/SmallTide}"
 MODEL_DIR="${SMALLTIDE_NANO_MODEL_DIR:-}"
+VRAM_HEADROOM_GB="${SMALLTIDE_VRAM_HEADROOM_GB:-}"
 NO_SERVE="${SMALLTIDE_NO_SERVE:-0}"
 FORCE=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --dir)       shift; DIR="${1:?--dir requires a path}" ;;
-        --model-dir) shift; MODEL_DIR="${1:?--model-dir requires a path}" ;;
-        --no-serve)  NO_SERVE=1 ;;
-        --force)     FORCE=1 ;;
+        --dir)                shift; DIR="${1:?--dir requires a path}" ;;
+        --model-dir)          shift; MODEL_DIR="${1:?--model-dir requires a path}" ;;
+        --vram-headroom-gb)   shift; VRAM_HEADROOM_GB="${1:?--vram-headroom-gb requires a value in GiB}" ;;
+        --vram-headroom-gb=*) VRAM_HEADROOM_GB="${1#*=}" ;;
+        --no-serve)           NO_SERVE=1 ;;
+        --force)              FORCE=1 ;;
         -h|--help)
-            sed -n '2,11p' "$0"
+            sed -n '2,12p' "$0"
             exit 0
             ;;
         *) echo "[install-nano] unknown option: $1" >&2; exit 2 ;;
@@ -149,6 +153,7 @@ SETUP_ARGS=(setup-nano)
 [[ "$NO_SERVE" -eq 0 ]] && SETUP_ARGS+=(--serve)
 [[ "$FORCE" -eq 1 ]] && SETUP_ARGS+=(--force)
 [[ -n "$MODEL_DIR" ]] && SETUP_ARGS+=(--model-dir "$MODEL_DIR")
+[[ -n "$VRAM_HEADROOM_GB" ]] && SETUP_ARGS+=(--vram-headroom-gb "$VRAM_HEADROOM_GB")
 
 echo "[install-nano] Running SmallTide Mistral 5 Nano auto-setup..."
 exec "$DIR/smalltide.sh" "${SETUP_ARGS[@]}"

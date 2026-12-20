@@ -7,6 +7,7 @@
 use crate::gpu::GpuBackend;
 use smalltide_core::ComputeBackend;
 use std::fmt::Write as _;
+use std::io::{BufRead, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,9 +59,15 @@ pub struct InklingProfile {
     pub swap_hysteresis: Option<&'static str>,
     pub resident_margin_mb: usize,
     pub resident_tail_mb: usize,
+    pub vram_headroom_mb: Option<usize>,
+    pub vram_pressure_budget_mb: Option<usize>,
 }
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+const MIB: f64 = 1024.0 * 1024.0;
+const QWEN4_ALL_EXPERTS_PLUS_SLACK_MB: usize = 17_400;
+const QWEN4_MIN_EXPERT_VRAM_MB: usize = 2_048;
+const NEMOCHONK_MIN_EXPERT_VRAM_MB: usize = 4_096;
 
 /// Reads `(total_ram_bytes, available_ram_bytes)` from the OS without external crates.
 pub fn query_system_ram() -> (u64, u64) {
@@ -208,6 +215,151 @@ pub fn probe_hardware() -> smalltide_core::Result<HardwareSpec> {
     Ok(hw)
 }
 
+/// Default VRAM headroom displayed in the interactive prompt (pressing Enter keeps the built-in
+/// auto-profile defaults untouched).
+fn default_headroom_display_gib(hw: &HardwareSpec) -> f64 {
+    let total_gib = hw.total_vram_bytes as f64 / GIB;
+    if total_gib >= 25.0 {
+        2.0
+    } else if total_gib >= 18.5 {
+        1.5
+    } else {
+        1.0
+    }
+}
+
+/// Parses user input from the interactive VRAM headroom prompt.
+/// Empty/whitespace input returns `None` (keep built-in defaults).
+/// Non-negative finite floats return `Some(gb)`. Invalid input logs a warning and returns `None`.
+fn parse_headroom_input(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => Some(v),
+        _ => {
+            eprintln!(
+                "[auto-profile] WARNING: invalid VRAM headroom {trimmed:?}; using default."
+            );
+            None
+        }
+    }
+}
+
+/// Reads an optional VRAM headroom override interactively from the terminal.
+/// On Unix, opens `/dev/tty` directly so `curl ... | bash` installers can still prompt cleanly.
+/// Returns `None` if no interactive TTY is available or if the user presses Enter.
+fn prompt_vram_headroom_gib(hw: &HardwareSpec) -> Option<f64> {
+    let default_gib = default_headroom_display_gib(hw);
+    let total_gib = hw.total_vram_bytes as f64 / GIB;
+    let usable_gib = hw.usable_vram_bytes as f64 / GIB;
+
+    #[cfg(unix)]
+    {
+        if let Ok(tty) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+        {
+            let mut writer = match tty.try_clone() {
+                Ok(w) => w,
+                Err(_) => return None,
+            };
+            let mut reader = std::io::BufReader::new(tty);
+            let _ = writeln!(
+                writer,
+                "[auto-profile] Detected GPU: {} ({total_gib:.1} GiB total, {usable_gib:.1} GiB free)",
+                hw.gpu_name
+            );
+            let _ = write!(
+                writer,
+                "[auto-profile] VRAM headroom to keep free for OS/apps/games in GiB [Enter = default ({default_gib:.1} GiB)]: "
+            );
+            let _ = writer.flush();
+            let mut line = String::new();
+            return match reader.read_line(&mut line) {
+                Ok(n) if n > 0 => parse_headroom_input(&line),
+                _ => None,
+            };
+        }
+    }
+
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
+
+    println!(
+        "[auto-profile] Detected GPU: {} ({total_gib:.1} GiB total, {usable_gib:.1} GiB free)",
+        hw.gpu_name
+    );
+    print!(
+        "[auto-profile] VRAM headroom to keep free for OS/apps/games in GiB [Enter = default ({default_gib:.1} GiB)]: "
+    );
+    let _ = std::io::stdout().flush();
+
+    let mut line = String::new();
+    match std::io::stdin().lock().read_line(&mut line) {
+        Ok(n) if n > 0 => parse_headroom_input(&line),
+        _ => None,
+    }
+}
+
+/// Applies an explicit user-requested VRAM headroom (in GiB) to a `HardwareSpec`.
+///
+/// Returns `(effective_hw, headroom_mb, pressure_budget_mb)`:
+/// - `effective_hw.usable_vram_bytes` is capped at `min(hw.usable_vram_bytes, hw.total_vram_bytes - headroom)`
+///   when `headroom_mb > 0` (leaving `hw.usable_vram_bytes` unchanged when `headroom_gb == 0`).
+/// - `headroom_mb` is `Some((headroom_gb.max(0.0) * 1024.0).round() as usize)`.
+/// - `pressure_budget_mb` is `Some(total_vram_mb.saturating_sub(headroom_mb))` when `headroom_mb > 0`
+///   and the GPU is not DGX Spark unified memory, else `None`.
+pub fn apply_vram_headroom(
+    hw: &HardwareSpec,
+    headroom_gb: f64,
+) -> (HardwareSpec, Option<usize>, Option<usize>) {
+    let clamped_gb = if headroom_gb.is_finite() {
+        headroom_gb.max(0.0)
+    } else {
+        0.0
+    };
+    let headroom_mb = (clamped_gb * 1024.0).round() as usize;
+    let total_vram_mb = (hw.total_vram_bytes as f64 / MIB).floor() as usize;
+    let mut effective_hw = hw.clone();
+    if headroom_mb > 0 {
+        let target_headroom_bytes = (headroom_mb as u64) * 1024 * 1024;
+        effective_hw.usable_vram_bytes = hw
+            .total_vram_bytes
+            .saturating_sub(target_headroom_bytes)
+            .min(hw.usable_vram_bytes);
+    }
+    let pressure_budget_mb = if headroom_mb > 0 && !is_dgx_spark(hw) {
+        Some(total_vram_mb.saturating_sub(headroom_mb))
+    } else {
+        None
+    };
+    (effective_hw, Some(headroom_mb), pressure_budget_mb)
+}
+
+fn write_headroom_env(
+    s: &mut String,
+    headroom_mb: Option<usize>,
+    pressure_budget_mb: Option<usize>,
+) {
+    if let Some(mb) = headroom_mb {
+        if let Some(budget_mb) = pressure_budget_mb {
+            let gb = mb as f64 / 1024.0;
+            let _ = writeln!(
+                s,
+                "# Reserve ~{gb:.1} GiB VRAM free for OS/apps/games via Elastic VRAM."
+            );
+            let _ = writeln!(s, "SMALLTIDE_VRAM_HEADROOM_MB={mb}");
+            let _ = writeln!(s, "SMALLTIDE_VRAM_PRESSURE_BUDGET_MB={budget_mb}");
+        } else {
+            let _ = writeln!(s, "SMALLTIDE_VRAM_HEADROOM_MB={mb}");
+        }
+    }
+}
+
 fn safe_ram_gb(avail_ram_gib: f64, reserve_gib: f64, min_gb: usize, max_gb: usize) -> usize {
     let budget = (avail_ram_gib - reserve_gib).floor();
     if budget <= min_gb as f64 {
@@ -249,6 +401,8 @@ pub fn plan_inkling_profile(hw: &HardwareSpec, model_dir: String, stock: bool) -
             swap_hysteresis: None,
             resident_margin_mb: 768,
             resident_tail_mb: 512,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else if usable_gib >= 40.0 {
         let max_ctx = if usable_gib >= 64.0 { 524_288 } else { 262_144 };
@@ -276,6 +430,8 @@ pub fn plan_inkling_profile(hw: &HardwareSpec, model_dir: String, stock: bool) -
             swap_hysteresis: None,
             resident_margin_mb: 768,
             resident_tail_mb: 512,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else if usable_gib >= 25.0 {
         let prefill_chunk = if is_cuda {
@@ -306,6 +462,8 @@ pub fn plan_inkling_profile(hw: &HardwareSpec, model_dir: String, stock: bool) -
             swap_hysteresis: None,
             resident_margin_mb: 768,
             resident_tail_mb: 512,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else if usable_gib >= 18.5 {
         let dense_fmt = if usable_gib >= 21.5 { "bf16" } else { "fp8" };
@@ -336,6 +494,8 @@ pub fn plan_inkling_profile(hw: &HardwareSpec, model_dir: String, stock: bool) -
             swap_hysteresis: None,
             resident_margin_mb: 768,
             resident_tail_mb: 512,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else if usable_gib >= 13.7 {
         let prefill_chunk = if !is_cuda && usable_gib >= 14.3 { 1024 } else { 512 };
@@ -373,6 +533,8 @@ pub fn plan_inkling_profile(hw: &HardwareSpec, model_dir: String, stock: bool) -
             swap_hysteresis: None,
             resident_margin_mb: 768,
             resident_tail_mb: 512,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else if usable_gib >= 11.5 {
         let lanes = if usable_gib >= 12.5 { 4 } else { 2 };
@@ -408,6 +570,8 @@ pub fn plan_inkling_profile(hw: &HardwareSpec, model_dir: String, stock: bool) -
             swap_hysteresis: Some("1.05"),
             resident_margin_mb: 768,
             resident_tail_mb: 512,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else {
         // 10-12 GB GPU class (~8.5-11.4 GiB usable VRAM): lean 1-lane + 16K->128K elastic k8v4 KV
@@ -445,8 +609,29 @@ pub fn plan_inkling_profile(hw: &HardwareSpec, model_dir: String, stock: bool) -
             swap_hysteresis: Some("1.05"),
             resident_margin_mb: 512,
             resident_tail_mb: 256,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     }
+}
+
+pub fn plan_inkling_profile_with_headroom(
+    hw: &HardwareSpec,
+    model_dir: String,
+    stock: bool,
+    headroom_gb: Option<f64>,
+) -> InklingProfile {
+    let Some(gb) = headroom_gb else {
+        return plan_inkling_profile(hw, model_dir, stock);
+    };
+    let (effective_hw, headroom_mb, pressure_budget_mb) = apply_vram_headroom(hw, gb);
+    let mut profile = plan_inkling_profile(&effective_hw, model_dir, stock);
+    if let Some(mb) = headroom_mb.filter(|&m| m > 0) {
+        profile.resident_margin_mb = profile.resident_margin_mb.max(mb);
+    }
+    profile.vram_headroom_mb = headroom_mb;
+    profile.vram_pressure_budget_mb = pressure_budget_mb;
+    profile
 }
 
 pub fn render_dotenv(hw: &HardwareSpec, p: &InklingProfile) -> String {
@@ -496,6 +681,7 @@ pub fn render_dotenv(hw: &HardwareSpec, p: &InklingProfile) -> String {
     let _ = writeln!(s, "SMALLTIDE_RESIDENT_MARGIN_MB={}", p.resident_margin_mb);
     let _ = writeln!(s, "SMALLTIDE_RESIDENT_TAIL_MB={}", p.resident_tail_mb);
     let _ = writeln!(s, "SMALLTIDE_RAM_GB={}", p.ram_gb);
+    write_headroom_env(&mut s, p.vram_headroom_mb, p.vram_pressure_budget_mb);
     let _ = writeln!(s);
     let _ = writeln!(s, "# --- Inline miss rescue & swap tuning ---------------------------------------------------------");
     let _ = writeln!(s, "SMALLTIDE_RESCUE_MODE=threshold");
@@ -561,6 +747,8 @@ pub struct Qwen4Profile {
     pub expert_vram_mb: usize,
     pub expert_ram_mb: usize,
     pub ple_ram_mb: usize,
+    pub vram_headroom_mb: Option<usize>,
+    pub vram_pressure_budget_mb: Option<usize>,
 }
 
 /// Pure profile planner: maps detected GPU/VRAM/RAM to the best Qwen4-35B-A3B-NVFP4 settings.
@@ -597,6 +785,8 @@ pub fn plan_qwen4_profile(
             expert_vram_mb: 0,
             expert_ram_mb: 0,
             ple_ram_mb: 1024,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else if usable_gib >= 40.0 {
         let max_seq = if usable_gib >= 56.0 { 1_048_576 } else { 524_288 };
@@ -628,6 +818,8 @@ pub fn plan_qwen4_profile(
             expert_vram_mb: 0,
             expert_ram_mb: 0,
             ple_ram_mb: 1024,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else if usable_gib >= 25.0 {
         let ram_mb = safe_ram_gb(avail_ram_gib, 4.0, 2, 4) * 1024;
@@ -653,6 +845,8 @@ pub fn plan_qwen4_profile(
             expert_vram_mb: 0,
             expert_ram_mb: ram_mb,
             ple_ram_mb: 512,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else if usable_gib >= 19.0 {
         // When 100% of experts fit in VRAM (`overflow == 0`), Tier-1 RAM allocates 0 bytes.
@@ -686,6 +880,8 @@ pub fn plan_qwen4_profile(
             expert_vram_mb: 0,
             expert_ram_mb: ram_mb,
             ple_ram_mb: 256,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else if usable_gib >= 13.8 {
         // 16 GB headless: ~14.0 GiB real VRAM with elastic 32K->256K QSA KV + 10400 MB expert pool (~60% VRAM!).
@@ -722,6 +918,8 @@ pub fn plan_qwen4_profile(
             expert_vram_mb: 10_400,
             expert_ram_mb,
             ple_ram_mb: if avail_ram_gib >= 16.0 { 512 } else { 64 },
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else if usable_gib >= 12.0 && hw.total_vram_bytes > (13.0 * GIB) as u64 {
         // 16 GB monitor-attached: ~12.9 GiB real VRAM with elastic 32K->256K QSA KV (1 lane) + 9400 MB expert pool.
@@ -759,6 +957,8 @@ pub fn plan_qwen4_profile(
             expert_vram_mb,
             expert_ram_mb,
             ple_ram_mb: if avail_ram_gib >= 16.0 { 512 } else { 64 },
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else {
         // 12 GB GPU class (RTX 3060 12GB / 4070 / 4070 Ti / 5070 / RX 6700 XT, ~10-11.5 GiB usable VRAM):
@@ -797,8 +997,49 @@ pub fn plan_qwen4_profile(
             expert_vram_mb,
             expert_ram_mb,
             ple_ram_mb: if avail_ram_gib >= 16.0 { 256 } else { 64 },
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     }
+}
+
+pub fn plan_qwen4_profile_with_headroom(
+    hw: &HardwareSpec,
+    model_dir: String,
+    dflash2_dir: String,
+    skip_dflash2: bool,
+    headroom_gb: Option<f64>,
+) -> Qwen4Profile {
+    let Some(gb) = headroom_gb else {
+        return plan_qwen4_profile(hw, model_dir, dflash2_dir, skip_dflash2);
+    };
+    let (effective_hw, headroom_mb, pressure_budget_mb) = apply_vram_headroom(hw, gb);
+    let mut profile = plan_qwen4_profile(&effective_hw, model_dir, dflash2_dir, skip_dflash2);
+    if !is_dgx_spark(hw) && headroom_mb.is_some_and(|m| m > 0) {
+        let eff_usable_gib = effective_hw.usable_vram_bytes as f64 / GIB;
+        let max_expert_mb = (((eff_usable_gib - 3.9).max(0.0) * 1024.0) as usize / 100 * 100)
+            .max(QWEN4_MIN_EXPERT_VRAM_MB);
+        if profile.expert_vram_mb > 0 {
+            profile.expert_vram_mb = profile
+                .expert_vram_mb
+                .min(max_expert_mb)
+                .max(QWEN4_MIN_EXPERT_VRAM_MB);
+        } else if max_expert_mb < QWEN4_ALL_EXPERTS_PLUS_SLACK_MB {
+            profile.expert_vram_mb = max_expert_mb;
+        }
+        if profile.expert_vram_mb > 0 {
+            let avail_ram_gib = hw.avail_ram_bytes as f64 / GIB;
+            let target_ram_mb = if avail_ram_gib >= 22.0 {
+                18_432
+            } else {
+                safe_ram_gb(avail_ram_gib, 4.0, 4, 18) * 1024
+            };
+            profile.expert_ram_mb = profile.expert_ram_mb.max(target_ram_mb);
+        }
+    }
+    profile.vram_headroom_mb = headroom_mb;
+    profile.vram_pressure_budget_mb = pressure_budget_mb;
+    profile
 }
 
 pub fn render_qwen4_dotenv(hw: &HardwareSpec, p: &Qwen4Profile) -> String {
@@ -846,6 +1087,7 @@ pub fn render_qwen4_dotenv(hw: &HardwareSpec, p: &Qwen4Profile) -> String {
     let _ = writeln!(s, "SMALLTIDE_EXPERT_VRAM_MB={}", p.expert_vram_mb);
     let _ = writeln!(s, "SMALLTIDE_EXPERT_RAM_MB={}", p.expert_ram_mb);
     let _ = writeln!(s, "SMALLTIDE_PLE_RAM_MB={}", p.ple_ram_mb);
+    write_headroom_env(&mut s, p.vram_headroom_mb, p.vram_pressure_budget_mb);
     if is_dgx_spark(hw) {
         let _ = writeln!(s, "# Avoid false OS pressure evictions from Linux reclaimable page cache on GB10 unified memory.");
         let _ = writeln!(s, "SMALLTIDE_VRAM_PRESSURE=0");
@@ -880,6 +1122,8 @@ pub struct NemoChonkProfile {
     pub expert_ram_mb: usize,
     pub prefix_cache_mib: usize,
     pub prefix_cache_convs: usize,
+    pub vram_headroom_mb: Option<usize>,
+    pub vram_pressure_budget_mb: Option<usize>,
 }
 
 /// All 14,848 MXFP4 routed-expert slots (`29 x 512`, ~3.19 MiB each = 47,390 MiB) plus ~1.7 GiB
@@ -934,6 +1178,8 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
             expert_ram_mb: 0,
             prefix_cache_mib: 4096,
             prefix_cache_convs: 8,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else if usable_vram_gib >= 60.0 {
         // ~51.3 GiB at start (FP8 trunk + all experts + 64K KV + scratch). Native 1M context per lane
@@ -959,6 +1205,8 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
             expert_ram_mb: 0,
             prefix_cache_mib: 4096,
             prefix_cache_convs: 8,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else if usable_vram_gib >= 25.0 {
         // 32 GB tier (RTX 5090 / RTX PRO 5000 / Radeon AI PRO R9700): cap expert VRAM to leave
@@ -976,18 +1224,24 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
             },
             backend: hw.backend,
             model_dir,
-            mtp_depth: if full_ram { 2 } else { 1 },
-            mtp_draft_vocab: 65_536,
+            mtp_depth: if full_ram {
+                if hw.backend == BackendKind::Cuda { 3 } else { 2 }
+            } else {
+                1
+            },
+            mtp_draft_vocab: 32_768,
             dense_prec: "fp8",
             max_seq: 131_072,
             kv_initial_tokens: 32_768,
             kv_elastic: true,
             lanes: 2,
-            prefill_chunk: 512,
+            prefill_chunk: if hw.backend == BackendKind::Cuda { 1024 } else { 512 },
             expert_vram_mb,
             expert_ram_mb,
             prefix_cache_mib: if avail_ram_gib >= 32.0 { 1024 } else { 256 },
             prefix_cache_convs: 4,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else if usable_vram_gib >= 18.5 {
         // 24 GB tier (RTX 4090 / 3090 / 3090 Ti / RTX PRO 4000 / RX 7900 XTX): explicit cap
@@ -1005,8 +1259,12 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
             },
             backend: hw.backend,
             model_dir,
-            mtp_depth: if full_ram { 2 } else { 1 },
-            mtp_draft_vocab: 65_536,
+            mtp_depth: if full_ram {
+                if hw.backend == BackendKind::Cuda { 3 } else { 2 }
+            } else {
+                1
+            },
+            mtp_draft_vocab: 32_768,
             dense_prec: "fp8",
             max_seq: 131_072,
             kv_initial_tokens: 16_384,
@@ -1017,6 +1275,8 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
             expert_ram_mb,
             prefix_cache_mib: if avail_ram_gib >= 32.0 { 512 } else { 256 },
             prefix_cache_convs: 2,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else if usable_vram_gib >= 13.8 {
         // 16 GB headless / secondary GPU: ~10.25 GiB (~22%) of experts in VRAM. The explicit pager
@@ -1043,6 +1303,8 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
             expert_ram_mb,
             prefix_cache_mib: 256,
             prefix_cache_convs: 2,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     } else {
         // 16 GB monitor-attached / tight VRAM: fixed ~4.55 GiB + 5-8.5 GiB of prior-pinned experts,
@@ -1071,8 +1333,47 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
             expert_ram_mb,
             prefix_cache_mib: 128,
             prefix_cache_convs: 1,
+            vram_headroom_mb: None,
+            vram_pressure_budget_mb: None,
         }
     }
+}
+
+pub fn plan_nemochonk_profile_with_headroom(
+    hw: &HardwareSpec,
+    model_dir: String,
+    headroom_gb: Option<f64>,
+) -> NemoChonkProfile {
+    let Some(gb) = headroom_gb else {
+        return plan_nemochonk_profile(hw, model_dir);
+    };
+    let (effective_hw, headroom_mb, pressure_budget_mb) = apply_vram_headroom(hw, gb);
+    let mut profile = plan_nemochonk_profile(&effective_hw, model_dir);
+    if !is_dgx_spark(hw) && headroom_mb.is_some_and(|m| m > 0) && profile.expert_vram_mb > 0 {
+        let eff_usable_gib = effective_hw.usable_vram_bytes as f64 / GIB;
+        let eff_usable_mb = (eff_usable_gib * 1024.0) as usize;
+        let reserve_mb = if eff_usable_gib >= 25.0 {
+            NEMOCHONK_32GB_RESERVE_MB
+        } else if eff_usable_gib >= 18.5 {
+            NEMOCHONK_24GB_RESERVE_MB
+        } else {
+            NEMOCHONK_TIGHT_RESERVE_MB
+        };
+        let cap_mb = eff_usable_mb
+            .saturating_sub(reserve_mb)
+            .max(NEMOCHONK_MIN_EXPERT_VRAM_MB);
+        profile.expert_vram_mb = profile
+            .expert_vram_mb
+            .min(cap_mb)
+            .max(NEMOCHONK_MIN_EXPERT_VRAM_MB);
+        // Re-run Tier-1 RAM sizing so displaced experts automatically shift into RAM.
+        let max_safe_ram_mb = ((hw.avail_ram_bytes as f64 / GIB - 4.5).max(4.0) * 1024.0) as usize;
+        let need_ram_mb = NEMOCHONK_ALL_EXPERTS_PLUS_SLACK_MB.saturating_sub(profile.expert_vram_mb);
+        profile.expert_ram_mb = need_ram_mb.min(max_safe_ram_mb);
+    }
+    profile.vram_headroom_mb = headroom_mb;
+    profile.vram_pressure_budget_mb = pressure_budget_mb;
+    profile
 }
 
 pub fn render_nemochonk_dotenv(hw: &HardwareSpec, p: &NemoChonkProfile) -> String {
@@ -1110,6 +1411,7 @@ pub fn render_nemochonk_dotenv(hw: &HardwareSpec, p: &NemoChonkProfile) -> Strin
     let _ = writeln!(s, "SMALLTIDE_PREFIX_CACHE=1");
     let _ = writeln!(s, "SMALLTIDE_PREFIX_CACHE_MIB={}", p.prefix_cache_mib);
     let _ = writeln!(s, "SMALLTIDE_PREFIX_CACHE_CONVS={}", p.prefix_cache_convs);
+    write_headroom_env(&mut s, p.vram_headroom_mb, p.vram_pressure_budget_mb);
     if is_dgx_spark(hw) {
         let _ = writeln!(s, "SMALLTIDE_VRAM_PRESSURE=0");
     }
@@ -1134,10 +1436,36 @@ pub fn run_auto_profile(args: &[String]) {
     let mut skip_dflash2 = false;
     let mut model_dir: Option<String> = None;
     let mut dflash2_dir: Option<String> = None;
+    let mut vram_headroom_gb: Option<f64> = None;
+    let mut prompt_headroom = false;
+    let mut non_interactive = false;
 
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--vram-headroom-gb=") {
+            match val.trim().parse::<f64>() {
+                Ok(v) if v.is_finite() && v >= 0.0 => vram_headroom_gb = Some(v),
+                _ => {
+                    eprintln!("error: --vram-headroom-gb requires a non-negative number (got {val:?})");
+                    std::process::exit(2);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--vram-headroom-mb=") {
+            match val.trim().parse::<usize>() {
+                Ok(mb) => vram_headroom_gb = Some(mb as f64 / 1024.0),
+                Err(_) => {
+                    eprintln!("error: --vram-headroom-mb requires a non-negative integer (got {val:?})");
+                    std::process::exit(2);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        match arg {
             "--out" | "-o" => {
                 i += 1;
                 let Some(p) = args.get(i) else {
@@ -1149,6 +1477,36 @@ pub fn run_auto_profile(args: &[String]) {
             "--force" | "-f" => force = true,
             "--dry-run" => dry_run = true,
             "--stock" => stock = true,
+            "--prompt-headroom" => prompt_headroom = true,
+            "--non-interactive" | "--no-prompt" | "-y" | "--yes" => non_interactive = true,
+            "--vram-headroom-gb" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --vram-headroom-gb requires a value in GiB");
+                    std::process::exit(2);
+                };
+                match val.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 => vram_headroom_gb = Some(v),
+                    _ => {
+                        eprintln!("error: --vram-headroom-gb requires a non-negative number (got {val:?})");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--vram-headroom-mb" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --vram-headroom-mb requires a value in MiB");
+                    std::process::exit(2);
+                };
+                match val.trim().parse::<usize>() {
+                    Ok(mb) => vram_headroom_gb = Some(mb as f64 / 1024.0),
+                    Err(_) => {
+                        eprintln!("error: --vram-headroom-mb requires a non-negative integer (got {val:?})");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--qwen4" => {
                 qwen4 = true;
                 nemochonk = false;
@@ -1200,7 +1558,7 @@ pub fn run_auto_profile(args: &[String]) {
                 dflash2_dir = Some(d.clone());
             }
             "--help" | "-h" => {
-                println!("Usage: smalltide-cli auto-profile [--qwen4 | --nemochonk | --engine inkling2|qwen4|nemochonk] [--out <path>] [--force] [--dry-run] [--stock] [--skip-dflash2] [--model-dir <dir>] [--dflash2-dir <dir>]");
+                println!("Usage: smalltide-cli auto-profile [--qwen4 | --nemochonk | --engine inkling2|qwen4|nemochonk] [--out <path>] [--force] [--dry-run] [--stock] [--skip-dflash2] [--model-dir <dir>] [--dflash2-dir <dir>] [--vram-headroom-gb <float> | --vram-headroom-mb <mb>] [--prompt-headroom] [--non-interactive | -y]");
                 println!("Probes the GPU, remaining resident VRAM, and available host RAM, then generates an optimal .env for Inkling-2-Mini, Qwen4-35B-A3B-NVFP4, or Mistral 5 Nano (--nemochonk, writes .env.nemochonk).");
                 return;
             }
@@ -1230,6 +1588,15 @@ pub fn run_auto_profile(args: &[String]) {
         }
     };
 
+    if vram_headroom_gb.is_none() {
+        if let Ok(raw) = std::env::var("SMALLTIDE_VRAM_HEADROOM_GB") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                vram_headroom_gb = parse_headroom_input(trimmed);
+            }
+        }
+    }
+
     let usable_gib = hw.usable_vram_bytes as f64 / GIB;
     if usable_gib < 10.0 {
         eprintln!(
@@ -1240,6 +1607,16 @@ pub fn run_auto_profile(args: &[String]) {
         );
     }
 
+    let will_write = !dry_run && (!Path::new(&out_path).exists() || force);
+    if prompt_headroom
+        && !non_interactive
+        && vram_headroom_gb.is_none()
+        && will_write
+        && !is_dgx_spark(&hw)
+    {
+        vram_headroom_gb = prompt_vram_headroom_gib(&hw);
+    }
+
     let (backend_str, tier_label, content) = if nemochonk {
         let resolved_model_dir = model_dir.unwrap_or_else(|| {
             std::env::var("SMALLTIDE_MODEL_DIR")
@@ -1247,7 +1624,7 @@ pub fn run_auto_profile(args: &[String]) {
                 .filter(|s| s.to_ascii_lowercase().contains("nemochonk") || s.to_ascii_lowercase().contains("mistral"))
                 .unwrap_or_else(|| "models/NemoChonk-Nano-95B-A7B-Preview".to_string())
         });
-        let profile = plan_nemochonk_profile(&hw, resolved_model_dir);
+        let profile = plan_nemochonk_profile_with_headroom(&hw, resolved_model_dir, vram_headroom_gb);
         let content = render_nemochonk_dotenv(&hw, &profile);
         (profile.backend.as_str(), profile.tier_label, content)
     } else if qwen4 {
@@ -1262,7 +1639,13 @@ pub fn run_auto_profile(args: &[String]) {
                 .filter(|s| !s.trim().is_empty()),
             stock,
         );
-        let profile = plan_qwen4_profile(&hw, resolved_model_dir, resolved_dflash2_dir, skip_dflash2);
+        let profile = plan_qwen4_profile_with_headroom(
+            &hw,
+            resolved_model_dir,
+            resolved_dflash2_dir,
+            skip_dflash2,
+            vram_headroom_gb,
+        );
         let content = render_qwen4_dotenv(&hw, &profile);
         (profile.backend.as_str(), profile.tier_label, content)
     } else {
@@ -1273,7 +1656,7 @@ pub fn run_auto_profile(args: &[String]) {
                 "models/Inkling-2-Mini-Unbound-noloop".to_string()
             }
         });
-        let profile = plan_inkling_profile(&hw, resolved_model_dir, stock);
+        let profile = plan_inkling_profile_with_headroom(&hw, resolved_model_dir, stock, vram_headroom_gb);
         let content = render_dotenv(&hw, &profile);
         (profile.backend.as_str(), profile.tier_label, content)
     };
@@ -1287,6 +1670,11 @@ pub fn run_auto_profile(args: &[String]) {
         hw.avail_ram_bytes as f64 / GIB,
         hw.total_ram_bytes as f64 / GIB,
     );
+    if let Some(gb) = vram_headroom_gb {
+        if !is_dgx_spark(&hw) {
+            println!("[auto-profile] VRAM headroom target: {gb:.1} GiB free for OS/apps/games");
+        }
+    }
     println!("[auto-profile] Selected tier: {}", tier_label);
 
     if dry_run {
@@ -1744,8 +2132,9 @@ mod tests {
         assert_eq!(p32.max_seq, 131_072);
         assert_eq!(p32.kv_initial_tokens, 32_768);
         assert_eq!(p32.lanes, 2);
-        assert_eq!(p32.mtp_depth, 2);
-        assert_eq!(p32.mtp_draft_vocab, 65_536);
+        assert_eq!(p32.prefill_chunk, 1024);
+        assert_eq!(p32.mtp_depth, 3);
+        assert_eq!(p32.mtp_draft_vocab, 32_768);
 
         // 24 GB RTX 4090 + 64 GB RAM.
         let p24 = plan_nemochonk_profile(&nemo_hw("NVIDIA GeForce RTX 4090", 24.0, 22.75, 64.0, 50.0), model.clone());
@@ -1757,7 +2146,8 @@ mod tests {
         assert_eq!(p24.kv_initial_tokens, 16_384);
         assert_eq!(p24.lanes, 1);
         assert_eq!(p24.prefill_chunk, 512);
-        assert_eq!(p24.mtp_depth, 2);
+        assert_eq!(p24.mtp_depth, 3);
+        assert_eq!(p24.mtp_draft_vocab, 32_768);
 
         // 24 GB with 32 GB RAM: limited DRAM drops MTP depth to 1.
         let p24l = plan_nemochonk_profile(&nemo_hw("NVIDIA GeForce RTX 3090", 24.0, 22.75, 32.0, 20.0), model.clone());
@@ -1804,5 +2194,149 @@ mod tests {
         // Very tight VRAM clamps to the 5 GiB expert floor.
         let p_tiny = plan_nemochonk_profile(&nemo_hw("NVIDIA GeForce RTX 4060 Ti", 16.0, 9.0, 32.0, 20.0), model);
         assert_eq!(p_tiny.expert_vram_mb, 5_120);
+    }
+
+    #[test]
+    fn parses_vram_headroom_user_input() {
+        assert_eq!(parse_headroom_input(""), None);
+        assert_eq!(parse_headroom_input("   \r\n"), None);
+        assert_eq!(parse_headroom_input("4"), Some(4.0));
+        assert_eq!(parse_headroom_input("3.5\n"), Some(3.5));
+        assert_eq!(parse_headroom_input("0"), Some(0.0));
+        assert_eq!(parse_headroom_input("-2"), None);
+        assert_eq!(parse_headroom_input("NaN"), None);
+        assert_eq!(parse_headroom_input("inf"), None);
+        assert_eq!(parse_headroom_input("abc"), None);
+    }
+
+    #[test]
+    fn default_headroom_display_matches_gpu_tiers() {
+        assert_eq!(
+            default_headroom_display_gib(&nemo_hw("RTX 5090", 32.0, 30.0, 64.0, 48.0)),
+            2.0
+        );
+        assert_eq!(
+            default_headroom_display_gib(&nemo_hw("RTX PRO 6000", 96.0, 90.0, 128.0, 100.0)),
+            2.0
+        );
+        assert_eq!(
+            default_headroom_display_gib(&nemo_hw("RTX 4090", 24.0, 22.0, 64.0, 48.0)),
+            1.5
+        );
+        assert_eq!(
+            default_headroom_display_gib(&nemo_hw("RTX 5080", 16.0, 14.5, 32.0, 22.0)),
+            1.0
+        );
+    }
+
+    #[test]
+    fn apply_vram_headroom_respects_bounds_and_spark() {
+        let hw32 = nemo_hw("NVIDIA GeForce RTX 5090", 32.0, 30.5, 64.0, 48.0);
+        let (eff, mb, budget) = apply_vram_headroom(&hw32, 6.0);
+        assert_eq!(mb, Some(6_144));
+        assert_eq!(budget, Some(26_624));
+        assert_eq!(eff.usable_vram_bytes, gb(26.0));
+
+        // Zero headroom leaves usable VRAM untouched and omits pressure budget override.
+        let (eff0, mb0, budget0) = apply_vram_headroom(&hw32, 0.0);
+        assert_eq!(mb0, Some(0));
+        assert_eq!(budget0, None);
+        assert_eq!(eff0.usable_vram_bytes, hw32.usable_vram_bytes);
+
+        // DGX Spark unified memory never emits a pressure budget override.
+        let spark = nemo_hw("NVIDIA GB10", 128.0, 110.0, 128.0, 110.0);
+        let (_, mb_s, budget_s) = apply_vram_headroom(&spark, 4.0);
+        assert_eq!(mb_s, Some(4_096));
+        assert_eq!(budget_s, None);
+    }
+
+    #[test]
+    fn vram_headroom_shifts_experts_and_renders_dotenv() {
+        let nemo_model = "models/NemoChonk-Nano-95B-A7B-Preview".to_string();
+        let hw32 = nemo_hw("NVIDIA GeForce RTX 5090", 32.0, 30.5, 64.0, 48.0);
+
+        // Default (None) matches legacy plan verbatim and omits headroom overrides.
+        let base_nemo = plan_nemochonk_profile(&hw32, nemo_model.clone());
+        let none_nemo = plan_nemochonk_profile_with_headroom(&hw32, nemo_model.clone(), None);
+        assert_eq!(none_nemo.expert_vram_mb, base_nemo.expert_vram_mb);
+        assert_eq!(none_nemo.expert_ram_mb, base_nemo.expert_ram_mb);
+        assert_eq!(none_nemo.vram_headroom_mb, None);
+        let none_env = render_nemochonk_dotenv(&hw32, &none_nemo);
+        assert!(!none_env.contains("SMALLTIDE_VRAM_HEADROOM_MB="));
+        assert!(!none_env.contains("SMALLTIDE_VRAM_PRESSURE_BUDGET_MB="));
+
+        // 6.0 GiB headroom on 32 GB GPU reduces expert_vram_mb and shifts displaced experts to RAM.
+        let p32_hr = plan_nemochonk_profile_with_headroom(&hw32, nemo_model.clone(), Some(6.0));
+        assert!(
+            p32_hr.expert_vram_mb < base_nemo.expert_vram_mb,
+            "expected {} < {}",
+            p32_hr.expert_vram_mb,
+            base_nemo.expert_vram_mb
+        );
+        assert!(
+            p32_hr.expert_ram_mb > base_nemo.expert_ram_mb,
+            "expected {} > {}",
+            p32_hr.expert_ram_mb,
+            base_nemo.expert_ram_mb
+        );
+        assert_eq!(p32_hr.expert_vram_mb, 26_624 - NEMOCHONK_32GB_RESERVE_MB);
+        assert_eq!(
+            p32_hr.expert_ram_mb,
+            NEMOCHONK_ALL_EXPERTS_PLUS_SLACK_MB - p32_hr.expert_vram_mb
+        );
+        let env32_hr = render_nemochonk_dotenv(&hw32, &p32_hr);
+        assert!(env32_hr.contains("SMALLTIDE_VRAM_HEADROOM_MB=6144\n"));
+        assert!(env32_hr.contains("SMALLTIDE_VRAM_PRESSURE_BUDGET_MB=26624\n"));
+        assert!(env32_hr.contains("Elastic VRAM"));
+
+        // 4.0 GiB headroom on 24 GB GPU and 2.0 GiB on 16 GB GPU stay above safe minimums.
+        let hw24 = nemo_hw("NVIDIA GeForce RTX 4090", 24.0, 22.75, 64.0, 50.0);
+        let p24_base = plan_nemochonk_profile(&hw24, nemo_model.clone());
+        let p24_hr = plan_nemochonk_profile_with_headroom(&hw24, nemo_model.clone(), Some(4.0));
+        assert!(p24_hr.expert_vram_mb < p24_base.expert_vram_mb);
+        assert!(p24_hr.expert_ram_mb > p24_base.expert_ram_mb);
+        assert!(p24_hr.expert_vram_mb >= NEMOCHONK_MIN_EXPERT_VRAM_MB);
+        let env24_hr = render_nemochonk_dotenv(&hw24, &p24_hr);
+        assert!(env24_hr.contains("SMALLTIDE_VRAM_HEADROOM_MB=4096\n"));
+        assert!(env24_hr.contains("SMALLTIDE_VRAM_PRESSURE_BUDGET_MB=20480\n"));
+
+        let hw16 = nemo_hw("NVIDIA GeForce RTX 5080", 16.0, 15.25, 64.0, 50.0);
+        let p16_base = plan_nemochonk_profile(&hw16, nemo_model.clone());
+        let p16_hr = plan_nemochonk_profile_with_headroom(&hw16, nemo_model.clone(), Some(2.0));
+        assert!(p16_hr.expert_vram_mb < p16_base.expert_vram_mb);
+        assert!(p16_hr.expert_ram_mb > p16_base.expert_ram_mb);
+        assert!(p16_hr.expert_vram_mb >= NEMOCHONK_MIN_EXPERT_VRAM_MB);
+        let env16_hr = render_nemochonk_dotenv(&hw16, &p16_hr);
+        assert!(env16_hr.contains("SMALLTIDE_VRAM_HEADROOM_MB=2048\n"));
+        assert!(env16_hr.contains("SMALLTIDE_VRAM_PRESSURE_BUDGET_MB=14336\n"));
+
+        // Extreme headroom on 16 GB GPU clamps safely at 4096 MiB floor.
+        let p16_extreme = plan_nemochonk_profile_with_headroom(&hw16, nemo_model, Some(8.0));
+        assert_eq!(p16_extreme.expert_vram_mb, NEMOCHONK_MIN_EXPERT_VRAM_MB);
+
+        // Qwen4: 4.0 GiB headroom on 24 GB GPU caps expert pool and keeps Tier-1 RAM spill active.
+        let q_model = "models/Qwen4-35B-A3B-NVFP4".to_string();
+        let q_df = "models/Qwen4-35B-A3B-Dflash2".to_string();
+        let pq24 = plan_qwen4_profile_with_headroom(&hw24, q_model.clone(), q_df.clone(), false, Some(4.0));
+        assert!(pq24.expert_vram_mb >= QWEN4_MIN_EXPERT_VRAM_MB && pq24.expert_vram_mb <= 16_500);
+        assert_eq!(pq24.expert_ram_mb, 18_432);
+        let qenv24 = render_qwen4_dotenv(&hw24, &pq24);
+        assert!(qenv24.contains("SMALLTIDE_VRAM_HEADROOM_MB=4096\n"));
+        assert!(qenv24.contains("SMALLTIDE_VRAM_PRESSURE_BUDGET_MB=20480\n"));
+
+        let pq16 = plan_qwen4_profile_with_headroom(&hw16, q_model, q_df, false, Some(2.0));
+        assert!(pq16.expert_vram_mb >= QWEN4_MIN_EXPERT_VRAM_MB && pq16.expert_vram_mb < 10_400);
+        let qenv16 = render_qwen4_dotenv(&hw16, &pq16);
+        assert!(qenv16.contains("SMALLTIDE_VRAM_HEADROOM_MB=2048\n"));
+        assert!(qenv16.contains("SMALLTIDE_VRAM_PRESSURE_BUDGET_MB=14336\n"));
+
+        // Inkling: resident_margin_mb grows to requested headroom and emits pressure budget override.
+        let ink_model = "models/Inkling-2-Mini-Unbound-noloop".to_string();
+        let pi24 = plan_inkling_profile_with_headroom(&hw24, ink_model, false, Some(4.0));
+        assert_eq!(pi24.resident_margin_mb, 4_096);
+        let ienv24 = render_dotenv(&hw24, &pi24);
+        assert!(ienv24.contains("SMALLTIDE_RESIDENT_MARGIN_MB=4096\n"));
+        assert!(ienv24.contains("SMALLTIDE_VRAM_HEADROOM_MB=4096\n"));
+        assert!(ienv24.contains("SMALLTIDE_VRAM_PRESSURE_BUDGET_MB=20480\n"));
     }
 }

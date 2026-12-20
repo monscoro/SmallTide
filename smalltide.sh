@@ -93,10 +93,10 @@ SmallTide - Adaptive native-weight MoE inference for Qwen4-35B-A3B & Inkling-2-M
 Usage: ./smalltide.sh <command> [args...]
 
 Commands:
-  setup [--serve] [--force] [--stock] [--hf-token TOKEN]      Auto-detect GPU/VRAM/RAM -> .env, download Inkling-2-Mini, pack experts.stide
-  setup-qwen4 [--serve] [--force] [--stock] [--skip-dflash2] [--hf-token TOKEN] Auto-detect GPU/VRAM/RAM -> .env.qwen4, download Qwen4-35B-A3B-Unbound-NVFP4 (+ DFlash 2)
-  setup-nano [--serve] [--force] [--repack] [--model-dir DIR] [--hf-token TOKEN] Auto-detect GPU/VRAM/RAM -> .env.nemochonk, download Mistral 5 Nano, pack experts_mxfp4.stide
-  auto-profile [--qwen4 | --nemochonk] [--force] [--dry-run]   Probe GPU/VRAM/RAM and generate an optimal .env
+  setup [--serve] [--force] [--stock] [--vram-headroom-gb GB] [--no-prompt] [--hf-token TOKEN]      Auto-detect GPU/VRAM/RAM -> .env, download Inkling-2-Mini, pack experts.stide
+  setup-qwen4 [--serve] [--force] [--stock] [--skip-dflash2] [--vram-headroom-gb GB] [--no-prompt] [--hf-token TOKEN] Auto-detect GPU/VRAM/RAM -> .env.qwen4, download Qwen4-35B-A3B-Unbound-NVFP4 (+ DFlash 2)
+  setup-nano [--serve] [--force] [--repack] [--model-dir DIR] [--vram-headroom-gb GB] [--no-prompt] [--hf-token TOKEN] Auto-detect GPU/VRAM/RAM -> .env.nemochonk, download Mistral 5 Nano, pack experts_mxfp4.stide
+  auto-profile [--qwen4 | --nemochonk] [--vram-headroom-gb GB] [--prompt-headroom] [--no-prompt] [--force] [--dry-run]   Probe GPU/VRAM/RAM and generate an optimal .env
   serve [env-file]                               Start OpenAI-compatible server (http://127.0.0.1:8000) + /expert-map
   run ...     Generate from the CLI (e.g. ./smalltide.sh run -p "Hello" -n 256)
   probe       Verify GPU driver (CUDA / HIP), device, embedded kernels, and DMA bandwidth
@@ -109,15 +109,18 @@ EOF
 }
 
 cmd_setup() {
-    local exe serve_after=0 force_profile=0 use_stock=0 custom_repo="" hf_token=""
+    local exe serve_after=0 force_profile=0 use_stock=0 custom_repo="" hf_token="" vram_headroom_gb="${SMALLTIDE_VRAM_HEADROOM_GB:-}" no_prompt=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --serve)       serve_after=1 ;;
-            --force)       force_profile=1 ;;
-            --stock)       use_stock=1 ;;
-            --repo)        shift; custom_repo="${1:-}" ;;
-            --hf-token)    shift; hf_token="${1:-}" ;;
-            --hf-token=*)  hf_token="${1#*=}" ;;
+            --serve)             serve_after=1 ;;
+            --force)             force_profile=1 ;;
+            --stock)             use_stock=1 ;;
+            --no-prompt|--non-interactive|-y|--yes) no_prompt=1 ;;
+            --vram-headroom-gb)  shift; vram_headroom_gb="${1:?--vram-headroom-gb needs a value in GiB}" ;;
+            --vram-headroom-gb=*) vram_headroom_gb="${1#*=}" ;;
+            --repo)              shift; custom_repo="${1:-}" ;;
+            --hf-token)          shift; hf_token="${1:-}" ;;
+            --hf-token=*)        hf_token="${1#*=}" ;;
             *) die "unknown setup option: $1" ;;
         esac
         shift
@@ -129,6 +132,13 @@ cmd_setup() {
     local ap_args=(auto-profile --out "$ROOT/.env")
     [[ "$force_profile" -eq 1 ]] && ap_args+=(--force)
     [[ "$use_stock" -eq 1 ]] && ap_args+=(--stock)
+    if [[ -n "$vram_headroom_gb" ]]; then
+        ap_args+=(--vram-headroom-gb "$vram_headroom_gb")
+    elif [[ "$no_prompt" -eq 1 ]]; then
+        ap_args+=(--non-interactive)
+    else
+        ap_args+=(--prompt-headroom)
+    fi
     "$exe" "${ap_args[@]}" || die "GPU probe / auto-profile failed. SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, libcuda.so.1) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, ROCm HIP runtime)."
 
     local model_dir dflash2_dir st_path tok_path df_path
@@ -188,16 +198,19 @@ cmd_setup() {
 }
 
 cmd_setup_qwen4() {
-    local exe serve_after=0 force_profile=0 use_stock=0 skip_dflash2=0 custom_repo="" hf_token=""
+    local exe serve_after=0 force_profile=0 use_stock=0 skip_dflash2=0 custom_repo="" hf_token="" vram_headroom_gb="${SMALLTIDE_VRAM_HEADROOM_GB:-}" no_prompt=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --serve)        serve_after=1 ;;
-            --force)        force_profile=1 ;;
-            --stock)        use_stock=1 ;;
-            --skip-dflash2) skip_dflash2=1 ;;
-            --repo)         shift; custom_repo="${1:-}" ;;
-            --hf-token)     shift; hf_token="${1:-}" ;;
-            --hf-token=*)   hf_token="${1#*=}" ;;
+            --serve)             serve_after=1 ;;
+            --force)             force_profile=1 ;;
+            --stock)             use_stock=1 ;;
+            --skip-dflash2)      skip_dflash2=1 ;;
+            --no-prompt|--non-interactive|-y|--yes) no_prompt=1 ;;
+            --vram-headroom-gb)  shift; vram_headroom_gb="${1:?--vram-headroom-gb needs a value in GiB}" ;;
+            --vram-headroom-gb=*) vram_headroom_gb="${1#*=}" ;;
+            --repo)              shift; custom_repo="${1:-}" ;;
+            --hf-token)          shift; hf_token="${1:-}" ;;
+            --hf-token=*)        hf_token="${1#*=}" ;;
             *) die "unknown setup-qwen4 option: $1" ;;
         esac
         shift
@@ -211,6 +224,13 @@ cmd_setup_qwen4() {
     [[ "$force_profile" -eq 1 ]] && ap_args+=(--force)
     [[ "$use_stock" -eq 1 ]] && ap_args+=(--stock)
     [[ "$skip_dflash2" -eq 1 ]] && ap_args+=(--skip-dflash2)
+    if [[ -n "$vram_headroom_gb" ]]; then
+        ap_args+=(--vram-headroom-gb "$vram_headroom_gb")
+    elif [[ "$no_prompt" -eq 1 ]]; then
+        ap_args+=(--non-interactive)
+    else
+        ap_args+=(--prompt-headroom)
+    fi
     "$exe" "${ap_args[@]}" || die "GPU probe / auto-profile failed. SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, libcuda.so.1) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, ROCm HIP runtime)."
 
     if [[ ! -f "$ROOT/.env" ]]; then
@@ -270,18 +290,21 @@ cmd_setup_qwen4() {
 }
 
 cmd_setup_nano() {
-    local exe serve_after=0 force_profile=0 repack=0 no_space_check=0 custom_repo="" hf_token="" custom_model_dir=""
+    local exe serve_after=0 force_profile=0 repack=0 no_space_check=0 custom_repo="" hf_token="" custom_model_dir="" vram_headroom_gb="${SMALLTIDE_VRAM_HEADROOM_GB:-}" no_prompt=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --serve)          serve_after=1 ;;
-            --force)          force_profile=1 ;;
-            --repack)         repack=1 ;;
-            --no-space-check) no_space_check=1 ;;
-            --repo)           shift; custom_repo="${1:?--repo needs a value}" ;;
-            --hf-token)       shift; hf_token="${1:?--hf-token needs a value}" ;;
-            --hf-token=*)     hf_token="${1#*=}" ;;
-            --model-dir)      shift; custom_model_dir="${1:?--model-dir needs a path}" ;;
-            --model-dir=*)    custom_model_dir="${1#*=}" ;;
+            --serve)             serve_after=1 ;;
+            --force)             force_profile=1 ;;
+            --repack)            repack=1 ;;
+            --no-space-check)    no_space_check=1 ;;
+            --no-prompt|--non-interactive|-y|--yes) no_prompt=1 ;;
+            --vram-headroom-gb)  shift; vram_headroom_gb="${1:?--vram-headroom-gb needs a value in GiB}" ;;
+            --vram-headroom-gb=*) vram_headroom_gb="${1#*=}" ;;
+            --repo)              shift; custom_repo="${1:?--repo needs a value}" ;;
+            --hf-token)          shift; hf_token="${1:?--hf-token needs a value}" ;;
+            --hf-token=*)        hf_token="${1#*=}" ;;
+            --model-dir)         shift; custom_model_dir="${1:?--model-dir needs a path}" ;;
+            --model-dir=*)       custom_model_dir="${1#*=}" ;;
             *) die "unknown setup-nano option: $1" ;;
         esac
         shift
@@ -294,6 +317,13 @@ cmd_setup_nano() {
     local ap_args=(auto-profile --nemochonk --out "$nano_env")
     [[ "$force_profile" -eq 1 ]] && ap_args+=(--force)
     [[ -n "$custom_model_dir" ]] && ap_args+=(--model-dir "$custom_model_dir")
+    if [[ -n "$vram_headroom_gb" ]]; then
+        ap_args+=(--vram-headroom-gb "$vram_headroom_gb")
+    elif [[ "$no_prompt" -eq 1 ]]; then
+        ap_args+=(--non-interactive)
+    else
+        ap_args+=(--prompt-headroom)
+    fi
     "$exe" "${ap_args[@]}" || die "GPU probe / auto-profile failed. SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, libcuda.so.1) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, ROCm HIP runtime)."
 
     # An existing .env.nemochonk is kept as is; regenerate it when --model-dir names another folder,

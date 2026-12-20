@@ -12,6 +12,7 @@
 param(
     [string]$Dir = "",
     [string]$ModelDir = "",
+    [string]$VramHeadroomGb = "",
     [switch]$NoServe,
     [switch]$Force
 )
@@ -23,6 +24,9 @@ if ([string]::IsNullOrWhiteSpace($Dir)) {
 }
 if ([string]::IsNullOrWhiteSpace($ModelDir) -and $env:SMALLTIDE_NANO_MODEL_DIR) {
     $ModelDir = $env:SMALLTIDE_NANO_MODEL_DIR
+}
+if ([string]::IsNullOrWhiteSpace($VramHeadroomGb) -and $env:SMALLTIDE_VRAM_HEADROOM_GB) {
+    $VramHeadroomGb = $env:SMALLTIDE_VRAM_HEADROOM_GB.Trim()
 }
 if (-not $NoServe -and $env:SMALLTIDE_NO_SERVE -eq "1") {
     $NoServe = $true
@@ -124,6 +128,7 @@ $setupArgs = @("setup-nano")
 if (-not $NoServe) { $setupArgs += "--serve" }
 if ($Force) { $setupArgs += "--force" }
 if ($ModelDir -ne "") { $setupArgs += @("--model-dir", $ModelDir) }
+if (-not [string]::IsNullOrWhiteSpace($VramHeadroomGb)) { $setupArgs += @("--vram-headroom-gb", $VramHeadroomGb.Trim()) }
 
 Write-Host "[install-nano] Running SmallTide Mistral 5 Nano auto-setup..."
 & (Join-Path $Dir "smalltide.ps1") @setupArgs

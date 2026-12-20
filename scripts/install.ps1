@@ -10,6 +10,7 @@
 #>
 param(
     [string]$Dir = "",
+    [string]$VramHeadroomGb = "",
     [switch]$NoServe,
     [switch]$Force,
     [switch]$Stock
@@ -19,6 +20,9 @@ $ErrorActionPreference = "Stop"
 
 if ([string]::IsNullOrWhiteSpace($Dir)) {
     $Dir = if ($env:SMALLTIDE_DIR) { $env:SMALLTIDE_DIR } else { Join-Path (Get-Location) "SmallTide" }
+}
+if ([string]::IsNullOrWhiteSpace($VramHeadroomGb) -and $env:SMALLTIDE_VRAM_HEADROOM_GB) {
+    $VramHeadroomGb = $env:SMALLTIDE_VRAM_HEADROOM_GB.Trim()
 }
 if (-not $NoServe -and $env:SMALLTIDE_NO_SERVE -eq "1") {
     $NoServe = $true
@@ -100,6 +104,7 @@ $setupArgs = @("setup")
 if (-not $NoServe) { $setupArgs += "--serve" }
 if ($Force) { $setupArgs += "--force" }
 if ($Stock) { $setupArgs += "--stock" }
+if (-not [string]::IsNullOrWhiteSpace($VramHeadroomGb)) { $setupArgs += @("--vram-headroom-gb", $VramHeadroomGb.Trim()) }
 
 Write-Host "[install] Running SmallTide auto-setup..."
 & (Join-Path $Dir "smalltide.ps1") @setupArgs
