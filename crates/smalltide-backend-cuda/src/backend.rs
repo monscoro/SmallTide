@@ -504,16 +504,19 @@ struct KernelTable {
     nemochonk_moe_group_512: Option<CuFunction>,
     nemochonk_moe_group_512_p32: Option<CuFunction>,
     nemochonk_moe_group_512_p64: Option<CuFunction>,
+    nemochonk_moe_group_512_p64_mxf8: Option<CuFunction>,
     nemochonk_router_topk10_group_512_f32: Option<CuFunction>,
     nemochonk_moe_w1_mxfp4_grouped: Option<CuFunction>,
     nemochonk_moe_w1_mxfp4_grouped_bm: Option<CuFunction>,
     nemochonk_moe_w1_mxfp4_p32: Option<CuFunction>,
     nemochonk_moe_w1_mxfp4_p64: Option<CuFunction>,
+    nemochonk_moe_w1_mxfp4_p64_mxf8: Option<CuFunction>,
     nemochonk_moe_w2_mxfp4_grouped: Option<CuFunction>,
     nemochonk_moe_w2_mxfp4_grouped_bm: Option<CuFunction>,
     nemochonk_moe_w2_mxfp4_prefill: Option<CuFunction>,
     nemochonk_moe_w2_mxfp4_p32: Option<CuFunction>,
     nemochonk_moe_w2_mxfp4_p64: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p64_mxf8: Option<CuFunction>,
     nemochonk_moe_reduce_norm_f32: Option<CuFunction>,
     nemochonk_mtp_input_norm_cat_f32: Option<CuFunction>,
     nemochonk_embed_from_dev_id_bf16: Option<CuFunction>,
@@ -865,16 +868,19 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_nemochonk_moe_group_512",
     "smalltide_nemochonk_moe_group_512_p32",
     "smalltide_nemochonk_moe_group_512_p64",
+    "smalltide_nemochonk_moe_group_512_p64_mxf8",
     "smalltide_nemochonk_router_topk10_group_512_f32",
     "smalltide_nemochonk_moe_w1_mxfp4_grouped",
     "smalltide_nemochonk_moe_w1_mxfp4_grouped_bm",
     "smalltide_nemochonk_moe_w1_mxfp4_p32",
     "smalltide_nemochonk_moe_w1_mxfp4_p64",
+    "smalltide_nemochonk_moe_w1_mxfp4_p64_mxf8",
     "smalltide_nemochonk_moe_w2_mxfp4_grouped",
     "smalltide_nemochonk_moe_w2_mxfp4_grouped_bm",
     "smalltide_nemochonk_moe_w2_mxfp4_prefill",
     "smalltide_nemochonk_moe_w2_mxfp4_p32",
     "smalltide_nemochonk_moe_w2_mxfp4_p64",
+    "smalltide_nemochonk_moe_w2_mxfp4_p64_mxf8",
     "smalltide_nemochonk_moe_reduce_norm_f32",
     "smalltide_nemochonk_mtp_input_norm_cat_f32",
     "smalltide_nemochonk_embed_from_dev_id_bf16",
@@ -1584,16 +1590,19 @@ impl CudaBackend {
             nemochonk_moe_group_512: load_fn("smalltide_nemochonk_moe_group_512"),
             nemochonk_moe_group_512_p32: load_fn("smalltide_nemochonk_moe_group_512_p32"),
             nemochonk_moe_group_512_p64: load_fn("smalltide_nemochonk_moe_group_512_p64"),
+            nemochonk_moe_group_512_p64_mxf8: load_fn("smalltide_nemochonk_moe_group_512_p64_mxf8"),
             nemochonk_router_topk10_group_512_f32: load_fn("smalltide_nemochonk_router_topk10_group_512_f32"),
             nemochonk_moe_w1_mxfp4_grouped: load_fn("smalltide_nemochonk_moe_w1_mxfp4_grouped"),
             nemochonk_moe_w1_mxfp4_grouped_bm: load_fn("smalltide_nemochonk_moe_w1_mxfp4_grouped_bm"),
             nemochonk_moe_w1_mxfp4_p32: load_fn("smalltide_nemochonk_moe_w1_mxfp4_p32"),
             nemochonk_moe_w1_mxfp4_p64: load_fn("smalltide_nemochonk_moe_w1_mxfp4_p64"),
+            nemochonk_moe_w1_mxfp4_p64_mxf8: load_fn("smalltide_nemochonk_moe_w1_mxfp4_p64_mxf8"),
             nemochonk_moe_w2_mxfp4_grouped: load_fn("smalltide_nemochonk_moe_w2_mxfp4_grouped"),
             nemochonk_moe_w2_mxfp4_grouped_bm: load_fn("smalltide_nemochonk_moe_w2_mxfp4_grouped_bm"),
             nemochonk_moe_w2_mxfp4_prefill: load_fn("smalltide_nemochonk_moe_w2_mxfp4_prefill"),
             nemochonk_moe_w2_mxfp4_p32: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p32"),
             nemochonk_moe_w2_mxfp4_p64: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p64"),
+            nemochonk_moe_w2_mxfp4_p64_mxf8: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p64_mxf8"),
             nemochonk_moe_reduce_norm_f32: load_fn("smalltide_nemochonk_moe_reduce_norm_f32"),
             nemochonk_mtp_input_norm_cat_f32: load_fn("smalltide_nemochonk_mtp_input_norm_cat_f32"),
             nemochonk_embed_from_dev_id_bf16: load_fn("smalltide_nemochonk_embed_from_dev_id_bf16"),
@@ -9084,6 +9093,11 @@ impl ComputeBackend for CudaBackend {
             && self.kernels.nemochonk_moe_w1_mxfp4_p64.is_some()
             && self.kernels.nemochonk_moe_w2_mxfp4_p64.is_some()
             && env_cached("SMALLTIDE_NC_MOE_P64").map_or(true, |v| v.trim() != "0");
+        let use_p64_mxf8 = use_p64
+            && self.kernels.nemochonk_moe_group_512_p64_mxf8.is_some()
+            && self.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8.is_some()
+            && self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf8.is_some()
+            && env_cached("SMALLTIDE_NC_MOE_MXF8").map_or(true, |v| v.trim() != "0");
         let use_p32 = !use_p64
             && rows >= 128
             && self.kernels.nemochonk_moe_group_512_p32.is_some()
@@ -9116,12 +9130,20 @@ impl ComputeBackend for CudaBackend {
             n_launch_work,
         );
         let n_elems = rows * params.hidden_size;
-        let extra_blocks = if n_elems > 12288 { n_elems.div_ceil(2048) as u32 } else { 0 };
+        let extra_blocks = if use_p64_mxf8 {
+            ((n_elems >> 5).div_ceil(16) as u32).min(1024).max(1)
+        } else if n_elems > 12288 {
+            n_elems.div_ceil(2048) as u32
+        } else {
+            0
+        };
         let mut gargs = [
             arg(&mut pdesc), arg(&mut proute), arg(&mut pslot), arg(&mut px16), arg(&mut pzin),
             arg(&mut r), arg(&mut h), arg(&mut tk), arg(&mut po_u32), arg(&mut mw), arg(&mut nlw),
         ];
-        let (grp_fn, grp_name) = if use_p64 {
+        let (grp_fn, grp_name) = if use_p64_mxf8 {
+            (self.kernels.nemochonk_moe_group_512_p64_mxf8, "nemochonk_moe_group_512_p64_mxf8")
+        } else if use_p64 {
             (self.kernels.nemochonk_moe_group_512_p64, "nemochonk_moe_group_512_p64")
         } else if use_p32 {
             (self.kernels.nemochonk_moe_group_512_p32, "nemochonk_moe_group_512_p32")
@@ -9144,6 +9166,34 @@ impl ComputeBackend for CudaBackend {
         );
         let mut ppairs = pdesc + pairs_off_bytes as u64;
         let (mut stride, mut inter) = (params.expert_stride_bytes as u64, params.intermediate_size as u32);
+        if use_p64_mxf8 {
+            let mut x_sc_off = (rows * params.hidden_size) as u64;
+            let mut mid_sc_off = (total_pairs * params.intermediate_size) as u64;
+            let mut w1args = [
+                arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut stride), arg(&mut x_sc_off), arg(&mut mid_sc_off), arg(&mut h), arg(&mut inter), arg(&mut tk),
+            ];
+            self.launch(
+                self.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8,
+                (n_launch_work, inter.div_ceil(64), 1),
+                128,
+                &mut w1args,
+                stream,
+                "nemochonk_moe_w1_mxfp4_p64_mxf8",
+            )?;
+            let mut w2args = [
+                arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut stride), arg(&mut mid_sc_off), arg(&mut h), arg(&mut inter), arg(&mut tk),
+            ];
+            return self.launch(
+                self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf8,
+                (n_launch_work, h.div_ceil(256), 1),
+                256,
+                &mut w2args,
+                stream,
+                "nemochonk_moe_w2_mxfp4_p64_mxf8",
+            );
+        }
         let mut w1args = [
             arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
             arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk),
