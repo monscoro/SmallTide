@@ -545,6 +545,7 @@ pub trait ComputeBackend: Send + Sync {
         _route: DeviceBuf,
         _slot_table: DeviceBuf,
         _x_mixed: DeviceBuf,
+        _d_mc_vram: Option<DeviceBuf>,
         _layer: usize,
         _rows: usize,
         _hidden: usize,

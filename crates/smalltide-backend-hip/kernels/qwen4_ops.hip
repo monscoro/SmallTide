@@ -2715,7 +2715,8 @@ extern "C" __global__ void smalltide_qwen4_doorbell_publish_f32(
     uint32_t layer,
     uint32_t rows,
     uint32_t hidden,
-    uint64_t step_seq
+    uint64_t step_seq,
+    uint32_t* __restrict__ d_mc_vram
 ) {
     if (rows == 0u || rows > 8u || hidden > 2048u) return;
     uint32_t tid = threadIdx.x;
@@ -2761,6 +2762,10 @@ extern "C" __global__ void smalltide_qwen4_doorbell_publish_f32(
         }
         __hip_atomic_store(reinterpret_cast<uint32_t*>(slot + 16u), mc, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         __hip_atomic_store(reinterpret_cast<uint32_t*>(slot + 20u), rows, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        // Mirror miss_count into VRAM (same `desc+4092` word the fused router path uses)
+        // so `doorbell_wait_scatter` can exit on zero-miss layers with ZERO PCIe reads,
+        // also on the unfused/single-row path. Written unconditionally every layer/step.
+        if (d_mc_vram != nullptr) *d_mc_vram = mc;
         s_miss_cnt = mc;
         s_n_act = n_act;
     }

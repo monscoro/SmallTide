@@ -3640,6 +3640,7 @@ impl ComputeBackend for CudaBackend {
         route: DeviceBuf,
         slot_table: DeviceBuf,
         x_mixed: DeviceBuf,
+        d_mc_vram: Option<DeviceBuf>,
         layer: usize,
         rows: usize,
         hidden: usize,
@@ -3651,11 +3652,12 @@ impl ComputeBackend for CudaBackend {
                 "qwen4_doorbell_publish unavailable (rows={rows}, hidden={hidden})"
             )));
         }
-        let (mut pm, mut pr, mut ps, mut px) = (
+        let (mut pm, mut pr, mut ps, mut px, mut pmc) = (
             self.dev_ptr(mapped_ring)?,
             self.dev_ptr(route)?,
             self.dev_ptr(slot_table)?,
             self.dev_ptr(x_mixed)?,
+            self.opt_dev_ptr(d_mc_vram)?,
         );
         let (mut lay, mut nr, mut h, mut sq) = (layer as u32, rows as u32, hidden as u32, step_seq);
         let mut args = [
@@ -3667,6 +3669,7 @@ impl ComputeBackend for CudaBackend {
             arg(&mut nr),
             arg(&mut h),
             arg(&mut sq),
+            arg(&mut pmc),
         ];
         self.launch(
             self.kernels.qwen4_doorbell_publish_f32,

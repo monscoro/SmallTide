@@ -193,8 +193,8 @@ impl ComputeBackend for GpuBackend {
         fwd!(self, qwen4_publish_route_mapped(route, mapped_step, layer, rows, seq, stream))
     }
     #[allow(clippy::too_many_arguments)]
-    fn qwen4_doorbell_publish(&self, mapped_ring: DeviceBuf, route: DeviceBuf, slot_table: DeviceBuf, x_mixed: DeviceBuf, layer: usize, rows: usize, hidden: usize, step_seq: u64, stream: Stream) -> Result<()> {
-        fwd!(self, qwen4_doorbell_publish(mapped_ring, route, slot_table, x_mixed, layer, rows, hidden, step_seq, stream))
+    fn qwen4_doorbell_publish(&self, mapped_ring: DeviceBuf, route: DeviceBuf, slot_table: DeviceBuf, x_mixed: DeviceBuf, d_mc_vram: Option<DeviceBuf>, layer: usize, rows: usize, hidden: usize, step_seq: u64, stream: Stream) -> Result<()> {
+        fwd!(self, qwen4_doorbell_publish(mapped_ring, route, slot_table, x_mixed, d_mc_vram, layer, rows, hidden, step_seq, stream))
     }
     #[allow(clippy::too_many_arguments)]
     fn qwen4_doorbell_wait_scatter(&self, moe_tmp: DeviceBuf, mapped_ring: DeviceBuf, d_mc_vram: Option<DeviceBuf>, layer: usize, hidden: usize, step_seq: u64, stream: Stream) -> Result<()> {
