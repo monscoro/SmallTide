@@ -2606,11 +2606,22 @@ impl CudaBackend {
                             && n_tiles16 * 2 >= sm
                             && self.kernels.gemv_multi_wmma_n16_sk.is_some()
                         {
+                            let k_blks = (min_k / 64).max(1);
                             let kw = match env_cached("SMALLTIDE_WMMA_N16_SK_KW").and_then(|v| v.trim().parse::<u32>().ok()) {
-                                Some(v) => v.clamp(1, 8),
-                                None => 8u32,
+                                Some(v) => v.clamp(1, 8).min(k_blks),
+                                None => {
+                                    // Pick largest `kw <= 8` that evenly divides `min_k / 64` so warps never suffer
+                                    // tail imbalance (e.g. `K=768` = 12 blks -> `kw=6` = 2 iters/warp vs `kw=8` 2 vs 1!).
+                                    let mut best = k_blks.min(8);
+                                    for cand in [8u32, 6, 4, 3, 2, 1] {
+                                        if cand <= k_blks && k_blks % cand == 0 {
+                                            best = cand;
+                                            break;
+                                        }
+                                    }
+                                    best
+                                }
                             };
-                            let kw = kw.min((min_k / 64).max(1));
                             self.launch(
                                 self.kernels.gemv_multi_wmma_n16_sk,
                                 (n_tiles16, 1, 1),
@@ -8486,12 +8497,12 @@ impl ComputeBackend for CudaBackend {
             arg(&mut par), arg(&mut pbr), arg(&mut pal), arg(&mut pdb),
             arg(&mut nh), arg(&mut np), arg(&mut dlb), arg(&mut r),
         ];
-        let (kernel, name) = if rows > 16 && num_heads == 24 && num_householder == 3 {
-            (self.kernels.nemochonk_gdp_prefill_f32, "nemochonk_gdp_prefill_f32")
+        let (kernel, grid, block, name) = if rows > 16 && num_heads == 24 && num_householder == 3 {
+            (self.kernels.nemochonk_gdp_prefill_f32, (nh, 4, 1), 128, "nemochonk_gdp_prefill_f32")
         } else {
-            (self.kernels.nemochonk_gdp_recurrent_f32, "nemochonk_gdp_recurrent_f32")
+            (self.kernels.nemochonk_gdp_recurrent_f32, (nh, 8, 1), 64, "nemochonk_gdp_recurrent_f32")
         };
-        self.launch(kernel, (nh, 4, 1), 128, &mut args, stream, name)
+        self.launch(kernel, grid, block, &mut args, stream, name)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9175,8 +9186,8 @@ impl ComputeBackend for CudaBackend {
             ];
             self.launch(
                 self.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8,
-                (n_launch_work, inter.div_ceil(64), 1),
-                128,
+                (n_launch_work, inter.div_ceil(128), 1),
+                256,
                 &mut w1args,
                 stream,
                 "nemochonk_moe_w1_mxfp4_p64_mxf8",
