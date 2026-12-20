@@ -319,8 +319,10 @@ offenbar nichts Neues; v3s LDS-Staging kostet mehr als es spart.
 
 ### HC Down+Inject Interleave-2 (umgesetzt 2026-12-19, HIP + CUDA-Fallback)
 
-Varianten-Bench `bench/rdna4/hc_down_variants.hip` (Burst-Timing, bitidentisch
-zur Produktion, maxdiff=0): Interleave-2 (Block rechnet 2 Output-Zeilen,
+Varianten-Bench `bench/rdna4/hc_down_variants.hip` (Burst-Timing, unter
+`-ffast-math` gemessen bitidentisch zur Produktion, maxdiff=0; die
+Quell-Gruppierung der Warp-Partialsummation weicht bei rows 2–4 von den
+Templates ab): Interleave-2 (Block rechnet 2 Output-Zeilen,
 x einmal geladen) schlägt Produktion bei rows≥2:
 
 | rows | Produktion (µs) | Interleave-2 (µs) |
@@ -407,6 +409,18 @@ ergänzt; CUDA-Segmentpool 4096→65536; Env-Parsing für
 0/false/off/no. Publish-Bench-Fall `rows1_miss1` korrigiert (echter
 1-Miss-Fall: 3,32 µs Produktion, Quantize ≈1,5 µs — Schlussfolgerung
 unverändert).
+
+**Fix-Welle 2 (2026-12-20):** übrige Review-Restpunkte #1–#5 — Doku-Wortlaut
+zur HC-Parität präzisiert (gemessen bitidentisch unter `-ffast-math`,
+Quell-Gruppierung differiert bei rows 2–4); Drop synct alle Streams vor
+Destroy expliziter Graphen; CUDA-HC-Hostwahl nutzt den WMMA-Launch nur,
+wenn dessen Kernel-Guard (`gridDim.x < n_down`) auch greift; Segment-Pool
+bucht nur das fertige Präfix (Binary-Search über Event-Query, Sync nur
+noch als Fallback) statt bei jedem Poolzyklus den Stream zu drainieren —
+SegProf über 384 Token (Pool ~2× durchlaufen) mit korrekten Zählungen
+(x15320 = 383×40) und unveränderten Segmentwerten; Exec-Sync trackt alle
+Launch-Streams (Event deckt nur den letzten ab; >5 Streams → alle
+Backend-Streams synchen). Graph-on nach der Welle: 55,3 tok/s (384 tok).
 
 ## 5. Verworfene Hypothesen
 

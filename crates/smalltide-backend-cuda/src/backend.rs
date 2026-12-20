@@ -1568,6 +1568,43 @@ impl CudaBackend {
         Ok(())
     }
 
+    /// Books only the already-completed prefix of segments without synchronizing
+    /// the stream (HIP parity; see the HIP backend's rationale).
+    fn flush_segments_partial(&self, t: &mut SegTimer) {
+        let n = t.marks.len();
+        if n < 2 {
+            return;
+        }
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let code = unsafe { (self.rt.cu_event_query)(t.events[mid]) };
+            if code == 0 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let done = lo;
+        if done < 2 {
+            return;
+        }
+        for i in 0..done - 1 {
+            let mut ms = 0.0f32;
+            unsafe { let _ = (self.rt.cu_event_elapsed_time)(&mut ms, t.events[i], t.events[i + 1]); }
+            let e = t.totals.entry(t.marks[i]).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += ms as f64;
+        }
+        let rem_start = done - 1;
+        let rem = n - rem_start;
+        for i in 0..rem {
+            t.events[i] = t.events[rem_start + i];
+            t.marks[i] = t.marks[rem_start + i];
+        }
+        t.marks.truncate(rem);
+    }
+
     fn flush_segments(&self, t: &mut SegTimer) {
         let n = t.marks.len();
         if n >= 2 {
@@ -3156,7 +3193,10 @@ impl ComputeBackend for CudaBackend {
         let mut g = self.seg_timer.lock().unwrap();
         let Some(t) = g.as_mut() else { return };
         if t.marks.len() + 1 >= t.events.len() {
-            self.flush_segments(t);
+            self.flush_segments_partial(t);
+            if t.marks.len() + 1 >= t.events.len() {
+                self.flush_segments(t);
+            }
         }
         if let Ok(s) = self.raw_stream(stream) {
             let i = t.marks.len();
@@ -5805,6 +5845,10 @@ impl ComputeBackend for CudaBackend {
             && k_cols % 64 == 0
             && n_down % 8 == 0
             && n_inj % 8 == 0
+            // The kernel's WMMA branch requires gridDim.x < n_down; only pick
+            // this launch shape when that actually holds (n_inj < 7*n_down-ish),
+            // otherwise fall through to the 256-thread fallback launch.
+            && (nd + ni) / 8 < nd
         {
             let kw = (k / 64).clamp(1, 16);
             // Split rows across gridDim.y (default rows.div_ceil(2): 2..4x more SMs active, zero extra x L2 reads!)

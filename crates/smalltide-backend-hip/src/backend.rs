@@ -107,6 +107,12 @@ struct AutoGraphEntry {
     /// failed): synchronizing it waits only for this graph, not the whole
     /// stream queue. Falls back to a stream sync when null.
     done_event: HipEvent,
+    /// Additional distinct launch streams seen for this exec (the done event
+    /// only covers the most recent launch stream). Overflow past the array
+    /// sets `multi_overflow`, which syncs every backend stream instead.
+    alt_streams: [HipStream; 4],
+    n_alt_streams: usize,
+    multi_overflow: bool,
 }
 unsafe impl Send for AutoGraphEntry {}
 
@@ -486,6 +492,47 @@ impl HipBackend {
         Ok(())
     }
 
+    /// Books only the already-completed prefix of segments (binary search over
+    /// event queries; events complete in stream order) without synchronizing
+    /// the stream. Used when the pool fills mid-run so profiling does not drain
+    /// the GPU queue every ~150 tokens; falls back to the syncing flush in
+    /// `seg_mark` if not even one segment is complete yet.
+    fn flush_segments_partial(&self, t: &mut SegTimer) {
+        let n = t.marks.len();
+        if n < 2 {
+            return;
+        }
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let code = unsafe { (self.rt.hip_event_query)(t.events[mid]) };
+            if code == 0 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let done = lo;
+        if done < 2 {
+            return;
+        }
+        for i in 0..done - 1 {
+            let mut ms = 0.0f32;
+            unsafe { let _ = (self.rt.hip_event_elapsed_time)(&mut ms, t.events[i], t.events[i + 1]); }
+            let e = t.totals.entry(t.marks[i]).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += ms as f64;
+        }
+        // Keep the last completed mark as the start of the next open segment.
+        let rem_start = done - 1;
+        let rem = n - rem_start;
+        for i in 0..rem {
+            t.events[i] = t.events[rem_start + i];
+            t.marks[i] = t.marks[rem_start + i];
+        }
+        t.marks.truncate(rem);
+    }
+
     fn flush_segments(&self, t: &mut SegTimer) {
         let n = t.marks.len();
         if n >= 2 {
@@ -766,7 +813,21 @@ impl HipBackend {
     /// Must run before `hipGraphExecKernelNodeSetParams` on, or destruction of, that exec.
     fn ag_sync_entry(&self, e: &AutoGraphEntry) {
         unsafe {
-            if !e.done_event.is_null() {
+            if e.multi_overflow {
+                // Launched on more streams than tracked: sync them all.
+                let handles: Vec<HipStream> = self.streams.lock().unwrap().values().map(|s| s.0).collect();
+                for s in handles {
+                    let _ = (self.rt.hip_stream_synchronize)(s);
+                }
+            } else if e.n_alt_streams > 0 {
+                // The done event covers only the latest launch stream; sync each.
+                if !e.last_stream.is_null() {
+                    let _ = (self.rt.hip_stream_synchronize)(e.last_stream);
+                }
+                for i in 0..e.n_alt_streams {
+                    let _ = (self.rt.hip_stream_synchronize)(e.alt_streams[i]);
+                }
+            } else if !e.done_event.is_null() {
                 let _ = (self.rt.hip_event_synchronize)(e.done_event);
             } else if !e.last_stream.is_null() {
                 let _ = (self.rt.hip_stream_synchronize)(e.last_stream);
@@ -785,7 +846,17 @@ impl HipBackend {
         }
     }
 
-    fn ag_record_done(&self, e: &AutoGraphEntry, s: HipStream) {
+    fn ag_record_done(&self, e: &mut AutoGraphEntry, s: HipStream) {
+        if e.last_stream.is_null() {
+            e.last_stream = s;
+        } else if s != e.last_stream && !e.alt_streams[..e.n_alt_streams].contains(&s) {
+            if e.n_alt_streams < e.alt_streams.len() {
+                e.alt_streams[e.n_alt_streams] = s;
+                e.n_alt_streams += 1;
+            } else {
+                e.multi_overflow = true;
+            }
+        }
         if !e.done_event.is_null() {
             unsafe {
                 let _ = (self.rt.hip_event_record)(e.done_event, s);
@@ -846,7 +917,6 @@ impl HipBackend {
                     }
                 }
                 e.last_used = ag.tick;
-                e.last_stream = s;
                 ag.stat_graph_runs += 1;
                 ag.stat_graph_nodes += run.items.len() as u64;
                 ag.stat_updates += updates;
@@ -878,7 +948,6 @@ impl HipBackend {
                                 }
                             }
                             e.last_used = ag.tick;
-                            e.last_stream = s;
                             let exec = e.exec;
                             ag.cache.insert(run.hash, e);
                             ag.seen.remove(&run.hash);
@@ -961,7 +1030,7 @@ impl HipBackend {
         unsafe {
             let _ = (self.rt.hip_event_create_with_flags)(&mut done_event, HIP_EVENT_DISABLE_TIMING);
         }
-        Some(AutoGraphEntry { graph, exec, nodes, arg_meta: run.arg_meta.clone(), blob: run.blob.clone(), dims, last_used: 0, last_stream: ptr::null_mut(), done_event })
+        Some(AutoGraphEntry { graph, exec, nodes, arg_meta: run.arg_meta.clone(), blob: run.blob.clone(), dims, last_used: 0, last_stream: ptr::null_mut(), done_event, alt_streams: [ptr::null_mut(); 4], n_alt_streams: 0, multi_overflow: false })
     }
 
     /// Mixes an explicit caller tag into the current AutoGraph run hash so distinct
@@ -1097,6 +1166,13 @@ impl Drop for HipBackend {
         let cached: Vec<AutoGraphEntry> = self.auto_graph.get_mut().unwrap().cache.drain().map(|(_, g)| g).collect();
         for g in cached {
             self.ag_destroy_entry(g);
+        }
+        // Explicit-graph execs too: wait for all streams before destroying any.
+        let stream_handles: Vec<HipStream> = self.streams.get_mut().unwrap().values().map(|s| s.0).collect();
+        for s in stream_handles {
+            unsafe {
+                let _ = (self.rt.hip_stream_synchronize)(s);
+            }
         }
         for (_, g) in self.graphs.get_mut().unwrap().drain() {
             unsafe {
@@ -1511,7 +1587,10 @@ impl ComputeBackend for HipBackend {
             let mut g = self.seg_timer.lock().unwrap();
             let Some(t) = g.as_mut() else { return };
             if t.marks.len() + 1 >= t.events.len() {
-                self.flush_segments(t);
+                self.flush_segments_partial(t);
+                if t.marks.len() + 1 >= t.events.len() {
+                    self.flush_segments(t);
+                }
             }
             let i = t.marks.len();
             unsafe { let _ = (self.rt.hip_event_record)(t.events[i], s); }
