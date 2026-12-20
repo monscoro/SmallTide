@@ -422,6 +422,34 @@ SegProf über 384 Token (Pool ~2× durchlaufen) mit korrekten Zählungen
 Launch-Streams (Event deckt nur den letzten ab; >5 Streams → alle
 Backend-Streams synchen). Graph-on nach der Welle: 55,3 tok/s (384 tok).
 
+### Bench-Suite A/B (2026-12-20, Server-Modus, Qwen4/DFlash2)
+
+Baseline-Binary aus `b6699a8` vs. Branch-HEAD, je Workload Server-Restart,
+alternierende Reihenfolge (AB/BA), festes `--seed-salt ab1`,
+`bench/bench.py` Defaults (temp 0,6; prose/code/edit/random: Warmup+3×1024 tok;
+mario/angry-birds: 1×8192 One-Shot). Skript: `bench/rdna4/run_ab.ps1`,
+Rohdaten: `results/ab_<workload>_<base|cand>.json` (gitignored).
+
+| Workload | Decode base | cand | Δ% | TTFT Δ% | Verify ms (base→cand, Median der Runs) |
+|---|---|---|---|---|---|
+| prose | 60,3 | 60,3 | −0,0 | +1,1 | 25,0 → 24,1 |
+| code | 96,6 | 98,7 | +2,2 | +4,8 | 31,5 → 32,2 |
+| edit | 148,6 | 155,6 | **+4,7** | −2,6 | 42,7 → 42,0 |
+| random | 73,8 | 62,9 | −14,7 | −0,4 | 29,8 → 30,4 |
+| mario (1 Run) | 117,2 | 103,7 | −11,5 | −4,0 | 35,7 → 37,7 |
+| angry-birds (1 Run) | 122,6 | 116,1 | −5,3 | +3,5 | 39,4 → 40,2 |
+
+Ehrliche Einordnung: Die Suite ist sampled (temp 0,6, serverseitig
+unseeded) — Inhalte, Stop-Längen und DFlash-Acceptance divergieren
+zwischen den Binaries (tok/step z. B. random: 1,9–3,1 base vs. 2,1–2,2
+cand; mario: 5149 vs. 6974 Output-Tokens). Negative Ausreißer bei
+random/mario/angry-birds sind damit **kein** Regressionsbeleg:
+`verify_ms` (der inhaltunabhängigere Wert) liegt überall im ±6 %-Band.
+Der stabilste Workload (edit, Acceptance ~7 tok/step auf beiden Seiten)
+zeigt +4,7 % Median und −2,6 % TTFT. Für eine engere Messung wäre ein
+Greedy-Lauf (`--temperature 0`) nötig. Primärbeleg für die einzelnen
+Optimierungen bleiben die Kernel-/Segmentmessungen oben.
+
 ## 5. Verworfene Hypothesen
 
 - „Template-Spezialisierung rows 5–8 ist schneller" — widerlegt (§1).
