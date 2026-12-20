@@ -4,7 +4,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$Workload,
     [ValidateSet("base", "cand")][string]$First = "base",
-    [string]$SeedSalt = "ab1"
+    [string]$SeedSalt = "ab1",
+    [switch]$Greedy
 )
 $ErrorActionPreference = "Continue"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -32,8 +33,13 @@ function Invoke-One([string]$Tag, [string]$Exe) {
             Start-Sleep -Seconds 3
         }
         if (-not $ready) { throw "server ($Tag) not ready; see $errLog" }
-        $json = "results\ab_${Workload}_${Tag}.json"
-        cmd /c ".\smalltide.cmd bench --base http://127.0.0.1:7606 --workload $Workload --label $Tag --seed-salt $SeedSalt --out $json"
+        if ($Greedy) {
+            $json = "results\ab0_${Workload}_${Tag}.json"
+            cmd /c ".\smalltide.cmd bench --base http://127.0.0.1:7606 --workload $Workload --label $Tag --seed-salt $SeedSalt --temperature 0 --seed 42 --out $json"
+        } else {
+            $json = "results\ab_${Workload}_${Tag}.json"
+            cmd /c ".\smalltide.cmd bench --base http://127.0.0.1:7606 --workload $Workload --label $Tag --seed-salt $SeedSalt --out $json"
+        }
         "=== $Workload $Tag ($LASTEXITCODE)"
     } finally {
         if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $p.WaitForExit(15000) | Out-Null }

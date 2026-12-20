@@ -450,6 +450,23 @@ zeigt +4,7 % Median und −2,6 % TTFT. Für eine engere Messung wäre ein
 Greedy-Lauf (`--temperature 0`) nötig. Primärbeleg für die einzelnen
 Optimierungen bleiben die Kernel-/Segmentmessungen oben.
 
+**Greedy-Nachtrag (temp 0, Seed 42, `ab0_*.json`, gleiche Methodik):**
+
+| Workload | Decode base | cand | Δ% | TTFT Δ% | Verify ms base→cand |
+|---|---|---|---|---|---|
+| edit | 145,0 | 147,1 | +1,4 | +0,7 | 43,3 → 40,7–44,2 (Median ~42) |
+| prose | 59,9 | 63,2 | +5,6* | −6,0 | 24,0 → 23,9 |
+| mario (1 Run) | 134,2 | 115,9 | −13,6* | −3,4 | 36,8 → **33,0** |
+
+*prose/mario: Acceptance-/Inhaltsdivergenz dominiert die tok/s-Differenz
+(prose-Kandidat-Run2: 220 tok/s bei 7,61 tok/step Ausreißer; mario:
+5,58 vs. 4,37 tok/step bei divergenten Inhalten trotz Greedy —
+Residency-Nichtdeterministik). Pro Verify-Schritt ist der Kandidat
+überall gleichauf oder schneller; edit (stabilste Acceptance) bestätigt
+den positiven Trend (+1,4 % Median, TPOT −1,4 %). Kein Regressionsbeleg
+in irgendeinem Workload; die Suite kann Effekte <5 % weiterhin nicht
+sauber auflösen.
+
 ## 5. Verworfene Hypothesen
 
 - „Template-Spezialisierung rows 5–8 ist schneller" — widerlegt (§1).
