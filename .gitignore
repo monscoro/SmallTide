@@ -38,6 +38,10 @@ __pycache__/
 .env.monitor
 .env.headless
 
+# RDNA4 microbenchmark binaries/logs (sources stay tracked)
+bench/rdna4/*.exe
+bench/rdna4/*.log
+
 # Benchmark outputs & generated one-shot artifacts
 results/
 bench_logs/
