@@ -47,7 +47,7 @@ else
 fi
 
 RAW_ENGINE="${BENCH_ENGINE:-qwen4}"
-WORKLOADS="${BENCH_WORKLOADS:-prose code edit thinking random angry-birds mario}"
+WORKLOADS="${BENCH_WORKLOADS:-prose code edit thinking angry-birds mario random}"
 KEEP_ALIVE="${BENCH_KEEP_ALIVE:-0}"
 STATUS_PORT="${BENCH_PORT:-8000}"
 OUT_DIR="$DATA_DIR/results"
@@ -473,7 +473,7 @@ run_engine_bench() {
         fi
         local out_json="$eng_out_dir/${w}.json"
         log "[$eng] Running workload=$w ..."
-        python3 "$APP_DIR/bench/bench.py" \
+        python3 -u "$APP_DIR/bench/bench.py" \
             --base http://127.0.0.1:8000 \
             --workload "$wl" \
             --label "${eng}_${w}" \

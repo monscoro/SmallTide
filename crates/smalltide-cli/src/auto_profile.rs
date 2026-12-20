@@ -882,11 +882,17 @@ pub struct NemoChonkProfile {
     pub prefix_cache_convs: usize,
 }
 
-/// All 14,848 MXFP4 routed-expert slots (`29 x 512`, ~3.19 MiB each) plus ~1.1 GiB RAM-tier slack.
-const NEMOCHONK_ALL_EXPERTS_PLUS_SLACK_MB: usize = 48_500;
-/// VRAM kept back from `usable` before experts when `SMALLTIDE_EXPERT_VRAM_MB=0` auto-fills:
-/// FP8 trunk ~4.16 GiB + KV/scratch ~0.5 GiB + pager `vram_headroom_mb` (1 GiB) margin.
-const NEMOCHONK_AUTO_FILL_RESERVE_MB: usize = 5_120;
+/// All 14,848 MXFP4 routed-expert slots (`29 x 512`, ~3.19 MiB each = 47,390 MiB) plus ~1.7 GiB
+/// RAM-tier slack so Tier-1 never spills a few hundred experts to Tier-2 NVMe (which would disable
+/// the graph-captured mapped doorbell).
+const NEMOCHONK_ALL_EXPERTS_PLUS_SLACK_MB: usize = 49_152;
+/// Explicit non-expert VRAM reserve for 32 GB cards (4.16 GiB dense + 0.22 GiB 32K KV + 0.35 GiB
+/// scratch + ~1.9 GiB CUDA context/driver + ~1.5-2.0 GiB WDDM/WSL2 headroom so 32 GB cards don't
+/// crash at 97%+ VRAM during 8K prefill).
+const NEMOCHONK_32GB_RESERVE_MB: usize = 7_168;
+/// Explicit non-expert VRAM reserve for 24 GB cards (4.16 GiB dense + 0.11 GiB 16K KV + 0.35 GiB
+/// scratch + ~1.9 GiB CUDA context/driver + safe WDDM/WSL2 headroom).
+const NEMOCHONK_24GB_RESERVE_MB: usize = 6_656;
 /// Fixed non-expert VRAM for the 16 GB tiers (FP8 trunk + 4-8K KV + 256-chunk scratch ~4.55 GiB).
 const NEMOCHONK_TIGHT_RESERVE_MB: usize = 4_864;
 
@@ -955,17 +961,18 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
             prefix_cache_convs: 8,
         }
     } else if usable_vram_gib >= 25.0 {
-        // 32 GB tier (RTX 5090 / RTX PRO 5000 / Radeon AI PRO R9700): auto-fill leaves ~26.5 GiB
-        // (~57%) of experts in VRAM on a headless card.
-        let est_vram_experts_mb = usable_vram_mb
-            .saturating_sub(NEMOCHONK_AUTO_FILL_RESERVE_MB)
-            .clamp(18_432, 28_672);
-        let (expert_ram_mb, full_ram) = plan_ram(est_vram_experts_mb);
+        // 32 GB tier (RTX 5090 / RTX PRO 5000 / Radeon AI PRO R9700): cap expert VRAM to leave
+        // ~2 GiB OS/WDDM headroom (avoiding 97%+ VRAM crashes on Windows/WSL2) and start at 32K KV
+        // so 2-lane 8K workloads don't trigger elastic VMM resizes mid-run.
+        let expert_vram_mb = usable_vram_mb
+            .saturating_sub(NEMOCHONK_32GB_RESERVE_MB)
+            .clamp(18_432, 24_064);
+        let (expert_ram_mb, full_ram) = plan_ram(expert_vram_mb);
         NemoChonkProfile {
             tier_label: if full_ram {
-                "32 GB GPU (~57% VRAM Resident) + Full Tier-1 RAM"
+                "32 GB GPU (~50% VRAM Resident) + Full Tier-1 RAM"
             } else {
-                "32 GB GPU (~57% VRAM Resident) + Limited DRAM 3-Tier NVMe Streaming"
+                "32 GB GPU (~50% VRAM Resident) + Limited DRAM 3-Tier NVMe Streaming"
             },
             backend: hw.backend,
             model_dir,
@@ -973,27 +980,28 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
             mtp_draft_vocab: 65_536,
             dense_prec: "fp8",
             max_seq: 131_072,
-            kv_initial_tokens: 16_384,
+            kv_initial_tokens: 32_768,
             kv_elastic: true,
             lanes: 2,
             prefill_chunk: 512,
-            expert_vram_mb: 0,
+            expert_vram_mb,
             expert_ram_mb,
             prefix_cache_mib: if avail_ram_gib >= 32.0 { 1024 } else { 256 },
             prefix_cache_convs: 4,
         }
     } else if usable_vram_gib >= 18.5 {
-        // 24 GB tier (RTX 4090 / 3090 / 3090 Ti / RTX PRO 4000 / RX 7900 XTX): auto-fill leaves
-        // ~18.0-18.5 GiB (~39%) of experts in VRAM.
-        let est_vram_experts_mb = usable_vram_mb
-            .saturating_sub(NEMOCHONK_AUTO_FILL_RESERVE_MB)
-            .clamp(12_288, 20_480);
-        let (expert_ram_mb, full_ram) = plan_ram(est_vram_experts_mb);
+        // 24 GB tier (RTX 4090 / 3090 / 3090 Ti / RTX PRO 4000 / RX 7900 XTX): explicit cap
+        // (~35-36% VRAM resident) keeps ~1.5+ GiB WDDM/WSL2 headroom and matches Tier-1 RAM
+        // exactly so all remaining experts stay pinned in RAM (Tier-2 NVMe = 0).
+        let expert_vram_mb = usable_vram_mb
+            .saturating_sub(NEMOCHONK_24GB_RESERVE_MB)
+            .clamp(12_288, 17_408);
+        let (expert_ram_mb, full_ram) = plan_ram(expert_vram_mb);
         NemoChonkProfile {
             tier_label: if full_ram {
-                "24 GB GPU (~39% VRAM Resident) + Full Tier-1 RAM"
+                "24 GB GPU (~36% VRAM Resident) + Full Tier-1 RAM"
             } else {
-                "24 GB GPU (~39% VRAM Resident) + Limited DRAM 3-Tier NVMe Streaming"
+                "24 GB GPU (~36% VRAM Resident) + Limited DRAM 3-Tier NVMe Streaming"
             },
             backend: hw.backend,
             model_dir,
@@ -1005,7 +1013,7 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
             kv_elastic: true,
             lanes: 1,
             prefill_chunk: 512,
-            expert_vram_mb: 0,
+            expert_vram_mb,
             expert_ram_mb,
             prefix_cache_mib: if avail_ram_gib >= 32.0 { 512 } else { 256 },
             prefix_cache_convs: 2,
@@ -1728,13 +1736,13 @@ mod tests {
         assert_eq!((spark.expert_vram_mb, spark.expert_ram_mb), (0, 0));
         assert!(render_nemochonk_dotenv(&hw_spark, &spark).contains("SMALLTIDE_VRAM_PRESSURE=0\n"));
 
-        // 32 GB RTX 5090 headless + 64 GB RAM: auto-fill VRAM, full RAM tier.
+        // 32 GB RTX 5090 headless + 64 GB RAM: safe VRAM cap (~2 GiB headroom), 32K initial KV, full RAM tier.
         let p32 = plan_nemochonk_profile(&nemo_hw("NVIDIA GeForce RTX 5090", 32.0, 30.5, 64.0, 48.0), model.clone());
         assert!(p32.tier_label.starts_with("32 GB"), "{}", p32.tier_label);
-        assert_eq!(p32.expert_vram_mb, 0);
-        assert_eq!(p32.expert_ram_mb, 48_500 - (31_232 - 5_120));
+        assert_eq!(p32.expert_vram_mb, 31_232 - 7_168);
+        assert_eq!(p32.expert_ram_mb, 49_152 - (31_232 - 7_168));
         assert_eq!(p32.max_seq, 131_072);
-        assert_eq!(p32.kv_initial_tokens, 16_384);
+        assert_eq!(p32.kv_initial_tokens, 32_768);
         assert_eq!(p32.lanes, 2);
         assert_eq!(p32.mtp_depth, 2);
         assert_eq!(p32.mtp_draft_vocab, 65_536);
@@ -1743,8 +1751,8 @@ mod tests {
         let p24 = plan_nemochonk_profile(&nemo_hw("NVIDIA GeForce RTX 4090", 24.0, 22.75, 64.0, 50.0), model.clone());
         assert!(p24.tier_label.starts_with("24 GB"), "{}", p24.tier_label);
         assert!(p24.tier_label.contains("Full Tier-1 RAM"), "{}", p24.tier_label);
-        assert_eq!(p24.expert_vram_mb, 0);
-        assert_eq!(p24.expert_ram_mb, 48_500 - (23_296 - 5_120));
+        assert_eq!(p24.expert_vram_mb, 23_296 - 6_656);
+        assert_eq!(p24.expert_ram_mb, 49_152 - (23_296 - 6_656));
         assert_eq!(p24.max_seq, 131_072);
         assert_eq!(p24.kv_initial_tokens, 16_384);
         assert_eq!(p24.lanes, 1);
@@ -1762,7 +1770,7 @@ mod tests {
         assert!(p16h.tier_label.starts_with("16 GB Headless"), "{}", p16h.tier_label);
         assert!(p16h.tier_label.contains("Full Tier-1 RAM"), "{}", p16h.tier_label);
         assert_eq!(p16h.expert_vram_mb, 10_496);
-        assert_eq!(p16h.expert_ram_mb, 48_500 - 10_496);
+        assert_eq!(p16h.expert_ram_mb, 49_152 - 10_496);
         assert_eq!(p16h.max_seq, 65_536);
         assert_eq!(p16h.kv_initial_tokens, 8_192);
         assert_eq!(p16h.lanes, 1);
