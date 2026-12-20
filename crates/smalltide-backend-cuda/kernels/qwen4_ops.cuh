@@ -2936,7 +2936,7 @@ extern "C" __global__ void smalltide_qwen4_hc_down_inj_fp8_f32(
 
     // Interleave-2 fallback for multi-row batches (HIP parity; the WMMA branch
     // above has precedence when its launch shape is used).
-    if (rows >= 2u && (n_down & 1u) == 0u && (n_inj & 1u) == 0u && gridDim.x >= n_down) {
+    if (rows >= 2u && (n_down & 1u) == 0u && (n_inj & 1u) == 0u && gridDim.x >= n_down && gridDim.y == 1u && blockDim.x == 256u) {
         if ((b & 1u) == 0u) {
             hc_down_inj_pair(y_down, y_inj, x, w_down, sc_down, w_inj, sc_inj, rows, n_down, n_inj, k_cols, b, tid, wid, lane);
         }

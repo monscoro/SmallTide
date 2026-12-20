@@ -1,4 +1,7 @@
 // Variant A/B for smalltide_qwen4_hc_down_inj_fp8_f32 (HIP, gfx1200):
+// NOTE (2026-12-20): production now contains interleave-2 for rows>=2 (even
+// shapes), so re-running compares the variant against itself there. The
+// recorded A/B numbers live in docs/rdna4/benchmark-results.md.
 // production generic path vs interleave-2 (one block computes 2 output rows,
 // x loaded once per k-chunk and reused for both rows).
 // Build: hipcc --offload-arch=gfx1200 -O3 -ffast-math bench/rdna4/hc_down_variants.hip -o hc_down_variants.exe

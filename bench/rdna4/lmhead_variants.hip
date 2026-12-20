@@ -1,4 +1,7 @@
 // Variant A/B for smalltide_qwen4_lmhead_argmax_f32 (HIP, gfx1200).
+// NOTE (2026-12-20): production now contains this interleave (V=2 rows<=4,
+// V=4 rows>=5), so re-running compares the winning variant against itself
+// for those rows. The recorded A/B numbers live in docs/rdna4/benchmark-results.md.
 // V-interleave: process V vocab rows per warp iteration, loading x once and
 // reusing it for all V rows (same per-row FMA grouping / wave32_sum as the
 // baseline kernel). Prefetch: double-buffer the next row's weights.

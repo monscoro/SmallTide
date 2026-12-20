@@ -99,6 +99,14 @@ struct AutoGraphEntry {
     /// (grid x, y, z, block) per node at last issue.
     dims: Vec<[u32; 4]>,
     last_used: u64,
+    /// Stream this exec was last launched on (null if never launched). Used to
+    /// synchronize before SetParams updates / destruction so an in-flight
+    /// execution is never mutated or freed underneath (review finding).
+    last_stream: HipStream,
+    /// Event recorded right after each launch of this exec (null if creation
+    /// failed): synchronizing it waits only for this graph, not the whole
+    /// stream queue. Falls back to a stream sync when null.
+    done_event: HipEvent,
 }
 unsafe impl Send for AutoGraphEntry {}
 
@@ -463,6 +471,15 @@ impl HipBackend {
                 events.push(e);
             }
             *g = Some(SegTimer { events, marks: Vec::new(), totals: HashMap::new() });
+        } else if !on {
+            // Teardown (CUDA parity): without this, `set_segment_timing(false)`
+            // left the timer recording forever and `has_timers` stuck at true,
+            // permanently disabling AutoGraph deferral in this process.
+            if let Some(t) = g.take() {
+                for e in t.events {
+                    unsafe { let _ = (self.rt.hip_event_destroy)(e); }
+                }
+            }
         }
         drop(g);
         self.refresh_has_timers();
@@ -626,8 +643,8 @@ impl HipBackend {
                 ok
             });
             if deferred {
-                self.launch_epoch.fetch_add(1, Ordering::Relaxed);
-                self.stat_launches.fetch_add(1, Ordering::Relaxed);
+                // Counted at flush/launch time instead (single counting site in
+                // launch_raw / graph launch), so stats are not double-counted.
                 return Ok(());
             }
             // Unknown argument size: fall through to an eager launch. `launch_raw`
@@ -745,6 +762,37 @@ impl HipBackend {
         Ok(())
     }
 
+    /// Waits until a previously launched exec has finished.
+    /// Must run before `hipGraphExecKernelNodeSetParams` on, or destruction of, that exec.
+    fn ag_sync_entry(&self, e: &AutoGraphEntry) {
+        unsafe {
+            if !e.done_event.is_null() {
+                let _ = (self.rt.hip_event_synchronize)(e.done_event);
+            } else if !e.last_stream.is_null() {
+                let _ = (self.rt.hip_stream_synchronize)(e.last_stream);
+            }
+        }
+    }
+
+    fn ag_destroy_entry(&self, e: AutoGraphEntry) {
+        self.ag_sync_entry(&e);
+        unsafe {
+            let _ = (self.rt.hip_graph_exec_destroy)(e.exec);
+            let _ = (self.rt.hip_graph_destroy)(e.graph);
+            if !e.done_event.is_null() {
+                let _ = (self.rt.hip_event_destroy)(e.done_event);
+            }
+        }
+    }
+
+    fn ag_record_done(&self, e: &AutoGraphEntry, s: HipStream) {
+        if !e.done_event.is_null() {
+            unsafe {
+                let _ = (self.rt.hip_event_record)(e.done_event, s);
+            }
+        }
+    }
+
     fn issue_run(&self, ag: &mut AutoGraph, run: &PendingRun, stream_id: u64) -> Result<()> {
         self.bind();
         let s = self.raw_stream_nf(Stream(stream_id))?;
@@ -766,6 +814,7 @@ impl HipBackend {
             // Replay: same kernels, grids and argument sizes; update the arguments that changed.
             if let Some(e) = ag.cache.get_mut(&run.hash).filter(|e| e.nodes.len() == run.items.len() && e.arg_meta == run.arg_meta) {
                 let mut updates = 0u64;
+                let mut synced = false;
                 for (i, it) in run.items.iter().enumerate() {
                     let (a0, n) = (it.arg0 as usize, it.n_args as usize);
                     let (w0, w1) = if n == 0 {
@@ -776,6 +825,11 @@ impl HipBackend {
                     };
                     let dims = [it.grid.0, it.grid.1, it.grid.2, it.block];
                     if run.blob[w0..w1] != e.blob[w0..w1] || e.dims[i] != dims {
+                        if !synced {
+                            // Never mutate an exec that may still be executing.
+                            self.ag_sync_entry(e);
+                            synced = true;
+                        }
                         e.dims[i] = dims;
                         fill(&mut ptrs, it, &run.blob, &run.arg_meta);
                         let p = HipKernelNodeParams {
@@ -792,11 +846,18 @@ impl HipBackend {
                     }
                 }
                 e.last_used = ag.tick;
+                e.last_stream = s;
                 ag.stat_graph_runs += 1;
                 ag.stat_graph_nodes += run.items.len() as u64;
                 ag.stat_updates += updates;
+                self.stat_launches.fetch_add(run.items.len() as u64, Ordering::Relaxed);
+                self.launch_epoch.fetch_add(run.items.len() as u64, Ordering::Relaxed);
                 let exec = e.exec;
-                return check_hip(unsafe { (self.rt.hip_graph_launch)(exec, s) }, "hipGraphLaunch");
+                let res = check_hip(unsafe { (self.rt.hip_graph_launch)(exec, s) }, "hipGraphLaunch");
+                if res.is_ok() {
+                    self.ag_record_done(e, s);
+                }
+                return res;
             }
             // Second sighting of a shape: build its graph.
             let seen = ag.seen.entry(run.hash).or_insert(0);
@@ -805,24 +866,34 @@ impl HipBackend {
                 if *seen >= 2 {
                     match self.build_graph(run, &mut ptrs) {
                         Some(mut e) => {
+                            // Hash-collision replace: never leak the old exec.
+                            if let Some(old) = ag.cache.remove(&run.hash) {
+                                self.ag_destroy_entry(old);
+                            }
                             if ag.cache.len() >= AUTO_GRAPH_CACHE {
                                 if let Some((&old, _)) = ag.cache.iter().min_by_key(|(_, e)| e.last_used) {
                                     if let Some(o) = ag.cache.remove(&old) {
-                                        unsafe {
-                                            let _ = (self.rt.hip_graph_exec_destroy)(o.exec);
-                                            let _ = (self.rt.hip_graph_destroy)(o.graph);
-                                        }
+                                        self.ag_destroy_entry(o);
                                     }
                                 }
                             }
                             e.last_used = ag.tick;
+                            e.last_stream = s;
                             let exec = e.exec;
                             ag.cache.insert(run.hash, e);
                             ag.seen.remove(&run.hash);
                             ag.stat_builds += 1;
                             ag.stat_graph_runs += 1;
                             ag.stat_graph_nodes += run.items.len() as u64;
-                            return check_hip(unsafe { (self.rt.hip_graph_launch)(exec, s) }, "hipGraphLaunch");
+                            self.stat_launches.fetch_add(run.items.len() as u64, Ordering::Relaxed);
+                            self.launch_epoch.fetch_add(run.items.len() as u64, Ordering::Relaxed);
+                            let res = check_hip(unsafe { (self.rt.hip_graph_launch)(exec, s) }, "hipGraphLaunch");
+                            if res.is_ok() {
+                                if let Some(ce) = ag.cache.get_mut(&run.hash) {
+                                    self.ag_record_done(ce, s);
+                                }
+                            }
+                            return res;
                         }
                         None => {
                             ag.seen.insert(run.hash, u32::MAX);
@@ -834,9 +905,10 @@ impl HipBackend {
         ag.stat_eager += run.items.len() as u64;
         for it in &run.items {
             fill(&mut ptrs, it, &run.blob, &run.arg_meta);
-            unsafe {
-                self.launch_raw(it.func, it.grid.0, it.grid.1, it.grid.2, it.block, 1, 1, 0, s, ptrs.as_mut_ptr(), ptr::null_mut());
-            }
+            check_hip(
+                unsafe { self.launch_raw(it.func, it.grid.0, it.grid.1, it.grid.2, it.block, 1, 1, 0, s, ptrs.as_mut_ptr(), ptr::null_mut()) },
+                "autograph eager launch",
+            )?;
         }
         Ok(())
     }
@@ -885,7 +957,11 @@ impl HipBackend {
             return None;
         }
         let dims = run.items.iter().map(|it| [it.grid.0, it.grid.1, it.grid.2, it.block]).collect();
-        Some(AutoGraphEntry { graph, exec, nodes, arg_meta: run.arg_meta.clone(), blob: run.blob.clone(), dims, last_used: 0 })
+        let mut done_event: HipEvent = ptr::null_mut();
+        unsafe {
+            let _ = (self.rt.hip_event_create_with_flags)(&mut done_event, HIP_EVENT_DISABLE_TIMING);
+        }
+        Some(AutoGraphEntry { graph, exec, nodes, arg_meta: run.arg_meta.clone(), blob: run.blob.clone(), dims, last_used: 0, last_stream: ptr::null_mut(), done_event })
     }
 
     /// Mixes an explicit caller tag into the current AutoGraph run hash so distinct
@@ -914,8 +990,11 @@ impl HipBackend {
     }
 
     fn refresh_has_timers(&self) {
-        let on = self.kernel_timer.lock().unwrap().is_some() || self.seg_timer.lock().unwrap().is_some();
-        self.has_timers.store(on, Ordering::Relaxed);
+        // Scope each lock separately: temporaries in a single expression would
+        // hold both guards at once (ABBA against seg_mark's seg->kernel order).
+        let k_on = { self.kernel_timer.lock().unwrap().is_some() };
+        let s_on = { self.seg_timer.lock().unwrap().is_some() };
+        self.has_timers.store(k_on || s_on, Ordering::Relaxed);
     }
 
     fn next_handle(&self) -> u64 {
@@ -1012,11 +1091,12 @@ impl HipBackend {
 
 impl Drop for HipBackend {
     fn drop(&mut self) {
-        for (_, g) in self.auto_graph.get_mut().unwrap().cache.drain() {
-            unsafe {
-                let _ = (self.rt.hip_graph_exec_destroy)(g.exec);
-                let _ = (self.rt.hip_graph_destroy)(g.graph);
-            }
+        // Issue any deferred runs, then wait for cached execs to finish before
+        // destroying them (streams/buffers/module are torn down right after).
+        let _ = self.flush_all_streams();
+        let cached: Vec<AutoGraphEntry> = self.auto_graph.get_mut().unwrap().cache.drain().map(|(_, g)| g).collect();
+        for g in cached {
+            self.ag_destroy_entry(g);
         }
         for (_, g) in self.graphs.get_mut().unwrap().drain() {
             unsafe {
@@ -1134,6 +1214,7 @@ impl ComputeBackend for HipBackend {
     }
 
     fn vmm_map(&self, va: DeviceBuf, offset: usize, handle: u64) -> Result<()> {
+        self.flush_all_streams()?;
         let v = self.rt.vmm.ok_or_else(|| SmallTideError::Unsupported("hip vmm".into()))?;
         let (h, size) = *self.vmm_handles.lock().unwrap().get(&handle).ok_or_else(|| SmallTideError::Backend {
             backend: "hip",
@@ -1149,6 +1230,7 @@ impl ComputeBackend for HipBackend {
     }
 
     fn vmm_unmap(&self, va: DeviceBuf, offset: usize, size: usize) -> Result<()> {
+        self.flush_all_streams()?;
         let v = self.rt.vmm.ok_or_else(|| SmallTideError::Unsupported("hip vmm".into()))?;
         let base = self.dev_ptr(va)? as usize + offset;
         unsafe { check_hip((v.unmap)(base as *mut c_void, size), "hipMemUnmap") }
@@ -1330,6 +1412,7 @@ impl ComputeBackend for HipBackend {
     }
 
     fn free_pinned(&self, buf: PinnedBuf) -> Result<()> {
+        self.flush_all_streams()?; // a deferred kernel may still dereference it
         if let Some(a) = self.pinned_bufs.lock().unwrap().remove(&buf.id) {
             unsafe { check_hip((self.rt.hip_host_free)(a.ptr), "hipHostFree")? };
         }
@@ -1356,6 +1439,9 @@ impl ComputeBackend for HipBackend {
     }
 
     fn destroy_stream(&self, stream: Stream) -> Result<()> {
+        // Issue any deferred run first, then drop its (now empty) pending entry.
+        self.flush_stream_id(stream.0)?;
+        self.auto_graph.lock().unwrap().pending.remove(&stream.0);
         if let Some(s) = self.streams.lock().unwrap().remove(&stream.0) {
             unsafe { check_hip((self.rt.hip_stream_destroy)(s.0), "hipStreamDestroy")? };
         }
@@ -1411,12 +1497,22 @@ impl ComputeBackend for HipBackend {
     }
 
     fn seg_mark(&self, label: &'static str, stream: Stream) {
-        let mut g = self.seg_timer.lock().unwrap();
-        let Some(t) = g.as_mut() else { return };
-        if t.marks.len() + 1 >= t.events.len() {
-            self.flush_segments(t);
+        // Fast path when segment timing is off.
+        {
+            let g = self.seg_timer.lock().unwrap();
+            if g.is_none() {
+                return;
+            }
         }
+        // Flush any AutoGraph run BEFORE taking the seg lock: issue_run's eager
+        // path goes through launch_raw, which re-locks seg_timer when
+        // SMALLTIDE_SEGTIME_KERNELS is set (holding it here would self-deadlock).
         if let Ok(s) = self.raw_stream(stream) {
+            let mut g = self.seg_timer.lock().unwrap();
+            let Some(t) = g.as_mut() else { return };
+            if t.marks.len() + 1 >= t.events.len() {
+                self.flush_segments(t);
+            }
             let i = t.marks.len();
             unsafe { let _ = (self.rt.hip_event_record)(t.events[i], s); }
             t.marks.push(label);
@@ -1588,29 +1684,38 @@ impl ComputeBackend for HipBackend {
 
     fn begin_graph_capture(&self, stream: Stream) -> Result<()> {
         self.bind();
-        let s = self.raw_stream(stream)?; // flushes any collected AutoGraph run first
+        // GLOBAL capture mode: flush every stream's collected run first, or a
+        // later flush on another stream would issue work during capture.
+        self.flush_all_streams()?;
+        let s = self.raw_stream_nf(stream)?;
         unsafe {
             check_hip(
                 (self.rt.hip_stream_begin_capture)(s, HIP_STREAM_CAPTURE_MODE_GLOBAL),
                 "hipStreamBeginCapture",
             )?;
         }
-        self.capture_depth.store(1, Ordering::Relaxed);
+        self.capture_depth.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     fn end_graph_capture(&self, stream: Stream) -> Result<Graph> {
-        self.capture_depth.store(0, Ordering::Relaxed);
         let s = self.raw_stream_nf(stream)?;
         let mut graph: HipGraph = ptr::null_mut();
         let mut exec: HipGraphExec = ptr::null_mut();
-        unsafe {
-            check_hip((self.rt.hip_stream_end_capture)(s, &mut graph), "hipStreamEndCapture")?;
-            check_hip(
-                (self.rt.hip_graph_instantiate)(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0),
-                "hipGraphInstantiate",
-            )?;
-        }
+        let res = unsafe {
+            (|| {
+                check_hip((self.rt.hip_stream_end_capture)(s, &mut graph), "hipStreamEndCapture")?;
+                check_hip(
+                    (self.rt.hip_graph_instantiate)(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0),
+                    "hipGraphInstantiate",
+                )
+            })()
+        };
+        // Decrement only after capture actually ended (refcount, not a store):
+        // launches between end-of-capture and here still go eager, never deferred
+        // into a half-open capture.
+        let _ = self.capture_depth.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+        res?;
         let id = self.next_handle();
         self.graphs
             .lock()
@@ -3720,7 +3825,7 @@ impl ComputeBackend for HipBackend {
         let k = mp.top_k as u32;
         let mut args = [p(&mut a), p(&mut bx), p(&mut c), p(&mut d), p(&mut e), p(&mut st), p(&mut h), p(&mut i), p(&mut gc), p(&mut uc)];
         let v2 = std::env::var_os("SMALLTIDE_MOE_V3").is_none();
-        if std::env::var_os("SMALLTIDE_MOE_V4").is_some() {
+        if std::env::var("SMALLTIDE_MOE_V4").map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off" | "no")).unwrap_or(false) {
             // Experiment (docs/rdna4/): interleaved gate/up W13, v2 grid.
             self.launch(self.kernels.moe_w13_decode4, (i.div_ceil(8), k, 1), 256, &mut args, stream, "launch(moe_w13_decode4)")?;
         } else if v2 {
@@ -5014,6 +5119,15 @@ impl ComputeBackend for HipBackend {
 /// deferred-launch (AutoGraph) collector, exactly like the CUDA backend's `arg()`.
 #[inline]
 fn p<T>(v: &mut T) -> *mut c_void {
-    ARG_SIZES.with(|s| s.borrow_mut().push((v as *mut T as usize, std::mem::size_of::<T>() as u32)));
+    ARG_SIZES.with(|s| {
+        let mut s = s.borrow_mut();
+        s.push((v as *mut T as usize, std::mem::size_of::<T>() as u32));
+        // Bound the registry in every mode (AutoGraph off / timers on included);
+        // launches copy at most 32 argument values, so keeping the newest 2048
+        // registrations is far more than any single collect can need.
+        if s.len() > 4096 {
+            s.drain(..2048);
+        }
+    });
     v as *mut T as *mut c_void
 }

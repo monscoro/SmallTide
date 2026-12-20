@@ -1547,8 +1547,10 @@ impl CudaBackend {
         self.bind();
         let mut g = self.seg_timer.lock().unwrap();
         if on && g.is_none() {
-            let mut events = Vec::with_capacity(4096);
-            for _ in 0..4096 {
+            // Sized for long profiling runs (Qwen4 segprof emits ~320 marks/token);
+            // see the HIP backend for why the flush-on-full sync must be rare.
+            let mut events = Vec::with_capacity(65536);
+            for _ in 0..65536 {
                 let mut e: CuEvent = std::ptr::null_mut();
                 check_cu(unsafe { (self.rt.cu_event_create)(&mut e, 0) }, "cuEventCreate(seg)")?;
                 events.push(e);

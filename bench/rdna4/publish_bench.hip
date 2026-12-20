@@ -431,10 +431,10 @@ int main() {
         return d;
     };
 
-    struct Case { const char* name; uint32_t rows; uint32_t first_expert; };
+    struct Case { const char* name; uint32_t rows; uint32_t first_expert; bool one_miss; };
     std::vector<Case> cases = {
-        {"rows1_nomiss", 1, 10}, {"rows1_miss1", 1, 100}, {"rows1_miss8", 1, 100},
-        {"rows8_nomiss", 8, 10}, {"rows8_mixed", 8, 98},
+        {"rows1_nomiss", 1, 10, false}, {"rows1_miss1", 1, 10, true}, {"rows1_miss8", 1, 100, false},
+        {"rows8_nomiss", 8, 10, false}, {"rows8_mixed", 8, 98, false},
     };
     // miss8 case uses experts 100..107 (all miss); adjust: first_expert=100 gives ids 100..107 for rows1 (8 ids).
     struct Var { const char* name; int kind; };
@@ -443,6 +443,14 @@ int main() {
     printf("case,variant,median_us\n");
     for (auto& c : cases) {
         uint32_t* dr = make_route(c.rows, c.first_expert);
+        if (c.one_miss) {
+            // Exactly one miss (expert 100) + seven resident experts.
+            std::vector<uint32_t> r(16, 0);
+            r[0] = 100;
+            for (uint32_t k = 1; k < 8; ++k) r[k] = 9 + k;
+            for (uint32_t k = 0; k < 8; ++k) r[8 + k] = 0x3DCCCCCDu;
+            hipMemcpy(dr, r.data(), r.size()*4, hipMemcpyHostToDevice);
+        }
         auto launch = [&](const Var& var) {
             if (var.kind == 0) smalltide_qwen4_doorbell_publish_f32<<<1,256,0,0>>>(dring, dr, dslot, dx, 0, c.rows, HIDDEN, 0, dmc);
             else if (var.kind == 1) pub_relaxed<<<1,256,0,0>>>(dring, dr, dslot, dx, 0, c.rows, HIDDEN, 0, dmc);

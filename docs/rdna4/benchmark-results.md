@@ -384,6 +384,30 @@ gelesenen Token abhängt. Kein weiterer Niedrigaufwand-Hebel; AutoGraph
 würde den Turnaround nur bei <150 Updates/Token schlagen (gemessen
 neutral bei ~580).
 
+### Review-Fixwelle (2026-12-20, nach Code-Review der Branch-Commits)
+
+Behoben: unbegrenztes Wachstum der `ARG_SIZES`-Registry (Drain jetzt in
+`p()` selbst, wie in der CUDA-Vorlage); HIP-`set_segment_timing(false)`
+baut den Timer jetzt ab (vorher blieb `has_timers` für den Prozess wahr
+und deaktivierte AutoGraph-Deferral dauerhaft); `seg_mark`-Lock wird vor
+dem Flush freigegeben (kein Selbst-Deadlock mit `SMALLTIDE_SEGTIME_KERNELS`)
+und `refresh_has_timers` lockt sequentiell statt verschränkt; Exec-Updates
+und -Evictions synchronisieren jetzt per Event (recordet direkt nach dem
+Launch; Stream-Sync-Fallback) statt gar nicht — ein reiner Stream-Sync
+kostete messbar ~15 % tok/s im Graph-Betrieb, das Event steht bei
+54,9/51,9 tok/s (Graph-on, 192 tok, im historischen Band 47,7–54,8);
+Flush an `destroy_stream`/`free_pinned`/`vmm_map`/`vmm_unmap`;
+Eager-Flush propagiert `launch_raw`-Fehler statt sie zu schlucken;
+Capture-Refcount statt Store(0/1) und `flush_all` vor GLOBAL-Capture;
+Drop flusht und synct vor dem Zerstören; Hash-Kollision-Ersatz zerstört
+das alte Exec; Launch-Statistiken werden einmalig am Issue-Punkt gezählt;
+CUDA-HC-Pair-Guard um Launch-Geometrie (`gridDim.y==1 && blockDim.x==256`)
+ergänzt; CUDA-Segmentpool 4096→65536; Env-Parsing für
+`SMALLTIDE_DOORBELL_VRAM_MC`/`SMALLTIDE_MOE_V4` akzeptiert
+0/false/off/no. Publish-Bench-Fall `rows1_miss1` korrigiert (echter
+1-Miss-Fall: 3,32 µs Produktion, Quantize ≈1,5 µs — Schlussfolgerung
+unverändert).
+
 ## 5. Verworfene Hypothesen
 
 - „Template-Spezialisierung rows 5–8 ist schneller" — widerlegt (§1).

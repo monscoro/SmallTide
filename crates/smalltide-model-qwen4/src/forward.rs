@@ -1044,7 +1044,9 @@ pub(crate) fn qwen4_forward_rows_inner<B: ComputeBackend>(
                 // of a volatile host-ring read per layer. Publish writes it every layer.
                 static VRAM_MC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let vram_mc = *VRAM_MC.get_or_init(|| {
-                    std::env::var("SMALLTIDE_DOORBELL_VRAM_MC").map(|v| v.trim() != "0").unwrap_or(true)
+                    std::env::var("SMALLTIDE_DOORBELL_VRAM_MC")
+                        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no" | ""))
+                        .unwrap_or(true)
                 });
                 let mc_vram = vram_mc.then(|| sc.moe_desc.slice(4092, 4));
                 backend.qwen4_doorbell_publish(
