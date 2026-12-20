@@ -28,6 +28,75 @@ __device__ __forceinline__ void st_spin_sleep() {
 #endif
 }
 
+// Hopper/Blackwell (`sm_90+`) Programmatic Dependent Launch (PDL) barriers.
+// `st_pdl_wait()` pauses until all upstream kernels on programmatic graph edges have
+// completed and flushed global writes; read-only static weight prefetches may safely
+// execute BEFORE `st_pdl_wait()` to overlap DRAM latency with upstream tail drain.
+__device__ __forceinline__ void st_pdl_wait() {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void st_pdl_launch_dependents() {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+// Non-allocating streaming global loads/stores (sm_80+: Ampere/Ada/Blackwell).
+// Prevents streaming large weight matrices or 48 MiB recurrent states from evicting hot L1/L2 lines.
+__device__ __forceinline__ uint32_t st_ld_noalloc_u32(const uint32_t* p) {
+#if __CUDA_ARCH__ >= 800
+    uint32_t v;
+    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint2 st_ld_noalloc_u2(const uint2* p) {
+#if __CUDA_ARCH__ >= 800
+    uint2 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint4 st_ld_noalloc_u4(const uint4* p) {
+#if __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ float4 st_ld_cs_f4(const float4* p) {
+#if __CUDA_ARCH__ >= 700
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ void st_st_cs_f4(float4* p, float4 v) {
+#if __CUDA_ARCH__ >= 700
+    asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+#else
+    *p = v;
+#endif
+}
+
 __device__ __forceinline__ float wave32_sum(float v) {
     v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
     v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);

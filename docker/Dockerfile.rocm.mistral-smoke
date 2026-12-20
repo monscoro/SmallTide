@@ -1,0 +1,80 @@
+# syntax=docker/dockerfile:1
+#
+# AMD smoke-test container: Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on RDNA 4
+# (RX 9070 / RX 9060 / R9700) with the ROCm HIP runtime. Runs bench/amd_smoke.sh: GPU probe, kernel
+# checks, then download (~63 GB) + pack + serve + a text, an image and a speed request, PASS / FAIL.
+# Not a benchmark (use the CUDA Mistral image's cloud_bench for numbers).
+#
+# Build:  docker build -f docker/Dockerfile.rocm.mistral-smoke -t smalltide-smoke-amd .
+# Run:    docker run --rm --device /dev/kfd --device /dev/dri --group-add video --security-opt seccomp=unconfined \
+#             -v smalltide-data:/data smalltide-smoke-amd
+#         (kernel checks only, no download: add -e SMOKE_KERNELS_ONLY=1)
+# Needs ~115 GB free on /data and ~48 GB RAM on a 16 GB card (less with more VRAM).
+
+ARG ROCM=10.2
+
+FROM ubuntu:24.04 AS rocm-repo
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && install -d /etc/apt/keyrings \
+ && curl -fsSL https://stable.repo.amd.com/rocm/gpg/packages.gpg -o /etc/apt/keyrings/amdrocm.asc \
+ && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/amdrocm.asc] https://stable.repo.amd.com/rocm/core/packages/ubuntu2404 stable main" \
+      > /etc/apt/sources.list.d/rocm.list \
+ && rm -rf /var/lib/apt/lists/*
+
+# ---------------------------------------------------------------------------------------------
+FROM rocm-repo AS build
+ARG ROCM
+ARG ARCH=gfx1201,gfx1200
+ARG GITHUB_SHA=unknown
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends "amdrocm-runtime-dev${ROCM}" build-essential pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV ROCM_PATH=/opt/rocm/core-${ROCM} \
+    PATH=/opt/rocm/core-${ROCM}/bin:/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+ && hipcc --version | grep -E "HIP version|clang version"
+
+WORKDIR /src
+COPY . .
+
+# Without hipcc the build still succeeds but embeds empty kernels: check every arch has a code object.
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/src/target \
+    GITHUB_SHA="$GITHUB_SHA" scripts/package-release.sh --backend hip --no-probe --arch "$ARCH" \
+ && for a in $(echo "$ARCH" | tr ',' ' '); do \
+        grep -aq "amdgcn-amd-amdhsa--$a" dist/*/smalltide-cli \
+          || { echo "no kernel code object for $a (was hipcc found?)" >&2; exit 1; }; \
+    done \
+ && mkdir /out && cp -a dist/smalltide-v*-linux-*-*/. /out/
+
+# ---------------------------------------------------------------------------------------------
+FROM rocm-repo
+ARG ROCM
+
+LABEL org.opencontainers.image.title="SmallTide AMD smoke test (Mistral 5 Nano)" \
+      org.opencontainers.image.description="Smoke test for SmallTide's Mistral 5 Nano engine on AMD RDNA 4 with the ROCm ${ROCM} HIP runtime"
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends "amdrocm-runtime${ROCM}" python3 btrfs-progs tini \
+ && rm -rf /var/lib/apt/lists/* \
+ && echo "/opt/rocm/core-${ROCM}/lib" > /etc/ld.so.conf.d/rocm.conf \
+ && ldconfig \
+ && ldd "/opt/rocm/core-${ROCM}/lib/libamdhip64.so.7" | { ! grep "not found"; }
+
+COPY --from=build /out /opt/smalltide
+# The release bundle does not carry the Nano downloader yet.
+COPY scripts/download_nemochonk.sh /opt/smalltide/scripts/download_nemochonk.sh
+COPY bench/amd_smoke.sh /opt/smalltide/bench/amd_smoke.sh
+RUN chmod 755 /opt/smalltide/scripts/download_nemochonk.sh /opt/smalltide/bench/amd_smoke.sh
+
+ENV LD_LIBRARY_PATH=/opt/rocm/core-${ROCM}/lib:/usr/lib/wsl/lib \
+    SMOKE_KEEP_ALIVE=1
+
+WORKDIR /data
+VOLUME /data
+EXPOSE 8000
+ENTRYPOINT ["tini", "--", "/opt/smalltide/bench/amd_smoke.sh"]

@@ -412,6 +412,9 @@ extern "C" __global__ void smalltide_qwen4_gdn_conv1d_silu_f32(
     uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= dim) return;
 
+    float4 w = reinterpret_cast<const float4*>(weight)[c];
+    st_pdl_wait();
+
     float s0 = state[0u * dim + c];
     float s1 = state[1u * dim + c];
     float s2 = state[2u * dim + c];
@@ -420,7 +423,6 @@ extern "C" __global__ void smalltide_qwen4_gdn_conv1d_silu_f32(
         hist[1u * dim + c] = s1;
         hist[2u * dim + c] = s2;
     }
-    float4 w = reinterpret_cast<const float4*>(weight)[c];
 
     for (uint32_t r = 0u; r < rows; ++r) {
         size_t off = static_cast<size_t>(r) * dim + c;
@@ -3209,7 +3211,10 @@ extern "C" __global__ void smalltide_qwen4_router_topk8_group_256(
         #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
             uint32_t e = j * 32u + lane;
-            vals[j] = (e < num_experts) ? (vals[j] * inv_s) : -1.0f;
+            float v = (e < num_experts) ? (vals[j] * inv_s) : -1.0f;
+            // NaN-safe (#18): a NaN row would leave `bi = 0xFFFFFFFF`, an out-of-bounds expert id.
+            // Map non-finite weights to 0 so a bad row still routes to valid ids with weight 0.
+            vals[j] = (e < num_experts && !(v >= 0.0f)) ? 0.0f : v;
         }
 
         uint32_t top_i[8];
@@ -3242,7 +3247,7 @@ extern "C" __global__ void smalltide_qwen4_router_topk8_group_256(
             w_tot += bv;
             #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j) {
-                if (j * 32u + lane == bi) vals[j] = -1.0f;
+                if (j * 32u + lane == bi) vals[j] = -3.0f;  // below the -2 start: never re-picked
             }
         }
         if (lane < 8u) {
@@ -3462,7 +3467,7 @@ extern "C" __global__ void smalltide_qwen4_lmhead_argmax_f32(
     uint32_t k_cols,
     uint32_t chunk_cols
 ) {
-    if (rows == 0u || rows > 8u || k_cols == 0u || k_cols > 2048u || (k_cols & 15u) != 0u ||
+    if (rows == 0u || rows > 8u || k_cols == 0u || k_cols > 4096u || (k_cols & 15u) != 0u ||
         chunk_cols < 4u || (chunk_cols & 3u) != 0u) {
         return;
     }
@@ -3486,18 +3491,19 @@ extern "C" __global__ void smalltide_qwen4_lmhead_argmax_f32(
     }
     for (uint32_t v = v_base; v < v_end; ++v) {
         const uint4* w4 = reinterpret_cast<const uint4*>(w_fp8 + static_cast<size_t>(v) * k_cols);
-        uint4 wv[4];
+        uint4 wv[8];
         #pragma unroll
-        for (uint32_t i = 0u; i < 4u; ++i) {
+        for (uint32_t i = 0u; i < 8u; ++i) {
             uint32_t c = lane + i * 32u;
             wv[i] = (c < k16) ? __ldg(w4 + c) : make_uint4(0u, 0u, 0u, 0u);
         }
         float sc_w = __ldg(row_scales + v);
+        if (v == v_base) st_pdl_wait();
         for (uint32_t r = 0u; r < rows; ++r) {
             const float4* xr = x4 + static_cast<size_t>(r) * (k_cols >> 2);
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             #pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) {
+            for (uint32_t i = 0u; i < 8u; ++i) {
                 uint32_t c = lane + i * 32u;
                 if (c >= k16) break;
                 uint32_t base4 = c << 2;
@@ -3554,6 +3560,7 @@ extern "C" __global__ void smalltide_qwen4_argmax_reduce_f32(
 ) {
     uint32_t row = blockIdx.x;
     if (row >= rows) return;
+    st_pdl_wait();
     uint32_t lane = threadIdx.x & 31u;
     float best = -3.4028235e38f;
     uint32_t best_idx = 0u;
@@ -3869,7 +3876,10 @@ extern "C" __global__ void smalltide_qwen4_router_doorbell_group_256(
         #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
             uint32_t e = j * 32u + lane;
-            vals[j] = (e < num_experts) ? (vals[j] * inv_s) : -1.0f;
+            float v = (e < num_experts) ? (vals[j] * inv_s) : -1.0f;
+            // NaN-safe (#18): a NaN row would leave `bi = 0xFFFFFFFF`, an out-of-bounds expert id.
+            // Map non-finite weights to 0 so a bad row still routes to valid ids with weight 0.
+            vals[j] = (e < num_experts && !(v >= 0.0f)) ? 0.0f : v;
         }
 
         uint32_t top_i[8];
@@ -3902,7 +3912,7 @@ extern "C" __global__ void smalltide_qwen4_router_doorbell_group_256(
             w_tot += bv;
             #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j) {
-                if (j * 32u + lane == bi) vals[j] = -1.0f;
+                if (j * 32u + lane == bi) vals[j] = -3.0f;  // below the -2 start: never re-picked
             }
         }
         if (lane < 8u) {

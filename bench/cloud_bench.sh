@@ -3,9 +3,10 @@
 #
 # What it does:
 #   1. Prints GPU / PCIe / RAM / disk fingerprint + `smalltide-cli probe`.
-#   2. For each requested engine (qwen4, inkling2, or both):
+#   2. For each requested engine (qwen4, inkling2, both, or nemochonk):
 #        a. Auto-generates `.env` via `auto-profile` (with any user SMALLTIDE_* overrides preserved).
-#        b. Downloads weights + DFlash 2 (and packs `experts.stide` for Inkling-2-Mini) if missing.
+#        b. Downloads weights + DFlash 2 (and packs `experts.stide` for Inkling-2-Mini) if missing;
+#           for nemochonk downloads the consolidated shards and packs `experts_mxfp4.stide`.
 #        c. Starts `smalltide-cli serve`, logs real VRAM usage + Tier-0/Tier-1/Tier-2 residency & doorbell.
 #        d. Runs `bench/bench.py` across BENCH_WORKLOADS and writes per-engine JSON results.
 #        e. Stops the server cleanly and (when running multiple engines with BENCH_CLEANUP_MODELS=1)
@@ -16,7 +17,14 @@
 #      SaladCloud does not restart-loop the container when benchmarking finishes.
 #
 # Key env knobs (all optional):
-#   BENCH_ENGINE         both | qwen4 | inkling2 | "qwen4 inkling2" (default: qwen4 standalone, both in CUDA Docker)
+#   BENCH_ENGINE         both | qwen4 | inkling2 | nemochonk | "qwen4 inkling2" (default: qwen4 standalone, both in
+#                        CUDA Docker, nemochonk in the CUDA Mistral Docker image). "both"/"all" = qwen4 + inkling2 only;
+#                        nemochonk (aliases: mistral, mistral5) = Mistral 5 Nano, NemoChonk-Nano-95B-A7B-Preview.
+#   BENCH_READY_TIMEOUT  seconds to wait for /health after `serve` (default: 900; 1800 for nemochonk)
+#   BENCH_CLEAN_SAFETENSORS_AFTER_PACK
+#                        ignored for nemochonk (logged as a warning): its dense weights are loaded from
+#                        consolidated-*.safetensors at runtime, so the shards must stay next to
+#                        experts_mxfp4.stide. Budget ~115 GB of disk for nemochonk.
 #   BENCH_WORKLOADS      "prose code edit thinking random angry-birds mario"
 #   BENCH_RUNS           override runs per workload (default: bench.py defaults: 3 / 1 for games)
 #   BENCH_CLEANUP_MODELS 1 = delete each engine's downloaded weights after benchmarking it when running >1 engine
@@ -39,7 +47,7 @@ else
 fi
 
 RAW_ENGINE="${BENCH_ENGINE:-qwen4}"
-WORKLOADS="${BENCH_WORKLOADS:-prose code edit thinking random angry-birds mario}"
+WORKLOADS="${BENCH_WORKLOADS:-prose code edit thinking angry-birds mario random}"
 KEEP_ALIVE="${BENCH_KEEP_ALIVE:-0}"
 STATUS_PORT="${BENCH_PORT:-8000}"
 OUT_DIR="$DATA_DIR/results"
@@ -56,10 +64,13 @@ for tok in $(echo "$RAW_ENGINE" | tr ',;' ' '); do
         qwen4|inkling2)
             ENGINES+=("$tok")
             ;;
+        nemochonk|mistral|mistral5)
+            ENGINES+=(nemochonk)
+            ;;
         "")
             ;;
         *)
-            echo "[cloud-bench] ERROR: unknown BENCH_ENGINE token '$tok' (expected qwen4, inkling2, or both)" >&2
+            echo "[cloud-bench] ERROR: unknown BENCH_ENGINE token '$tok' (expected qwen4, inkling2, nemochonk, or both)" >&2
             exit 1
             ;;
     esac
@@ -320,6 +331,12 @@ run_engine_bench() {
         if [[ "$eng_total" -eq 1 && -n "$USER_MODEL_DIR" ]]; then model_dir="$USER_MODEL_DIR"; fi
         if [[ "$eng_total" -eq 1 && -n "$USER_DFLASH2_DIR" ]]; then dflash2_dir="$USER_DFLASH2_DIR"; fi
         "$EXE" auto-profile --qwen4 --force --out "$env_file"
+    elif [[ "$eng" == "nemochonk" ]]; then
+        # Mistral 5 Nano has no DFlash 2 drafter (it uses its built-in MTP head), so dflash2_dir stays empty.
+        model_dir="$DATA_DIR/models/NemoChonk-Nano-95B-A7B-Preview"
+        if [[ "$eng_total" -eq 1 && -n "$USER_MODEL_DIR" ]]; then model_dir="$USER_MODEL_DIR"; fi
+        rm -f "$eng_out_dir/tide_stats.json"
+        "$EXE" auto-profile --nemochonk --force --model-dir "$model_dir" --out "$env_file"
     else
         model_dir="$DATA_DIR/models/Inkling-2-Mini-Unbound-noloop"
         dflash2_dir="$DATA_DIR/models/Inkling-2-Mini-DFlash2"
@@ -336,7 +353,9 @@ run_engine_bench() {
         echo "SMALLTIDE_HOST=127.0.0.1"
         echo "SMALLTIDE_PORT=8000"
         echo "SMALLTIDE_MODEL_DIR=$model_dir"
-        echo "SMALLTIDE_DFLASH2_DIR=$dflash2_dir"
+        if [[ -n "$dflash2_dir" ]]; then
+            echo "SMALLTIDE_DFLASH2_DIR=$dflash2_dir"
+        fi
         for kv in "${USER_SMALLTIDE_OVERRIDES[@]}"; do
             echo "$kv"
         done
@@ -351,6 +370,38 @@ run_engine_bench() {
         log "Ensuring Qwen4-35B-A3B-Unbound-NVFP4 + DFlash 2 weights in $model_dir ..."
         SMALLTIDE_MODEL_DIR="$model_dir" SMALLTIDE_DFLASH2_DIR="$dflash2_dir" \
             bash "$APP_DIR/scripts/download_qwen4.sh" --out-dir "$model_dir"
+    elif [[ "$eng" == "nemochonk" ]]; then
+        # Disk budget: 4 consolidated-*.safetensors shards + experts_mxfp4.stide (46.3 GiB) ~= 115 GB.
+        local free_gb
+        free_gb="$(df -Pk "$DATA_DIR" | awk 'NR==2 { printf "%d", $4 / 1048576 }')"
+        if [[ ! -f "$model_dir/experts_mxfp4.stide" && "${free_gb:-0}" -lt 115 ]]; then
+            log "WARNING: only ${free_gb} GB free on $DATA_DIR; Mistral 5 Nano needs ~115 GB (safetensors + experts_mxfp4.stide). Use a 150 GB+ disk."
+        fi
+
+        # The download writes .smalltide-download-complete only after every shard finished, so an
+        # interrupted (partially resumed) download is detected and resumed here.
+        if [[ ! -f "$model_dir/consolidated-00004-of-00004.safetensors" ]] \
+            || [[ ! -f "$model_dir/.smalltide-download-complete" && ! -f "$model_dir/experts_mxfp4.stide" ]]; then
+            log "Ensuring Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) weights in $model_dir ..."
+            # run_engine_bench runs inside `if`, so set -e is inactive here: fail explicitly.
+            SMALLTIDE_MODEL_DIR="$model_dir" \
+                bash "$APP_DIR/scripts/download_nemochonk.sh" --out-dir "$model_dir" \
+                || { log "ERROR: Mistral 5 Nano download failed (re-run to resume)"; return 1; }
+        else
+            log "Mistral 5 Nano weights already present in $model_dir"
+        fi
+
+        if [[ ! -f "$model_dir/experts_mxfp4.stide" ]]; then
+            log "Packing Mistral 5 Nano MXFP4 experts into $model_dir/experts_mxfp4.stide (46.3 GiB) ..."
+            "$EXE" pack-nemochonk "$model_dir" \
+                || { log "ERROR: pack-nemochonk failed for $model_dir"; return 1; }
+        fi
+
+        if [[ "${BENCH_CLEAN_SAFETENSORS_AFTER_PACK:-0}" == "1" ]]; then
+            # Deliberately NOT deleting anything: the dense (attention / shared / embedding / MTP) weights are
+            # read from consolidated-*.safetensors at every start; only the routed experts live in the .stide.
+            log "WARNING: BENCH_CLEAN_SAFETENSORS_AFTER_PACK=1 ignored for nemochonk: dense weights load from consolidated-*.safetensors, so the shards are kept (~115 GB total disk)."
+        fi
     else
         log "Ensuring Inkling-2-Mini + DFlash 2 weights in $model_dir ..."
         SMALLTIDE_MODEL_DIR="$model_dir" SMALLTIDE_DFLASH2_DIR="$dflash2_dir" \
@@ -369,8 +420,12 @@ run_engine_bench() {
     "$EXE" serve "$env_file" > "$log_file" 2>&1 &
     SRV_PID=$!
 
+    local ready_timeout="${BENCH_READY_TIMEOUT:-}"
+    if [[ -z "$ready_timeout" ]]; then
+        if [[ "$eng" == "nemochonk" ]]; then ready_timeout=1800; else ready_timeout=900; fi
+    fi
     local ready=0
-    for i in $(seq 1 900); do
+    for i in $(seq 1 "$ready_timeout"); do
         if ! kill -0 "$SRV_PID" 2>/dev/null; then
             log "ERROR: smalltide-cli ($eng) exited prematurely! Last 60 lines of $log_file:"
             tail -n 60 "$log_file" || true
@@ -388,7 +443,7 @@ run_engine_bench() {
     done
 
     if [[ "$ready" -ne 1 ]]; then
-        log "ERROR: $eng server did not become ready within 900s"
+        log "ERROR: $eng server did not become ready within ${ready_timeout}s"
         tail -n 60 "$log_file" || true
         stop_server
         return 1
@@ -401,7 +456,7 @@ run_engine_bench() {
     printf '%s\n' "$vram_delta_gib" > "$vram_meta"
 
     echo "--- Server Startup Summary ($eng) ---"
-    grep -E "Loaded |Runtime VRAM|VRAM residency|Loading experts|Ready in|Listening on|doorbell|In-Place LRU" "$log_file" | head -n 20 || true
+    grep -E "\[smalltide\] build |Loaded |Runtime VRAM|VRAM residency|Loading experts|Ready in|Listening on|doorbell|In-Place LRU" "$log_file" | head -n 20 || true
     log "Measured VRAM delta ($eng): ${vram_delta_mib} MiB (${vram_delta_gib} GiB) [base=${base_vram_mib}, loaded=${loaded_vram_mib}]"
     echo "-------------------------------------"
 
@@ -418,7 +473,7 @@ run_engine_bench() {
         fi
         local out_json="$eng_out_dir/${w}.json"
         log "[$eng] Running workload=$w ..."
-        python3 "$APP_DIR/bench/bench.py" \
+        python3 -u "$APP_DIR/bench/bench.py" \
             --base http://127.0.0.1:8000 \
             --workload "$wl" \
             --label "${eng}_${w}" \
@@ -430,13 +485,23 @@ run_engine_bench() {
     # Log any doorbell / runtime lines printed during inference
     grep -E "doorbell|mapped coherent" "$log_file" | head -n 10 || true
 
+    # Snapshot cumulative TideLM telemetry (expert residency / hit rates / VRAM) before shutdown.
+    if [[ "$eng" == "nemochonk" ]]; then
+        if curl -fsS --max-time 15 http://127.0.0.1:8000/v1/tide/stats -o "$eng_out_dir/tide_stats.json" 2>/dev/null; then
+            log "[$eng] Saved /v1/tide/stats -> $eng_out_dir/tide_stats.json"
+        else
+            rm -f "$eng_out_dir/tide_stats.json"
+            log "WARNING: [$eng] could not fetch /v1/tide/stats"
+        fi
+    fi
+
     # Stop server cleanly before optional disk cleanup or next engine
     stop_server
     sleep 2
 
     if [[ "$CLEANUP_MODELS" == "1" && "$eng_idx" -lt "$eng_total" ]]; then
-        log "Cleaning up $eng weights ($model_dir, $dflash2_dir) to free disk space for next engine ..."
-        rm -rf "$model_dir" "$dflash2_dir" || true
+        log "Cleaning up $eng weights ($model_dir${dflash2_dir:+, $dflash2_dir}) to free disk space for next engine ..."
+        rm -rf "$model_dir" ${dflash2_dir:+"$dflash2_dir"} || true
         log "Disk free after cleanup: $(df -h "$DATA_DIR" | awk 'NR==2 { print $4 " / " $2 }')"
     fi
     return 0
@@ -544,6 +609,27 @@ for eng in engines:
         if disk is not None:
             extra.append(f"disk={disk}")
         lines.append(f"  {w:12s}  decode={tps:6.1f} tok/s  ttft={ttft:7.1f} ms  {' '.join(extra)}")
+
+    # Optional end-of-run /v1/tide/stats snapshot (captured for nemochonk only).
+    tide_stats = None
+    tide_path = os.path.join(eng_dir, "tide_stats.json")
+    if os.path.exists(tide_path):
+        try:
+            with open(tide_path, "r", encoding="utf-8") as f:
+                tide_stats = json.load(f)
+        except (OSError, ValueError) as e:
+            tide_stats = {"error": f"unreadable tide_stats.json: {e}"}
+    if tide_stats is not None:
+        lines += ["", "Final /v1/tide/stats (scalar fields):"]
+        flat = []
+        def walk(prefix, obj, depth=0):
+            if isinstance(obj, dict) and depth < 2:
+                for k, v in obj.items():
+                    walk(f"{prefix}.{k}" if prefix else str(k), v, depth + 1)
+            elif isinstance(obj, (int, float, str, bool)) or obj is None:
+                flat.append(f"  {prefix} = {obj}")
+        walk("", tide_stats)
+        lines += flat[:60] or ["  (no scalar fields)"]
     lines.append("")
 
     engine_reports[eng] = {
@@ -552,6 +638,8 @@ for eng in engines:
         "markdown_row": row,
         "workloads": results,
     }
+    if tide_stats is not None:
+        engine_reports[eng]["tide_stats"] = tide_stats
 
 lines += [
     "=" * 80,

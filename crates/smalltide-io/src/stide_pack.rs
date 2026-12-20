@@ -17,6 +17,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+/// `ExpertSlabHeader._reserved[0]` flag (at byte offset 28, `u32` index 7) indicating that an
+/// OCP MXFP4 (`dtype_tag == 4`) routed expert slab stores `W2` in **Neuron-Major (`K`-outer)**
+/// layout (`W2_T.weight [inter, hidden/2]` + `W2_T.scale [inter/32, hidden]`) for zero-skip
+/// `ClampedReLU²` execution (`0` = v0 Row-Major `[hidden, inter/2]` + `[hidden, inter/32]`).
+pub const MXFP4_W2_NEURON_MAJOR_FLAG: u32 = 1;
+
 /// Fixed 64-byte header at the start of every contiguous expert slab (both in RAM and VRAM).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -27,11 +33,65 @@ pub struct ExpertSlabHeader {
     pub w13_scale_offset: u32,
     pub w2_weight_offset: u32,
     pub w2_scale_offset: u32,
-    pub dtype_tag: u32, // 0 = NVFP4, 1 = MXFP8
+    pub dtype_tag: u32, // 0 = NVFP4, 1 = MXFP8, 2 = EXL3, 3 = FP8B128, 4 = MXFP4
     pub _reserved: [u32; 9],
 }
 
 const _: () = assert!(std::mem::size_of::<ExpertSlabHeader>() == 64);
+const _: () = assert!(std::mem::offset_of!(ExpertSlabHeader, _reserved) == 28);
+
+/// Losslessly transposes an OCP MXFP4 `W2` matrix from HuggingFace Row-Major layout
+/// (`w2_orig [hidden, inter/2]`, `s2_orig [hidden, inter/32]`) into Neuron-Major (`K`-outer)
+/// layout (`w2_dst [inter, hidden/2]`, `s2_dst [inter/32, hidden]`):
+/// - Each neuron `k in 0..inter` owns `hidden / 2` contiguous E2M1 bytes (`384 B = 3 x 128 B`
+///   GPU cache lines for `hidden = 768`), where byte `p` packs output `2*p` in its low nibble
+///   and output `2*p + 1` in its high nibble.
+/// - Each 32-neuron scale group `g in 0..(inter / 32)` owns `hidden` contiguous UE8M0 bytes.
+pub fn transpose_mxfp4_w2_neuron_major(
+    w2_orig: &[u8],
+    s2_orig: &[u8],
+    hidden: usize,
+    inter: usize,
+    w2_dst: &mut [u8],
+    s2_dst: &mut [u8],
+) {
+    assert_eq!(hidden % 2, 0, "MXFP4 W2 hidden must be even");
+    assert_eq!(inter % 32, 0, "MXFP4 W2 inter must be multiple of 32");
+    let half_hidden = hidden / 2;
+    let half_inter = inter / 2;
+    let n_groups = inter / 32;
+    assert_eq!(w2_orig.len(), hidden * half_inter);
+    assert_eq!(w2_dst.len(), inter * half_hidden);
+    assert_eq!(s2_orig.len(), hidden * n_groups);
+    assert_eq!(s2_dst.len(), n_groups * hidden);
+
+    // Cache-tiled 2-neuron-per-byte x 32-pair transpose so L1d stays hot across 1.5 MiB matrices.
+    const P_TILE: usize = 32;
+    const KB_TILE: usize = 64;
+    for p0 in (0..half_hidden).step_by(P_TILE) {
+        let p_end = (p0 + P_TILE).min(half_hidden);
+        for kb0 in (0..half_inter).step_by(KB_TILE) {
+            let kb_end = (kb0 + KB_TILE).min(half_inter);
+            for p in p0..p_end {
+                let row0 = &w2_orig[(2 * p) * half_inter..];
+                let row1 = &w2_orig[(2 * p + 1) * half_inter..];
+                for kb in kb0..kb_end {
+                    let b0 = row0[kb];
+                    let b1 = row1[kb];
+                    w2_dst[(2 * kb) * half_hidden + p] = (b0 & 0x0F) | ((b1 & 0x0F) << 4);
+                    w2_dst[(2 * kb + 1) * half_hidden + p] = (b0 >> 4) | (b1 & 0xF0);
+                }
+            }
+        }
+    }
+
+    for n in 0..hidden {
+        let s_row = &s2_orig[n * n_groups..(n + 1) * n_groups];
+        for g in 0..n_groups {
+            s2_dst[g * hidden + n] = s_row[g];
+        }
+    }
+}
 
 /// Exact byte layout of a single packed expert slab for a given quantization class.
 #[derive(Debug, Clone, Copy)]
@@ -114,6 +174,43 @@ impl ExpertSlabLayout {
             w13_weight_bytes: w13_w,
             w13_scale_offset,
             w13_scale_bytes: w13_s,
+            w2_weight_offset,
+            w2_weight_bytes: w2_w,
+            w2_scale_offset,
+            w2_scale_bytes: w2_s,
+            aligned_slab_bytes,
+        }
+    }
+
+    /// Generic 2-matrix (`w1 [inter, in_dim]` + `w2 [out_dim, inter]`, no gate `w3`) MXFP4
+    /// (`group_size=32`, `UE8M0` block scales) contiguous expert slab layout (e.g., Mistral 5 Nano /
+    /// NemoChonk Latent MoE: `in_dim=768, inter=4096` -> `3,346,432 B` = `3.191 MiB`/slab).
+    ///
+    /// Note: `w1` is stored in the `w13_*` fields (`dtype_tag = 4` in `ExpertSlabHeader`).
+    pub fn for_mxfp4_two_mat(in_out_dim: usize, intermediate_size: usize) -> Self {
+        assert_eq!(in_out_dim % 32, 0, "MXFP4 in_out_dim must be multiple of 32");
+        assert_eq!(intermediate_size % 32, 0, "MXFP4 intermediate_size must be multiple of 32");
+        let w1_params = intermediate_size * in_out_dim;
+        let w2_params = in_out_dim * intermediate_size;
+        let w1_w = w1_params / 2;
+        let w1_s = w1_params / 32;
+        let w2_w = w2_params / 2;
+        let w2_s = w2_params / 32;
+
+        let header_bytes = 64;
+        let w13_weight_offset = align_up(header_bytes, 64);
+        let w13_scale_offset = align_up(w13_weight_offset + w1_w, 64);
+        let w2_weight_offset = align_up(w13_scale_offset + w1_s, 64);
+        let w2_scale_offset = align_up(w2_weight_offset + w2_w, 64);
+        let aligned_slab_bytes = align_up(w2_scale_offset + w2_s, SECTOR_ALIGN);
+
+        Self {
+            dtype: DType::MXFP4,
+            header_bytes,
+            w13_weight_offset,
+            w13_weight_bytes: w1_w,
+            w13_scale_offset,
+            w13_scale_bytes: w1_s,
             w2_weight_offset,
             w2_weight_bytes: w2_w,
             w2_scale_offset,
@@ -928,5 +1025,40 @@ mod tests {
         assert_eq!(fp8.w2_scale_bytes, 2048 * (512 / 128) * 4);
         assert_eq!(fp8.aligned_slab_bytes % SECTOR_ALIGN, 0);
         assert_eq!(fp8.aligned_slab_bytes, 3_248_128);
+    }
+
+    #[test]
+    fn test_transpose_mxfp4_w2_neuron_major_bit_exact() {
+        let hidden = 768usize;
+        let inter = 4096usize;
+        let layout = ExpertSlabLayout::for_mxfp4_two_mat(hidden, inter);
+        assert_eq!(layout.aligned_slab_bytes, 3_346_432);
+
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u8 = || -> u8 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng >> 32) ^ (rng >> 56)) as u8
+        };
+        let w2_orig: Vec<u8> = (0..layout.w2_weight_bytes).map(|_| next_u8()).collect();
+        let s2_orig: Vec<u8> = (0..layout.w2_scale_bytes).map(|_| next_u8()).collect();
+        let mut w2_dst = vec![0u8; layout.w2_weight_bytes];
+        let mut s2_dst = vec![0u8; layout.w2_scale_bytes];
+
+        transpose_mxfp4_w2_neuron_major(&w2_orig, &s2_orig, hidden, inter, &mut w2_dst, &mut s2_dst);
+
+        for k in 0..inter {
+            for p in 0..(hidden / 2) {
+                let n0 = 2 * p;
+                let n1 = 2 * p + 1;
+                let nib0 = (w2_orig[n0 * (inter / 2) + (k >> 1)] >> ((k & 1) * 4)) & 0x0F;
+                let nib1 = (w2_orig[n1 * (inter / 2) + (k >> 1)] >> ((k & 1) * 4)) & 0x0F;
+                assert_eq!(w2_dst[k * (hidden / 2) + p], nib0 | (nib1 << 4));
+            }
+        }
+        for g in 0..(inter / 32) {
+            for n in 0..hidden {
+                assert_eq!(s2_dst[g * hidden + n], s2_orig[n * (inter / 32) + g]);
+            }
+        }
     }
 }

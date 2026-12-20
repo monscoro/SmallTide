@@ -49,6 +49,21 @@ pub struct Stream(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Event(pub u64);
 
+/// Per-layer scratch for staging a subset of NemoChonk's CPU misses on the GPU.
+#[derive(Debug, Clone, Copy)]
+pub struct NemoChonkRescue {
+    pub route: DeviceBuf,
+    pub resident: DeviceBuf,
+    pub merged: DeviceBuf,
+    pub host_slabs: DeviceBuf,
+    pub plan: DeviceBuf,
+    pub ring: DeviceBuf,
+    pub first_slot: usize,
+    pub slab_bytes: usize,
+    pub rows: usize,
+    pub percent: u32,
+}
+
 /// Opaque handle to a captured GPU execution graph (e.g., `hipGraphExec_t` / CUDA Graph).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Graph(pub u64);
@@ -1072,6 +1087,23 @@ pub trait ComputeBackend: Send + Sync {
     fn vit_attn_hd72(&self, _out: DeviceBuf, _qkv: DeviceBuf, _rows: usize, _heads: usize, _stream: Stream) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("vision".into()))
     }
+    /// RMSNorm (no bias) over `rows` rows of `n`: f32 in / out, weight bf16 `[n]`. `out` may be `x`.
+    #[allow(clippy::too_many_arguments)]
+    fn vit_rms(&self, _out: DeviceBuf, _x: DeviceBuf, _w: DeviceBuf, _rows: usize, _n: usize, _eps: f32,
+        _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("vision".into()))
+    }
+    /// Interleaved-pair (complex) 2D RoPE on q and k of `qkv [rows][3][heads][head_dim]` in place
+    /// (pair `j` = dims `2j, 2j+1`); `cs` / `sn` f32 `[rows][head_dim/2]`.
+    #[allow(clippy::too_many_arguments)]
+    fn vit_rope_il(&self, _qkv: DeviceBuf, _rows: usize, _heads: usize, _head_dim: usize,
+        _cs: DeviceBuf, _sn: DeviceBuf, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("vision".into()))
+    }
+    /// Full attention over `rows` for `head_dim = 128`: `qkv [rows][3][heads][128]` -> `out [rows][heads][128]`.
+    fn vit_attn_hd128(&self, _out: DeviceBuf, _qkv: DeviceBuf, _rows: usize, _heads: usize, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("vision".into()))
+    }
 
     // ---- DSpark drafter ----
     /// `out[r] = RMSNorm(sum_t alpha[t] * taps[t][r]) * w` over `rows`; taps `[4][tap_stride][d]`.
@@ -1771,6 +1803,13 @@ pub trait ComputeBackend: Send + Sync {
     /// Optional backend hint: tags subsequent auto-captured CUDA/HIP graph launches by lane/key.
     fn tag_auto_graph(&self, _stream: Stream, _tag: u64) {}
 
+    /// Optional backend hint: starts a fork-join region in AutoGraph so independent branches can
+    /// execute concurrently on the GPU. Strictly a no-op outside AutoGraph replay (eager mode runs
+    /// branches sequentially on `stream`, so callers must only fork truly data-independent work).
+    fn auto_graph_fork(&self, _stream: Stream) {}
+    fn auto_graph_branch(&self, _stream: Stream) {}
+    fn auto_graph_join(&self, _stream: Stream) {}
+
     /// GPU-side 256-expert prefill MoE grouper (`all_resident == true`, zero D2H route sync!).
     #[allow(clippy::too_many_arguments)]
     fn qwen4_moe_group_prefill_256(
@@ -2186,5 +2225,614 @@ pub trait ComputeBackend: Send + Sync {
     /// `y[i] += a * x[i]`.
     fn tsuki_axpy(&self, _y: DeviceBuf, _x: DeviceBuf, _a: f32, _n: usize, _stream: Stream) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("tsuki_axpy".into()))
+    }
+
+    // --- NemoChonk (Mistral 5 Nano / Flash) kernels ---
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_read_rmsnorm(
+        &self,
+        _out: DeviceBuf,
+        _streams: DeviceBuf,
+        _alpha: [f32; 3],
+        _norm_w: Option<DeviceBuf>,
+        _rows: usize,
+        _hidden: usize,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_wide_read_rmsnorm".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_read_dual_rmsnorm(
+        &self,
+        _out_a: DeviceBuf,
+        _out_b: DeviceBuf,
+        _streams: DeviceBuf,
+        _alpha_a: [f32; 3],
+        _norm_w_a: DeviceBuf,
+        _alpha_b: [f32; 3],
+        _norm_w_b: DeviceBuf,
+        _rows: usize,
+        _hidden: usize,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_wide_read_dual_rmsnorm".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write(
+        &self,
+        _streams: DeviceBuf,
+        _update: DeviceBuf,
+        _add_update2: Option<DeviceBuf>,
+        _gamma: [f32; 3],
+        _w: [f32; 3],
+        _rows: usize,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_wide_write".into()))
+    }
+
+    /// Fused `nemochonk_wide_write` + immediately following `nemochonk_wide_read_rmsnorm`.
+    /// Default fallback issues the two ops sequentially (preserving HIP/CPU compatibility).
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_rmsnorm(
+        &self,
+        out: DeviceBuf,
+        streams: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha: [f32; 3],
+        norm_w: Option<DeviceBuf>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        self.nemochonk_wide_write(streams, update, add_update2, gamma, w, rows, hidden, stream)?;
+        self.nemochonk_wide_read_rmsnorm(out, streams, alpha, norm_w, rows, hidden, eps, stream)
+    }
+
+    /// Fused `nemochonk_wide_write` + immediately following `nemochonk_wide_read_dual_rmsnorm`.
+    /// Default fallback issues the two ops sequentially (preserving HIP/CPU compatibility).
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_dual_rmsnorm(
+        &self,
+        out_a: DeviceBuf,
+        out_b: DeviceBuf,
+        streams: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha_a: [f32; 3],
+        norm_w_a: DeviceBuf,
+        alpha_b: [f32; 3],
+        norm_w_b: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        self.nemochonk_wide_write(streams, update, add_update2, gamma, w, rows, hidden, stream)?;
+        self.nemochonk_wide_read_dual_rmsnorm(
+            out_a, out_b, streams, alpha_a, norm_w_a, alpha_b, norm_w_b, rows, hidden, eps, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_clamped_relu2(
+        &self,
+        _out: DeviceBuf,
+        _x: DeviceBuf,
+        _n: usize,
+        _clamp_scale: f32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_clamped_relu2".into()))
+    }
+
+    /// Fused FP8 decode GEMM (`2 <= rows <= 8`) + `clamped_relu2(clamp_scale)` epilogue.
+    /// Default fallback runs `gemm_fp8_rows_decode` + `nemochonk_clamped_relu2`.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_rows_decode_relu2(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        self.gemm_fp8_rows_decode(y, x, w_fp8, row_scales, rows, n_rows, k_cols, stream)?;
+        self.nemochonk_clamped_relu2(y, y, rows * n_rows, clamp_scale, stream)
+    }
+
+    /// True if this backend supports neuron-major sparse FP8 W2 (`W_T[k_cols, n_rows]`) decode + prefill.
+    fn supports_fp8_sparse_w2(&self) -> bool {
+        false
+    }
+
+    /// Fused FP8 decode W1 (`1 <= rows <= 8`) + `clamped_relu2` + pre-built active-neuron index
+    /// (`nz_meta[0] = nnz`, `nz_meta[1..1+nnz] = active_k`) for downstream `gemm_fp8_w2_sparse`.
+    /// Also resets `next_nz_meta[0] = 0` (ping-pong) and zeroes `zero_y[0..rows * zero_n]` in parallel.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_rows_decode_relu2_idx(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        _nz_meta: DeviceBuf,
+        _next_nz_meta: Option<DeviceBuf>,
+        _zero_y: Option<DeviceBuf>,
+        _zero_n: usize,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        self.gemm_fp8_rows_decode_relu2(y, x, w_fp8, row_scales, rows, n_rows, k_cols, clamp_scale, stream)
+    }
+
+    /// Neuron-major sparse FP8 W2 decode (`W_T[k_cols, n_rows]`, `1 <= rows <= 8`): skips zero neurons
+    /// using `nz_meta` BEFORE touching `x` or `W_T` in VRAM.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_w2_sparse(
+        &self,
+        _y: DeviceBuf,
+        _x: DeviceBuf,
+        _w_fp8_nm: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _nz_meta: DeviceBuf,
+        _rows: usize,
+        _n_rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("gemm_fp8_w2_sparse".into()))
+    }
+
+    /// Neuron-major dense FP8 prefill GEMM (`Y[rows, n_rows] = X[rows, k_cols] @ W_T[k_cols, n_rows]`).
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_nt_rows(
+        &self,
+        _y: DeviceBuf,
+        _x: DeviceBuf,
+        _w_fp8_nm: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _rows: usize,
+        _n_rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("gemm_fp8_nt_rows".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_recurrent(
+        &self,
+        _out: DeviceBuf,
+        _state_out: DeviceBuf,
+        _state_in: DeviceBuf,
+        _qkv_conv: DeviceBuf,
+        _a_raw: DeviceBuf,
+        _b_raw: DeviceBuf,
+        _a_log: DeviceBuf,
+        _dt_bias: DeviceBuf,
+        _num_heads: usize,
+        _num_householder: usize,
+        _decay_lower_bound: f32,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_gdp_recurrent".into()))
+    }
+
+    /// Chunkwise WY Tensor Core GDP prefill (`rows >= 64`, `H=24`, `P=3`), reusing caller-provided
+    /// scratch (`>= rows * 61_536` bytes, zero extra VRAM!). Default fallback calls `nemochonk_gdp_recurrent`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_prefill_wy(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        qkv_conv: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        _wy_scratch: DeviceBuf,
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        self.nemochonk_gdp_recurrent(
+            out,
+            state_out,
+            state_in,
+            qkv_conv,
+            a_raw,
+            b_raw,
+            a_log,
+            dt_bias,
+            num_heads,
+            num_householder,
+            decay_lower_bound,
+            rows,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_recurrent_rollback_batch(
+        &self,
+        _layers: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)],
+        _num_heads: usize,
+        _num_householder: usize,
+        _decay_lower_bound: f32,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_gdp_recurrent_rollback_batch".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_rmsnorm_gated(
+        &self,
+        _out: DeviceBuf,
+        _o_in: DeviceBuf,
+        _z_gate: DeviceBuf,
+        _weight: DeviceBuf,
+        _num_heads: usize,
+        _head_dim: usize,
+        _rows: usize,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_gdp_rmsnorm_gated".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_layernorm(
+        &self,
+        _out: DeviceBuf,
+        _x: DeviceBuf,
+        _weight: DeviceBuf,
+        _bias: DeviceBuf,
+        _rows: usize,
+        _dim: usize,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_layernorm".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_kv_store(
+        &self,
+        _k_cache: DeviceBuf,
+        _k_scales: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _v_scales: DeviceBuf,
+        _ik_cache: DeviceBuf,
+        _k_in: DeviceBuf,
+        _v_in: DeviceBuf,
+        _ik_raw: DeviceBuf,
+        _k_ln_w: DeviceBuf,
+        _k_ln_b: DeviceBuf,
+        _page_table: DeviceBuf,
+        _pos0: usize,
+        _rows: usize,
+        _ln_eps: f32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_dsa_kv_store".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_indexer_topk(
+        &self,
+        _scores_scratch: DeviceBuf,
+        _topk_indices_out: DeviceBuf,
+        _q_idx: DeviceBuf,
+        _w_idx_raw: DeviceBuf,
+        _ik_cache: DeviceBuf,
+        _page_table: DeviceBuf,
+        _pos0: usize,
+        _rows: usize,
+        _score_stride: usize,
+        _topk: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_dsa_indexer_topk".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_mqa_attn(
+        &self,
+        _out: DeviceBuf,
+        _part_o: DeviceBuf,
+        _part_m: DeviceBuf,
+        _part_l: DeviceBuf,
+        _q: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _k_scales: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _v_scales: DeviceBuf,
+        _page_table: DeviceBuf,
+        _topk_indices: Option<DeviceBuf>,
+        _n_q_heads: usize,
+        _pos0: usize,
+        _rows: usize,
+        _topk: usize,
+        _num_splits: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_dsa_mqa_attn".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_router_topk10(
+        &self,
+        _route: DeviceBuf,
+        _logits: DeviceBuf,
+        _router_biases: DeviceBuf,
+        _routed_scale: f32,
+        _bias_in_logit_space: bool,
+        _num_experts: usize,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_router_topk10".into()))
+    }
+
+    /// Device address for GPU reads of a pinned allocation. Valid until free_pinned.
+    fn pinned_device_address(&self, _buf: PinnedBuf) -> Option<u64> {
+        None
+    }
+
+    fn nemochonk_plan_rescue(&self, _p: NemoChonkRescue, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_plan_rescue".into()))
+    }
+
+    fn nemochonk_stage_rescue(&self, _p: NemoChonkRescue, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_stage_rescue".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_doorbell_publish(
+        &self,
+        _mapped_ring: DeviceBuf,
+        _d_mc_vram: Option<DeviceBuf>,
+        _route: DeviceBuf,
+        _slot_table: DeviceBuf,
+        _z_in: DeviceBuf,
+        _layer: usize,
+        _rows: usize,
+        _hidden: usize,
+        _step_seq: u64,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_doorbell_publish".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_doorbell_wait_scatter(
+        &self,
+        _moe_tmp: DeviceBuf,
+        _mapped_ring: DeviceBuf,
+        _d_mc_vram: Option<DeviceBuf>,
+        _layer: usize,
+        _hidden: usize,
+        _step_seq: u64,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_doorbell_wait_scatter".into()))
+    }
+
+    fn supports_nemochonk_direct_pcie_decode(&self) -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_moe_mxfp4_grouped(
+        &self,
+        _mid: DeviceBuf,
+        _tmp: DeviceBuf,
+        _z_in: DeviceBuf,
+        _xscratch: DeviceBuf,
+        _route: DeviceBuf,
+        _slot_table: DeviceBuf,
+        _pool: DeviceBuf,
+        _desc: DeviceBuf,
+        _rows: usize,
+        _params: MoeDispatchParams,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_moe_mxfp4_grouped".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_moe_mxfp4_grouped_direct(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        host_slabs: Option<DeviceBuf>,
+        hit_counts: Option<DeviceBuf>,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        let _ = hit_counts;
+        if host_slabs.is_some() {
+            return Err(crate::SmallTideError::Unsupported(
+                "nemochonk_moe_mxfp4_grouped_direct".into(),
+            ));
+        }
+        self.nemochonk_moe_mxfp4_grouped(
+            mid, tmp, z_in, xscratch, route, slot_table, pool, desc, rows, params, stream,
+        )
+    }
+
+    /// Fused `nemochonk_router_topk10` + `nemochonk_moe_mxfp4_grouped` (for all-resident `rows <= 16`).
+    /// Default fallback runs router then grouped MoE sequentially.
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_router_moe_mxfp4_grouped(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        router_logits: DeviceBuf,
+        router_biases: DeviceBuf,
+        routed_scale: f32,
+        bias_in_logit_space: bool,
+        num_experts: usize,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        self.nemochonk_router_topk10(
+            route,
+            router_logits,
+            router_biases,
+            routed_scale,
+            bias_in_logit_space,
+            num_experts,
+            rows,
+            stream,
+        )?;
+        self.nemochonk_moe_mxfp4_grouped(
+            mid, tmp, z_in, xscratch, route, slot_table, pool, desc, rows, params, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_router_moe_mxfp4_grouped_direct(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        router_logits: DeviceBuf,
+        router_biases: DeviceBuf,
+        routed_scale: f32,
+        bias_in_logit_space: bool,
+        num_experts: usize,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        host_slabs: Option<DeviceBuf>,
+        hit_counts: Option<DeviceBuf>,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        let _ = hit_counts;
+        if host_slabs.is_some() {
+            return Err(crate::SmallTideError::Unsupported(
+                "nemochonk_router_moe_mxfp4_grouped_direct".into(),
+            ));
+        }
+        self.nemochonk_router_moe_mxfp4_grouped(
+            mid, tmp, z_in, xscratch, route, router_logits, router_biases,
+            routed_scale, bias_in_logit_space, num_experts, slot_table, pool, desc, rows, params, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_moe_reduce_norm(
+        &self,
+        _out: DeviceBuf,
+        _tmp: DeviceBuf,
+        _route: DeviceBuf,
+        _renorm_slot_table: Option<DeviceBuf>,
+        _norm_w: DeviceBuf,
+        _rows: usize,
+        _hidden: usize,
+        _top_k: usize,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_moe_reduce_norm".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_mtp_input_norm_cat(
+        &self,
+        _out_cat: DeviceBuf,
+        _emb_in: DeviceBuf,
+        _h_in: DeviceBuf,
+        _norm_e_w: DeviceBuf,
+        _norm_h_w: DeviceBuf,
+        _rows: usize,
+        _hidden: usize,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_mtp_input_norm_cat".into()))
+    }
+
+    fn supports_nemochonk_zero_sync_draft(&self) -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_embed_from_dev_id_bf16(
+        &self,
+        _out: DeviceBuf,
+        _emb_bf16: DeviceBuf,
+        _token_ids: DeviceBuf,
+        _count: usize,
+        _hidden: usize,
+        _vocab_cap: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_embed_from_dev_id_bf16".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_sample_filtered_topp_minp(
+        &self,
+        _out_token: DeviceBuf,
+        _out_q_slot: DeviceBuf,
+        _in_cnt: DeviceBuf,
+        _in_ids: DeviceBuf,
+        _in_vals: DeviceBuf,
+        _logits_fallback: DeviceBuf,
+        _vocab: usize,
+        _cap: usize,
+        _inv_t: f32,
+        _top_p: f32,
+        _top_k: usize,
+        _min_p: f32,
+        _uniform_u: f32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_sample_filtered_topp_minp".into()))
     }
 }

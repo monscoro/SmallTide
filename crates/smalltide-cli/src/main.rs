@@ -1,7 +1,8 @@
 #[allow(unused_imports)]
 use smalltide_cli::{
-    auto_profile, chat_format, expert_map, glm5_chat, glm5_server, gpu, image, lane_prefix_cache, prefix_cache, prefix_disk, qwen4_chat, qwen4_server, server, settings, spec_cost,
-    extract_env_flag, reject_config_flag,
+    auto_profile, chat_format, expert_map, glm5_chat, glm5_server, gpu, image, lane_prefix_cache,
+    nemochonk_chat, nemochonk_server, prefix_cache, prefix_disk, qwen4_chat, qwen4_server, server,
+    serving_core, settings, spec_cost, extract_env_flag, reject_config_flag,
 };
 
 use smalltide_backend_cpu as cpu;
@@ -26,6 +27,7 @@ use std::time::Instant;
 enum SelectedEngine {
     Inkling2,
     Qwen4,
+    NemoChonk,
     Glm5,
 }
 
@@ -47,11 +49,16 @@ fn resolve_engine(args: &[String]) -> (SelectedEngine, Option<std::path::PathBuf
         .to_ascii_lowercase();
     let engine = match raw.as_str() {
         "qwen4" | "qwen4-35b" | "qwen4-35b-a3b" => SelectedEngine::Qwen4,
+        "nemochonk" | "nemochonk-nano" | "mistral-nano" | "mistral5" | "mistral5-nano" | "mistral-5-nano" => {
+            SelectedEngine::NemoChonk
+        }
         "glm5" | "glm-5" | "glm5.3" => SelectedEngine::Glm5,
         "inkling2" | "inkling" | "inkling-2" | "inkling-2-mini" => SelectedEngine::Inkling2,
         "" | "auto" => {
             if let Some(ref dir) = model_dir_opt {
-                if qwen4_server::is_qwen4_model_dir(dir) {
+                if nemochonk_server::is_nemochonk_model_dir(dir) {
+                    SelectedEngine::NemoChonk
+                } else if qwen4_server::is_qwen4_model_dir(dir) {
                     SelectedEngine::Qwen4
                 } else if glm5_server::is_glm5_model_dir(dir) {
                     SelectedEngine::Glm5
@@ -63,7 +70,7 @@ fn resolve_engine(args: &[String]) -> (SelectedEngine, Option<std::path::PathBuf
             }
         }
         other => {
-            eprintln!("error: unknown SMALLTIDE_ENGINE='{other}' (expected inkling2, qwen4, or auto)");
+            eprintln!("error: unknown SMALLTIDE_ENGINE='{other}' (expected inkling2, qwen4, nemochonk, or auto)");
             std::process::exit(2);
         }
     };
@@ -80,12 +87,18 @@ fn main() {
         args.get(1).map(String::as_str),
         Some("run") | Some("serve") | Some("calibrate-glm5")
     ) {
+        println!(
+            "[smalltide] build {} (v{})",
+            env!("SMALLTIDE_BUILD_COMMIT"),
+            env!("CARGO_PKG_VERSION")
+        );
         settings::describe_source(&env_file);
     }
     match args.get(1).map(String::as_str) {
         Some("probe") => run_probe(),
         Some("auto-profile") => auto_profile::run_auto_profile(&args[2..]),
         Some("vision-check") => run_vision_check(&args[2..]),
+        Some("smoke-kernels") => std::process::exit(smalltide_cli::smoke::run_smoke_kernels()),
         Some("vram-probe") => run_vram_probe(),
         Some("bench-gpu") => run_bench_gpu(),
         Some("stress-rescue") => {
@@ -109,6 +122,7 @@ fn main() {
             let (eng, model_dir_opt) = resolve_engine(&args[2..]);
             match eng {
                 SelectedEngine::Qwen4 => qwen4_server::run_qwen4_generate(&args[2..]),
+                SelectedEngine::NemoChonk => nemochonk_server::run_nemochonk_generate(&args[2..]),
                 SelectedEngine::Glm5 => {
                     let dir = model_dir_opt.unwrap_or_else(|| std::path::PathBuf::from("models"));
                     glm5_server::run_glm5_generate(&dir, &args[2..]);
@@ -120,6 +134,7 @@ fn main() {
             let (eng, model_dir_opt) = resolve_engine(&args[2..]);
             match eng {
                 SelectedEngine::Qwen4 => qwen4_server::run_qwen4_serve(&args[2..]),
+                SelectedEngine::NemoChonk => nemochonk_server::run_nemochonk_serve(&args[2..]),
                 SelectedEngine::Glm5 => {
                     let dir = model_dir_opt.unwrap_or_else(|| std::path::PathBuf::from("models"));
                     glm5_server::run_glm5_serve(&dir);
@@ -154,6 +169,34 @@ fn main() {
         }
         Some("serve-qwen4") => {
             qwen4_server::run_qwen4_serve(&args[2..]);
+        }
+        Some("pack-nemochonk") => {
+            let mut src_opt: Option<&str> = None;
+            let mut force = false;
+            let mut k = 2usize;
+            while k < args.len() {
+                match args[k].as_str() {
+                    "--force" | "-f" => force = true,
+                    "--model-dir" | "-m" if k + 1 < args.len() => {
+                        src_opt = Some(args[k + 1].as_str());
+                        k += 1;
+                    }
+                    s if !s.starts_with('-') && src_opt.is_none() => src_opt = Some(s),
+                    _ => {}
+                }
+                k += 1;
+            }
+            let Some(src) = src_opt else {
+                eprintln!("Usage: smalltide-cli pack-nemochonk <model_dir> [--force]");
+                std::process::exit(1);
+            };
+            nemochonk_server::run_nemochonk_pack(Path::new(src), force);
+        }
+        Some("run-nemochonk") => {
+            nemochonk_server::run_nemochonk_generate(&args[2..]);
+        }
+        Some("serve-nemochonk") => {
+            nemochonk_server::run_nemochonk_serve(&args[2..]);
         }
         Some("calibrate-glm5") => {
             let (model_override, rest) = if args.get(2).is_some_and(|a| !a.starts_with('-')) {
@@ -226,6 +269,7 @@ fn main() {
             println!("SmallTide CLI");
             println!("Commands:");
             println!("  probe                         Probe GPU (CUDA / HIP) + H2D DMA microbenchmark");
+            println!("  smoke-kernels                 Check the vision kernels on the GPU against CPU references");
             println!("  auto-profile [--out .env]     Detect GPU, free VRAM & RAM and generate an optimal .env");
             println!("  bench-gpu                     Verify GPU kernels vs CPU + benchmark BW / hipGraph / overlap");
             println!("  bench-nvme                    Run Stage 2 Win32 NO_BUFFERING random expert read benchmark");

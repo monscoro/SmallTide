@@ -55,6 +55,21 @@ pub const CU_STREAM_NON_BLOCKING: c_uint = 0x01;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x02;
 pub const CU_STREAM_CAPTURE_MODE_GLOBAL: c_int = 0;
 
+pub const CU_GRAPH_DEPENDENCY_TYPE_DEFAULT: u8 = 0;
+pub const CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC: u8 = 1;
+pub const CU_GRAPH_KERNEL_NODE_PORT_DEFAULT: u8 = 0;
+pub const CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC: u8 = 1;
+pub const CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER: u8 = 2;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CuGraphEdgeData {
+    pub from_port: u8,
+    pub to_port: u8,
+    pub dep_type: u8,
+    pub reserved: [u8; 5],
+}
+
 // Embedded `.cubin` images compiled by `build.rs`, keyed by CUDA arch (`"sm_120"`, ...).
 include!(concat!(env!("OUT_DIR"), "/cubin_table.rs"));
 
@@ -207,6 +222,7 @@ pub struct CudaRuntime {
     pub cu_graph_destroy: Option<unsafe extern "C" fn(CuGraph) -> CuResult>,
     pub cu_graph_create: Option<unsafe extern "C" fn(*mut CuGraph, c_uint) -> CuResult>,
     pub cu_graph_add_kernel_node: Option<unsafe extern "C" fn(*mut CuGraphNode, CuGraph, *const CuGraphNode, usize, *const CuKernelNodeParams) -> CuResult>,
+    pub cu_graph_add_dependencies_v2: Option<unsafe extern "C" fn(CuGraph, *const CuGraphNode, *const CuGraphNode, *const CuGraphEdgeData, usize) -> CuResult>,
     pub cu_graph_add_event_record_node: Option<unsafe extern "C" fn(*mut CuGraphNode, CuGraph, *const CuGraphNode, usize, CuEvent) -> CuResult>,
     pub cu_graph_exec_kernel_node_set_params: Option<unsafe extern "C" fn(CuGraphExec, CuGraphNode, *const CuKernelNodeParams) -> CuResult>,
 
@@ -312,6 +328,7 @@ impl CudaRuntime {
             cu_graph_destroy: opt_sym!(b"cuGraphDestroy\0"),
             cu_graph_create: opt_sym!(b"cuGraphCreate\0"),
             cu_graph_add_kernel_node: opt_sym!(b"cuGraphAddKernelNode_v2\0"),
+            cu_graph_add_dependencies_v2: opt_sym!(b"cuGraphAddDependencies_v2\0"),
             cu_graph_exec_kernel_node_set_params: opt_sym!(b"cuGraphExecKernelNodeSetParams_v2\0"),
             cu_stream_wait_value32: opt_sym!(b"cuStreamWaitValue32_v2\0"),
         };

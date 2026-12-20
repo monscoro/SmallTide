@@ -1,11 +1,13 @@
 //! NVIDIA CUDA Driver API `ComputeBackend` implementation (RTX 5070 Ti / Blackwell `sm_120`).
 
 use crate::ffi::{
-    check_cu, select_cubin_for_arch, CuContext, CuDevice, CuDevicePtr, CuEvent, CuFunction, CuGraph, CuGraphNode, CuKernelNodeParams,
-    CuGraphExec, CuMemAccessDesc, CuMemAllocFlags, CuMemAllocationProp,
-    CuMemGenericAllocationHandle, CuMemLocation, CuModule, CuStream, CudaDeviceSummary,
-    CudaRuntime, CUDA_ERROR_NOT_READY, CU_EVENT_DISABLE_TIMING, CU_MEMHOSTALLOC_DEVICEMAP,
-    CU_MEMHOSTALLOC_PORTABLE, CU_STREAM_CAPTURE_MODE_GLOBAL, CU_STREAM_NON_BLOCKING,
+    check_cu, select_cubin_for_arch, CuContext, CuDevice, CuDevicePtr, CuEvent, CuFunction, CuGraph,
+    CuGraphEdgeData, CuGraphNode, CuKernelNodeParams, CuGraphExec, CuMemAccessDesc, CuMemAllocFlags,
+    CuMemAllocationProp, CuMemGenericAllocationHandle, CuMemLocation, CuModule, CuStream,
+    CudaDeviceSummary, CudaRuntime, CUDA_ERROR_NOT_READY, CU_EVENT_DISABLE_TIMING,
+    CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC, CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
+    CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC, CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE,
+    CU_STREAM_CAPTURE_MODE_GLOBAL, CU_STREAM_NON_BLOCKING,
 };
 use smalltide_core::backend::{
     AttnPrepParams, ComputeBackend, DeviceBuf, DeviceInfo, Event, FlashDecodeParams, FusedMixParams,
@@ -17,6 +19,14 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+fn sparse_w2_eps() -> f32 {
+    match env_cached("SMALLTIDE_SPARSE_W2_EPS").map(|v| v.trim()) {
+        None | Some("") | Some("0") | Some("exact") => 0.0f32,
+        Some("near") | Some("1") => 0.05f32,
+        Some(s) => s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0f32),
+    }
+}
 
 /// Environment switches read on launch paths, looked up once per name: a lookup is a system call
 /// plus a UTF-16 round trip on Windows, and a decode step makes over a thousand of them.
@@ -216,11 +226,17 @@ struct KernelTable {
     gemv_multi_bf16_hstream_sk: Option<CuFunction>,
     gemm_bf16_staged: Option<CuFunction>,
     gemm_fp8_staged: Option<CuFunction>,
+    f32_to_fp8_rows: Option<CuFunction>,
+    gemm_fp8_e4m3_staged: Option<CuFunction>,
+    gemm_fp8_e4m3_nt_staged: Option<CuFunction>,
+    gemm_f32_tf32_staged: Option<CuFunction>,
+    gemm_f32_tf32_smalln: Option<CuFunction>,
     f32_to_bf16_multi: Option<CuFunction>,
     gemm_f32_rows_few: Option<CuFunction>,
     gemm_f32_rows_few_ldg: Option<CuFunction>,
     gemm_f32_rows_wide: Option<CuFunction>,
     gemv_multi_f32_few: Option<CuFunction>,
+    gemv_multi_f32_few_kw: Option<CuFunction>,
     f32_to_bf16: Option<CuFunction>,
     attn_prefill_staged: Option<CuFunction>,
     attn_prefill_staged_nv: Option<CuFunction>,
@@ -308,6 +324,9 @@ struct KernelTable {
     vit_rope_neox: Option<CuFunction>,
     vit_attn: Option<CuFunction>,
     vit_attn_hd72: Option<CuFunction>,
+    vit_rms: Option<CuFunction>,
+    vit_rope_il: Option<CuFunction>,
+    vit_attn_hd128: Option<CuFunction>,
     had_r_128_f32: Option<CuFunction>,
     exl3_4bpw_gemv_f32: Option<CuFunction>,
     exl3_4bpw_reconstruct_f16: Option<CuFunction>,
@@ -412,6 +431,22 @@ struct KernelTable {
     vec_copy_batch_f32: Option<CuFunction>,
     qwen4_gdn_recurrent_rollback_batch_f32: Option<CuFunction>,
     gemv_multi_wmma_n8_nw4: Option<CuFunction>,
+    gemv_multi_wmma_n8_relu2: Option<CuFunction>,
+    gemv_multi_wmma_n8_nw4_relu2: Option<CuFunction>,
+    gemv_multi_wmma_n16_nw4: Option<CuFunction>,
+    gemv_multi_wmma_n16_nw4_relu2: Option<CuFunction>,
+    gemv_multi_wmma_n16_nw2: Option<CuFunction>,
+    gemv_multi_wmma_n16_nw2_relu2: Option<CuFunction>,
+    gemv_multi_wmma_n16_sk: Option<CuFunction>,
+    gemv_multi_wmma_n16_sk_relu2: Option<CuFunction>,
+    gemv_multi_wmma_n16_sk_relu2_idx: Option<CuFunction>,
+    gemv_fp8_w2_sparse_r1: Option<CuFunction>,
+    gemv_fp8_w2_sparse_r4: Option<CuFunction>,
+    gemv_fp8_w2_sparse_r8: Option<CuFunction>,
+    gemv_multi_wmma_n32_nw2: Option<CuFunction>,
+    gemv_multi_wmma_n32_nw2_relu2: Option<CuFunction>,
+    gemv_multi_wmma_n32_nw1: Option<CuFunction>,
+    gemv_multi_wmma_n32_nw1_relu2: Option<CuFunction>,
     gemv_fp8_swiglu_xstream_kw: Option<CuFunction>,
     qwen4_gdn_conv1d_silu_gate_f32: Option<CuFunction>,
     qwen4_lmhead_argmax_f32: Option<CuFunction>,
@@ -439,6 +474,53 @@ struct KernelTable {
     tsuki_mix_ptrs_fwd_f32: Option<CuFunction>,
     tsuki_mix_ptrs_vjp_f32: Option<CuFunction>,
     tsuki_axpy_f32: Option<CuFunction>,
+    // NemoChonk (Mistral 5 Nano / Flash)
+    nemochonk_wide_read_rmsnorm_f32: Option<CuFunction>,
+    nemochonk_wide_read_dual_rmsnorm_f32: Option<CuFunction>,
+    nemochonk_wide_write_f32: Option<CuFunction>,
+    nemochonk_wide_write_read_rmsnorm_f32: Option<CuFunction>,
+    nemochonk_wide_write_read_dual_rmsnorm_f32: Option<CuFunction>,
+    nemochonk_clamped_relu2_f32: Option<CuFunction>,
+    nemochonk_gdp_recurrent_f32: Option<CuFunction>,
+    nemochonk_gdp_prefill_f32: Option<CuFunction>,
+    nemochonk_gdp_chunk_wy_f32: Option<CuFunction>,
+    nemochonk_gdp_chunk_recur_f32: Option<CuFunction>,
+    nemochonk_gdp_recurrent_rollback_batch_f32: Option<CuFunction>,
+    nemochonk_gdp_rmsnorm_gated_f32: Option<CuFunction>,
+    nemochonk_layernorm_warp_f32: Option<CuFunction>,
+    nemochonk_layernorm_f32: Option<CuFunction>,
+    nemochonk_dsa_kv_store_f32: Option<CuFunction>,
+    nemochonk_dsa_indexer_score_f32: Option<CuFunction>,
+    nemochonk_dsa_indexer_score_mma_f32: Option<CuFunction>,
+    nemochonk_dsa_indexer_topk_f32: Option<CuFunction>,
+    nemochonk_dsa_indexer_topk_1024_f32: Option<CuFunction>,
+    nemochonk_dsa_mqa_attn_wmma_f32: Option<CuFunction>,
+    nemochonk_dsa_mqa_attn_reduce_f32: Option<CuFunction>,
+    nemochonk_router_topk10_f32: Option<CuFunction>,
+    nemochonk_plan_rescue: Option<CuFunction>,
+    nemochonk_stage_rescue: Option<CuFunction>,
+    nemochonk_doorbell_publish_f32: Option<CuFunction>,
+    nemochonk_doorbell_wait_scatter_f32: Option<CuFunction>,
+    nemochonk_moe_group_512: Option<CuFunction>,
+    nemochonk_moe_group_512_p32: Option<CuFunction>,
+    nemochonk_moe_group_512_p64: Option<CuFunction>,
+    nemochonk_moe_group_512_p64_mxf8: Option<CuFunction>,
+    nemochonk_router_topk10_group_512_f32: Option<CuFunction>,
+    nemochonk_moe_w1_mxfp4_grouped: Option<CuFunction>,
+    nemochonk_moe_w1_mxfp4_grouped_bm: Option<CuFunction>,
+    nemochonk_moe_w1_mxfp4_p32: Option<CuFunction>,
+    nemochonk_moe_w1_mxfp4_p64: Option<CuFunction>,
+    nemochonk_moe_w1_mxfp4_p64_mxf8: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_grouped: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_grouped_bm: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_prefill: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p32: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p64: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p64_mxf8: Option<CuFunction>,
+    nemochonk_moe_reduce_norm_f32: Option<CuFunction>,
+    nemochonk_mtp_input_norm_cat_f32: Option<CuFunction>,
+    nemochonk_embed_from_dev_id_bf16: Option<CuFunction>,
+    nemochonk_sample_filtered_topp_minp: Option<CuFunction>,
 }
 unsafe impl Send for KernelTable {}
 unsafe impl Sync for KernelTable {}
@@ -511,11 +593,17 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_gemv_multi_bf16_hstream_sk",
     "smalltide_gemm_bf16_staged",
     "smalltide_gemm_fp8_staged",
+    "smalltide_f32_to_fp8_rows",
+    "smalltide_gemm_fp8_e4m3_staged",
+    "smalltide_gemm_fp8_e4m3_nt_staged",
+    "smalltide_gemm_f32_tf32_staged",
+    "smalltide_gemm_f32_tf32_smalln",
     "smalltide_f32_to_bf16_multi",
     "smalltide_gemm_f32_rows_few",
     "smalltide_gemm_f32_rows_few_ldg",
     "smalltide_gemm_f32_rows_wide",
     "smalltide_gemv_multi_f32_few",
+    "smalltide_gemv_multi_f32_few_kw",
     "smalltide_f32_to_bf16",
     "smalltide_attn_prefill_staged",
     "smalltide_attn_prefill_staged_nv",
@@ -603,6 +691,9 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_vit_rope_neox",
     "smalltide_vit_attn",
     "smalltide_vit_attn_hd72",
+    "smalltide_vit_rms",
+    "smalltide_vit_rope_il",
+    "smalltide_vit_attn_hd128",
     "smalltide_had_r_128_f32",
     "smalltide_exl3_4bpw_gemv_f32",
     "smalltide_exl3_4bpw_reconstruct_f16",
@@ -706,6 +797,22 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_vec_copy_batch_f32",
     "smalltide_qwen4_gdn_recurrent_rollback_batch_f32",
     "smalltide_gemv_multi_wmma_n8_nw4",
+    "smalltide_gemv_multi_wmma_n8_relu2",
+    "smalltide_gemv_multi_wmma_n8_nw4_relu2",
+    "smalltide_gemv_multi_wmma_n16_nw4",
+    "smalltide_gemv_multi_wmma_n16_nw4_relu2",
+    "smalltide_gemv_multi_wmma_n16_nw2",
+    "smalltide_gemv_multi_wmma_n16_nw2_relu2",
+    "smalltide_gemv_multi_wmma_n16_sk",
+    "smalltide_gemv_multi_wmma_n16_sk_relu2",
+    "smalltide_gemv_multi_wmma_n16_sk_relu2_idx",
+    "smalltide_gemv_fp8_w2_sparse_r1",
+    "smalltide_gemv_fp8_w2_sparse_r4",
+    "smalltide_gemv_fp8_w2_sparse_r8",
+    "smalltide_gemv_multi_wmma_n32_nw2",
+    "smalltide_gemv_multi_wmma_n32_nw2_relu2",
+    "smalltide_gemv_multi_wmma_n32_nw1",
+    "smalltide_gemv_multi_wmma_n32_nw1_relu2",
     "smalltide_gemv_fp8_swiglu_xstream_kw",
     "smalltide_qwen4_gdn_conv1d_silu_gate_f32",
     "smalltide_qwen4_lmhead_argmax_f32",
@@ -733,6 +840,51 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_tsuki_mix_ptrs_fwd_f32",
     "smalltide_tsuki_mix_ptrs_vjp_f32",
     "smalltide_tsuki_axpy_f32",
+    "smalltide_nemochonk_wide_read_rmsnorm_f32",
+    "smalltide_nemochonk_wide_read_dual_rmsnorm_f32",
+    "smalltide_nemochonk_wide_write_f32",
+    "smalltide_nemochonk_wide_write_read_rmsnorm_f32",
+    "smalltide_nemochonk_wide_write_read_dual_rmsnorm_f32",
+    "smalltide_nemochonk_clamped_relu2_f32",
+    "smalltide_nemochonk_gdp_recurrent_f32",
+    "smalltide_nemochonk_gdp_prefill_f32",
+    "smalltide_nemochonk_gdp_chunk_wy_f32",
+    "smalltide_nemochonk_gdp_chunk_recur_f32",
+    "smalltide_nemochonk_gdp_recurrent_rollback_batch_f32",
+    "smalltide_nemochonk_gdp_rmsnorm_gated_f32",
+    "smalltide_nemochonk_layernorm_warp_f32",
+    "smalltide_nemochonk_layernorm_f32",
+    "smalltide_nemochonk_dsa_kv_store_f32",
+    "smalltide_nemochonk_dsa_indexer_score_f32",
+    "smalltide_nemochonk_dsa_indexer_score_mma_f32",
+    "smalltide_nemochonk_dsa_indexer_topk_1024_f32",
+    "smalltide_nemochonk_dsa_mqa_attn_wmma_f32",
+    "smalltide_nemochonk_dsa_mqa_attn_reduce_f32",
+    "smalltide_nemochonk_router_topk10_f32",
+    "smalltide_nemochonk_plan_rescue",
+    "smalltide_nemochonk_stage_rescue",
+    "smalltide_nemochonk_doorbell_publish_f32",
+    "smalltide_nemochonk_doorbell_wait_scatter_f32",
+    "smalltide_nemochonk_moe_group_512",
+    "smalltide_nemochonk_moe_group_512_p32",
+    "smalltide_nemochonk_moe_group_512_p64",
+    "smalltide_nemochonk_moe_group_512_p64_mxf8",
+    "smalltide_nemochonk_router_topk10_group_512_f32",
+    "smalltide_nemochonk_moe_w1_mxfp4_grouped",
+    "smalltide_nemochonk_moe_w1_mxfp4_grouped_bm",
+    "smalltide_nemochonk_moe_w1_mxfp4_p32",
+    "smalltide_nemochonk_moe_w1_mxfp4_p64",
+    "smalltide_nemochonk_moe_w1_mxfp4_p64_mxf8",
+    "smalltide_nemochonk_moe_w2_mxfp4_grouped",
+    "smalltide_nemochonk_moe_w2_mxfp4_grouped_bm",
+    "smalltide_nemochonk_moe_w2_mxfp4_prefill",
+    "smalltide_nemochonk_moe_w2_mxfp4_p32",
+    "smalltide_nemochonk_moe_w2_mxfp4_p64",
+    "smalltide_nemochonk_moe_w2_mxfp4_p64_mxf8",
+    "smalltide_nemochonk_moe_reduce_norm_f32",
+    "smalltide_nemochonk_mtp_input_norm_cat_f32",
+    "smalltide_nemochonk_embed_from_dev_id_bf16",
+    "smalltide_nemochonk_sample_filtered_topp_minp",
 ];
 
 struct SegTimer {
@@ -854,6 +1006,10 @@ thread_local! {
     static DETACH_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+const DAG_FORK: u8 = 1;
+const DAG_BRANCH: u8 = 2;
+const DAG_JOIN: u8 = 4;
+
 struct DeferredLaunch {
     func: CuFunction,
     grid: (u32, u32, u32),
@@ -866,6 +1022,8 @@ struct DeferredLaunch {
     /// A node nothing waits for (a prefetch): the next kernel depends on the one before it.
     /// It exists only in a replayed graph; an eager run skips it.
     detached: bool,
+    /// Fork-join DAG edge hints applied before adding this node to an AutoGraph.
+    dag_pre: u8,
 }
 
 #[derive(Default)]
@@ -875,6 +1033,7 @@ struct PendingRun {
     arg_meta: Vec<(u32, u32)>,
     blob: Vec<u64>,
     hash: u64,
+    next_dag_pre: u8,
 }
 
 impl PendingRun {
@@ -883,6 +1042,7 @@ impl PendingRun {
         self.arg_meta.clear();
         self.blob.clear();
         self.hash = 0xcbf2_9ce4_8422_2325;
+        self.next_dag_pre = 0;
     }
 }
 
@@ -1062,7 +1222,17 @@ impl CudaBackend {
         let mut ctx: CuContext = std::ptr::null_mut();
         check_cu(unsafe { (rt.cu_ctx_create)(&mut ctx, 0, device) }, "cuCtxCreate")?;
 
-        let (_cubin_arch, cubin_bytes) = select_cubin_for_arch(&summary.arch_name);
+        let (_cubin_arch, embedded) = select_cubin_for_arch(&summary.arch_name);
+        // Dev/test hook: load the kernel image from a file instead (a cubin, or PTX that the driver
+        // JIT-compiles). E.g. `nvcc -ptx -arch=compute_86` PTX runs the RTX 3090 (`__CUDA_ARCH__ = 860`)
+        // fallback paths on a newer card.
+        let override_image = std::env::var("SMALLTIDE_CUDA_MODULE_FILE").ok().map(|p| {
+            let mut b = std::fs::read(&p).unwrap_or_else(|e| panic!("SMALLTIDE_CUDA_MODULE_FILE {p}: {e}"));
+            b.push(0); // PTX must be NUL-terminated (harmless for a cubin)
+            eprintln!("[cuda] kernels from SMALLTIDE_CUDA_MODULE_FILE={p} ({} bytes)", b.len() - 1);
+            b
+        });
+        let cubin_bytes: &[u8] = override_image.as_deref().unwrap_or(embedded);
         let module = if !cubin_bytes.is_empty() {
             let mut m: CuModule = std::ptr::null_mut();
             check_cu(
@@ -1144,11 +1314,17 @@ impl CudaBackend {
             gemv_multi_bf16_hstream_sk: load_fn("smalltide_gemv_multi_bf16_hstream_sk"),
             gemm_bf16_staged: load_fn("smalltide_gemm_bf16_staged"),
             gemm_fp8_staged: load_fn("smalltide_gemm_fp8_staged"),
+            f32_to_fp8_rows: load_fn("smalltide_f32_to_fp8_rows"),
+            gemm_fp8_e4m3_staged: load_fn("smalltide_gemm_fp8_e4m3_staged"),
+            gemm_fp8_e4m3_nt_staged: load_fn("smalltide_gemm_fp8_e4m3_nt_staged"),
+            gemm_f32_tf32_staged: load_fn("smalltide_gemm_f32_tf32_staged"),
+            gemm_f32_tf32_smalln: load_fn("smalltide_gemm_f32_tf32_smalln"),
             f32_to_bf16_multi: load_fn("smalltide_f32_to_bf16_multi"),
             gemm_f32_rows_few: load_fn("smalltide_gemm_f32_rows_few"),
             gemm_f32_rows_few_ldg: load_fn("smalltide_gemm_f32_rows_few_ldg"),
             gemm_f32_rows_wide: load_fn("smalltide_gemm_f32_rows_wide"),
             gemv_multi_f32_few: load_fn("smalltide_gemv_multi_f32_few"),
+            gemv_multi_f32_few_kw: load_fn("smalltide_gemv_multi_f32_few_kw"),
             f32_to_bf16: load_fn("smalltide_f32_to_bf16"),
             attn_prefill_staged: load_fn("smalltide_attn_prefill_staged"),
             attn_prefill_staged_nv: load_fn("smalltide_attn_prefill_staged_nv"),
@@ -1236,6 +1412,9 @@ impl CudaBackend {
             vit_rope_neox: load_fn("smalltide_vit_rope_neox"),
             vit_attn: load_fn("smalltide_vit_attn"),
             vit_attn_hd72: load_fn("smalltide_vit_attn_hd72"),
+            vit_rms: load_fn("smalltide_vit_rms"),
+            vit_rope_il: load_fn("smalltide_vit_rope_il"),
+            vit_attn_hd128: load_fn("smalltide_vit_attn_hd128"),
             had_r_128_f32: load_fn("smalltide_had_r_128_f32"),
             exl3_4bpw_gemv_f32: load_fn("smalltide_exl3_4bpw_gemv_f32"),
             exl3_4bpw_reconstruct_f16: load_fn("smalltide_exl3_4bpw_reconstruct_f16"),
@@ -1339,6 +1518,22 @@ impl CudaBackend {
             vec_copy_batch_f32: load_fn("smalltide_vec_copy_batch_f32"),
             qwen4_gdn_recurrent_rollback_batch_f32: load_fn("smalltide_qwen4_gdn_recurrent_rollback_batch_f32"),
             gemv_multi_wmma_n8_nw4: load_fn("smalltide_gemv_multi_wmma_n8_nw4"),
+            gemv_multi_wmma_n8_relu2: load_fn("smalltide_gemv_multi_wmma_n8_relu2"),
+            gemv_multi_wmma_n8_nw4_relu2: load_fn("smalltide_gemv_multi_wmma_n8_nw4_relu2"),
+            gemv_multi_wmma_n16_nw4: load_fn("smalltide_gemv_multi_wmma_n16_nw4"),
+            gemv_multi_wmma_n16_nw4_relu2: load_fn("smalltide_gemv_multi_wmma_n16_nw4_relu2"),
+            gemv_multi_wmma_n16_nw2: load_fn("smalltide_gemv_multi_wmma_n16_nw2"),
+            gemv_multi_wmma_n16_nw2_relu2: load_fn("smalltide_gemv_multi_wmma_n16_nw2_relu2"),
+            gemv_multi_wmma_n16_sk: load_fn("smalltide_gemv_multi_wmma_n16_sk"),
+            gemv_multi_wmma_n16_sk_relu2: load_fn("smalltide_gemv_multi_wmma_n16_sk_relu2"),
+            gemv_multi_wmma_n16_sk_relu2_idx: load_fn("smalltide_gemv_multi_wmma_n16_sk_relu2_idx"),
+            gemv_fp8_w2_sparse_r1: load_fn("smalltide_gemv_fp8_w2_sparse_r1"),
+            gemv_fp8_w2_sparse_r4: load_fn("smalltide_gemv_fp8_w2_sparse_r4"),
+            gemv_fp8_w2_sparse_r8: load_fn("smalltide_gemv_fp8_w2_sparse_r8"),
+            gemv_multi_wmma_n32_nw2: load_fn("smalltide_gemv_multi_wmma_n32_nw2"),
+            gemv_multi_wmma_n32_nw2_relu2: load_fn("smalltide_gemv_multi_wmma_n32_nw2_relu2"),
+            gemv_multi_wmma_n32_nw1: load_fn("smalltide_gemv_multi_wmma_n32_nw1"),
+            gemv_multi_wmma_n32_nw1_relu2: load_fn("smalltide_gemv_multi_wmma_n32_nw1_relu2"),
             gemv_fp8_swiglu_xstream_kw: load_fn("smalltide_gemv_fp8_swiglu_xstream_kw"),
             qwen4_gdn_conv1d_silu_gate_f32: load_fn("smalltide_qwen4_gdn_conv1d_silu_gate_f32"),
             qwen4_lmhead_argmax_f32: load_fn("smalltide_qwen4_lmhead_argmax_f32"),
@@ -1366,6 +1561,52 @@ impl CudaBackend {
             tsuki_mix_ptrs_fwd_f32: load_fn("smalltide_tsuki_mix_ptrs_fwd_f32"),
             tsuki_mix_ptrs_vjp_f32: load_fn("smalltide_tsuki_mix_ptrs_vjp_f32"),
             tsuki_axpy_f32: load_fn("smalltide_tsuki_axpy_f32"),
+            nemochonk_wide_read_rmsnorm_f32: load_fn("smalltide_nemochonk_wide_read_rmsnorm_f32"),
+            nemochonk_wide_read_dual_rmsnorm_f32: load_fn("smalltide_nemochonk_wide_read_dual_rmsnorm_f32"),
+            nemochonk_wide_write_f32: load_fn("smalltide_nemochonk_wide_write_f32"),
+            nemochonk_wide_write_read_rmsnorm_f32: load_fn("smalltide_nemochonk_wide_write_read_rmsnorm_f32"),
+            nemochonk_wide_write_read_dual_rmsnorm_f32: load_fn("smalltide_nemochonk_wide_write_read_dual_rmsnorm_f32"),
+            nemochonk_clamped_relu2_f32: load_fn("smalltide_nemochonk_clamped_relu2_f32"),
+            nemochonk_gdp_recurrent_f32: load_fn("smalltide_nemochonk_gdp_recurrent_f32"),
+            nemochonk_gdp_prefill_f32: load_fn("smalltide_nemochonk_gdp_prefill_f32"),
+            nemochonk_gdp_chunk_wy_f32: load_fn("smalltide_nemochonk_gdp_chunk_wy_f32"),
+            nemochonk_gdp_chunk_recur_f32: load_fn("smalltide_nemochonk_gdp_chunk_recur_f32"),
+            nemochonk_gdp_recurrent_rollback_batch_f32: load_fn("smalltide_nemochonk_gdp_recurrent_rollback_batch_f32"),
+            nemochonk_gdp_rmsnorm_gated_f32: load_fn("smalltide_nemochonk_gdp_rmsnorm_gated_f32"),
+            nemochonk_layernorm_warp_f32: load_fn("smalltide_nemochonk_layernorm_warp_f32"),
+            nemochonk_layernorm_f32: load_fn("smalltide_nemochonk_layernorm_f32"),
+            nemochonk_dsa_kv_store_f32: load_fn("smalltide_nemochonk_dsa_kv_store_f32"),
+            nemochonk_dsa_indexer_score_f32: load_fn("smalltide_nemochonk_dsa_indexer_score_f32"),
+            nemochonk_dsa_indexer_score_mma_f32: load_fn("smalltide_nemochonk_dsa_indexer_score_mma_f32"),
+            nemochonk_dsa_indexer_topk_f32: load_fn("smalltide_nemochonk_dsa_indexer_topk_f32"),
+            nemochonk_dsa_indexer_topk_1024_f32: load_fn("smalltide_nemochonk_dsa_indexer_topk_1024_f32"),
+            nemochonk_dsa_mqa_attn_wmma_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_wmma_f32"),
+            nemochonk_dsa_mqa_attn_reduce_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_reduce_f32"),
+            nemochonk_router_topk10_f32: load_fn("smalltide_nemochonk_router_topk10_f32"),
+            nemochonk_plan_rescue: load_fn("smalltide_nemochonk_plan_rescue"),
+            nemochonk_stage_rescue: load_fn("smalltide_nemochonk_stage_rescue"),
+            nemochonk_doorbell_publish_f32: load_fn("smalltide_nemochonk_doorbell_publish_f32"),
+            nemochonk_doorbell_wait_scatter_f32: load_fn("smalltide_nemochonk_doorbell_wait_scatter_f32"),
+            nemochonk_moe_group_512: load_fn("smalltide_nemochonk_moe_group_512"),
+            nemochonk_moe_group_512_p32: load_fn("smalltide_nemochonk_moe_group_512_p32"),
+            nemochonk_moe_group_512_p64: load_fn("smalltide_nemochonk_moe_group_512_p64"),
+            nemochonk_moe_group_512_p64_mxf8: load_fn("smalltide_nemochonk_moe_group_512_p64_mxf8"),
+            nemochonk_router_topk10_group_512_f32: load_fn("smalltide_nemochonk_router_topk10_group_512_f32"),
+            nemochonk_moe_w1_mxfp4_grouped: load_fn("smalltide_nemochonk_moe_w1_mxfp4_grouped"),
+            nemochonk_moe_w1_mxfp4_grouped_bm: load_fn("smalltide_nemochonk_moe_w1_mxfp4_grouped_bm"),
+            nemochonk_moe_w1_mxfp4_p32: load_fn("smalltide_nemochonk_moe_w1_mxfp4_p32"),
+            nemochonk_moe_w1_mxfp4_p64: load_fn("smalltide_nemochonk_moe_w1_mxfp4_p64"),
+            nemochonk_moe_w1_mxfp4_p64_mxf8: load_fn("smalltide_nemochonk_moe_w1_mxfp4_p64_mxf8"),
+            nemochonk_moe_w2_mxfp4_grouped: load_fn("smalltide_nemochonk_moe_w2_mxfp4_grouped"),
+            nemochonk_moe_w2_mxfp4_grouped_bm: load_fn("smalltide_nemochonk_moe_w2_mxfp4_grouped_bm"),
+            nemochonk_moe_w2_mxfp4_prefill: load_fn("smalltide_nemochonk_moe_w2_mxfp4_prefill"),
+            nemochonk_moe_w2_mxfp4_p32: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p32"),
+            nemochonk_moe_w2_mxfp4_p64: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p64"),
+            nemochonk_moe_w2_mxfp4_p64_mxf8: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p64_mxf8"),
+            nemochonk_moe_reduce_norm_f32: load_fn("smalltide_nemochonk_moe_reduce_norm_f32"),
+            nemochonk_mtp_input_norm_cat_f32: load_fn("smalltide_nemochonk_mtp_input_norm_cat_f32"),
+            nemochonk_embed_from_dev_id_bf16: load_fn("smalltide_nemochonk_embed_from_dev_id_bf16"),
+            nemochonk_sample_filtered_topp_minp: load_fn("smalltide_nemochonk_sample_filtered_topp_minp"),
         };
 
         // The streaming GEMV sizes its shared memory to the rows it serves (up to 96 KB; the
@@ -1380,7 +1621,7 @@ impl CudaBackend {
         }
         // The staged GEMMs take all the shared memory a block can have (tiles are sized to it).
         let staged_shared = (summary.max_shared_optin.max(0) as usize).min(GEMM_STAGED_SHARED_MAX);
-        for k in [&mut kernels.gemm_bf16_staged, &mut kernels.gemm_fp8_staged] {
+        for k in [&mut kernels.gemm_bf16_staged, &mut kernels.gemm_fp8_staged, &mut kernels.gemm_fp8_e4m3_staged, &mut kernels.gemm_fp8_e4m3_nt_staged] {
             let ok = match (*k, rt.cu_func_set_attribute) {
                 (Some(f), Some(set)) if staged_shared >= 64 * 1024 => (unsafe { set(f, 8, staged_shared as i32) }) == 0,
                 _ => false,
@@ -1424,6 +1665,7 @@ impl CudaBackend {
                 *k = None;
             }
         }
+        #[cfg_attr(not(windows), allow(unused_variables))]
         let total_vram_bytes = summary.total_vram_bytes;
         // Opt-in (`SMALLTIDE_MOE_NATIVE=1`): native sm_120a FP4xFP4 MoE quantizes prefill
         // activations to 4-bit E2M1, whereas the official Inkling-2 reference and ROCm/HIP keep
@@ -1870,8 +2112,12 @@ impl CudaBackend {
                     run.arg_meta.push((off as u32, bytes as u32));
                     mix(bytes as u64);
                 }
+                let dag_pre = std::mem::take(&mut run.next_dag_pre);
+                if dag_pre != 0 {
+                    mix(0xda60_0000u64 | dag_pre as u64);
+                }
                 run.hash = h;
-                run.items.push(DeferredLaunch { func: f, grid, block: block_x, shared: shared_bytes, name, arg0, n_args: args.len() as u32, detached });
+                run.items.push(DeferredLaunch { func: f, grid, block: block_x, shared: shared_bytes, name, arg0, n_args: args.len() as u32, detached, dag_pre });
                 // Dev: `SMALLTIDE_DUP=name,name` launches those kernels twice (for kernels whose
                 // outputs do not feed their own inputs the results are the same and the step's
                 // extra time is the kernel's cost).
@@ -1879,7 +2125,7 @@ impl CudaBackend {
                 let dup = DUP.get_or_init(|| env_cached("SMALLTIDE_DUP").map(|v| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default());
                 if !dup.is_empty() && dup.iter().any(|x| x == name) {
                     run.hash = run.hash.wrapping_mul(31).wrapping_add(7);
-                    run.items.push(DeferredLaunch { func: f, grid, block: block_x, shared: shared_bytes, name, arg0, n_args: args.len() as u32, detached });
+                    run.items.push(DeferredLaunch { func: f, grid, block: block_x, shared: shared_bytes, name, arg0, n_args: args.len() as u32, detached, dag_pre: 0 });
                 }
             }
             ok
@@ -2208,9 +2454,29 @@ impl CudaBackend {
                             self.launch_shared(self.kernels.gemv_multi_bf16_hstream, (blocks, 1, 1), warps * 32, 2 * r * 512, &mut hargs, stream, "gemv_multi_bf16_hstream")?;
                         }
                     } else if can_f32_few {
-                        let warps = 1u32;
-                        let blocks: u32 = chunk.iter().map(|sg| (sg.n_rows as u32).div_ceil(warps)).sum();
-                        self.launch(self.kernels.gemv_multi_f32_few, (blocks, 1, 1), warps * 32, &mut args, stream, "gemv_multi_f32_few")?;
+                        let min_k = chunk.iter().map(|sg| sg.k_cols as u32).min().unwrap_or(0);
+                        let kw_cfg = env_cached("SMALLTIDE_F32_FEW_KW")
+                            .and_then(|v| v.trim().parse::<u32>().ok());
+                        let use_kw = self.kernels.gemv_multi_f32_few_kw.is_some()
+                            && kw_cfg != Some(0)
+                            && a.total_rows <= 1024
+                            && min_k >= 512;
+                        if use_kw {
+                            let want = kw_cfg.unwrap_or_else(|| if a.total_rows <= 128 { 8 } else { 4 });
+                            let kw = want.clamp(2, 8).min((min_k / 128).max(1));
+                            self.launch(
+                                self.kernels.gemv_multi_f32_few_kw,
+                                (a.total_rows, 1, 1),
+                                kw * 32,
+                                &mut args,
+                                stream,
+                                "gemv_multi_f32_few_kw",
+                            )?;
+                        } else {
+                            let warps = 1u32;
+                            let blocks: u32 = chunk.iter().map(|sg| (sg.n_rows as u32).div_ceil(warps)).sum();
+                            self.launch(self.kernels.gemv_multi_f32_few, (blocks, 1, 1), warps * 32, &mut args, stream, "gemv_multi_f32_few")?;
+                        }
                     } else if can_xstream {
                         let target = 2 * self.summary.sm_count.max(1) as u32;
                         let mut warps = 16u32;
@@ -2296,9 +2562,99 @@ impl CudaBackend {
                         self.launch(self.kernels.gemv_multi_bf16_stream, (a.total_rows.div_ceil(16), 1, 1), 128, &mut args, stream, "gemv_multi_bf16_stream")?;
                     } else if can_fp8_n8 {
                         let n_tiles8 = a.total_rows.div_ceil(8);
+                        let n_tiles16 = a.total_rows.div_ceil(16);
                         let min_k = chunk.iter().map(|sg| sg.k_cols as u32).min().unwrap_or(64);
-                        let target = 2 * self.summary.sm_count.max(1) as u32;
-                        if n_tiles8 >= 16 * target
+                        let sm = self.summary.sm_count.max(1) as u32;
+                        let target = 2 * sm;
+                        let all_n16 = chunk.iter().all(|sg| sg.n_rows % 16 == 0);
+                        let all_n32 = chunk.iter().all(|sg| sg.n_rows % 32 == 0);
+                        // Cold-GDDR7 microbench across all Nemochonk shapes (3072x3072 .. 131072x3072)
+                        // proved `n16_sk` with `kw=8` (512B contiguous DRAM bursts/row, 256 threads/CTA,
+                        // 2x fewer `x` loads & MMAs than `n8`) saturates 1.36–1.56 TB/s everywhere!
+                        // `n32` stays opt-in (`SMALLTIDE_WMMA_N32=1`) for future architectures.
+                        let use_n32 = all_n32 && env_cached("SMALLTIDE_WMMA_N32").map_or(false, |v| v.trim() == "1");
+                        let use_n16_sk = all_n16 && env_cached("SMALLTIDE_WMMA_N16_SK").map_or(true, |v| v.trim() != "0");
+                        let use_n16 = all_n16 && env_cached("SMALLTIDE_WMMA_N16").map_or(true, |v| v.trim() != "0");
+                        let nw4_mult: u32 = env_cached("SMALLTIDE_WMMA_N8_NW4_MULT")
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(1);
+                        if use_n32
+                            && a.total_rows >= 128 * sm
+                            && self.kernels.gemv_multi_wmma_n32_nw2.is_some()
+                        {
+                            self.launch(
+                                self.kernels.gemv_multi_wmma_n32_nw2,
+                                (a.total_rows.div_ceil(64), 1, 1),
+                                64,
+                                &mut args,
+                                stream,
+                                "gemv_multi_wmma_n32_nw2",
+                            )?;
+                        } else if use_n32
+                            && a.total_rows >= 64 * sm
+                            && self.kernels.gemv_multi_wmma_n32_nw1.is_some()
+                        {
+                            self.launch(
+                                self.kernels.gemv_multi_wmma_n32_nw1,
+                                (a.total_rows.div_ceil(32), 1, 1),
+                                32,
+                                &mut args,
+                                stream,
+                                "gemv_multi_wmma_n32_nw1",
+                            )?;
+                        } else if use_n16_sk
+                            && n_tiles16 * 2 >= sm
+                            && self.kernels.gemv_multi_wmma_n16_sk.is_some()
+                        {
+                            let k_blks = (min_k / 64).max(1);
+                            let kw = match env_cached("SMALLTIDE_WMMA_N16_SK_KW").and_then(|v| v.trim().parse::<u32>().ok()) {
+                                Some(v) => v.clamp(1, 8).min(k_blks),
+                                None => {
+                                    // Pick largest `kw <= 8` that evenly divides `min_k / 64` so warps never suffer
+                                    // tail imbalance (e.g. `K=768` = 12 blks -> `kw=6` = 2 iters/warp vs `kw=8` 2 vs 1!).
+                                    let mut best = k_blks.min(8);
+                                    for cand in [8u32, 6, 4, 3, 2, 1] {
+                                        if cand <= k_blks && k_blks % cand == 0 {
+                                            best = cand;
+                                            break;
+                                        }
+                                    }
+                                    best
+                                }
+                            };
+                            self.launch(
+                                self.kernels.gemv_multi_wmma_n16_sk,
+                                (n_tiles16, 1, 1),
+                                kw * 32,
+                                &mut args,
+                                stream,
+                                "gemv_multi_wmma_n16_sk",
+                            )?;
+                        } else if use_n16
+                            && a.total_rows >= 128 * sm
+                            && self.kernels.gemv_multi_wmma_n16_nw4.is_some()
+                        {
+                            self.launch(
+                                self.kernels.gemv_multi_wmma_n16_nw4,
+                                (a.total_rows.div_ceil(64), 1, 1),
+                                128,
+                                &mut args,
+                                stream,
+                                "gemv_multi_wmma_n16_nw4",
+                            )?;
+                        } else if use_n16
+                            && a.total_rows >= 64 * sm
+                            && self.kernels.gemv_multi_wmma_n16_nw2.is_some()
+                        {
+                            self.launch(
+                                self.kernels.gemv_multi_wmma_n16_nw2,
+                                (a.total_rows.div_ceil(32), 1, 1),
+                                64,
+                                &mut args,
+                                stream,
+                                "gemv_multi_wmma_n16_nw2",
+                            )?;
+                        } else if n_tiles8 >= nw4_mult.saturating_mul(target)
                             && self.kernels.gemv_multi_wmma_n8_nw4.is_some()
                             && env_cached("SMALLTIDE_WMMA_N8_NW4").map_or(true, |v| v.trim() != "0")
                         {
@@ -2701,30 +3057,109 @@ impl CudaBackend {
         // replay yields each kernel's time on the device as it runs in the real sequence
         // (timing with a sync per launch measures the host's launch gap for small kernels).
         let timing = env_cached("SMALLTIDE_GRAPH_KTIMING").is_some() && self.rt.cu_graph_add_event_record_node.is_some();
+        let pdl_port: u8 = if timing || self.summary.cc_major < 9 || self.rt.cu_graph_add_dependencies_v2.is_none() {
+            0
+        } else {
+            match env_cached("SMALLTIDE_GRAPH_PDL").map(|v| v.trim()) {
+                Some("0") => 0,
+                Some("2") => CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC,
+                _ => CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
+            }
+        };
+        let is_pdl_safe = |name: &str| -> bool {
+            matches!(
+                name,
+                "gemv_multi_wmma_n8"
+                    | "gemv_multi_wmma_n8_relu2"
+                    | "gemv_multi_wmma_n8_nw4"
+                    | "gemv_multi_wmma_n8_nw4_relu2"
+                    | "gemv_multi_wmma_n16_nw4"
+                    | "gemv_multi_wmma_n16_nw4_relu2"
+                    | "gemv_multi_wmma_n16_nw2"
+                    | "gemv_multi_wmma_n16_nw2_relu2"
+                    | "gemv_multi_wmma_n16_sk"
+                    | "gemv_multi_wmma_n16_sk_relu2"
+                    | "gemv_multi_wmma_n16_sk_relu2_idx"
+                    | "gemv_fp8_w2_sparse_r1"
+                    | "gemv_fp8_w2_sparse_r4"
+                    | "gemv_fp8_w2_sparse_r8"
+                    | "gemv_multi_wmma_n32_nw2"
+                    | "gemv_multi_wmma_n32_nw2_relu2"
+                    | "gemv_multi_wmma_n32_nw1"
+                    | "gemv_multi_wmma_n32_nw1_relu2"
+                    | "gemv_multi_f32_few_kw"
+                    | "qwen4_gdn_conv1d_silu_f32"
+                    | "nemochonk_wide_read_rmsnorm_f32"
+                    | "nemochonk_wide_write_read_rmsnorm_f32"
+                    | "nemochonk_wide_write_read_dual_rmsnorm_f32"
+                    | "nemochonk_gdp_recurrent_f32"
+                    | "nemochonk_gdp_rmsnorm_gated_f32"
+                    | "nemochonk_dsa_kv_store_f32"
+                    | "nemochonk_dsa_mqa_attn_wmma_f32"
+                    | "nemochonk_router_topk10_group_512_f32"
+                    | "nemochonk_moe_w1_mxfp4_grouped"
+                    | "nemochonk_moe_w1_mxfp4_grouped_bm"
+                    | "nemochonk_moe_w2_mxfp4_grouped"
+                    | "nemochonk_moe_w2_mxfp4_grouped_bm"
+                    | "nemochonk_moe_reduce_norm_f32"
+                    | "nemochonk_mtp_input_norm_cat_f32"
+                    | "nemochonk_embed_from_dev_id_bf16"
+                    | "nemochonk_sample_filtered_topp_minp"
+                    | "nemochonk_clamped_relu2_f32"
+                    | "nemochonk_dsa_mqa_attn_reduce_f32"
+                    | "rmsnorm_f32"
+                    | "gemv_fp8_e4m3_f32"
+                    | "vec_add_f32"
+                    | "vec_copy_f32"
+                    | "qwen4_lmhead_argmax_f32"
+                    | "qwen4_argmax_reduce_f32"
+                    | "argmax_rows_part"
+                    | "argmax_rows_reduce"
+            )
+        };
         let mut events: Vec<CuEvent> = Vec::new();
-        let mut last: Option<CuGraphNode> = None;
-        let add_event = |last: &mut Option<CuGraphNode>, events: &mut Vec<CuEvent>| -> bool {
+        let mut cur_deps: Vec<CuGraphNode> = Vec::with_capacity(4);
+        let mut fork_anchor: Vec<CuGraphNode> = Vec::with_capacity(4);
+        let mut branch_tips: Vec<CuGraphNode> = Vec::with_capacity(4);
+        let add_event = |cur_deps: &mut Vec<CuGraphNode>, events: &mut Vec<CuEvent>| -> bool {
             let mut ev: CuEvent = std::ptr::null_mut();
             if unsafe { (self.rt.cu_event_create)(&mut ev, 0) } != 0 {
                 return false;
             }
             let mut node: CuGraphNode = std::ptr::null_mut();
-            let (dep, n_dep) = match last.as_ref() {
-                Some(prev) => (prev as *const CuGraphNode, 1usize),
-                None => (std::ptr::null(), 0usize),
+            let (dep, n_dep) = if cur_deps.is_empty() {
+                (std::ptr::null(), 0usize)
+            } else {
+                (cur_deps.as_ptr(), cur_deps.len())
             };
             if unsafe { (self.rt.cu_graph_add_event_record_node.unwrap())(&mut node, graph, dep, n_dep, ev) } != 0 {
                 return false;
             }
             events.push(ev);
-            *last = Some(node);
+            cur_deps.clear();
+            cur_deps.push(node);
             true
         };
-        if timing && !add_event(&mut last, &mut events) {
+        if timing && !add_event(&mut cur_deps, &mut events) {
             destroy(graph);
             return None;
         }
         for it in &run.items {
+            if !timing && it.dag_pre != 0 {
+                if (it.dag_pre & DAG_JOIN) != 0 {
+                    cur_deps.extend(branch_tips.drain(..));
+                    fork_anchor.clear();
+                    cur_deps.sort_unstable();
+                    cur_deps.dedup();
+                }
+                if (it.dag_pre & DAG_FORK) != 0 {
+                    fork_anchor = cur_deps.clone();
+                }
+                if (it.dag_pre & DAG_BRANCH) != 0 {
+                    branch_tips.extend(cur_deps.drain(..));
+                    cur_deps = fork_anchor.clone();
+                }
+            }
             ptrs.clear();
             for k in 0..it.n_args as usize {
                 let (off, _) = run.arg_meta[it.arg0 as usize + k];
@@ -2736,19 +3171,47 @@ impl CudaBackend {
                 kernel_params: ptrs.as_mut_ptr(), extra: std::ptr::null_mut(), kern: std::ptr::null_mut(), ctx: std::ptr::null_mut(),
             };
             let mut node: CuGraphNode = std::ptr::null_mut();
-            let (dep, n_dep) = match last.as_ref() {
-                Some(prev) => (prev as *const CuGraphNode, 1usize),
-                None => (std::ptr::null(), 0usize),
-            };
-            if unsafe { add(&mut node, graph, dep, n_dep, &p) } != 0 {
-                destroy(graph);
-                return None;
+            let use_pdl = pdl_port != 0 && !cur_deps.is_empty() && is_pdl_safe(it.name);
+            if use_pdl {
+                if unsafe { add(&mut node, graph, std::ptr::null(), 0, &p) } != 0 {
+                    destroy(graph);
+                    return None;
+                }
+                let add_deps = self.rt.cu_graph_add_dependencies_v2.unwrap();
+                let to_nodes: Vec<CuGraphNode> = vec![node; cur_deps.len()];
+                let edge_data: Vec<CuGraphEdgeData> = vec![
+                    CuGraphEdgeData {
+                        from_port: pdl_port,
+                        to_port: 0,
+                        dep_type: CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC,
+                        reserved: [0; 5],
+                    };
+                    cur_deps.len()
+                ];
+                if unsafe { add_deps(graph, cur_deps.as_ptr(), to_nodes.as_ptr(), edge_data.as_ptr(), cur_deps.len()) } != 0 {
+                    let def_data: Vec<CuGraphEdgeData> = vec![CuGraphEdgeData::default(); cur_deps.len()];
+                    if unsafe { add_deps(graph, cur_deps.as_ptr(), to_nodes.as_ptr(), def_data.as_ptr(), cur_deps.len()) } != 0 {
+                        destroy(graph);
+                        return None;
+                    }
+                }
+            } else {
+                let (dep, n_dep) = if cur_deps.is_empty() {
+                    (std::ptr::null(), 0usize)
+                } else {
+                    (cur_deps.as_ptr(), cur_deps.len())
+                };
+                if unsafe { add(&mut node, graph, dep, n_dep, &p) } != 0 {
+                    destroy(graph);
+                    return None;
+                }
             }
             nodes.push(node);
             if !it.detached || timing {
-                last = Some(node);
+                cur_deps.clear();
+                cur_deps.push(node);
             }
-            if timing && !add_event(&mut last, &mut events) {
+            if timing && !add_event(&mut cur_deps, &mut events) {
                 destroy(graph);
                 return None;
             }
@@ -2760,6 +3223,64 @@ impl CudaBackend {
         }
         let dims = run.items.iter().map(|it| [it.grid.0, it.grid.1, it.grid.2, it.block, it.shared]).collect();
         Some(AutoGraphEntry { graph, exec, nodes, arg_meta: run.arg_meta.clone(), blob: run.blob.clone(), dims, last_used: 0, events })
+    }
+
+    /// Test/benchmark helper to launch a specific FP8 decode WMMA kernel variant directly.
+    #[doc(hidden)]
+    pub fn launch_fp8_decode_wmma_variant(
+        &self,
+        variant: &str,
+        kw: u32,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: Option<f32>,
+        stream: Stream,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct SegC { w: u64, scale: u64, x: u64, y: u64, n_rows: u32, k_cols: u32, row_start: u32, is_bf16: u32 }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ArgsC { seg: [SegC; 8], n_seg: u32, total_rows: u32 }
+        let mut a = ArgsC { seg: [SegC::default(); 8], n_seg: 1, total_rows: n_rows as u32 };
+        a.seg[0] = SegC {
+            w: self.dev_ptr(w_fp8)?,
+            scale: self.dev_ptr(row_scales)?,
+            x: self.dev_ptr(x)?,
+            y: self.dev_ptr(y)?,
+            n_rows: n_rows as u32,
+            k_cols: k_cols as u32,
+            row_start: 0,
+            is_bf16: 0,
+        };
+        let mut rr = rows as u32;
+        let mut cs = clamp_scale.unwrap_or(0.0);
+        let is_relu = clamp_scale.is_some();
+        let (kfn, grid, block, name): (Option<CuFunction>, (u32, u32, u32), u32, &'static str) = match (variant, is_relu) {
+            ("n8", false) => (self.kernels.gemv_multi_wmma_n8, (a.total_rows.div_ceil(8), 1, 1), kw.clamp(1, 8) * 32, "gemv_multi_wmma_n8"),
+            ("n8_nw4", false) => (self.kernels.gemv_multi_wmma_n8_nw4, (a.total_rows.div_ceil(32), 1, 1), 128, "gemv_multi_wmma_n8_nw4"),
+            ("n16_nw4", false) => (self.kernels.gemv_multi_wmma_n16_nw4, (a.total_rows.div_ceil(64), 1, 1), 128, "gemv_multi_wmma_n16_nw4"),
+            ("n16_nw2", false) => (self.kernels.gemv_multi_wmma_n16_nw2, (a.total_rows.div_ceil(32), 1, 1), 64, "gemv_multi_wmma_n16_nw2"),
+            ("n16_sk", false) => (self.kernels.gemv_multi_wmma_n16_sk, (a.total_rows.div_ceil(16), 1, 1), kw.clamp(1, 8) * 32, "gemv_multi_wmma_n16_sk"),
+            ("n16_sk", true) => (self.kernels.gemv_multi_wmma_n16_sk_relu2, (a.total_rows.div_ceil(16), 1, 1), kw.clamp(1, 8) * 32, "gemv_multi_wmma_n16_sk_relu2"),
+            ("n32_nw2", false) => (self.kernels.gemv_multi_wmma_n32_nw2, (a.total_rows.div_ceil(64), 1, 1), 64, "gemv_multi_wmma_n32_nw2"),
+            ("n32_nw2", true) => (self.kernels.gemv_multi_wmma_n32_nw2_relu2, (a.total_rows.div_ceil(64), 1, 1), 64, "gemv_multi_wmma_n32_nw2_relu2"),
+            ("n32_nw1", false) => (self.kernels.gemv_multi_wmma_n32_nw1, (a.total_rows.div_ceil(32), 1, 1), 32, "gemv_multi_wmma_n32_nw1"),
+            ("n32_nw1", true) => (self.kernels.gemv_multi_wmma_n32_nw1_relu2, (a.total_rows.div_ceil(32), 1, 1), 32, "gemv_multi_wmma_n32_nw1_relu2"),
+            _ => return Err(SmallTideError::Backend { backend: "cuda", message: format!("unknown variant {variant}") }),
+        };
+        if is_relu {
+            let mut args = [arg(&mut a), arg(&mut rr), arg(&mut cs)];
+            self.launch(kfn, grid, block, &mut args, stream, name)
+        } else {
+            let mut args = [arg(&mut a), arg(&mut rr)];
+            self.launch(kfn, grid, block, &mut args, stream, name)
+        }
     }
 
     /// Mixes an explicit caller tag (e.g., `(layer_idx << 8) | rows`) into the current AutoGraph
@@ -2776,6 +3297,33 @@ impl CudaBackend {
         }
         run.hash ^= tag.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         run.hash = run.hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    fn set_dag_pre(&self, stream: Stream, bit: u8) {
+        if !self.auto_graph_on
+            || stream.0 == 0
+            || env_cached("SMALLTIDE_GRAPH_FORK").map_or(false, |v| v.trim() == "0")
+        {
+            return;
+        }
+        let mut g = self.auto_graph.lock().unwrap();
+        let run = g.pending.entry(stream.0).or_default();
+        if run.items.is_empty() && run.hash == 0 {
+            run.hash = 0xcbf2_9ce4_8422_2325;
+        }
+        run.next_dag_pre |= bit;
+    }
+
+    pub fn auto_graph_fork(&self, stream: Stream) {
+        self.set_dag_pre(stream, DAG_FORK);
+    }
+
+    pub fn auto_graph_branch(&self, stream: Stream) {
+        self.set_dag_pre(stream, DAG_BRANCH);
+    }
+
+    pub fn auto_graph_join(&self, stream: Stream) {
+        self.set_dag_pre(stream, DAG_JOIN);
     }
 
     /// (graph replays, kernels replayed, argument updates, kernels launched eagerly, graphs built) since start.
@@ -3282,11 +3830,12 @@ impl ComputeBackend for CudaBackend {
         if dst.is_empty() {
             return self.sync_stream(stream);
         }
-        // Single-sync stream-ordered bounce for tiny readbacks (<= 4 KiB: argmax, scalar status).
-        // Larger D2H copies (> 4 KiB, e.g. 131 KiB filtered logits) sync `stream` FIRST so a
-        // queued Copy-Engine D2H waiting on `compute_stream` can never block `copy_stream`'s
-        // concurrent H2D DMAs during mapped-doorbell execution on WDDM.
-        const MAX_INLINE_BOUNCE_BYTES: usize = 4096;
+        // Single-sync stream-ordered bounce for small readbacks (<= 16 KiB: argmax, scalar status,
+        // and multi-row `logits_filter_rows` payloads up to 8 KiB for `m = 4` verify).
+        // Larger D2H copies (> 16 KiB, e.g. 131 KiB+ logits) sync `stream` FIRST so a queued
+        // Copy-Engine D2H waiting on `compute_stream` can never block `copy_stream`'s concurrent
+        // H2D DMAs during mapped-doorbell execution on WDDM.
+        const MAX_INLINE_BOUNCE_BYTES: usize = 24576;
         if dst.len() <= MAX_INLINE_BOUNCE_BYTES {
             self.bind();
             {
@@ -3437,7 +3986,7 @@ impl ComputeBackend for CudaBackend {
             || rows > 8
             || vocab == 0
             || k_cols == 0
-            || k_cols > 2048
+            || k_cols > 4096
             || k_cols % 16 != 0
             || chunk_cols < 4
             || chunk_cols % 4 != 0
@@ -3985,6 +4534,48 @@ impl ComputeBackend for CudaBackend {
                 return self.launch(self.kernels.gemm_fp8_rows_wmma_small, (n_tiles, 1, 1), kw * 32, &mut args, stream, "gemm_fp8_rows_wmma_small");
             }
             if env_cached("SMALLTIDE_GEMM_NO_X16").is_none() {
+                let fp8_e4m3_hw = self.summary.cc_major >= 9
+                    || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+                if rows > 64
+                    && n_rows >= 16
+                    && k_cols % 32 == 0
+                    && fp8_e4m3_hw
+                    && self.kernels.f32_to_fp8_rows.is_some()
+                    && self.kernels.gemm_fp8_e4m3_staged.is_some()
+                    && env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+                    && env_cached("SMALLTIDE_GEMM_FP8_E4M3").map_or(true, |v| v.trim() != "0")
+                {
+                    let x8_bytes = (rows * k_cols).next_multiple_of(256);
+                    let need = x8_bytes + rows * 4;
+                    let scratch = {
+                        let mut g = self.gemm_x16.lock().unwrap();
+                        if g.map_or(true, |buf| buf.size_bytes < need) {
+                            if let Some(old) = g.take() {
+                                self.sync_stream(stream)?;
+                                self.free_device(old)?;
+                            }
+                            *g = Some(self.alloc_device(need)?);
+                        }
+                        g.unwrap()
+                    };
+                    let mut px8 = self.dev_ptr(scratch)?;
+                    let mut pxsc = px8 + x8_bytes as u64;
+                    let mut qargs = [arg(&mut px8), arg(&mut pxsc), arg(&mut b), arg(&mut m), arg(&mut k)];
+                    self.launch(self.kernels.f32_to_fp8_rows, (m, 1, 1), 256, &mut qargs, stream, "f32_to_fp8_rows")?;
+                    let shared_max = (self.summary.max_shared_optin.max(0) as usize).min(GEMM_STAGED_SHARED_MAX);
+                    let (mut tr, mut tn) = gemm_staged_tile(rows, n_rows, self.summary.sm_count.max(1) as usize, shared_max / 256);
+                    let shmem = (tr + tn) * 256;
+                    let mut sargs = [arg(&mut a), arg(&mut px8), arg(&mut pxsc), arg(&mut c), arg(&mut d), arg(&mut m), arg(&mut n), arg(&mut k), arg(&mut tr), arg(&mut tn)];
+                    return self.launch_shared(
+                        self.kernels.gemm_fp8_e4m3_staged,
+                        (n.div_ceil(tn), m.div_ceil(tr), 1),
+                        512,
+                        shmem,
+                        &mut sargs,
+                        stream,
+                        "gemm_fp8_e4m3_staged",
+                    );
+                }
                 let need = rows * k_cols * 2;
                 let x16 = {
                     let mut g = self.gemm_x16.lock().unwrap();
@@ -4030,6 +4621,338 @@ impl ComputeBackend for CudaBackend {
             return self.launch(self.kernels.gemm_fp8_rows_wmma, (n.div_ceil(64), m.div_ceil(128), 1), 256, &mut args, stream, "gemm_fp8_rows_wmma");
         }
         self.launch(self.kernels.gemm_fp8_e4m3_batched_f32, (n.div_ceil(4), m.div_ceil(8), 1), 128, &mut args, stream, "gemm_fp8_rows")
+    }
+
+    fn gemm_fp8_rows_decode_relu2(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows >= 2
+            && rows <= 8
+            && k_cols % 64 == 0
+            && n_rows % 8 == 0
+            && self.kernels.gemv_multi_wmma_n8_relu2.is_some()
+            && env_cached("SMALLTIDE_NO_WMMA_DECODE").is_none()
+        {
+            #[repr(C)]
+            #[derive(Clone, Copy, Default)]
+            struct SegC { w: u64, scale: u64, x: u64, y: u64, n_rows: u32, k_cols: u32, row_start: u32, is_bf16: u32 }
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct ArgsC { seg: [SegC; 8], n_seg: u32, total_rows: u32 }
+            let mut a = ArgsC { seg: [SegC::default(); 8], n_seg: 1, total_rows: n_rows as u32 };
+            a.seg[0] = SegC {
+                w: self.dev_ptr(w_fp8)?,
+                scale: self.dev_ptr(row_scales)?,
+                x: self.dev_ptr(x)?,
+                y: self.dev_ptr(y)?,
+                n_rows: n_rows as u32,
+                k_cols: k_cols as u32,
+                row_start: 0,
+                is_bf16: 0,
+            };
+            let mut rr = rows as u32;
+            let mut cs = clamp_scale;
+            let mut args = [arg(&mut a), arg(&mut rr), arg(&mut cs)];
+            let n_tiles8 = (n_rows as u32).div_ceil(8);
+            let n_tiles16 = (n_rows as u32).div_ceil(16);
+            let sm = self.summary.sm_count.max(1) as u32;
+            let target = 2 * sm;
+            let use_n32 = n_rows % 32 == 0 && env_cached("SMALLTIDE_WMMA_N32").map_or(false, |v| v.trim() == "1");
+            let use_n16_sk = n_rows % 16 == 0 && env_cached("SMALLTIDE_WMMA_N16_SK").map_or(true, |v| v.trim() != "0");
+            let use_n16 = n_rows % 16 == 0 && env_cached("SMALLTIDE_WMMA_N16").map_or(true, |v| v.trim() != "0");
+            let nw4_mult: u32 = env_cached("SMALLTIDE_WMMA_N8_NW4_MULT")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(1);
+            if use_n32
+                && a.total_rows >= 128 * sm
+                && self.kernels.gemv_multi_wmma_n32_nw2_relu2.is_some()
+            {
+                return self.launch(
+                    self.kernels.gemv_multi_wmma_n32_nw2_relu2,
+                    (a.total_rows.div_ceil(64), 1, 1),
+                    64,
+                    &mut args,
+                    stream,
+                    "gemv_multi_wmma_n32_nw2_relu2",
+                );
+            }
+            if use_n32
+                && a.total_rows >= 64 * sm
+                && self.kernels.gemv_multi_wmma_n32_nw1_relu2.is_some()
+            {
+                return self.launch(
+                    self.kernels.gemv_multi_wmma_n32_nw1_relu2,
+                    (a.total_rows.div_ceil(32), 1, 1),
+                    32,
+                    &mut args,
+                    stream,
+                    "gemv_multi_wmma_n32_nw1_relu2",
+                );
+            }
+            if use_n16_sk
+                && n_tiles16 * 2 >= sm
+                && self.kernels.gemv_multi_wmma_n16_sk_relu2.is_some()
+            {
+                let kw = match env_cached("SMALLTIDE_WMMA_N16_SK_KW").and_then(|v| v.trim().parse::<u32>().ok()) {
+                    Some(v) => v.clamp(1, 8),
+                    None => 8u32,
+                };
+                let kw = kw.min(((k_cols as u32) / 64).max(1));
+                return self.launch(
+                    self.kernels.gemv_multi_wmma_n16_sk_relu2,
+                    (n_tiles16, 1, 1),
+                    kw * 32,
+                    &mut args,
+                    stream,
+                    "gemv_multi_wmma_n16_sk_relu2",
+                );
+            }
+            if use_n16
+                && a.total_rows >= 128 * sm
+                && self.kernels.gemv_multi_wmma_n16_nw4_relu2.is_some()
+            {
+                return self.launch(
+                    self.kernels.gemv_multi_wmma_n16_nw4_relu2,
+                    (a.total_rows.div_ceil(64), 1, 1),
+                    128,
+                    &mut args,
+                    stream,
+                    "gemv_multi_wmma_n16_nw4_relu2",
+                );
+            }
+            if use_n16
+                && a.total_rows >= 64 * sm
+                && self.kernels.gemv_multi_wmma_n16_nw2_relu2.is_some()
+            {
+                return self.launch(
+                    self.kernels.gemv_multi_wmma_n16_nw2_relu2,
+                    (a.total_rows.div_ceil(32), 1, 1),
+                    64,
+                    &mut args,
+                    stream,
+                    "gemv_multi_wmma_n16_nw2_relu2",
+                );
+            }
+            if n_tiles8 >= nw4_mult.saturating_mul(target)
+                && self.kernels.gemv_multi_wmma_n8_nw4_relu2.is_some()
+                && env_cached("SMALLTIDE_WMMA_N8_NW4").map_or(true, |v| v.trim() != "0")
+            {
+                return self.launch(
+                    self.kernels.gemv_multi_wmma_n8_nw4_relu2,
+                    (a.total_rows.div_ceil(32), 1, 1),
+                    128,
+                    &mut args,
+                    stream,
+                    "gemv_multi_wmma_n8_nw4_relu2",
+                );
+            }
+            let want = match env_cached("SMALLTIDE_WMMA_KW").and_then(|v| v.trim().parse::<u32>().ok()) {
+                Some(v) => v.clamp(1, 8),
+                None => if n_tiles8 <= 128 { 8u32 } else if n_tiles8 <= 512 { 4u32 } else { 2u32 },
+            };
+            let kw = want.min(((k_cols as u32) / 64).max(1));
+            return self.launch(
+                self.kernels.gemv_multi_wmma_n8_relu2,
+                (n_tiles8, 1, 1),
+                kw * 32,
+                &mut args,
+                stream,
+                "gemv_multi_wmma_n8_relu2",
+            );
+        }
+        self.gemm_fp8_rows_decode(y, x, w_fp8, row_scales, rows, n_rows, k_cols, stream)?;
+        self.nemochonk_clamped_relu2(y, y, rows * n_rows, clamp_scale, stream)
+    }
+
+    fn supports_fp8_sparse_w2(&self) -> bool {
+        let fp8_hw = self.summary.cc_major > 8 || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+        fp8_hw
+            && self.kernels.gemv_multi_wmma_n16_sk_relu2_idx.is_some()
+            && self.kernels.gemv_fp8_w2_sparse_r1.is_some()
+            && self.kernels.gemv_fp8_w2_sparse_r4.is_some()
+            && self.kernels.gemv_fp8_w2_sparse_r8.is_some()
+            && self.kernels.gemm_fp8_e4m3_nt_staged.is_some()
+            && self.kernels.f32_to_fp8_rows.is_some()
+            && env_cached("SMALLTIDE_SPARSE_W2").map_or(true, |v| v.trim() != "0")
+    }
+
+    fn gemm_fp8_rows_decode_relu2_idx(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        nz_meta: DeviceBuf,
+        next_nz_meta: Option<DeviceBuf>,
+        zero_y: Option<DeviceBuf>,
+        zero_n: usize,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if (1..=8).contains(&rows)
+            && k_cols % 64 == 0
+            && n_rows % 16 == 0
+            && self.kernels.gemv_multi_wmma_n16_sk_relu2_idx.is_some()
+        {
+            #[repr(C)]
+            #[derive(Clone, Copy, Default)]
+            struct SegC { w: u64, scale: u64, x: u64, y: u64, n_rows: u32, k_cols: u32, is_f32: u32, row_start: u32 }
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct ArgsC { seg: [SegC; 8], n_seg: u32, total_rows: u32 }
+            let mut a = ArgsC { seg: [SegC::default(); 8], n_seg: 1, total_rows: n_rows as u32 };
+            a.seg[0] = SegC {
+                w: self.dev_ptr(w_fp8)?,
+                scale: self.dev_ptr(row_scales)?,
+                x: self.dev_ptr(x)?,
+                y: self.dev_ptr(y)?,
+                n_rows: n_rows as u32,
+                k_cols: k_cols as u32,
+                is_f32: 0,
+                row_start: 0,
+            };
+            let mut rr = rows as u32;
+            let mut cs = clamp_scale;
+            let mut pnz = self.dev_ptr(nz_meta)?;
+            let mut pnext = match next_nz_meta { Some(b) => self.dev_ptr(b)?, None => 0u64 };
+            let mut pzy = match zero_y { Some(b) => self.dev_ptr(b)?, None => 0u64 };
+            let mut zelems = (rows * zero_n) as u32;
+            let mut eps = sparse_w2_eps();
+            let mut args = [
+                arg(&mut a), arg(&mut rr), arg(&mut cs),
+                arg(&mut pnz), arg(&mut pnext), arg(&mut pzy), arg(&mut zelems), arg(&mut eps),
+            ];
+            let n_tiles16 = (n_rows as u32).div_ceil(16);
+            let kw = 8u32.min(((k_cols as u32) / 64).max(1));
+            return self.launch(
+                self.kernels.gemv_multi_wmma_n16_sk_relu2_idx,
+                (n_tiles16, 1, 1),
+                kw * 32,
+                &mut args,
+                stream,
+                "gemv_multi_wmma_n16_sk_relu2_idx",
+            );
+        }
+        self.gemm_fp8_rows_decode_relu2(y, x, w_fp8, row_scales, rows, n_rows, k_cols, clamp_scale, stream)
+    }
+
+    fn gemm_fp8_w2_sparse(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8_nm: DeviceBuf,
+        row_scales: DeviceBuf,
+        nz_meta: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > 8 || n_rows % 4 != 0 {
+            return self.gemm_fp8_nt_rows(y, x, w_fp8_nm, row_scales, rows, n_rows, k_cols, stream);
+        }
+        let (mut py, mut px, mut pw, mut psc, mut pnz) = (
+            self.dev_ptr(y)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(w_fp8_nm)?,
+            self.dev_ptr(row_scales)?,
+            self.dev_ptr(nz_meta)?,
+        );
+        let (mut m, mut n, mut k) = (rows as u32, n_rows as u32, k_cols as u32);
+        let mut args = [
+            arg(&mut py), arg(&mut px), arg(&mut pw), arg(&mut psc), arg(&mut pnz),
+            arg(&mut m), arg(&mut n), arg(&mut k),
+        ];
+        let wide8 = rows <= 4 && n_rows % 8 == 0;
+        let tile_n = if wide8 { 256u32 } else { 128u32 };
+        let n_tiles = n.div_ceil(tile_n);
+        let sm = self.summary.sm_count.max(1) as u32;
+        let split_k = sm.div_ceil(n_tiles.max(1)).clamp(1, 16);
+        let (kfn, kname) = if rows == 1 && wide8 {
+            (self.kernels.gemv_fp8_w2_sparse_r1, "gemv_fp8_w2_sparse_r1")
+        } else if rows <= 4 && wide8 {
+            (self.kernels.gemv_fp8_w2_sparse_r4, "gemv_fp8_w2_sparse_r4")
+        } else {
+            (self.kernels.gemv_fp8_w2_sparse_r8, "gemv_fp8_w2_sparse_r8")
+        };
+        self.launch(kfn, (n_tiles, split_k, 1), 256, &mut args, stream, kname)
+    }
+
+    fn gemm_fp8_nt_rows(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8_nm: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if k_cols % 32 != 0 || n_rows % 16 != 0 || self.kernels.gemm_fp8_e4m3_nt_staged.is_none() || self.kernels.f32_to_fp8_rows.is_none() {
+            return Err(SmallTideError::Unsupported(format!(
+                "gemm_fp8_nt_rows requires sm_89+ with k_cols%32==0, n_rows%16==0 (got {rows}x{n_rows}x{k_cols})"
+            )));
+        }
+        let x8_bytes = (rows * k_cols).next_multiple_of(256);
+        let need = x8_bytes + rows * 4;
+        let scratch = {
+            let mut g = self.gemm_x16.lock().unwrap();
+            if g.map_or(true, |buf| buf.size_bytes < need) {
+                if let Some(old) = g.take() {
+                    self.sync_stream(stream)?;
+                    self.free_device(old)?;
+                }
+                *g = Some(self.alloc_device(need.max(1 << 20))?);
+            }
+            g.unwrap()
+        };
+        let mut px8 = self.dev_ptr(scratch)?;
+        let mut pxsc = px8 + x8_bytes as u64;
+        let mut px = self.dev_ptr(x)?;
+        let (mut m, mut n, mut k) = (rows as u32, n_rows as u32, k_cols as u32);
+        let mut qargs = [arg(&mut px8), arg(&mut pxsc), arg(&mut px), arg(&mut m), arg(&mut k)];
+        self.launch(self.kernels.f32_to_fp8_rows, (m, 1, 1), 256, &mut qargs, stream, "f32_to_fp8_rows")?;
+
+        let shared_max = (self.summary.max_shared_optin.max(0) as usize).min(GEMM_STAGED_SHARED_MAX);
+        let (mut tr, mut tn) = gemm_staged_tile(rows, n_rows, self.summary.sm_count.max(1) as usize, shared_max / 160);
+        let mut shmem = tr * 160 + 128 * (tn + 16);
+        while shmem as usize > shared_max && tr > 16 {
+            tr = (tr - 16).max(16);
+            shmem = tr * 160 + 128 * (tn + 16);
+        }
+        let (mut py, mut pw, mut psc) = (self.dev_ptr(y)?, self.dev_ptr(w_fp8_nm)?, self.dev_ptr(row_scales)?);
+        let mut sargs = [
+            arg(&mut py), arg(&mut px8), arg(&mut pxsc), arg(&mut pw), arg(&mut psc),
+            arg(&mut m), arg(&mut n), arg(&mut k), arg(&mut tr), arg(&mut tn),
+        ];
+        self.launch_shared(
+            self.kernels.gemm_fp8_e4m3_nt_staged,
+            (n.div_ceil(tn), m.div_ceil(tr), 1),
+            512,
+            shmem,
+            &mut sargs,
+            stream,
+            "gemm_fp8_e4m3_nt_staged",
+        )
     }
 
     fn gemm_fp8_rows_decode(&self, y: DeviceBuf, x: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf, rows: usize, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> {
@@ -4183,6 +5106,32 @@ impl ComputeBackend for CudaBackend {
             // Zero-SMEM L2-cached fallback when `rows * k_cols * 4 > 96 KB` (e.g. rows=7, 8 on K=4096 routers).
             let warps = if n_rows <= 512 { 1u32 } else { 2u32 };
             return self.launch(self.kernels.gemm_f32_rows_few_ldg, (n.div_ceil(warps), 1, 1), warps * 32, &mut args, stream, "gemm_f32_rows_few_ldg");
+        }
+        if rows >= 64
+            && k_cols % 32 == 0
+            && self.summary.cc_major >= 8
+            && env_cached("SMALLTIDE_GEMM_F32_TF32").map_or(true, |v| v.trim() != "0")
+        {
+            if n_rows >= 256 && self.kernels.gemm_f32_tf32_staged.is_some() {
+                return self.launch(
+                    self.kernels.gemm_f32_tf32_staged,
+                    (n.div_ceil(32), m.div_ceil(64), 1),
+                    128,
+                    &mut args,
+                    stream,
+                    "gemm_f32_tf32_staged",
+                );
+            }
+            if rows >= 128 && n_rows >= 16 && self.kernels.gemm_f32_tf32_smalln.is_some() {
+                return self.launch(
+                    self.kernels.gemm_f32_tf32_smalln,
+                    (n.div_ceil(32), m.div_ceil(16), 1),
+                    128,
+                    &mut args,
+                    stream,
+                    "gemm_f32_tf32_smalln",
+                );
+            }
         }
         if rows > 8 && self.kernels.gemm_f32_rows_wide.is_some() && env_cached("SMALLTIDE_GEMM_F32_NARROW").is_none() {
             return self.launch(self.kernels.gemm_f32_rows_wide, (n.div_ceil(16), m.div_ceil(8), 1), 128, &mut args, stream, "gemm_f32_rows_wide");
@@ -4954,6 +5903,27 @@ impl ComputeBackend for CudaBackend {
         let (mut r, mut h) = (rows as u32, heads as u32);
         let mut args = [arg(&mut a), arg(&mut b), arg(&mut r), arg(&mut h)];
         self.launch(self.kernels.vit_attn_hd72, (r.div_ceil(64), h, 1), 64, &mut args, stream, "vit_attn_hd72")
+    }
+
+    fn vit_rms(&self, out: DeviceBuf, x: DeviceBuf, w: DeviceBuf, rows: usize, n: usize, eps: f32, stream: Stream) -> Result<()> {
+        let (mut a, mut bb, mut c) = (self.dev_ptr(out)?, self.dev_ptr(x)?, self.dev_ptr(w)?);
+        let (mut r, mut nn, mut e) = (rows as u32, n as u32, eps);
+        let mut args = [arg(&mut a), arg(&mut bb), arg(&mut c), arg(&mut r), arg(&mut nn), arg(&mut e)];
+        self.launch(self.kernels.vit_rms, (r, 1, 1), 256, &mut args, stream, "vit_rms")
+    }
+
+    fn vit_rope_il(&self, qkv: DeviceBuf, rows: usize, heads: usize, head_dim: usize, cs: DeviceBuf, sn: DeviceBuf, stream: Stream) -> Result<()> {
+        let (mut a, mut c, mut d) = (self.dev_ptr(qkv)?, self.dev_ptr(cs)?, self.dev_ptr(sn)?);
+        let (mut r, mut h, mut hd) = (rows as u32, heads as u32, head_dim as u32);
+        let mut args = [arg(&mut a), arg(&mut r), arg(&mut h), arg(&mut hd), arg(&mut c), arg(&mut d)];
+        self.launch(self.kernels.vit_rope_il, (r, 1, 1), 256, &mut args, stream, "vit_rope_il")
+    }
+
+    fn vit_attn_hd128(&self, out: DeviceBuf, qkv: DeviceBuf, rows: usize, heads: usize, stream: Stream) -> Result<()> {
+        let (mut a, mut b) = (self.dev_ptr(out)?, self.dev_ptr(qkv)?);
+        let (mut r, mut h) = (rows as u32, heads as u32);
+        let mut args = [arg(&mut a), arg(&mut b), arg(&mut r), arg(&mut h)];
+        self.launch(self.kernels.vit_attn_hd128, (r.div_ceil(64), h, 1), 128, &mut args, stream, "vit_attn_hd128")
     }
 
     fn dspark_mix_rms(&self, out: DeviceBuf, taps: DeviceBuf, tap_stride: usize, alpha: [f32; 4], w: DeviceBuf, rows: usize, d: usize, eps: f32, stream: Stream) -> Result<()> {
@@ -5788,6 +6758,18 @@ impl ComputeBackend for CudaBackend {
         CudaBackend::tag_auto_graph(self, stream, tag);
     }
 
+    fn auto_graph_fork(&self, stream: Stream) {
+        CudaBackend::auto_graph_fork(self, stream);
+    }
+
+    fn auto_graph_branch(&self, stream: Stream) {
+        CudaBackend::auto_graph_branch(self, stream);
+    }
+
+    fn auto_graph_join(&self, stream: Stream) {
+        CudaBackend::auto_graph_join(self, stream);
+    }
+
     fn qwen4_moe_group_prefill_256(
         &self,
         desc: DeviceBuf,
@@ -5916,6 +6898,56 @@ impl ComputeBackend for CudaBackend {
             && env_cached("SMALLTIDE_GEMM_NO_X16").is_none()
             && env_cached("SMALLTIDE_GEMM_SCALAR").is_none()
         {
+            let fp8_e4m3_hw = self.summary.cc_major >= 9
+                || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+            let e4m3_ok = rows > 64
+                && k_cols % 32 == 0
+                && fp8_e4m3_hw
+                && self.kernels.f32_to_fp8_rows.is_some()
+                && self.kernels.gemm_fp8_e4m3_staged.is_some()
+                && env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+                && env_cached("SMALLTIDE_GEMM_FP8_E4M3").map_or(true, |v| v.trim() != "0")
+                && outs.iter().all(|&(_, _, _, n_rows)| n_rows >= 16);
+            if e4m3_ok {
+                let x8_bytes = (rows * k_cols).next_multiple_of(256);
+                let need = x8_bytes + rows * 4;
+                let scratch = {
+                    let mut g = self.gemm_x16.lock().unwrap();
+                    if g.map_or(true, |buf| buf.size_bytes < need) {
+                        if let Some(old) = g.take() {
+                            self.sync_stream(stream)?;
+                            self.free_device(old)?;
+                        }
+                        *g = Some(self.alloc_device(need)?);
+                    }
+                    g.unwrap()
+                };
+                let (mut m, mut k) = (rows as u32, k_cols as u32);
+                let mut px8 = self.dev_ptr(scratch)?;
+                let mut pxsc = px8 + x8_bytes as u64;
+                let mut bx = self.dev_ptr(x)?;
+                let mut qargs = [arg(&mut px8), arg(&mut pxsc), arg(&mut bx), arg(&mut m), arg(&mut k)];
+                self.launch(self.kernels.f32_to_fp8_rows, (m, 1, 1), 256, &mut qargs, stream, "f32_to_fp8_rows")?;
+                let shared_max = (self.summary.max_shared_optin.max(0) as usize).min(GEMM_STAGED_SHARED_MAX);
+                let sms = self.summary.sm_count.max(1) as usize;
+                for &(y, w_fp8, row_scales, n_rows) in outs {
+                    let (mut a, mut c, mut d) = (self.dev_ptr(y)?, self.dev_ptr(w_fp8)?, self.dev_ptr(row_scales)?);
+                    let mut n = n_rows as u32;
+                    let (mut tr, mut tn) = gemm_staged_tile(rows, n_rows, sms, shared_max / 256);
+                    let shmem = (tr + tn) * 256;
+                    let mut sargs = [arg(&mut a), arg(&mut px8), arg(&mut pxsc), arg(&mut c), arg(&mut d), arg(&mut m), arg(&mut n), arg(&mut k), arg(&mut tr), arg(&mut tn)];
+                    self.launch_shared(
+                        self.kernels.gemm_fp8_e4m3_staged,
+                        (n.div_ceil(tn), m.div_ceil(tr), 1),
+                        512,
+                        shmem,
+                        &mut sargs,
+                        stream,
+                        "gemm_fp8_e4m3_staged",
+                    )?;
+                }
+                return Ok(());
+            }
             let need = rows * k_cols * 2;
             let x16 = {
                 let mut g = self.gemm_x16.lock().unwrap();
@@ -7166,6 +8198,1542 @@ impl ComputeBackend for CudaBackend {
         let (mut a, mut b, mut h) = (self.dev_ptr(out)?, self.dev_ptr(tmp)?, hidden as u32);
         let mut args = [arg(&mut a), arg(&mut b), arg(&mut h)];
         self.launch(self.kernels.moe_reduce_rows, (h.div_ceil(256), rows as u32, 1), 256, &mut args, stream, "moe_reduce_rows")
+    }
+
+    // --- NemoChonk (Mistral 5 Nano / Flash) kernels ---
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_read_rmsnorm(
+        &self,
+        out: DeviceBuf,
+        streams: DeviceBuf,
+        alpha: [f32; 3],
+        norm_w: Option<DeviceBuf>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut po, mut ps, mut pnw) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(streams)?,
+            self.opt_dev_ptr(norm_w)?,
+        );
+        let (mut a0, mut a1, mut a2, mut r, mut h, mut ep) = (
+            alpha[0],
+            alpha[1],
+            alpha[2],
+            rows as u32,
+            hidden as u32,
+            eps,
+        );
+        let mut args = [
+            arg(&mut po), arg(&mut ps),
+            arg(&mut a0), arg(&mut a1), arg(&mut a2),
+            arg(&mut pnw), arg(&mut r), arg(&mut h), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_read_rmsnorm_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_read_rmsnorm_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_read_dual_rmsnorm(
+        &self,
+        out_a: DeviceBuf,
+        out_b: DeviceBuf,
+        streams: DeviceBuf,
+        alpha_a: [f32; 3],
+        norm_w_a: DeviceBuf,
+        alpha_b: [f32; 3],
+        norm_w_b: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut poa, mut pob, mut ps, mut pnwa, mut pnwb) = (
+            self.dev_ptr(out_a)?,
+            self.dev_ptr(out_b)?,
+            self.dev_ptr(streams)?,
+            self.dev_ptr(norm_w_a)?,
+            self.dev_ptr(norm_w_b)?,
+        );
+        let (mut aa0, mut aa1, mut aa2, mut ab0, mut ab1, mut ab2, mut r, mut h, mut ep) = (
+            alpha_a[0], alpha_a[1], alpha_a[2],
+            alpha_b[0], alpha_b[1], alpha_b[2],
+            rows as u32, hidden as u32, eps,
+        );
+        let mut args = [
+            arg(&mut poa), arg(&mut pob), arg(&mut ps),
+            arg(&mut aa0), arg(&mut aa1), arg(&mut aa2), arg(&mut pnwa),
+            arg(&mut ab0), arg(&mut ab1), arg(&mut ab2), arg(&mut pnwb),
+            arg(&mut r), arg(&mut h), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_read_dual_rmsnorm_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_read_dual_rmsnorm_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write(
+        &self,
+        streams: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        rows: usize,
+        hidden: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut ps, mut pu, mut pu2) = (
+            self.dev_ptr(streams)?,
+            self.dev_ptr(update)?,
+            self.opt_dev_ptr(add_update2)?,
+        );
+        let (mut g0, mut g1, mut g2, mut w0, mut w1, mut w2, mut r, mut h) = (
+            gamma[0], gamma[1], gamma[2], w[0], w[1], w[2], rows as u32, hidden as u32,
+        );
+        let units = if hidden % 4 == 0 { hidden / 4 } else { hidden };
+        let gx = (units.div_ceil(256) as u32).max(1);
+        let mut args = [
+            arg(&mut ps), arg(&mut pu), arg(&mut pu2),
+            arg(&mut g0), arg(&mut g1), arg(&mut g2),
+            arg(&mut w0), arg(&mut w1), arg(&mut w2),
+            arg(&mut r), arg(&mut h),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_write_f32,
+            (gx, r, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_write_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_rmsnorm(
+        &self,
+        out: DeviceBuf,
+        streams: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha: [f32; 3],
+        norm_w: Option<DeviceBuf>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        if self.kernels.nemochonk_wide_write_read_rmsnorm_f32.is_none() {
+            self.nemochonk_wide_write(streams, update, add_update2, gamma, w, rows, hidden, stream)?;
+            return self.nemochonk_wide_read_rmsnorm(out, streams, alpha, norm_w, rows, hidden, eps, stream);
+        }
+        let (mut po, mut ps, mut pu, mut pu2, mut pnw) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(streams)?,
+            self.dev_ptr(update)?,
+            self.opt_dev_ptr(add_update2)?,
+            self.opt_dev_ptr(norm_w)?,
+        );
+        let (mut g0, mut g1, mut g2, mut w0, mut w1, mut w2) = (gamma[0], gamma[1], gamma[2], w[0], w[1], w[2]);
+        let (mut a0, mut a1, mut a2) = (alpha[0], alpha[1], alpha[2]);
+        let (mut r, mut h, mut e) = (rows as u32, hidden as u32, eps);
+        let mut args = [
+            arg(&mut po), arg(&mut ps), arg(&mut pu), arg(&mut pu2),
+            arg(&mut g0), arg(&mut g1), arg(&mut g2),
+            arg(&mut w0), arg(&mut w1), arg(&mut w2),
+            arg(&mut a0), arg(&mut a1), arg(&mut a2),
+            arg(&mut pnw), arg(&mut r), arg(&mut h), arg(&mut e),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_write_read_rmsnorm_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_write_read_rmsnorm_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_dual_rmsnorm(
+        &self,
+        out_a: DeviceBuf,
+        out_b: DeviceBuf,
+        streams: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha_a: [f32; 3],
+        norm_w_a: DeviceBuf,
+        alpha_b: [f32; 3],
+        norm_w_b: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        if self.kernels.nemochonk_wide_write_read_dual_rmsnorm_f32.is_none() {
+            self.nemochonk_wide_write(streams, update, add_update2, gamma, w, rows, hidden, stream)?;
+            return self.nemochonk_wide_read_dual_rmsnorm(
+                out_a, out_b, streams, alpha_a, norm_w_a, alpha_b, norm_w_b, rows, hidden, eps, stream,
+            );
+        }
+        let (mut poa, mut pob, mut ps, mut pu, mut pu2, mut pnwa, mut pnwb) = (
+            self.dev_ptr(out_a)?,
+            self.dev_ptr(out_b)?,
+            self.dev_ptr(streams)?,
+            self.dev_ptr(update)?,
+            self.opt_dev_ptr(add_update2)?,
+            self.dev_ptr(norm_w_a)?,
+            self.dev_ptr(norm_w_b)?,
+        );
+        let (mut g0, mut g1, mut g2, mut w0, mut w1, mut w2) = (gamma[0], gamma[1], gamma[2], w[0], w[1], w[2]);
+        let (mut aa0, mut aa1, mut aa2) = (alpha_a[0], alpha_a[1], alpha_a[2]);
+        let (mut ab0, mut ab1, mut ab2) = (alpha_b[0], alpha_b[1], alpha_b[2]);
+        let (mut r, mut h, mut e) = (rows as u32, hidden as u32, eps);
+        let mut args = [
+            arg(&mut poa), arg(&mut pob), arg(&mut ps), arg(&mut pu), arg(&mut pu2),
+            arg(&mut g0), arg(&mut g1), arg(&mut g2),
+            arg(&mut w0), arg(&mut w1), arg(&mut w2),
+            arg(&mut aa0), arg(&mut aa1), arg(&mut aa2), arg(&mut pnwa),
+            arg(&mut ab0), arg(&mut ab1), arg(&mut ab2), arg(&mut pnwb),
+            arg(&mut r), arg(&mut h), arg(&mut e),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_write_read_dual_rmsnorm_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_write_read_dual_rmsnorm_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_clamped_relu2(
+        &self,
+        out: DeviceBuf,
+        x: DeviceBuf,
+        n: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let (mut po, mut px) = (self.dev_ptr(out)?, self.dev_ptr(x)?);
+        let (mut nn, mut cs) = (n as u32, clamp_scale);
+        let mut args = [arg(&mut po), arg(&mut px), arg(&mut nn), arg(&mut cs)];
+        self.launch(
+            self.kernels.nemochonk_clamped_relu2_f32,
+            (n.div_ceil(1024) as u32, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_clamped_relu2_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_recurrent(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        qkv_conv: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || num_heads == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pso, mut psi, mut pqkv, mut par, mut pbr, mut pal, mut pdb) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(state_out)?,
+            self.dev_ptr(state_in)?,
+            self.dev_ptr(qkv_conv)?,
+            self.dev_ptr(a_raw)?,
+            self.dev_ptr(b_raw)?,
+            self.dev_ptr(a_log)?,
+            self.dev_ptr(dt_bias)?,
+        );
+        let (mut nh, mut np, mut dlb, mut r) = (
+            num_heads as u32,
+            num_householder as u32,
+            decay_lower_bound,
+            rows as u32,
+        );
+        let mut args = [
+            arg(&mut po), arg(&mut pso), arg(&mut psi), arg(&mut pqkv),
+            arg(&mut par), arg(&mut pbr), arg(&mut pal), arg(&mut pdb),
+            arg(&mut nh), arg(&mut np), arg(&mut dlb), arg(&mut r),
+        ];
+        let (kernel, grid, block, name) = if rows > 16 && num_heads == 24 && num_householder == 3 {
+            (self.kernels.nemochonk_gdp_prefill_f32, (nh, 4, 1), 128, "nemochonk_gdp_prefill_f32")
+        } else {
+            (self.kernels.nemochonk_gdp_recurrent_f32, (nh, 8, 1), 64, "nemochonk_gdp_recurrent_f32")
+        };
+        self.launch(kernel, grid, block, &mut args, stream, name)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_prefill_wy(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        qkv_conv: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        wy_scratch: DeviceBuf,
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        // Tile into `<= 1024`-row sub-chunks so `wy_scratch` (~62.3 MB) stays 100% L2-resident on
+        // 128 MB Blackwell L2 (avoids 8x V-slice L2 thrashing at `rows=2048` where `wy_scratch=125 MB`!).
+        let sub_cap = env_cached("SMALLTIDE_NC_GDP_WY_SUB")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1024)
+            .clamp(64, 2048);
+        let first_take = rows.min(sub_cap);
+        let calc_need = |n: usize| {
+            let w_b = (n * 3 * 24 * 128 * 2).next_multiple_of(256);
+            let k_b = (n * 3 * 24 * 128 * 2).next_multiple_of(256);
+            let u_b = (n * 3 * 24 * 64 * 4).next_multiple_of(256);
+            let q_b = (n * 24 * 128 * 2).next_multiple_of(256);
+            let qk_b = (n * 24 * 48 * 2).next_multiple_of(256);
+            let gc_b = (n * 24 * 4).next_multiple_of(256);
+            (w_b, k_b, u_b, q_b, qk_b, w_b + k_b + u_b + q_b + qk_b + gc_b)
+        };
+        let (_, _, _, _, _, total_need) = calc_need(first_take);
+        if rows < 64
+            || num_heads != 24
+            || num_householder != 3
+            || wy_scratch.size_bytes < total_need
+            || self.kernels.nemochonk_gdp_chunk_wy_f32.is_none()
+            || self.kernels.nemochonk_gdp_chunk_recur_f32.is_none()
+            || env_cached("SMALLTIDE_NC_GDP_SCALAR").is_some()
+        {
+            return self.nemochonk_gdp_recurrent(
+                out, state_out, state_in, qkv_conv, a_raw, b_raw, a_log, dt_bias,
+                num_heads, num_householder, decay_lower_bound, rows, stream,
+            );
+        }
+        let base = self.dev_ptr(wy_scratch)?;
+        let (po_base, mut pso, psi_init, pqkv_base, par_base, pbr_base, mut pal, mut pdb) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(state_out)?,
+            self.dev_ptr(state_in)?,
+            self.dev_ptr(qkv_conv)?,
+            self.dev_ptr(a_raw)?,
+            self.dev_ptr(b_raw)?,
+            self.dev_ptr(a_log)?,
+            self.dev_ptr(dt_bias)?,
+        );
+        let qkv_row_bytes = (24 * 128 * 4 + 24 * 3 * 64) * 4;
+        let out_row_bytes = 24 * 64 * 4;
+        let a_row_bytes = 24 * 4;
+        let b_row_bytes = 24 * 3 * 4;
+        let mut dlb = decay_lower_bound;
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let take = (rows - r0).min(sub_cap);
+            let (w_bytes, k_bytes, u_bytes, q_bytes, qk_bytes, _) = calc_need(take);
+            let mut pw16 = base;
+            let mut pk16 = pw16 + w_bytes as u64;
+            let mut pu32 = pk16 + k_bytes as u64;
+            let mut pq16 = pu32 + u_bytes as u64;
+            let mut pqk16 = pq16 + q_bytes as u64;
+            let mut pgc = pqk16 + qk_bytes as u64;
+
+            let mut po = po_base + (r0 * out_row_bytes) as u64;
+            let mut psi = if r0 == 0 { psi_init } else { pso };
+            let mut pqkv = pqkv_base + (r0 * qkv_row_bytes) as u64;
+            let mut par = par_base + (r0 * a_row_bytes) as u64;
+            let mut pbr = pbr_base + (r0 * b_row_bytes) as u64;
+            let mut r = take as u32;
+            let n_chunks = take.div_ceil(16) as u32;
+            let mut wy_args = [
+                arg(&mut pw16), arg(&mut pk16), arg(&mut pu32), arg(&mut pq16), arg(&mut pqk16), arg(&mut pgc),
+                arg(&mut pqkv), arg(&mut par), arg(&mut pbr), arg(&mut pal), arg(&mut pdb),
+                arg(&mut dlb), arg(&mut r),
+            ];
+            self.launch(
+                self.kernels.nemochonk_gdp_chunk_wy_f32,
+                (24, n_chunks, 1),
+                128,
+                &mut wy_args,
+                stream,
+                "nemochonk_gdp_chunk_wy_f32",
+            )?;
+
+            let mut rec_args = [
+                arg(&mut po), arg(&mut pso), arg(&mut psi),
+                arg(&mut pw16), arg(&mut pk16), arg(&mut pu32), arg(&mut pq16), arg(&mut pqk16), arg(&mut pgc),
+                arg(&mut r),
+            ];
+            self.launch(
+                self.kernels.nemochonk_gdp_chunk_recur_f32,
+                (24, 8, 1),
+                128,
+                &mut rec_args,
+                stream,
+                "nemochonk_gdp_chunk_recur_f32",
+            )?;
+            r0 += take;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_recurrent_rollback_batch(
+        &self,
+        layers: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)],
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || layers.is_empty() || num_heads == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct GdpRollbackArgsC {
+            state: [CuDevicePtr; 32],
+            qkv: [CuDevicePtr; 32],
+            a_raw: [CuDevicePtr; 32],
+            b_raw: [CuDevicePtr; 32],
+            a_log: [CuDevicePtr; 32],
+            dt_bias: [CuDevicePtr; 32],
+            n_layers: u32,
+            _pad: u32,
+        }
+        for chunk in layers.chunks(32) {
+            let mut a = GdpRollbackArgsC {
+                state: [0; 32],
+                qkv: [0; 32],
+                a_raw: [0; 32],
+                b_raw: [0; 32],
+                a_log: [0; 32],
+                dt_bias: [0; 32],
+                n_layers: chunk.len() as u32,
+                _pad: 0,
+            };
+            for (i, &(st, qkv, ar, br, al, db)) in chunk.iter().enumerate() {
+                a.state[i] = self.dev_ptr(st)?;
+                a.qkv[i] = self.dev_ptr(qkv)?;
+                a.a_raw[i] = self.dev_ptr(ar)?;
+                a.b_raw[i] = self.dev_ptr(br)?;
+                a.a_log[i] = self.dev_ptr(al)?;
+                a.dt_bias[i] = self.dev_ptr(db)?;
+            }
+            let (mut nh, mut np, mut dlb, mut r) = (
+                num_heads as u32,
+                num_householder as u32,
+                decay_lower_bound,
+                rows as u32,
+            );
+            let nl = a.n_layers;
+            let mut args = [arg(&mut a), arg(&mut nh), arg(&mut np), arg(&mut dlb), arg(&mut r)];
+            self.launch(
+                self.kernels.nemochonk_gdp_recurrent_rollback_batch_f32,
+                (nh, 4, nl),
+                128,
+                &mut args,
+                stream,
+                "nemochonk_gdp_recurrent_rollback_batch_f32",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_rmsnorm_gated(
+        &self,
+        out: DeviceBuf,
+        o_in: DeviceBuf,
+        z_gate: DeviceBuf,
+        weight: DeviceBuf,
+        num_heads: usize,
+        head_dim: usize,
+        rows: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || num_heads == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        let (mut po, mut poi, mut pz, mut pw) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(o_in)?,
+            self.dev_ptr(z_gate)?,
+            self.dev_ptr(weight)?,
+        );
+        let (mut nh, mut hd, mut r, mut ep) = (num_heads as u32, head_dim as u32, rows as u32, eps);
+        let mut args = [arg(&mut po), arg(&mut poi), arg(&mut pz), arg(&mut pw), arg(&mut nh), arg(&mut hd), arg(&mut r), arg(&mut ep)];
+        let gx = ((rows * num_heads).div_ceil(4) as u32).max(1);
+        self.launch(
+            self.kernels.nemochonk_gdp_rmsnorm_gated_f32,
+            (gx, 1, 1),
+            128,
+            &mut args,
+            stream,
+            "nemochonk_gdp_rmsnorm_gated_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_layernorm(
+        &self,
+        out: DeviceBuf,
+        x: DeviceBuf,
+        weight: DeviceBuf,
+        bias: DeviceBuf,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let (mut po, mut px, mut pw, mut pb) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(weight)?,
+            self.dev_ptr(bias)?,
+        );
+        let (mut r, mut d, mut ep) = (rows as u32, dim as u32, eps);
+        let mut args = [arg(&mut po), arg(&mut px), arg(&mut pw), arg(&mut pb), arg(&mut r), arg(&mut d), arg(&mut ep)];
+        if dim <= 128 {
+            self.launch(
+                self.kernels.nemochonk_layernorm_warp_f32,
+                (rows.div_ceil(4) as u32, 1, 1),
+                128,
+                &mut args,
+                stream,
+                "nemochonk_layernorm_warp_f32",
+            )
+        } else {
+            self.launch(
+                self.kernels.nemochonk_layernorm_f32,
+                (r, 1, 1),
+                256,
+                &mut args,
+                stream,
+                "nemochonk_layernorm_f32",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_kv_store(
+        &self,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        v_cache: DeviceBuf,
+        v_scales: DeviceBuf,
+        ik_cache: DeviceBuf,
+        k_in: DeviceBuf,
+        v_in: DeviceBuf,
+        ik_raw: DeviceBuf,
+        k_ln_w: DeviceBuf,
+        k_ln_b: DeviceBuf,
+        page_table: DeviceBuf,
+        pos0: usize,
+        rows: usize,
+        ln_eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pkc, mut pks, mut pvc, mut pvs, mut pikc) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(v_scales)?,
+            self.dev_ptr(ik_cache)?,
+        );
+        let (mut pki, mut pvi, mut pikr, mut plw, mut plb, mut ppt) = (
+            self.dev_ptr(k_in)?,
+            self.dev_ptr(v_in)?,
+            self.dev_ptr(ik_raw)?,
+            self.dev_ptr(k_ln_w)?,
+            self.dev_ptr(k_ln_b)?,
+            self.dev_ptr(page_table)?,
+        );
+        let (mut p0, mut r, mut ep) = (pos0 as u32, rows as u32, ln_eps);
+        let mut args = [
+            arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs), arg(&mut pikc),
+            arg(&mut pki), arg(&mut pvi), arg(&mut pikr), arg(&mut plw), arg(&mut plb), arg(&mut ppt),
+            arg(&mut p0), arg(&mut r), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_dsa_kv_store_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_dsa_kv_store_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_indexer_topk(
+        &self,
+        scores_scratch: DeviceBuf,
+        topk_indices_out: DeviceBuf,
+        q_idx: DeviceBuf,
+        w_idx_raw: DeviceBuf,
+        ik_cache: DeviceBuf,
+        page_table: DeviceBuf,
+        pos0: usize,
+        rows: usize,
+        score_stride: usize,
+        topk: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || topk == 0 || pos0 + rows <= topk {
+            return Ok(());
+        }
+        let (mut psc, mut ptk, mut pq, mut pw, mut pik, mut ppt) = (
+            self.dev_ptr(scores_scratch)?,
+            self.dev_ptr(topk_indices_out)?,
+            self.dev_ptr(q_idx)?,
+            self.dev_ptr(w_idx_raw)?,
+            self.dev_ptr(ik_cache)?,
+            self.dev_ptr(page_table)?,
+        );
+        let (mut p0, mut r, mut ss, mut tk) = (pos0 as u32, rows as u32, score_stride as u32, topk as u32);
+        let mut sargs = [
+            arg(&mut psc), arg(&mut pq), arg(&mut pw), arg(&mut pik), arg(&mut ppt),
+            arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk),
+        ];
+        // All default CUDA targets support m16n8k16. Keep the scalar path for
+        // decode, small speculative batches and modules without the tiled kernel.
+        let (score, grid, name) = match self.kernels.nemochonk_dsa_indexer_score_mma_f32 {
+            Some(f) if rows >= 8 => (
+                Some(f),
+                ((pos0 + rows).div_ceil(128) as u32, r.div_ceil(8), 1),
+                "nemochonk_dsa_indexer_score_mma_f32",
+            ),
+            _ => (
+                self.kernels.nemochonk_dsa_indexer_score_f32,
+                ((pos0 + rows).div_ceil(32) as u32, r, 1),
+                "nemochonk_dsa_indexer_score_f32",
+            ),
+        };
+        self.launch(score, grid, 256, &mut sargs, stream, name)?;
+        let mut targs = [arg(&mut ptk), arg(&mut psc), arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk)];
+        // Older external modules use a single histogram with a fixed 256-thread launch.
+        let (select, threads) = match self.kernels.nemochonk_dsa_indexer_topk_1024_f32 {
+            Some(f) => (Some(f), 1024),
+            None => (self.kernels.nemochonk_dsa_indexer_topk_f32, 256),
+        };
+        self.launch(select, (r, 1, 1), threads, &mut targs, stream, "nemochonk_dsa_indexer_topk_f32")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_mqa_attn(
+        &self,
+        out: DeviceBuf,
+        part_o: DeviceBuf,
+        part_m: DeviceBuf,
+        part_l: DeviceBuf,
+        q: DeviceBuf,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        v_cache: DeviceBuf,
+        v_scales: DeviceBuf,
+        page_table: DeviceBuf,
+        topk_indices: Option<DeviceBuf>,
+        n_q_heads: usize,
+        pos0: usize,
+        rows: usize,
+        topk: usize,
+        num_splits: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || n_q_heads == 0 {
+            return Ok(());
+        }
+        let mut ns = num_splits.clamp(1, 128) as u32;
+        let (mut pout, mut ppo, mut ppm, mut ppl, mut pq) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(part_o)?,
+            self.dev_ptr(part_m)?,
+            self.dev_ptr(part_l)?,
+            self.dev_ptr(q)?,
+        );
+        let (mut pkc, mut pks, mut pvc, mut pvs, mut ppt, mut ptk) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(v_scales)?,
+            self.dev_ptr(page_table)?,
+            self.opt_dev_ptr(topk_indices)?,
+        );
+        let (mut nq, mut p0, mut r, mut tk) = (n_q_heads as u32, pos0 as u32, rows as u32, topk as u32);
+        let mut args = [
+            arg(&mut pout), arg(&mut ppo), arg(&mut ppm), arg(&mut ppl), arg(&mut pq),
+            arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs), arg(&mut ppt), arg(&mut ptk),
+            arg(&mut nq), arg(&mut p0), arg(&mut r), arg(&mut tk), arg(&mut ns),
+        ];
+        let gy = (n_q_heads.div_ceil(16) as u32).max(1);
+        self.launch(
+            self.kernels.nemochonk_dsa_mqa_attn_wmma_f32,
+            (r, gy, ns),
+            128,
+            &mut args,
+            stream,
+            "nemochonk_dsa_mqa_attn_wmma_f32",
+        )?;
+        if ns > 1 {
+            let mut rargs = [
+                arg(&mut pout), arg(&mut ppo), arg(&mut ppm), arg(&mut ppl),
+                arg(&mut nq), arg(&mut r), arg(&mut ns),
+            ];
+            self.launch(
+                self.kernels.nemochonk_dsa_mqa_attn_reduce_f32,
+                (nq, r, 1),
+                64,
+                &mut rargs,
+                stream,
+                "nemochonk_dsa_mqa_attn_reduce_f32",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_router_topk10(
+        &self,
+        route: DeviceBuf,
+        logits: DeviceBuf,
+        router_biases: DeviceBuf,
+        routed_scale: f32,
+        bias_in_logit_space: bool,
+        num_experts: usize,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if num_experts < 10 || num_experts > 1024 {
+            return Err(SmallTideError::Unsupported(format!(
+                "nemochonk_router_topk10: unsupported num_experts={num_experts}"
+            )));
+        }
+        let (mut pr, mut pl, mut pb) = (
+            self.dev_ptr(route)?,
+            self.dev_ptr(logits)?,
+            self.dev_ptr(router_biases)?,
+        );
+        let (mut rs, mut bl, mut ne, mut r) = (
+            routed_scale,
+            u32::from(bias_in_logit_space),
+            num_experts as u32,
+            rows as u32,
+        );
+        let mut args = [arg(&mut pr), arg(&mut pl), arg(&mut pb), arg(&mut rs), arg(&mut bl), arg(&mut ne), arg(&mut r)];
+        self.launch(
+            self.kernels.nemochonk_router_topk10_f32,
+            (rows.div_ceil(4) as u32, 1, 1),
+            128,
+            &mut args,
+            stream,
+            "nemochonk_router_topk10_f32",
+        )
+    }
+
+    fn pinned_device_address(&self, buf: PinnedBuf) -> Option<u64> {
+        self.bind();
+        let (ptr, _) = self.pinned_ptr(buf).ok()?;
+        let mut addr = 0;
+        let code = unsafe {
+            (self.rt.cu_mem_host_get_device_pointer)(&mut addr, ptr.cast(), 0)
+        };
+        (code == 0 && addr != 0).then_some(addr)
+    }
+
+    fn nemochonk_plan_rescue(&self, p: smalltide_core::backend::NemoChonkRescue, stream: Stream) -> Result<()> {
+        if !(1..=8).contains(&p.rows) || p.percent > 100 || p.slab_bytes == 0
+            || p.slab_bytes % 16 != 0 || p.host_slabs.size_bytes < 512 * 8
+            || p.resident.size_bytes < 512 * 4 || p.merged.size_bytes < 512 * 4
+            || p.plan.size_bytes < 81 * 8 || p.route.size_bytes < p.rows * 80
+        {
+            return Err(SmallTideError::Unsupported("invalid NemoChonk rescue geometry".into()));
+        }
+        let (mut merged, mut plan, mut route) = (
+            self.dev_ptr(p.merged)?, self.dev_ptr(p.plan)?, self.dev_ptr(p.route)?,
+        );
+        let (mut resident, mut slabs) = (self.dev_ptr(p.resident)?, self.dev_ptr(p.host_slabs)?);
+        let (mut rows, mut first, mut cap, mut pct) = (
+            p.rows as u32, p.first_slot as u32, (p.ring.size_bytes / p.slab_bytes) as u32, p.percent,
+        );
+        let mut args = [
+            arg(&mut merged), arg(&mut plan), arg(&mut route), arg(&mut resident), arg(&mut slabs),
+            arg(&mut rows), arg(&mut first), arg(&mut cap), arg(&mut pct),
+        ];
+        self.launch(self.kernels.nemochonk_plan_rescue, (1, 1, 1), 512, &mut args, stream, "nemochonk_plan_rescue")
+    }
+
+    fn nemochonk_stage_rescue(&self, p: smalltide_core::backend::NemoChonkRescue, stream: Stream) -> Result<()> {
+        let (mut dst, mut plan) = (self.dev_ptr(p.ring)?, self.dev_ptr(p.plan)?);
+        let mut vecs = (p.slab_bytes / 16) as u32;
+        let mut args = [arg(&mut dst), arg(&mut plan), arg(&mut vecs)];
+        self.launch(self.kernels.nemochonk_stage_rescue, (64, 1, 1), 256, &mut args, stream, "nemochonk_stage_rescue")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_doorbell_publish(
+        &self,
+        mapped_ring: DeviceBuf,
+        d_mc_vram: Option<DeviceBuf>,
+        route: DeviceBuf,
+        slot_table: DeviceBuf,
+        z_in: DeviceBuf,
+        layer: usize,
+        rows: usize,
+        hidden: usize,
+        step_seq: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || rows > 8 || hidden > 2048 || hidden % 16 != 0 {
+            return Err(SmallTideError::Unsupported(format!(
+                "nemochonk_doorbell_publish unavailable (rows={rows}, hidden={hidden})"
+            )));
+        }
+        let (mut pm, mut pmc, mut pr, mut ps, mut pz) = (
+            self.dev_ptr(mapped_ring)?,
+            self.opt_dev_ptr(d_mc_vram)?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(slot_table)?,
+            self.dev_ptr(z_in)?,
+        );
+        let (mut lay, mut nr, mut h, mut sq) = (layer as u32, rows as u32, hidden as u32, step_seq);
+        let mut args = [
+            arg(&mut pm), arg(&mut pmc), arg(&mut pr), arg(&mut ps), arg(&mut pz),
+            arg(&mut lay), arg(&mut nr), arg(&mut h), arg(&mut sq),
+        ];
+        self.launch(
+            self.kernels.nemochonk_doorbell_publish_f32,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_doorbell_publish_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_doorbell_wait_scatter(
+        &self,
+        moe_tmp: DeviceBuf,
+        mapped_ring: DeviceBuf,
+        d_mc_vram: Option<DeviceBuf>,
+        layer: usize,
+        hidden: usize,
+        step_seq: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if hidden > 2048 || hidden % 4 != 0 {
+            return Err(SmallTideError::Unsupported(format!(
+                "nemochonk_doorbell_wait_scatter unavailable (hidden={hidden})"
+            )));
+        }
+        let (mut pt, mut pm, mut pmc) = (
+            self.dev_ptr(moe_tmp)?,
+            self.dev_ptr(mapped_ring)?,
+            self.opt_dev_ptr(d_mc_vram)?,
+        );
+        let (mut lay, mut h, mut sq) = (layer as u32, hidden as u32, step_seq);
+        let mut args = [arg(&mut pt), arg(&mut pm), arg(&mut pmc), arg(&mut lay), arg(&mut h), arg(&mut sq)];
+        self.launch(
+            self.kernels.nemochonk_doorbell_wait_scatter_f32,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_doorbell_wait_scatter_f32",
+        )
+    }
+
+    fn supports_nemochonk_direct_pcie_decode(&self) -> bool {
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_moe_mxfp4_grouped(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        self.nemochonk_moe_mxfp4_grouped_direct(
+            mid, tmp, z_in, xscratch, route, slot_table, pool, desc, None, None, rows, params, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_moe_mxfp4_grouped_direct(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        host_slabs: Option<DeviceBuf>,
+        hit_counts: Option<DeviceBuf>,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || params.top_k == 0 {
+            return Ok(());
+        }
+        if params.hidden_size % 32 != 0 || params.intermediate_size % 32 != 0 {
+            return Err(SmallTideError::Unsupported(format!(
+                "nemochonk_moe_mxfp4_grouped requires H & I multiples of 32 (H={}, I={})",
+                params.hidden_size, params.intermediate_size
+            )));
+        }
+        let total_pairs = rows * params.top_k;
+        let pairs_bytes = total_pairs * 4;
+        if desc.size_bytes < pairs_bytes + 16 {
+            return Err(SmallTideError::Backend {
+                backend: "cuda",
+                message: format!("nemochonk_moe_mxfp4_grouped: desc {}B too small for {total_pairs} pairs", desc.size_bytes),
+            });
+        }
+        let use_direct = host_slabs.is_some();
+        let use_p64 = !use_direct
+            && rows >= 1024
+            && self.kernels.nemochonk_moe_group_512_p64.is_some()
+            && self.kernels.nemochonk_moe_w1_mxfp4_p64.is_some()
+            && self.kernels.nemochonk_moe_w2_mxfp4_p64.is_some()
+            && env_cached("SMALLTIDE_NC_MOE_P64").map_or(true, |v| v.trim() != "0");
+        let use_p64_mxf8 = use_p64
+            && self.kernels.nemochonk_moe_group_512_p64_mxf8.is_some()
+            && self.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8.is_some()
+            && self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf8.is_some()
+            && env_cached("SMALLTIDE_NC_MOE_MXF8").map_or(true, |v| v.trim() != "0");
+        let use_p32 = !use_direct
+            && !use_p64
+            && rows >= 128
+            && self.kernels.nemochonk_moe_group_512_p32.is_some()
+            && self.kernels.nemochonk_moe_w1_mxfp4_p32.is_some()
+            && env_cached("SMALLTIDE_NC_MOE_P32").map_or(true, |v| v.trim() != "0");
+        let avail_work = (desc.size_bytes - pairs_bytes) / 16;
+        let worst_work = if use_p64 {
+            total_pairs.min(total_pairs / 64 + 512).max(1)
+        } else if use_p32 {
+            total_pairs.min(total_pairs / 32 + 512).max(1)
+        } else {
+            total_pairs.min(total_pairs / 16 + 512).max(1)
+        };
+        let max_work = worst_work.min(avail_work).max(1);
+        let n_launch_work = max_work as u32;
+        let pairs_off_bytes = max_work * 16;
+        let (mut pdesc, mut proute, mut pslot, mut px16, mut pzin) = (
+            self.dev_ptr(desc)?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(slot_table)?,
+            self.dev_ptr(xscratch)?,
+            self.dev_ptr(z_in)?,
+        );
+        let (mut r, mut h, mut tk, mut po_u32, mut mw, mut nlw) = (
+            rows as u32,
+            params.hidden_size as u32,
+            params.top_k as u32,
+            (pairs_off_bytes / 4) as u32,
+            max_work as u32,
+            n_launch_work,
+        );
+        let n_elems = rows * params.hidden_size;
+        let extra_blocks = if use_p64_mxf8 {
+            ((n_elems >> 5).div_ceil(16) as u32).min(1024).max(1)
+        } else if n_elems > 12288 {
+            n_elems.div_ceil(2048) as u32
+        } else {
+            0
+        };
+        let mut phost = self.opt_dev_ptr(host_slabs)?;
+        let mut phits = self.opt_dev_ptr(hit_counts)?;
+        if use_p64_mxf8 || use_p64 || use_p32 {
+            let mut gargs = [
+                arg(&mut pdesc), arg(&mut proute), arg(&mut pslot), arg(&mut px16), arg(&mut pzin),
+                arg(&mut r), arg(&mut h), arg(&mut tk), arg(&mut po_u32), arg(&mut mw), arg(&mut nlw),
+            ];
+            let (grp_fn, grp_name) = if use_p64_mxf8 {
+                (self.kernels.nemochonk_moe_group_512_p64_mxf8, "nemochonk_moe_group_512_p64_mxf8")
+            } else if use_p64 {
+                (self.kernels.nemochonk_moe_group_512_p64, "nemochonk_moe_group_512_p64")
+            } else {
+                (self.kernels.nemochonk_moe_group_512_p32, "nemochonk_moe_group_512_p32")
+            };
+            self.launch(
+                grp_fn,
+                (1 + extra_blocks, 1, 1),
+                512,
+                &mut gargs,
+                stream,
+                grp_name,
+            )?;
+        } else {
+            let mut gargs = [
+                arg(&mut pdesc), arg(&mut proute), arg(&mut pslot), arg(&mut px16), arg(&mut pzin),
+                arg(&mut r), arg(&mut h), arg(&mut tk), arg(&mut po_u32), arg(&mut mw), arg(&mut nlw),
+                arg(&mut phost), arg(&mut phits),
+            ];
+            self.launch(
+                self.kernels.nemochonk_moe_group_512,
+                (1 + extra_blocks, 1, 1),
+                512,
+                &mut gargs,
+                stream,
+                "nemochonk_moe_group_512",
+            )?;
+        }
+
+        let (mut pmid, mut ptmp, mut ppool) = (
+            self.dev_ptr(mid)?,
+            self.dev_ptr(tmp)?,
+            self.dev_ptr(pool)?,
+        );
+        let mut ppairs = pdesc + pairs_off_bytes as u64;
+        let (mut stride, mut inter) = (params.expert_stride_bytes as u64, params.intermediate_size as u32);
+        if use_p64_mxf8 {
+            let mut x_sc_off = (rows * params.hidden_size) as u64;
+            let mut mid_sc_off = (total_pairs * params.intermediate_size) as u64;
+            let mut w1args = [
+                arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut stride), arg(&mut x_sc_off), arg(&mut mid_sc_off), arg(&mut h), arg(&mut inter), arg(&mut tk),
+            ];
+            self.launch(
+                self.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8,
+                (n_launch_work, inter.div_ceil(128), 1),
+                256,
+                &mut w1args,
+                stream,
+                "nemochonk_moe_w1_mxfp4_p64_mxf8",
+            )?;
+            let mut w2args = [
+                arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut stride), arg(&mut mid_sc_off), arg(&mut h), arg(&mut inter), arg(&mut tk),
+            ];
+            return self.launch(
+                self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf8,
+                (n_launch_work, h.div_ceil(256), 1),
+                256,
+                &mut w2args,
+                stream,
+                "nemochonk_moe_w2_mxfp4_p64_mxf8",
+            );
+        }
+        if use_p64 || use_p32 {
+            let mut w1args = [
+                arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk),
+            ];
+            let (w1_fn, w1_name) = if use_p64 {
+                (self.kernels.nemochonk_moe_w1_mxfp4_p64, "nemochonk_moe_w1_mxfp4_p64")
+            } else {
+                (self.kernels.nemochonk_moe_w1_mxfp4_p32, "nemochonk_moe_w1_mxfp4_p32")
+            };
+            self.launch(
+                w1_fn,
+                (n_launch_work, inter.div_ceil(64), 1),
+                128,
+                &mut w1args,
+                stream,
+                w1_name,
+            )?;
+        } else {
+            let mut w1args = [
+                arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk), arg(&mut phost),
+            ];
+            self.launch(
+                self.kernels.nemochonk_moe_w1_mxfp4_grouped,
+                (n_launch_work, inter.div_ceil(64), 1),
+                128,
+                &mut w1args,
+                stream,
+                "nemochonk_moe_w1_mxfp4_grouped",
+            )?;
+        }
+
+        let mut w2args = [
+            arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+            arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk),
+        ];
+        if use_p64 {
+            return self.launch(
+                self.kernels.nemochonk_moe_w2_mxfp4_p64,
+                (n_launch_work, h.div_ceil(256), 1),
+                256,
+                &mut w2args,
+                stream,
+                "nemochonk_moe_w2_mxfp4_p64",
+            );
+        }
+        if use_p32 && self.kernels.nemochonk_moe_w2_mxfp4_p32.is_some() {
+            return self.launch(
+                self.kernels.nemochonk_moe_w2_mxfp4_p32,
+                (n_launch_work, h.div_ceil(256), 1),
+                256,
+                &mut w2args,
+                stream,
+                "nemochonk_moe_w2_mxfp4_p32",
+            );
+        }
+        if rows >= 128 && !use_direct {
+            return self.launch(
+                self.kernels.nemochonk_moe_w2_mxfp4_prefill,
+                (n_launch_work * 4, h.div_ceil(64), 1),
+                256,
+                &mut w2args,
+                stream,
+                "nemochonk_moe_w2_mxfp4_prefill",
+            );
+        }
+        let mut w2args_d = [
+            arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+            arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk), arg(&mut phost),
+        ];
+        self.launch(
+            self.kernels.nemochonk_moe_w2_mxfp4_grouped,
+            (n_launch_work, h.div_ceil(64), 1),
+            256,
+            &mut w2args_d,
+            stream,
+            "nemochonk_moe_w2_mxfp4_grouped",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_router_moe_mxfp4_grouped(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        router_logits: DeviceBuf,
+        router_biases: DeviceBuf,
+        routed_scale: f32,
+        bias_in_logit_space: bool,
+        num_experts: usize,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        self.nemochonk_router_moe_mxfp4_grouped_direct(
+            mid, tmp, z_in, xscratch, route, router_logits, router_biases,
+            routed_scale, bias_in_logit_space, num_experts, slot_table, pool, desc,
+            None, None, rows, params, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_router_moe_mxfp4_grouped_direct(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        router_logits: DeviceBuf,
+        router_biases: DeviceBuf,
+        routed_scale: f32,
+        bias_in_logit_space: bool,
+        num_experts: usize,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        host_slabs: Option<DeviceBuf>,
+        hit_counts: Option<DeviceBuf>,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || params.top_k == 0 {
+            return Ok(());
+        }
+        if rows > 16
+            || num_experts != 512
+            || params.top_k != 10
+            || self.kernels.nemochonk_router_topk10_group_512_f32.is_none()
+        {
+            self.nemochonk_router_topk10(
+                route,
+                router_logits,
+                router_biases,
+                routed_scale,
+                bias_in_logit_space,
+                num_experts,
+                rows,
+                stream,
+            )?;
+            return self.nemochonk_moe_mxfp4_grouped_direct(
+                mid, tmp, z_in, xscratch, route, slot_table, pool, desc,
+                host_slabs, hit_counts, rows, params, stream,
+            );
+        }
+        if params.hidden_size % 32 != 0 || params.intermediate_size % 32 != 0 {
+            return Err(SmallTideError::Unsupported(format!(
+                "nemochonk_router_moe_mxfp4_grouped requires H & I multiples of 32 (H={}, I={})",
+                params.hidden_size, params.intermediate_size
+            )));
+        }
+        let total_pairs = rows * params.top_k;
+        let pairs_bytes = total_pairs * 4;
+        if desc.size_bytes < pairs_bytes + 16 {
+            return Err(SmallTideError::Backend {
+                backend: "cuda",
+                message: format!("nemochonk_router_moe_mxfp4_grouped: desc {}B too small for {total_pairs} pairs", desc.size_bytes),
+            });
+        }
+        let avail_work = (desc.size_bytes - pairs_bytes) / 16;
+        let worst_work = total_pairs.min(total_pairs / 16 + 512).max(1);
+        let max_work = worst_work.min(avail_work).max(1);
+        let n_launch_work = max_work as u32;
+        let pairs_off_bytes = max_work * 16;
+
+        let (mut pdesc, mut proute, mut px16, mut plogits, mut pbiases, mut pslot, mut pzin) = (
+            self.dev_ptr(desc)?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(xscratch)?,
+            self.dev_ptr(router_logits)?,
+            self.dev_ptr(router_biases)?,
+            self.dev_ptr(slot_table)?,
+            self.dev_ptr(z_in)?,
+        );
+        let (mut sc_f, mut bls, mut r, mut h, mut po_u32, mut mw, mut nlw) = (
+            routed_scale,
+            u32::from(bias_in_logit_space),
+            rows as u32,
+            params.hidden_size as u32,
+            (pairs_off_bytes / 4) as u32,
+            max_work as u32,
+            n_launch_work,
+        );
+        let mut phost = self.opt_dev_ptr(host_slabs)?;
+        let mut phits = self.opt_dev_ptr(hit_counts)?;
+        let mut gargs = [
+            arg(&mut pdesc), arg(&mut proute), arg(&mut px16), arg(&mut plogits),
+            arg(&mut pbiases), arg(&mut pslot), arg(&mut pzin),
+            arg(&mut sc_f), arg(&mut bls), arg(&mut r), arg(&mut h),
+            arg(&mut po_u32), arg(&mut mw), arg(&mut nlw),
+            arg(&mut phost), arg(&mut phits),
+        ];
+        self.launch(
+            self.kernels.nemochonk_router_topk10_group_512_f32,
+            (1, 1, 1),
+            512,
+            &mut gargs,
+            stream,
+            "nemochonk_router_topk10_group_512_f32",
+        )?;
+
+        let (mut pmid, mut ptmp, mut ppool) = (
+            self.dev_ptr(mid)?,
+            self.dev_ptr(tmp)?,
+            self.dev_ptr(pool)?,
+        );
+        let mut ppairs = pdesc + pairs_off_bytes as u64;
+        let (mut stride, mut inter, mut tk) = (
+            params.expert_stride_bytes as u64,
+            params.intermediate_size as u32,
+            params.top_k as u32,
+        );
+        let bm_off = (pairs_off_bytes + pairs_bytes).next_multiple_of(64);
+        let use_bm = rows <= 8
+            && params.intermediate_size == 4096
+            && desc.size_bytes >= bm_off + max_work * 512
+            && self.kernels.nemochonk_moe_w1_mxfp4_grouped_bm.is_some()
+            && self.kernels.nemochonk_moe_w2_mxfp4_grouped_bm.is_some()
+            && env_cached("SMALLTIDE_MOE_W2_BM").map_or(true, |v| v.trim() != "0");
+        if use_bm {
+            let mut pbm = pdesc + bm_off as u64;
+            let mut eps = sparse_w2_eps();
+            let mut w1args = [
+                arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut pbm), arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk), arg(&mut eps),
+                arg(&mut phost),
+            ];
+            self.launch(
+                self.kernels.nemochonk_moe_w1_mxfp4_grouped_bm,
+                (n_launch_work, inter.div_ceil(64), 1),
+                128,
+                &mut w1args,
+                stream,
+                "nemochonk_moe_w1_mxfp4_grouped_bm",
+            )?;
+            let mut w2args = [
+                arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut pbm), arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk),
+                arg(&mut phost),
+            ];
+            return self.launch(
+                self.kernels.nemochonk_moe_w2_mxfp4_grouped_bm,
+                (n_launch_work, h.div_ceil(64), 1),
+                256,
+                &mut w2args,
+                stream,
+                "nemochonk_moe_w2_mxfp4_grouped_bm",
+            );
+        }
+        let mut w1args = [
+            arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+            arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk), arg(&mut phost),
+        ];
+        self.launch(
+            self.kernels.nemochonk_moe_w1_mxfp4_grouped,
+            (n_launch_work, inter.div_ceil(64), 1),
+            128,
+            &mut w1args,
+            stream,
+            "nemochonk_moe_w1_mxfp4_grouped",
+        )?;
+
+        let mut w2args = [
+            arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+            arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk), arg(&mut phost),
+        ];
+        self.launch(
+            self.kernels.nemochonk_moe_w2_mxfp4_grouped,
+            (n_launch_work, h.div_ceil(64), 1),
+            256,
+            &mut w2args,
+            stream,
+            "nemochonk_moe_w2_mxfp4_grouped",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_moe_reduce_norm(
+        &self,
+        out: DeviceBuf,
+        tmp: DeviceBuf,
+        route: DeviceBuf,
+        renorm_slot_table: Option<DeviceBuf>,
+        norm_w: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        top_k: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pt, mut pr, mut prst, mut pnw) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(tmp)?,
+            self.dev_ptr(route)?,
+            self.opt_dev_ptr(renorm_slot_table)?,
+            self.dev_ptr(norm_w)?,
+        );
+        let (mut r, mut h, mut tk, mut ep) = (rows as u32, hidden as u32, top_k as u32, eps);
+        let mut args = [
+            arg(&mut po), arg(&mut pt), arg(&mut pr), arg(&mut prst), arg(&mut pnw),
+            arg(&mut r), arg(&mut h), arg(&mut tk), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_moe_reduce_norm_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_moe_reduce_norm_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_mtp_input_norm_cat(
+        &self,
+        out_cat: DeviceBuf,
+        emb_in: DeviceBuf,
+        h_in: DeviceBuf,
+        norm_e_w: DeviceBuf,
+        norm_h_w: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut poc, mut pe, mut ph, mut pnew, mut pnhw) = (
+            self.dev_ptr(out_cat)?,
+            self.dev_ptr(emb_in)?,
+            self.dev_ptr(h_in)?,
+            self.dev_ptr(norm_e_w)?,
+            self.dev_ptr(norm_h_w)?,
+        );
+        let (mut r, mut h, mut ep) = (rows as u32, hidden as u32, eps);
+        let mut args = [
+            arg(&mut poc), arg(&mut pe), arg(&mut ph), arg(&mut pnew), arg(&mut pnhw),
+            arg(&mut r), arg(&mut h), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_mtp_input_norm_cat_f32,
+            (2, r, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_mtp_input_norm_cat_f32",
+        )
+    }
+
+    fn supports_nemochonk_zero_sync_draft(&self) -> bool {
+        self.kernels.nemochonk_embed_from_dev_id_bf16.is_some()
+            && self.kernels.nemochonk_sample_filtered_topp_minp.is_some()
+            && env_cached("SMALLTIDE_ZERO_SYNC_DRAFT").map_or(true, |v| v.trim() != "0")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_embed_from_dev_id_bf16(
+        &self,
+        out: DeviceBuf,
+        emb_bf16: DeviceBuf,
+        token_ids: DeviceBuf,
+        count: usize,
+        hidden: usize,
+        vocab_cap: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if count == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pe, mut pt) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(emb_bf16)?,
+            self.dev_ptr(token_ids)?,
+        );
+        let (mut c, mut h, mut vc) = (count as u32, hidden as u32, vocab_cap as u32);
+        let mut args = [arg(&mut po), arg(&mut pe), arg(&mut pt), arg(&mut c), arg(&mut h), arg(&mut vc)];
+        self.launch(
+            self.kernels.nemochonk_embed_from_dev_id_bf16,
+            (c, hidden.div_ceil(1024) as u32, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_embed_from_dev_id_bf16",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_sample_filtered_topp_minp(
+        &self,
+        out_token: DeviceBuf,
+        out_q_slot: DeviceBuf,
+        in_cnt: DeviceBuf,
+        in_ids: DeviceBuf,
+        in_vals: DeviceBuf,
+        logits_fallback: DeviceBuf,
+        vocab: usize,
+        cap: usize,
+        inv_t: f32,
+        top_p: f32,
+        top_k: usize,
+        min_p: f32,
+        uniform_u: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        let (mut pt, mut pq, mut pc, mut pi, mut pv, mut pl) = (
+            self.dev_ptr(out_token)?,
+            self.dev_ptr(out_q_slot)?,
+            self.dev_ptr(in_cnt)?,
+            self.dev_ptr(in_ids)?,
+            self.dev_ptr(in_vals)?,
+            self.dev_ptr(logits_fallback)?,
+        );
+        let (mut vv, mut cc, mut it, mut tp, mut tk, mut mp, mut uu) = (
+            vocab as u32,
+            cap as u32,
+            inv_t,
+            top_p,
+            top_k as u32,
+            min_p,
+            uniform_u,
+        );
+        let mut args = [
+            arg(&mut pt), arg(&mut pq), arg(&mut pc), arg(&mut pi), arg(&mut pv), arg(&mut pl),
+            arg(&mut vv), arg(&mut cc), arg(&mut it), arg(&mut tp), arg(&mut tk), arg(&mut mp), arg(&mut uu),
+        ];
+        self.launch(
+            self.kernels.nemochonk_sample_filtered_topp_minp,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_sample_filtered_topp_minp",
+        )
     }
 }
 

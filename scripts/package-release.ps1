@@ -122,6 +122,13 @@ try {
         ".env.qwen4.dgx-spark.example",
         ".env.qwen4.headless.example",
         ".env.qwen4.monitor.example",
+        ".env.nemochonk.16gb-headless.example",
+        ".env.nemochonk.16gb-monitor.example",
+        ".env.nemochonk.24gb.example",
+        ".env.nemochonk.32gb.example",
+        ".env.nemochonk.rtx-pro-6000.example",
+        ".env.nemochonk.dgx-spark.example",
+        ".env.nemochonk.full.example",
         "README.md",
         "LICENSE",
         "LIMITATIONS.md",
@@ -136,9 +143,11 @@ try {
     # Resumable model downloaders (zero external dependencies, uses Windows curl.exe)
     Copy-Item (Join-Path $repoRoot "scripts\download_inkling2.ps1") (Join-Path $stageDir "scripts\download_inkling2.ps1")
     Copy-Item (Join-Path $repoRoot "scripts\download_qwen4.ps1") (Join-Path $stageDir "scripts\download_qwen4.ps1")
+    Copy-Item (Join-Path $repoRoot "scripts\download_nemochonk.ps1") (Join-Path $stageDir "scripts\download_nemochonk.ps1")
 
     # Fresh-start aggregate routing priors (floats only, no user data)
     Copy-Item (Join-Path $repoRoot "profiles\inkling2-mini-priors.json") (Join-Path $stageDir "profiles\inkling2-mini-priors.json")
+    Copy-Item (Join-Path $repoRoot "profiles\nemochonk-nano-priors.json") (Join-Path $stageDir "profiles\nemochonk-nano-priors.json")
     $qwen4Priors = Join-Path $repoRoot "profiles\qwen4-35b-a3b-priors.json"
     if (Test-Path $qwen4Priors) {
         Copy-Item $qwen4Priors (Join-Path $stageDir "profiles\qwen4-35b-a3b-priors.json")

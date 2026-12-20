@@ -11,6 +11,7 @@ smalltide-tide = { path = "../smalltide-tide" }
 smalltide-model-inkling2 = { path = "../smalltide-model-inkling2" }
 smalltide-model-glm5 = { path = "../smalltide-model-glm5" }
 smalltide-model-qwen4 = { path = "../smalltide-model-qwen4" }
+smalltide-model-nemochonk = { path = "../smalltide-model-nemochonk" }
 smalltide-backend-hip = { path = "../smalltide-backend-hip" }
 smalltide-backend-cuda = { path = "../smalltide-backend-cuda" }
 smalltide-backend-cpu = { path = "../smalltide-backend-cpu" }

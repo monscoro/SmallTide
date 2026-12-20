@@ -75,10 +75,19 @@ fn is_gpu_context_lost(msg: &str) -> bool {
     .any(|c| msg.contains(c))
 }
 
+/// Seconds since the server started, appended to request, finish and error lines (`up=...s`)
+/// so a report shows how far apart a rebalance, a request and a failure were (#18).
+static SERVER_T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn uptime_s() -> f64 {
+    SERVER_T0.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
 fn exit_if_gpu_context_lost(msg: &str) {
     if is_gpu_context_lost(msg) {
         eprintln!(
-            "[qwen4-server] [fatal] GPU context is lost ({msg}); exiting so the server does not remain wedged"
+            "[qwen4-server] [fatal] GPU context is lost ({msg}); exiting so the server does not remain wedged up={:.1}s",
+            uptime_s()
         );
         // Brief grace window so any in-flight SSE/HTTP error frame can flush to the client.
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -2394,11 +2403,12 @@ fn handle_http_client(
         None => String::new(),
     };
     eprintln!(
-        "[qwen4-server] req stream={is_stream} prompt_tok={} max_tokens={} ({}) temp={temperature:.2} think_temp={thinking_temperature:.2}{budget_str} top_p={top_p:.2} top_k={top_k} stop={}",
+        "[qwen4-server] req stream={is_stream} prompt_tok={} max_tokens={} ({}) temp={temperature:.2} think_temp={thinking_temperature:.2}{budget_str} top_p={top_p:.2} top_k={top_k} stop={} up={:.1}s",
         prompt_ids.len(),
         max_tokens.max(1),
         if max_tokens_from_client { "client" } else { "default" },
         stop_strings.len(),
+        uptime_s(),
     );
     if prompt_ids.is_empty() {
         let payload = serde_json::json!({
@@ -3325,6 +3335,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
     port: u16,
     mut host_job: Option<Qwen4HostJob<B>>,
 ) {
+    let _ = uptime_s(); // `up=` counts from here (before the model load)
     let model_dir = ecfg.model_dir.clone();
     let mut ecfg = ecfg;
     // `serve` learns & persists routing priors (`tide_priors.json`) by default unless SMALLTIDE_PRIORS_UPDATE=0.
@@ -3564,12 +3575,17 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
         let any_active = active.iter().any(|a| a.is_some());
         if !any_active && pending.is_empty() && pending_reload.is_none() && pending_host_job.borrow().is_none() {
             if !rebalanced_since_work && !engine.pager.all_resident {
-                if let Ok(rep) = engine.adaptive_rebalance(256) {
-                    if rep.promoted > 0 {
+                match engine.adaptive_rebalance(256) {
+                    Ok(rep) if rep.promoted > 0 => {
                         eprintln!(
-                            "[qwen4-tide] Rebalanced +{} experts ({} ram, {} nvme) in {:.1} ms",
-                            rep.promoted, rep.from_ram, rep.from_nvme, rep.elapsed_ms
+                            "[qwen4-tide] Rebalanced +{} experts ({} ram, {} nvme) in {:.1} ms up={:.1}s",
+                            rep.promoted, rep.from_ram, rep.from_nvme, rep.elapsed_ms, uptime_s()
                         );
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("[qwen4-tide] idle rebalance failed: {e} up={:.1}s", uptime_s());
+                        exit_if_gpu_context_lost(&e.to_string());
                     }
                 }
                 rebalanced_since_work = true;
@@ -4275,7 +4291,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                         }
                         Err(e) => {
                             let msg = format!("{e}");
-                            eprintln!("[qwen4-server] lane={lane} prefill error: {msg}");
+                            eprintln!("[qwen4-server] lane={lane} prefill error: {msg} up={:.1}s", uptime_s());
                             let _ = act.job.tx.send(TokEvent::Error(msg.clone()));
                             exit_if_gpu_context_lost(&msg);
                             let _ = engine.reset_lane(lane);
@@ -4408,12 +4424,13 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     0.0
                 };
                 eprintln!(
-                    "[qwen4-server] lane={lane} prompt={} (cached={cached_tokens}, {pf_ms:.0} ms, {pf_tps:.1} tok/s) gen={generated} ({:.1} tok/s) finish=disconnected pos={}/{max_seq} max_tokens={} ({})",
+                    "[qwen4-server] lane={lane} prompt={} (cached={cached_tokens}, {pf_ms:.0} ms, {pf_tps:.1} tok/s) gen={generated} ({:.1} tok/s) finish=disconnected pos={}/{max_seq} max_tokens={} ({}) up={:.1}s",
                     act.job.prompt_ids.len(),
                     dec_n as f64 / dec_s.max(1e-6),
                     engine.lane_pos(lane),
                     act.job.max_tokens,
                     if act.job.max_tokens_from_client { "client" } else { "default" },
+                    uptime_s(),
                 );
                 None
             } else if finished {
@@ -4449,12 +4466,13 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     finish_reason,
                 });
                 eprintln!(
-                    "[qwen4-server] lane={lane} prompt={} (cached={cached_tokens}, {pf_ms:.0} ms, {pf_tps:.1} tok/s) gen={generated} ({:.1} tok/s) finish={finish_reason}({finish_detail}, last_tok={cur}) pos={}/{max_seq} max_tokens={} ({})",
+                    "[qwen4-server] lane={lane} prompt={} (cached={cached_tokens}, {pf_ms:.0} ms, {pf_tps:.1} tok/s) gen={generated} ({:.1} tok/s) finish={finish_reason}({finish_detail}, last_tok={cur}) pos={}/{max_seq} max_tokens={} ({}) up={:.1}s",
                     act.job.prompt_ids.len(),
                     dec_n as f64 / dec_s.max(1e-6),
                     engine.lane_pos(lane),
                     act.job.max_tokens,
                     if act.job.max_tokens_from_client { "client" } else { "default" },
+                    uptime_s(),
                 );
                 if cur == crate::qwen4_chat::QWEN4_ENDOFTEXT {
                     let tail_n = recent_tokens.len().min(24);
@@ -4585,7 +4603,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     }
                     Err(e) => {
                         let msg = format!("{e}");
-                        eprintln!("[qwen4-server] lane={lane} decode error: {msg}");
+                        eprintln!("[qwen4-server] lane={lane} decode error: {msg} up={:.1}s", uptime_s());
                         let _ = act.job.tx.send(TokEvent::Error(msg.clone()));
                         exit_if_gpu_context_lost(&msg);
                         let _ = engine.reset_lane(lane);
@@ -4762,7 +4780,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
                     }
                     Err(e) => {
                         let msg = format!("{e}");
-                        eprintln!("[qwen4-server] batched decode error: {msg}");
+                        eprintln!("[qwen4-server] batched decode error: {msg} up={:.1}s", uptime_s());
                         for (lane, act) in taken {
                             let _ = act.job.tx.send(TokEvent::Error(msg.clone()));
                             if !is_gpu_context_lost(&msg) {

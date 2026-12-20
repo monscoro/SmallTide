@@ -1,0 +1,85 @@
+# syntax=docker/dockerfile:1
+#
+# SmallTide Linux CUDA container dedicated to Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview).
+# Same build as docker/Dockerfile.cuda (multi-arch .cubin kernels embedded in smalltide-cli, tiny
+# runtime image that needs only the host NVIDIA driver), but defaults to BENCH_ENGINE=nemochonk and
+# ships scripts/download_nemochonk.sh. docker/Dockerfile.cuda ("Container (CUDA)") is untouched.
+#
+#   Default CMD ("bench"): /opt/smalltide/bench/cloud_bench.sh auto-profiles the GPU, downloads the
+#                          4 consolidated-*.safetensors shards, packs experts_mxfp4.stide (46.3 GiB),
+#                          serves, runs bench.py and prints Markdown rows + /v1/tide/stats.
+#   Disk: ~115 GB (safetensors stay on disk; dense weights load from them). Use 150 GB+.
+#
+# CUDA_ARCH: nvidia/cuda:12.8.1 nvcc can emit sm_120 (RTX 50 / RTX PRO Blackwell), sm_89, sm_86 and
+# sm_80, but not sm_121 (DGX Spark GB10 needs CUDA 12.9+). build.rs would silently embed an empty
+# placeholder for an arch nvcc lacks, so this file rejects such archs up front instead.
+
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS build
+ARG CUDA_ARCH=sm_120,sm_89,sm_86,sm_80
+ARG GITHUB_SHA=unknown
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl build-essential pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV PATH=/usr/local/cuda/bin:/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    CUDA_PATH=/usr/local/cuda \
+    SMALLTIDE_CUDA_ARCH=${CUDA_ARCH}
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+ && nvcc --version | head -n 4 \
+ && supported="$(nvcc --list-gpu-code | tr -s ' \n' ' ')" \
+ && echo "[docker-cuda-mistral] nvcc supports: $supported" \
+ && for a in $(echo "$CUDA_ARCH" | tr ',' ' '); do \
+        case " $supported " in \
+            *" $a "*) ;; \
+            *) echo "ERROR: this CUDA toolkit cannot build $a (sm_121 needs CUDA 12.9+); drop it from CUDA_ARCH" >&2; exit 1 ;; \
+        esac; \
+    done
+
+WORKDIR /src
+COPY . .
+
+# Build smalltide-cli with embedded multi-arch CUDA cubins and verify every requested arch compiled.
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release -p smalltide-cli --bin smalltide-cli \
+ && for a in $(echo "$CUDA_ARCH" | tr ',' ' '); do \
+        f=$(find /src/target/release/build -name "smalltide_${a}.cubin" -print -quit); \
+        sz=$( [ -n "$f" ] && stat -c %s "$f" || echo 0 ); \
+        echo "[docker-cuda-mistral] $a cubin: ${sz} bytes ($f)"; \
+        [ "$sz" -gt 1024 ] || { echo "ERROR: missing/empty cubin for $a" >&2; exit 1; }; \
+    done \
+ && mkdir -p /out/scripts /out/profiles /out/bench \
+ && install -m 755 /src/target/release/smalltide-cli /out/smalltide-cli \
+ && install -m 755 /src/smalltide.sh /out/smalltide.sh \
+ && install -m 755 /src/scripts/download_nemochonk.sh /out/scripts/download_nemochonk.sh \
+ && install -m 755 /src/bench/cloud_bench.sh /out/bench/cloud_bench.sh \
+ && cp /src/bench/bench.py /src/bench/edit_source.py.txt /out/bench/ \
+ && cp /src/profiles/*.json /out/profiles/ \
+ && cp /src/.env.*.example /src/VERSION /src/LICENSE /out/
+
+# ---------------------------------------------------------------------------------------------
+FROM ubuntu:24.04
+
+LABEL org.opencontainers.image.title="SmallTide CUDA (Mistral 5 Nano)" \
+      org.opencontainers.image.description="SmallTide cloud benchmark runner for Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, native MXFP4 MoE) on NVIDIA CUDA GPUs"
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl python3 tini \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    LD_LIBRARY_PATH=/usr/lib/wsl/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64 \
+    SMALLTIDE_APP_DIR=/opt/smalltide \
+    BENCH_ENGINE=nemochonk \
+    BENCH_KEEP_ALIVE=1
+
+COPY --from=build /out /opt/smalltide
+
+WORKDIR /data
+VOLUME /data
+EXPOSE 8000
+
+ENTRYPOINT ["tini", "--", "/opt/smalltide/bench/cloud_bench.sh"]

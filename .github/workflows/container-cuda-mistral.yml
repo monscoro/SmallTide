@@ -1,0 +1,118 @@
+# Builds the SmallTide Linux CUDA container dedicated to Mistral 5 Nano
+# (NemoChonk-Nano-95B-A7B-Preview, BENCH_ENGINE=nemochonk) and pushes it to GitHub Container Registry
+# as ghcr.io/<owner>/smalltide:cuda-mistral-latest (Actions tab -> "Container (CUDA, Mistral)" -> "Run workflow").
+#
+# Separate from "Container (CUDA)" (container-cuda.yml / docker/Dockerfile.cuda, qwen4 + inkling2):
+# own Dockerfile, own tags, own build cache scope, so that image is unaffected.
+
+name: Container (CUDA, Mistral)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_archs:
+        description: "NVIDIA CUDA architectures to embed, comma-separated (CUDA 12.8 image: no sm_121)"
+        type: string
+        default: "sm_120,sm_89,sm_86,sm_80"
+        required: true
+      push:
+        description: "Push the image to ghcr.io (off: build only)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  container-cuda-mistral:
+    name: Build CUDA Mistral container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CUDA_ARCHS: ${{ inputs.cuda_archs }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Validate inputs
+        run: |
+          echo "$CUDA_ARCHS" | grep -Eq '^sm_[0-9]+(,sm_[0-9]+)*$' || { echo "::error::cuda_archs must look like sm_120,sm_89,sm_86,sm_80"; exit 1; }
+          if echo ",$CUDA_ARCHS," | grep -q ',sm_121,'; then
+            echo "::error::sm_121 (DGX Spark GB10) needs CUDA 12.9+; the nvidia/cuda:12.8.1 build image cannot compile it"
+            exit 1
+          fi
+
+      - name: Image name and tags
+        id: meta
+        run: |
+          image="ghcr.io/$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/smalltide"
+          version="$(tr -d '[:space:]' < VERSION)"
+          {
+            echo "image=$image"
+            echo "version=$version"
+            echo "tags<<EOF"
+            echo "$image:cuda-mistral-latest"
+            echo "$image:cuda-mistral-$version"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to ghcr.io
+        if: ${{ inputs.push }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile.cuda.mistral
+          build-args: |
+            CUDA_ARCH=${{ env.CUDA_ARCHS }}
+            GITHUB_SHA=${{ github.sha }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          push: ${{ inputs.push }}
+          # Separate scope so this build never evicts the "Container (CUDA)" layer cache.
+          cache-from: type=gha,scope=cuda-mistral
+          cache-to: type=gha,mode=max,scope=cuda-mistral
+
+      - name: Summary
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PUSHED: ${{ inputs.push }}
+        run: |
+          {
+            echo "### SmallTide CUDA Container (Mistral 5 Nano)"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Image | \`$IMAGE:cuda-mistral-latest\` (also \`$IMAGE:cuda-mistral-$VERSION\`) |"
+            echo "| Model | \`mistralai/NemoChonk-Nano-95B-A7B-Preview\` (engine \`nemochonk\`) |"
+            echo "| Kernels | \`$CUDA_ARCHS\` |"
+            echo "| Default Bench Engine | \`nemochonk\` |"
+            echo "| Pushed | $PUSHED |"
+            echo ""
+            echo "#### Running on RunPod / Vast.ai / SaladCloud"
+            echo ""
+            echo "- **GPU**: 32 GB+ (RTX 5090 / 32 GB workstation cards) streams part of the 46.3 GiB MXFP4 experts from RAM; 64 GB+ (e.g. RTX PRO 6000 Blackwell 96 GB) keeps every expert resident in VRAM. Pick a GPU whose arch is in the Kernels row (H100 = sm_90 is not in the default set)."
+            echo "- **RAM**: 64 GB+ recommended on 32 GB GPUs (Tier-1 expert cache); less RAM falls back to NVMe streaming."
+            echo "- **Disk**: 150 GB+ container/volume disk mounted at \`/data\`. The run needs ~115 GB: the 4 \`consolidated-*.safetensors\` shards stay on disk (dense weights load from them) next to the packed \`experts_mxfp4.stide\`."
+            echo "- **Port**: 8000 (results stay served on \`/\` and \`/results.json\` after the run because \`BENCH_KEEP_ALIVE=1\`)."
+            echo "- **Env (optional)**: \`HF_TOKEN=hf_...\` for faster downloads, \`BENCH_WORKLOADS\`, \`BENCH_RUNS\`, \`BENCH_READY_TIMEOUT\` (default 1800 s), any \`SMALLTIDE_*\` override."
+            echo ""
+            echo "\`\`\`bash"
+            echo "docker run --rm --gpus all -p 8000:8000 -v \$PWD/smalltide-data:/data -e HF_TOKEN=hf_... $IMAGE:cuda-mistral-latest"
+            echo "\`\`\`"
+            echo ""
+            echo "First boot downloads the shards and packs \`experts_mxfp4.stide\` once; reruns on the same \`/data\` volume skip both."
+            echo "Note: ensure the \`smalltide\` package visibility is set to **Public** under GitHub Packages so cloud hosts can pull it without credentials."
+          } >> "$GITHUB_STEP_SUMMARY"
