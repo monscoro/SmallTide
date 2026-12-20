@@ -1651,6 +1651,92 @@ __device__ __forceinline__ void hc_down_inj_row_block_hip(
     }
 }
 
+// Interleave-2 HC down+inject: one block computes two adjacent output rows,
+// loading x once per k-chunk and reusing it for both rows. Measured on gfx1200
+// (bench/rdna4/hc_down_variants.hip, bitwise vs previous paths): rows=2..8
+// 1.1-2.7x faster than template/generic; rows=1 keeps the template path.
+// Caller guarantees rows>=2 and even n_down/n_inj (pairs never cross the
+// down/inj boundary); odd blocks exit immediately.
+__device__ __forceinline__ void hc_down_inj_pair_hip(
+    float* __restrict__ y_down,
+    float* __restrict__ y_inj,
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ w_down,
+    const float* __restrict__ sc_down,
+    const uint8_t* __restrict__ w_inj,
+    const float* __restrict__ sc_inj,
+    uint32_t rows,
+    uint32_t n_down,
+    uint32_t n_inj,
+    uint32_t k_cols,
+    uint32_t row_base
+) {
+    uint32_t tid = threadIdx.x;
+    uint32_t wid = tid >> 5;
+    uint32_t lane = tid & 31u;
+    bool is_inj = (row_base >= n_down);
+    uint32_t n_lim = is_inj ? n_inj : n_down;
+    uint32_t row_loc = is_inj ? (row_base - n_down) : row_base;
+    const uint8_t* wmat = is_inj ? w_inj : w_down;
+    const float* scv = is_inj ? sc_inj : sc_down;
+    float* yout = is_inj ? y_inj : y_down;
+
+    float acc[2][8];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j)
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) acc[j][r] = 0.0f;
+
+    uint32_t k16 = k_cols >> 4;
+    for (uint32_t i = tid; i < k16; i += 256u) {
+        uint4 wv[2];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            wv[j] = reinterpret_cast<const uint4*>(wmat + static_cast<size_t>(row_loc + j) * k_cols)[i];
+        uint32_t x4_off = i << 2;
+        #pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            if (r < rows) {
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * k_cols) + x4_off;
+                float4 x0 = xp[0u], x1 = xp[1u], x2 = xp[2u], x3 = xp[3u];
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    float4 f0 = decode_fp8x4(wv[j].x);
+                    float4 f1 = decode_fp8x4(wv[j].y);
+                    float4 f2 = decode_fp8x4(wv[j].z);
+                    float4 f3 = decode_fp8x4(wv[j].w);
+                    float s = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f0.z, x0.z, f0.w * x0.w)));
+                    s = fmaf(f1.x, x1.x, fmaf(f1.y, x1.y, fmaf(f1.z, x1.z, fmaf(f1.w, x1.w, s))));
+                    s = fmaf(f2.x, x2.x, fmaf(f2.y, x2.y, fmaf(f2.z, x2.z, fmaf(f2.w, x2.w, s))));
+                    s = fmaf(f3.x, x3.x, fmaf(f3.y, x3.y, fmaf(f3.z, x3.z, f3.w * x3.w + s)));
+                    acc[j][r] += s;
+                }
+            }
+        }
+    }
+
+    __shared__ float s_red[2][8][8];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        #pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            if (r < rows) {
+                float ws = wave32_sum(acc[j][r]);
+                if (lane == 0u) s_red[j][r][wid] = ws;
+            }
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (tid < rows && (row_loc + j) < n_lim) {
+            float tot = s_red[j][tid][0] + s_red[j][tid][1] + s_red[j][tid][2] + s_red[j][tid][3]
+                      + s_red[j][tid][4] + s_red[j][tid][5] + s_red[j][tid][6] + s_red[j][tid][7];
+            yout[static_cast<size_t>(tid) * n_lim + row_loc + j] = tot * scv[row_loc + j];
+        }
+    }
+}
+
 extern "C" __global__ void smalltide_qwen4_hc_down_inj_fp8_f32(
     float* __restrict__ y_down,
     float* __restrict__ y_inj,
@@ -1668,6 +1754,16 @@ extern "C" __global__ void smalltide_qwen4_hc_down_inj_fp8_f32(
     bool is_inj = (b >= n_down);
     uint32_t row_w = is_inj ? (b - n_down) : b;
     if (is_inj && row_w >= n_inj) return;
+
+    // Interleave-2 path for multi-row batches (measured 1.1-2.7x on gfx1200);
+    // odd blocks exit, even blocks compute the pair. Falls back to the
+    // template/generic paths below for rows==1 or odd n_down/n_inj shapes.
+    if (rows >= 2u && (n_down & 1u) == 0u && (n_inj & 1u) == 0u) {
+        if ((b & 1u) == 0u) {
+            hc_down_inj_pair_hip(y_down, y_inj, x, w_down, sc_down, w_inj, sc_inj, rows, n_down, n_inj, k_cols, b);
+        }
+        return;
+    }
 
     const uint8_t* wp = (is_inj ? w_inj : w_down) + static_cast<size_t>(row_w) * k_cols;
     float sc = is_inj ? sc_inj[row_w] : sc_down[row_w];

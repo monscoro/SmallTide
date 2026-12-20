@@ -317,6 +317,32 @@ Beide Varianten bleiben env-gated im Code (`SMALLTIDE_MOE_V3`/`_V4`,
 Default aus = v2). Die Compiler-CSE der x-Loads im dot2-Paar bringt
 offenbar nichts Neues; v3s LDS-Staging kostet mehr als es spart.
 
+### HC Down+Inject Interleave-2 (umgesetzt 2026-12-19, HIP + CUDA-Fallback)
+
+Varianten-Bench `bench/rdna4/hc_down_variants.hip` (Burst-Timing, bitidentisch
+zur Produktion, maxdiff=0): Interleave-2 (Block rechnet 2 Output-Zeilen,
+x einmal geladen) schlägt Produktion bei rows≥2:
+
+| rows | Produktion (µs) | Interleave-2 (µs) |
+|---|---|---|
+| 2 | 7,6 | 6,7 |
+| 3 | 12,9 | 8,8 |
+| 4 | 19,4 | 11,6 |
+| 5 | 18,4 | 13,3 |
+| 6 | 21,7 | 15,5 |
+| 7 | 26,5 | 17,4 |
+| 8 | 50,7 | 18,8 |
+
+rows=1 bleibt beim Template-Pfad (Interleave dort minimal langsamer).
+Portiert als `hc_down_inj_pair_hip` / `hc_down_inj_pair` mit Guard
+(rows≥2, gerade n_down/n_inj; CUDA nur im Nicht-WMMA-Fallbackpfad).
+Verifiziert: `hc_down_bench` CPU-Check rows=1..8 OK (rows=4: 12,7 µs,
+rows=8: 23,3 µs im Produktions-Kernel); E2E DFlash2- und rows=1-Läufe OK.
+
+Nebenbefund: `hc_inject_f32` standalone nur 0,5 µs (norm+shared) — das
+~22-µs/engine-Segment ist Submission-/Queue-Latenz, keine Kernelarbeit.
+Keine Optimierung möglich/sinnvoll auf Kernel-Ebene.
+
 ## 5. Verworfene Hypothesen
 
 - „Template-Spezialisierung rows 5–8 ist schneller" — widerlegt (§1).

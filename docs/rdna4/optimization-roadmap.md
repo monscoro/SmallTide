@@ -32,12 +32,11 @@ darf durch neue Profiling-Daten kippen.
    {0,2,16} + CPU-Pinning gemessen; s_sleep(2) optimal, Pinning neutral.
    Verbleibender moe_wait-Anteil ist CPU-Miss-Arbeit im Overlap-Fenster
    (P2-Hebel: Coordinator-Job-Latenz / längeres Overlap-Fenster).
-2. **HC WMMA Down+Inject (gfx1200)**: eigener Kernel nach dem Muster des
-   vorhandenen `hc_up_mix_reduce_fp8_wmma` (16×16-WMMA, f16-A-Fragmente aus
-   FP32-x on the fly, rows 4–8, grid.y-Split wie CUDA). Erfolgskriterium:
-   schlägt generischen Pfad bei rows 5–8 in `hc_down_bench` um >20 %.
-   Numerik: FP32-Akkumulation bleibt; A-Seite wird fp16-gerundet — daher
-   Fehlerverteilung + Greedy-Sequenzvergleich gegen Baseline Pflicht.
+2. ~~**HC WMMA Down+Inject (gfx1200)**~~ — großteils erledigt durch
+   **Interleave-2** (2026-12-19, HIP+CUDA-Fallback): rows≥2 in
+   `hc_down_bench` 1,1–2,7× schneller als Template/Generisch, bitidentisch.
+   Ein WMMA-HC-Down bräuchte fp16-Rundung der A-Seite (Numerikprüfung) für
+   geschätzt <1 % E2E — zurückgestellt, Aufwand/Nutzen ungünstig.
 3. **AutoGraph-Updates senken**: per-Layer-Tags in Qwen4-Forward (nur HIP
    zunächst, CUDA unverändert lassen bis eigener A/B) oder `pos`-Argumente
    in Device-Parameterblock auslagern. Ziel: <150 Updates/Token. Danach
