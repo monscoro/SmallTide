@@ -9079,11 +9079,11 @@ impl ComputeBackend for CudaBackend {
                 message: format!("nemochonk_moe_mxfp4_grouped: desc {}B too small for {total_pairs} pairs", desc.size_bytes),
             });
         }
-        let use_p64 = rows >= 1536
+        let use_p64 = rows >= 1024
             && self.kernels.nemochonk_moe_group_512_p64.is_some()
             && self.kernels.nemochonk_moe_w1_mxfp4_p64.is_some()
             && self.kernels.nemochonk_moe_w2_mxfp4_p64.is_some()
-            && env_cached("SMALLTIDE_NC_MOE_P64").map_or(false, |v| v.trim() == "1");
+            && env_cached("SMALLTIDE_NC_MOE_P64").map_or(true, |v| v.trim() != "0");
         let use_p32 = !use_p64
             && rows >= 128
             && self.kernels.nemochonk_moe_group_512_p32.is_some()
@@ -9149,7 +9149,7 @@ impl ComputeBackend for CudaBackend {
             arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk),
         ];
         let (w1_fn, w1_block, w1_name) = if use_p64 {
-            (self.kernels.nemochonk_moe_w1_mxfp4_p64, 256, "nemochonk_moe_w1_mxfp4_p64")
+            (self.kernels.nemochonk_moe_w1_mxfp4_p64, 128, "nemochonk_moe_w1_mxfp4_p64")
         } else if use_p32 {
             (self.kernels.nemochonk_moe_w1_mxfp4_p32, 128, "nemochonk_moe_w1_mxfp4_p32")
         } else {
@@ -9171,7 +9171,7 @@ impl ComputeBackend for CudaBackend {
         if use_p64 {
             return self.launch(
                 self.kernels.nemochonk_moe_w2_mxfp4_p64,
-                (n_launch_work, h.div_ceil(64), 1),
+                (n_launch_work, h.div_ceil(256), 1),
                 256,
                 &mut w2args,
                 stream,
@@ -9181,7 +9181,7 @@ impl ComputeBackend for CudaBackend {
         if use_p32 && self.kernels.nemochonk_moe_w2_mxfp4_p32.is_some() {
             return self.launch(
                 self.kernels.nemochonk_moe_w2_mxfp4_p32,
-                (n_launch_work, h.div_ceil(64), 1),
+                (n_launch_work, h.div_ceil(256), 1),
                 256,
                 &mut w2args,
                 stream,

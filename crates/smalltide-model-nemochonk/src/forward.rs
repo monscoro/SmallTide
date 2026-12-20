@@ -74,7 +74,15 @@ pub fn run_dsa_indexer_subbatched<B: ComputeBackend>(
     if rows == 0 || topk == 0 || pos0 + rows <= topk {
         return Ok(());
     }
-    let step = sc.indexer_max_rows.max(1);
+    // Dynamically pack `active_stride = ceil64(pos0 + rows)` into the already-allocated `sc.dsa_scores`
+    // buffer (+0 B VRAM), turning 32 tiny 64-row launches into 1 full-GPU launch during 8K..32K prefill!
+    let active_stride = (pos0 + rows)
+        .next_multiple_of(64)
+        .min(sc.score_stride)
+        .max(64);
+    let step = ((sc.dsa_scores.size_bytes / 4) / active_stride)
+        .max(1)
+        .min(rows);
     let mut r0 = 0usize;
     while r0 < rows {
         let take = (rows - r0).min(step);
@@ -89,7 +97,7 @@ pub fn run_dsa_indexer_subbatched<B: ComputeBackend>(
                 page_table,
                 sub_pos0,
                 take,
-                sc.score_stride,
+                active_stride,
                 topk,
                 stream,
             )?;
