@@ -1019,15 +1019,15 @@ extern "C" __global__ void smalltide_nemochonk_gdp_prefill_f32(
 // =================================================================================================
 
 // Stage 1: Fully parallel across all `(num_heads=24, ceil(rows/16))` chunks!
-// Computes exact FP32 WY factors `T = (I + A)^{-1}` per 16-token (48-microstep) chunk and writes:
-//   w16 [3*rows, 24, 128] f16, k16 [3*rows, 24, 128] f16, u32 [3*rows, 24, 64] f32,
-//   q16 [rows, 24, 128] f16, gc [rows, 24] f32.
-// Grid: (24, ceil(rows / 16), 1), Block: 128 (4 warps). Static SMEM = 44.4 KB (< 48 KB).
+// Computes exact FP32 WY factors `T = (I + A)^{-1}`, pre-decayed `k16 = K * exp(gc_last - gc_t)`,
+// and causal-decayed `qk16 = mask(Q @ K^T * exp(gc_t - gc_u))` ONCE per chunk (instead of 8x in Stage 2!).
+// Grid: (24, ceil(rows / 16), 1), Block: 128 (4 warps). Static SMEM = 41.0 KB (< 48 KB).
 extern "C" __global__ void smalltide_nemochonk_gdp_chunk_wy_f32(
     uint16_t* __restrict__ w16_out,
     uint16_t* __restrict__ k16_out,
     float* __restrict__ u32_out,
     uint16_t* __restrict__ q16_out,
+    uint16_t* __restrict__ qk16_out,
     float* __restrict__ gc_out,
     const float* __restrict__ qkv_conv,
     const float* __restrict__ a_raw,
@@ -1059,15 +1059,17 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_wy_f32(
     const uint32_t k_hi = k_lo + 8u;
 
     __shared__ uint16_t s_k16[M][136]; // 13,056 B (reused for beta*V in Step 6)
+    __shared__ uint16_t s_q16[C][136]; //  4,352 B (for hoisting Q @ K^T once per chunk)
     __shared__ float s_a[M][49];       //  9,408 B
     __shared__ float s_t[M][49];       //  9,408 B
     __shared__ uint16_t s_t16[M][56];  //  5,376 B
     __shared__ float s_gc_tok[C];      //     64 B
     __shared__ float s_exp_gc[C];      //     64 B
+    __shared__ float s_kdec[C];        //     64 B (precomputed exp(gc_last - gc[t]))
     __shared__ float s_beta[M];        //    192 B
-    // Total static SMEM = 37.6 KB (< 48 KB).
+    // Total static SMEM = 41.0 KB (< 48 KB).
 
-    // 1. Inclusive cumsum of log-decay `g_tok[0..n_tok]` -> `s_gc_tok`, `s_exp_gc` & `gc_out`.
+    // 1. Inclusive cumsum of log-decay `g_tok[0..n_tok]` -> `s_gc_tok`, `s_exp_gc`, `s_kdec` & `gc_out`.
     if (tid == 0u) {
         float log_a = expf(a_log[h]);
         float bias = dt_bias[h];
@@ -1086,9 +1088,13 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_wy_f32(
                 s_exp_gc[t] = 0.0f;
             }
         }
+        float gc_last = s_gc_tok[n_tok - 1u];
+        for (uint32_t t = 0u; t < C; ++t) {
+            s_kdec[t] = (t < n_tok) ? expf(gc_last - s_gc_tok[t]) : 0.0f;
+        }
     }
 
-    // 2. Load & L2-normalize 48 keys (`s_k16` + `k16_out`), 48 betas (`s_beta`), and 16 queries (`q16_out`).
+    // 2. Load & L2-normalize 48 keys (`s_k16`), 48 betas (`s_beta`), and 16 queries (`s_q16` + `q16_out`).
     for (uint32_t m = wid; m < M; m += 4u) {
         if (m < n_m) {
             uint32_t lt = m / 3u;
@@ -1101,7 +1107,6 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_wy_f32(
             kv.x *= inv; kv.y *= inv; kv.z *= inv; kv.w *= inv;
             uint2 h2 = make_uint2(pack_f16x2_rn(kv.x, kv.y), pack_f16x2_rn(kv.z, kv.w));
             reinterpret_cast<uint2*>(s_k16[m])[lane] = h2;
-            reinterpret_cast<uint2*>(k16_out + (static_cast<size_t>(t * 3u + j) * H + h) * 128u)[lane] = h2;
             if (lane == 0u) {
                 float bv = b_raw[static_cast<size_t>(t) * (H * 3u) + hp];
                 s_beta[m] = 1.0f / (1.0f + expf(-bv));
@@ -1111,25 +1116,29 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_wy_f32(
             if (lane == 0u) s_beta[m] = 0.0f;
         }
     }
-    for (uint32_t lt = wid; lt < n_tok; lt += 4u) {
-        uint32_t t = t0 + lt;
-        const float* x = qkv_conv + static_cast<size_t>(t) * QKV_STRIDE;
-        float4 qv = __ldg(reinterpret_cast<const float4*>(x) + h * 32u + lane);
-        float inv = rsqrtf(nc_gdp_dot(qv, qv) + 1e-6f) * 0.08838834764831845f;
-        qv.x *= inv; qv.y *= inv; qv.z *= inv; qv.w *= inv;
-        uint2 h2 = make_uint2(pack_f16x2_rn(qv.x, qv.y), pack_f16x2_rn(qv.z, qv.w));
-        reinterpret_cast<uint2*>(q16_out + (static_cast<size_t>(t) * H + h) * 128u)[lane] = h2;
+    for (uint32_t lt = wid; lt < C; lt += 4u) {
+        if (lt < n_tok) {
+            uint32_t t = t0 + lt;
+            const float* x = qkv_conv + static_cast<size_t>(t) * QKV_STRIDE;
+            float4 qv = __ldg(reinterpret_cast<const float4*>(x) + h * 32u + lane);
+            float inv = rsqrtf(nc_gdp_dot(qv, qv) + 1e-6f) * 0.08838834764831845f;
+            qv.x *= inv; qv.y *= inv; qv.z *= inv; qv.w *= inv;
+            uint2 h2 = make_uint2(pack_f16x2_rn(qv.x, qv.y), pack_f16x2_rn(qv.z, qv.w));
+            reinterpret_cast<uint2*>(s_q16[lt])[lane] = h2;
+            reinterpret_cast<uint2*>(q16_out + (static_cast<size_t>(t) * H + h) * 128u)[lane] = h2;
+        } else {
+            reinterpret_cast<uint2*>(s_q16[lt])[lane] = make_uint2(0u, 0u);
+        }
     }
     __syncthreads();
 
-    // 3. Tensor Core `A[48, 48] = tril(beta * exp(gc_m - gc_u) * (K @ K^T))` (18 tiles across 4 warps!).
+    // 3a. Tensor Core `A[48, 48] = tril(beta * exp(gc_m - gc_u) * (K @ K^T))` (18 tiles across 4 warps!).
     for (uint32_t tile = wid; tile < 18u; tile += 4u) {
         uint32_t mt = tile / 6u;       // 0..2 -> rows [mt*16 .. mt*16+15]
         uint32_t nt = tile - mt * 6u;  // 0..5 -> cols [nt*8  .. nt*8+7]
         uint32_t m_lo = mt * 16u + g;
         uint32_t m_hi = m_lo + 8u;
         uint32_t u0 = nt * 8u;
-        // Skip upper-triangular tiles completely (min row m_base = mt*16, max row = mt*16+15 < u0)!
         if (mt * 16u + 15u <= u0) {
             uint32_t u_c0 = u0 + t_grp * 2u;
             s_a[m_lo][u_c0] = 0.0f; s_a[m_lo][u_c0 + 1u] = 0.0f;
@@ -1158,10 +1167,45 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_wy_f32(
         s_a[m_hi][u_c0] = (m_hi < n_m && u_c0 < m_hi) ? (bm_hi * expf(gm_hi - s_gc_tok[u_c0 / 3u]) * d2) : 0.0f;
         s_a[m_hi][u_c1] = (m_hi < n_m && u_c1 < m_hi) ? (bm_hi * expf(gm_hi - s_gc_tok[u_c1 / 3u]) * d3) : 0.0f;
     }
+
+    // 3b. Tensor Core `QK[16, 48] = mask(Q[16, 128] @ K^T[128, 48] * exp(gc_t - gc_u))` ONCE per chunk!
+    for (uint32_t nt = wid; nt < 6u; nt += 4u) {
+        uint32_t u0 = nt * 8u;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        #pragma unroll
+        for (uint32_t dk = 0u; dk < 128u; dk += 16u) {
+            uint32_t kl = dk + k_lo;
+            uint32_t kh = dk + k_hi;
+            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_q16[g][kl]);
+            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_q16[g + 8u][kl]);
+            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_q16[g][kh]);
+            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_q16[g + 8u][kh]);
+            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_k16[u0 + g][kl]);
+            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_k16[u0 + g][kh]);
+            st_mma_m16n8k16_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
+        }
+        uint32_t u_c0 = u0 + t_grp * 2u;
+        uint32_t u_c1 = u_c0 + 1u;
+        uint32_t ut0 = u_c0 / 3u;
+        uint32_t ut1 = u_c1 / 3u;
+        if (g < n_tok) {
+            float v00 = (u_c0 <= g * 3u + 2u && u_c0 < n_m) ? (d0 * expf(s_gc_tok[g] - s_gc_tok[ut0])) : 0.0f;
+            float v01 = (u_c1 <= g * 3u + 2u && u_c1 < n_m) ? (d1 * expf(s_gc_tok[g] - s_gc_tok[ut1])) : 0.0f;
+            uint32_t pk = pack_f16x2_rn(fminf(fmaxf(v00, -65504.0f), 65504.0f), fminf(fmaxf(v01, -65504.0f), 65504.0f));
+            *reinterpret_cast<uint32_t*>(qk16_out + (static_cast<size_t>(t0 + g) * H + h) * 48u + u_c0) = pk;
+        }
+        if (g + 8u < n_tok) {
+            float v10 = (u_c0 <= (g + 8u) * 3u + 2u && u_c0 < n_m) ? (d2 * expf(s_gc_tok[g + 8u] - s_gc_tok[ut0])) : 0.0f;
+            float v11 = (u_c1 <= (g + 8u) * 3u + 2u && u_c1 < n_m) ? (d3 * expf(s_gc_tok[g + 8u] - s_gc_tok[ut1])) : 0.0f;
+            uint32_t pk = pack_f16x2_rn(fminf(fmaxf(v10, -65504.0f), 65504.0f), fminf(fmaxf(v11, -65504.0f), 65504.0f));
+            *reinterpret_cast<uint32_t*>(qk16_out + (static_cast<size_t>(t0 + g + 8u) * H + h) * 48u + u_c0) = pk;
+        }
+    }
     __syncthreads();
 
-    // 4. Exact FP32 forward substitution `T = (I + A)^{-1}` (`tid < 48`) CONCURRENTLY with
-    // scaling `s_k16[u][0..127]` in-place by `beta[u] * exp(gc[u])` (`tid >= 48`, 80 threads, 0 extra expf!).
+    // 4. Exact FP32 forward substitution `T = (I + A)^{-1}` (`tid < 48`) CONCURRENTLY with:
+    //    - writing pre-decayed `k16_out = K * exp(gc_last - gc_t)` (`s_kdec[u/3]`) for Stage 2, AND
+    //    - scaling `s_k16[u][0..127]` in-place by `beta[u] * exp(gc[u])` for Step 5 (`tid >= 48`, 0 extra expf!).
     if (tid < M) {
         uint32_t u = tid;
         for (uint32_t m = 0u; m < M; ++m) {
@@ -1184,8 +1228,12 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_wy_f32(
             uint32_t u = idx >> 6;
             uint32_t d2 = idx & 63u;
             if (u < n_m) {
-                __half2 hs = __float2half2_rn(s_beta[u] * s_exp_gc[u / 3u]);
+                uint32_t lt = u / 3u;
                 __half2 kv = *reinterpret_cast<const __half2*>(&s_k16[u][d2 * 2u]);
+                __half2 hdec = __float2half2_rn(s_kdec[lt]);
+                __half2 kdec_v = __hmul2(kv, hdec);
+                *reinterpret_cast<__half2*>(k16_out + (static_cast<size_t>(t0 * 3u + u) * H + h) * 128u + d2 * 2u) = kdec_v;
+                __half2 hs = __float2half2_rn(s_beta[u] * s_exp_gc[lt]);
                 *reinterpret_cast<__half2*>(&s_k16[u][d2 * 2u]) = __hmul2(kv, hs);
             }
         }
@@ -1285,8 +1333,9 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_wy_f32(
 }
 
 // Stage 2: Inter-chunk Tensor Core recurrence (`C = 16` tokens = `M = 48` micro-steps per chunk).
-// Grid: (24, 8, 1) = 192 CTAs (8 v-cols per CTA -> 100% SM saturation on 188-SM RTX PRO 6000),
-// Block: 128 (4 warps). Static SMEM = 42.5 KB (< 48 KB) with precomputed `s_decay[16][16]` LUT.
+// Consumes pre-decayed `k16_in` and precomputed `qk16_in` from Stage 1 (0 redundant Q@K^T, 0 K scaling,
+// 0 `s_decay` LUT, fused `s_S` + `s_Sf16` update!).
+// Grid: (24, 8, 1) = 192 CTAs, Block: 128 (4 warps). Static SMEM = 41.5 KB (< 48 KB).
 extern "C" __global__ void smalltide_nemochonk_gdp_chunk_recur_f32(
     float* __restrict__ out,
     float* __restrict__ state_out,
@@ -1295,6 +1344,7 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_recur_f32(
     const uint16_t* __restrict__ k16_in,
     const float* __restrict__ u32_in,
     const uint16_t* __restrict__ q16_in,
+    const uint16_t* __restrict__ qk16_in,
     const float* __restrict__ gc_in,
     uint32_t rows
 ) {
@@ -1317,19 +1367,22 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_recur_f32(
     __shared__ float s_S[8][132];
     __shared__ uint16_t s_Sf16[8][136];
     __shared__ uint16_t s_W[M][136];   // reused for s_Q[16][136]
-    __shared__ uint16_t s_K[M][136];
+    __shared__ uint16_t s_K[M][136];   // already pre-decayed by Stage 1!
     __shared__ uint16_t s_Dt[8][56];   // transposed D[48, 8] -> [8, 48] f16
-    __shared__ uint16_t s_QK[C][56];   // causal-decayed Q@K^T [16, 48] f16
+    __shared__ uint16_t s_QK[C][56];   // precomputed causal-decayed Q@K^T [16, 48] f16
     __shared__ float s_red[4][M][8];   // 4-warp split-K partial sums (6,144 B)
     __shared__ float s_gc[C];
-    __shared__ float s_decay[C][C];    // 1,024 B (precomputed exp(gc[r] - gc[c]) for r >= c)
 
-    // Load initial state S[h, v0..v0+8, 0..128] into `s_S`.
+    // Load initial state S[h, v0..v0+8, 0..128] into `s_S` AND cast initial `s_Sf16` once!
     for (uint32_t idx = tid; idx < 8u * 32u; idx += 128u) {
         uint32_t v = idx >> 5;
         uint32_t d4 = idx & 31u;
-        reinterpret_cast<float4*>(s_S[v])[d4] =
-            reinterpret_cast<const float4*>(state_in)[(static_cast<size_t>(h) * 64u + v0 + v) * 32u + d4];
+        float4 sv = reinterpret_cast<const float4*>(state_in)[(static_cast<size_t>(h) * 64u + v0 + v) * 32u + d4];
+        reinterpret_cast<float4*>(s_S[v])[d4] = sv;
+        reinterpret_cast<uint2*>(s_Sf16[v])[d4] = make_uint2(
+            pack_f16x2_rn(fminf(fmaxf(sv.x, -65504.0f), 65504.0f), fminf(fmaxf(sv.y, -65504.0f), 65504.0f)),
+            pack_f16x2_rn(fminf(fmaxf(sv.z, -65504.0f), 65504.0f), fminf(fmaxf(sv.w, -65504.0f), 65504.0f))
+        );
     }
     __syncthreads();
 
@@ -1340,19 +1393,19 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_recur_f32(
         const uint32_t n_m = n_tok * 3u;
         const uint32_t m0 = t0 * 3u;
 
-        // 1. Cast `s_S -> s_Sf16`, load `s_gc`, load `W16 -> s_W`, load `K16 -> s_K`.
-        for (uint32_t idx = tid; idx < 8u * 32u; idx += 128u) {
-            uint32_t v = idx >> 5;
-            uint32_t d4 = idx & 31u;
-            float4 sv = reinterpret_cast<const float4*>(s_S[v])[d4];
-            uint2 h2 = make_uint2(
-                pack_f16x2_rn(fminf(fmaxf(sv.x, -65504.0f), 65504.0f), fminf(fmaxf(sv.y, -65504.0f), 65504.0f)),
-                pack_f16x2_rn(fminf(fmaxf(sv.z, -65504.0f), 65504.0f), fminf(fmaxf(sv.w, -65504.0f), 65504.0f))
-            );
-            reinterpret_cast<uint2*>(s_Sf16[v])[d4] = h2;
-        }
+        // 1. Load `s_gc`, `s_QK` (1 pass!), `W16 -> s_W`, and pre-decayed `K_dec16 -> s_K`.
         if (tid < C) {
             s_gc[tid] = (tid < n_tok) ? __ldg(gc_in + (t0 + tid) * H + h) : 0.0f;
+        }
+        if (tid < 96u) {
+            uint32_t lt = tid / 6u;
+            uint32_t c8 = tid - lt * 6u;
+            if (lt < n_tok) {
+                reinterpret_cast<uint4*>(s_QK[lt])[c8] =
+                    __ldg(reinterpret_cast<const uint4*>(qk16_in + (static_cast<size_t>(t0 + lt) * H + h) * 48u) + c8);
+            } else {
+                reinterpret_cast<uint4*>(s_QK[lt])[c8] = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
         for (uint32_t idx = tid; idx < M * 16u; idx += 128u) {
             uint32_t m = idx >> 4;
@@ -1369,15 +1422,6 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_recur_f32(
             }
         }
         __syncthreads();
-
-        // Precompute `s_decay[r][c] = exp(gc[r] - gc[c])` once (1..2 expf/thread -> 0 expf in Steps 4 & 6!).
-        #pragma unroll
-        for (uint32_t p = 0u; p < 2u; ++p) {
-            uint32_t idx = p * 128u + tid;
-            uint32_t r = idx >> 4;
-            uint32_t c = idx & 15u;
-            s_decay[r][c] = (r >= c && r < n_tok) ? expf(s_gc[r] - s_gc[c]) : 0.0f;
-        }
 
         // 2. `D[48, 8] = U[48, 8] - W[48, 128] @ S^T[128, 8]` (4 warps split K=128 into 4x32!).
         {
@@ -1407,7 +1451,7 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_recur_f32(
         }
         __syncthreads();
 
-        // Reduce `D = U - sum_w s_red[w]` and write transposed FP16 into `s_Dt[v][m]`.
+        // Reduce `D = U - sum_w s_red[w]` into `s_Dt[v][m]` AND load `Q16[16, 128]` into `s_W[0..15]`.
         for (uint32_t idx = tid; idx < M * 8u; idx += 128u) {
             uint32_t m = idx >> 3;
             uint32_t v = idx & 7u;
@@ -1420,7 +1464,6 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_recur_f32(
                 s_Dt[v][m] = 0u;
             }
         }
-        // Load `Q16[16, 128]` into `s_W[0..15][0..127]`.
         for (uint32_t idx = tid; idx < C * 16u; idx += 128u) {
             uint32_t lt = idx >> 4;
             uint32_t c8 = idx & 15u;
@@ -1433,7 +1476,7 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_recur_f32(
         }
         __syncthreads();
 
-        // 3. `O_inter[16, 8] = exp(gc_t) * (Q[16, 128] @ S^T[128, 8])` (4 warps split K=128).
+        // 3. `O_inter[16, 8] = Q[16, 128] @ S^T[128, 8]` (reads `s_Sf16` before Step 6b updates it!).
         {
             uint32_t k_base = wid * 32u;
             float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
@@ -1455,42 +1498,32 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_recur_f32(
             s_red[wid][g + 8u][t_grp * 2u + 1u] = d3;
         }
 
-        // 4. `QK[16, 48] = mask(Q[16, 128] @ K^T[128, 48] * s_decay[t][u/3])` (u <= 3*t + 2).
-        if (wid < 3u) {
+        // 4a. State update matmul `dS[128, 8] = K_dec^T[128, 48] @ D[48, 8]` into registers (uses only `s_K`, `s_Dt`).
+        float su[2][4];
+        {
+            uint32_t k_wbase = wid * 32u;
+            uint32_t mat = lane >> 3;
+            uint32_t row_in = lane & 7u;
             #pragma unroll
-            for (uint32_t sub = 0u; sub < 2u; ++sub) {
-                uint32_t nt = wid * 2u + sub;
-                uint32_t u0 = nt * 8u;
+            for (uint32_t kt = 0u; kt < 2u; ++kt) {
+                uint32_t k0 = k_wbase + kt * 16u;
                 float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
                 #pragma unroll
-                for (uint32_t dk = 0u; dk < 128u; dk += 16u) {
-                    uint32_t kl = dk + k_lo;
-                    uint32_t kh = dk + k_hi;
-                    uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_W[g][kl]);
-                    uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_W[g + 8u][kl]);
-                    uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_W[g][kh]);
-                    uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_W[g + 8u][kh]);
-                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_K[u0 + g][kl]);
-                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_K[u0 + g][kh]);
+                for (uint32_t dm = 0u; dm < 48u; dm += 16u) {
+                    uint32_t a0, a1, a2, a3;
+                    uint32_t sm_m = dm + ((mat >> 1) * 8u) + row_in;
+                    uint32_t sm_k = k0 + ((mat & 1u) * 8u);
+                    nc_ldmatrix_x4_trans(a0, a1, a2, a3, &s_K[sm_m][sm_k]);
+                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_Dt[g][dm + k_lo]);
+                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_Dt[g][dm + k_hi]);
                     st_mma_m16n8k16_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
                 }
-                uint32_t u_c0 = u0 + t_grp * 2u;
-                uint32_t u_c1 = u_c0 + 1u;
-                uint32_t ut0 = u_c0 / 3u;
-                uint32_t ut1 = u_c1 / 3u;
-                float v00 = (u_c0 <= g * 3u + 2u && g < n_tok && u_c0 < n_m) ? (d0 * s_decay[g][ut0]) : 0.0f;
-                float v01 = (u_c1 <= g * 3u + 2u && g < n_tok && u_c1 < n_m) ? (d1 * s_decay[g][ut1]) : 0.0f;
-                float v10 = (u_c0 <= (g + 8u) * 3u + 2u && (g + 8u) < n_tok && u_c0 < n_m) ? (d2 * s_decay[g + 8u][ut0]) : 0.0f;
-                float v11 = (u_c1 <= (g + 8u) * 3u + 2u && (g + 8u) < n_tok && u_c1 < n_m) ? (d3 * s_decay[g + 8u][ut1]) : 0.0f;
-                s_QK[g][u_c0] = __half_as_ushort(__float2half_rn(fminf(fmaxf(v00, -65504.0f), 65504.0f)));
-                s_QK[g][u_c1] = __half_as_ushort(__float2half_rn(fminf(fmaxf(v01, -65504.0f), 65504.0f)));
-                s_QK[g + 8u][u_c0] = __half_as_ushort(__float2half_rn(fminf(fmaxf(v10, -65504.0f), 65504.0f)));
-                s_QK[g + 8u][u_c1] = __half_as_ushort(__float2half_rn(fminf(fmaxf(v11, -65504.0f), 65504.0f)));
+                su[kt][0] = d0; su[kt][1] = d1; su[kt][2] = d2; su[kt][3] = d3;
             }
         }
         __syncthreads();
 
-        // 5. `O[16, 8] = exp(gc_t) * O_inter + QK[16, 48] @ D[48, 8]` (warp 0 computes 3x m16n8k16 & writes FP32 out!).
+        // 4b. Warp 0 computes `O = exp(gc_t)*O_inter + QK @ D`, while ALL 4 warps update `s_S` AND `s_Sf16` in-place!
         if (wid == 0u) {
             float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
             #pragma unroll
@@ -1524,46 +1557,26 @@ extern "C" __global__ void smalltide_nemochonk_gdp_chunk_recur_f32(
                 dst[vc1] = oi3 + d3;
             }
         }
-
-        // 6. State update `S^T[128, 8] = exp(gc_last) * S^T + K_dec^T[128, 48] @ D[48, 8]`.
-        uint32_t last_t = n_tok - 1u;
-        float decay_last = expf(s_gc[last_t]);
-        for (uint32_t idx = tid; idx < M * 64u; idx += 128u) {
-            uint32_t m = idx >> 6;
-            uint32_t d2 = idx & 63u;
-            if (m < n_m) {
-                __half2 hs = __float2half2_rn(s_decay[last_t][m / 3u]);
-                __half2 kv = *reinterpret_cast<const __half2*>(&s_K[m][d2 * 2u]);
-                *reinterpret_cast<__half2*>(&s_K[m][d2 * 2u]) = __hmul2(kv, hs);
-            }
-        }
-        __syncthreads();
-
-        // 4 warps split 128 k-dims into 4 x 32 (2 M-tiles of 16 per warp x 1 N-tile of 8 x 3 K-steps of 16).
         {
+            float decay_last = expf(s_gc[n_tok - 1u]);
             uint32_t k_wbase = wid * 32u;
+            uint32_t vc0 = t_grp * 2u;
+            uint32_t vc1 = vc0 + 1u;
             #pragma unroll
             for (uint32_t kt = 0u; kt < 2u; ++kt) {
                 uint32_t k0 = k_wbase + kt * 16u;
-                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-                #pragma unroll
-                for (uint32_t dm = 0u; dm < 48u; dm += 16u) {
-                    uint32_t a0, a1, a2, a3;
-                    uint32_t mat = lane >> 3;
-                    uint32_t row_in = lane & 7u;
-                    uint32_t sm_m = dm + ((mat >> 1) * 8u) + row_in;
-                    uint32_t sm_k = k0 + ((mat & 1u) * 8u);
-                    nc_ldmatrix_x4_trans(a0, a1, a2, a3, &s_K[sm_m][sm_k]);
-                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_Dt[g][dm + k_lo]);
-                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_Dt[g][dm + k_hi]);
-                    st_mma_m16n8k16_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
-                }
-                uint32_t vc0 = t_grp * 2u;
-                uint32_t vc1 = vc0 + 1u;
-                s_S[vc0][k0 + g]      = fmaf(s_S[vc0][k0 + g],      decay_last, d0);
-                s_S[vc1][k0 + g]      = fmaf(s_S[vc1][k0 + g],      decay_last, d1);
-                s_S[vc0][k0 + g + 8u] = fmaf(s_S[vc0][k0 + g + 8u], decay_last, d2);
-                s_S[vc1][k0 + g + 8u] = fmaf(s_S[vc1][k0 + g + 8u], decay_last, d3);
+                float ns0 = fmaf(s_S[vc0][k0 + g],      decay_last, su[kt][0]);
+                float ns1 = fmaf(s_S[vc1][k0 + g],      decay_last, su[kt][1]);
+                float ns2 = fmaf(s_S[vc0][k0 + g + 8u], decay_last, su[kt][2]);
+                float ns3 = fmaf(s_S[vc1][k0 + g + 8u], decay_last, su[kt][3]);
+                s_S[vc0][k0 + g]      = ns0;
+                s_S[vc1][k0 + g]      = ns1;
+                s_S[vc0][k0 + g + 8u] = ns2;
+                s_S[vc1][k0 + g + 8u] = ns3;
+                s_Sf16[vc0][k0 + g]      = __half_as_ushort(__float2half_rn(fminf(fmaxf(ns0, -65504.0f), 65504.0f)));
+                s_Sf16[vc1][k0 + g]      = __half_as_ushort(__float2half_rn(fminf(fmaxf(ns1, -65504.0f), 65504.0f)));
+                s_Sf16[vc0][k0 + g + 8u] = __half_as_ushort(__float2half_rn(fminf(fmaxf(ns2, -65504.0f), 65504.0f)));
+                s_Sf16[vc1][k0 + g + 8u] = __half_as_ushort(__float2half_rn(fminf(fmaxf(ns3, -65504.0f), 65504.0f)));
             }
         }
         __syncthreads();

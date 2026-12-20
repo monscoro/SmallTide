@@ -4553,8 +4553,8 @@ impl ComputeBackend for CudaBackend {
                     let mut qargs = [arg(&mut px8), arg(&mut pxsc), arg(&mut b), arg(&mut m), arg(&mut k)];
                     self.launch(self.kernels.f32_to_fp8_rows, (m, 1, 1), 256, &mut qargs, stream, "f32_to_fp8_rows")?;
                     let shared_max = (self.summary.max_shared_optin.max(0) as usize).min(GEMM_STAGED_SHARED_MAX);
-                    let (mut tr, mut tn) = gemm_staged_tile(rows, n_rows, self.summary.sm_count.max(1) as usize, shared_max / 160);
-                    let shmem = (tr + tn) * 160;
+                    let (mut tr, mut tn) = gemm_staged_tile(rows, n_rows, self.summary.sm_count.max(1) as usize, shared_max / 256);
+                    let shmem = (tr + tn) * 256;
                     let mut sargs = [arg(&mut a), arg(&mut px8), arg(&mut pxsc), arg(&mut c), arg(&mut d), arg(&mut m), arg(&mut n), arg(&mut k), arg(&mut tr), arg(&mut tn)];
                     return self.launch_shared(
                         self.kernels.gemm_fp8_e4m3_staged,
@@ -6923,8 +6923,8 @@ impl ComputeBackend for CudaBackend {
                 for &(y, w_fp8, row_scales, n_rows) in outs {
                     let (mut a, mut c, mut d) = (self.dev_ptr(y)?, self.dev_ptr(w_fp8)?, self.dev_ptr(row_scales)?);
                     let mut n = n_rows as u32;
-                    let (mut tr, mut tn) = gemm_staged_tile(rows, n_rows, sms, shared_max / 160);
-                    let shmem = (tr + tn) * 160;
+                    let (mut tr, mut tn) = gemm_staged_tile(rows, n_rows, sms, shared_max / 256);
+                    let shmem = (tr + tn) * 256;
                     let mut sargs = [arg(&mut a), arg(&mut px8), arg(&mut pxsc), arg(&mut c), arg(&mut d), arg(&mut m), arg(&mut n), arg(&mut k), arg(&mut tr), arg(&mut tn)];
                     self.launch_shared(
                         self.kernels.gemm_fp8_e4m3_staged,
@@ -8527,8 +8527,9 @@ impl ComputeBackend for CudaBackend {
         let k_bytes = (rows * 3 * 24 * 128 * 2).next_multiple_of(256);
         let u_bytes = (rows * 3 * 24 * 64 * 4).next_multiple_of(256);
         let q_bytes = (rows * 24 * 128 * 2).next_multiple_of(256);
+        let qk_bytes = (rows * 24 * 48 * 2).next_multiple_of(256);
         let gc_bytes = (rows * 24 * 4).next_multiple_of(256);
-        let total_need = w_bytes + k_bytes + u_bytes + q_bytes + gc_bytes;
+        let total_need = w_bytes + k_bytes + u_bytes + q_bytes + qk_bytes + gc_bytes;
         if rows < 64
             || num_heads != 24
             || num_householder != 3
@@ -8547,7 +8548,8 @@ impl ComputeBackend for CudaBackend {
         let mut pk16 = pw16 + w_bytes as u64;
         let mut pu32 = pk16 + k_bytes as u64;
         let mut pq16 = pu32 + u_bytes as u64;
-        let mut pgc = pq16 + q_bytes as u64;
+        let mut pqk16 = pq16 + q_bytes as u64;
+        let mut pgc = pqk16 + qk_bytes as u64;
 
         let (mut po, mut pso, mut psi, mut pqkv, mut par, mut pbr, mut pal, mut pdb) = (
             self.dev_ptr(out)?,
@@ -8562,7 +8564,7 @@ impl ComputeBackend for CudaBackend {
         let (mut dlb, mut r) = (decay_lower_bound, rows as u32);
         let n_chunks = (rows.div_ceil(16)) as u32;
         let mut wy_args = [
-            arg(&mut pw16), arg(&mut pk16), arg(&mut pu32), arg(&mut pq16), arg(&mut pgc),
+            arg(&mut pw16), arg(&mut pk16), arg(&mut pu32), arg(&mut pq16), arg(&mut pqk16), arg(&mut pgc),
             arg(&mut pqkv), arg(&mut par), arg(&mut pbr), arg(&mut pal), arg(&mut pdb),
             arg(&mut dlb), arg(&mut r),
         ];
@@ -8577,7 +8579,7 @@ impl ComputeBackend for CudaBackend {
 
         let mut rec_args = [
             arg(&mut po), arg(&mut pso), arg(&mut psi),
-            arg(&mut pw16), arg(&mut pk16), arg(&mut pu32), arg(&mut pq16), arg(&mut pgc),
+            arg(&mut pw16), arg(&mut pk16), arg(&mut pu32), arg(&mut pq16), arg(&mut pqk16), arg(&mut pgc),
             arg(&mut r),
         ];
         self.launch(

@@ -373,8 +373,207 @@ extern "C" __global__ void smalltide_f32_to_fp8_rows(
     }
 }
 
-// Grid: (ceil(n_rows / tn), ceil(m_rows / tr)), Block: GS_THREADS (512), Shared: 2 * (tr * 64 + tn * 64) bytes.
-// Requires `sm_89+`, `k_cols % 32 == 0`, `1 <= tr <= GS_MAX_ROWS`, `tn` multiple of 32 up to `GS_MAX_OUTS`.
+__device__ __forceinline__ void gs_ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr
+) {
+#if __CUDA_ARCH__ >= 750
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(addr)
+    );
+#else
+    r0 = r1 = r2 = r3 = 0u;
+#endif
+}
+
+// High-throughput row-major FP8 E4M3 staged GEMM (`sm_89+`, `k_cols % 32 == 0`):
+// - `GS_FP8_SPS = 4` (`128 B/row/stage` = FULL 128B cache-line `cp.async` bursts, 2x fewer stages & barriers!)
+// - Zero-padding XOR swizzle `col16 ^ (row & 7u)` -> 16B aligned & 0 bank conflicts on both `cp.async` & `ldmatrix.x4`!
+// - `ldmatrix.sync.aligned.m8n8.x4` loads all 4 A-regs in 1 instruction and 2 B-tiles (16 cols) in 1 instruction!
+// Grid: `(ceil(n_rows / tn), ceil(m_rows / tr))`, Block: `GS_THREADS (512)`, Shared: `2 * (tr + tn) * 128` bytes.
+extern "C" __global__ void smalltide_gemm_fp8_e4m3_staged(
+    float* __restrict__ y,
+    const uint8_t* __restrict__ x8,
+    const float* __restrict__ x_scales,
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ row_scales,
+    uint32_t m_rows,
+    uint32_t n_rows,
+    uint32_t k_cols,
+    uint32_t tr,
+    uint32_t tn
+) {
+#if __CUDA_ARCH__ >= 890
+    extern __shared__ __align__(16) uint8_t gsm[];
+    constexpr uint32_t FP8_SPS = 4u;
+    constexpr uint32_t GB = FP8_SPS * 32u; // 128 B/row/stage (8 x 16B = 1 full cache line, 0 padding!)
+    const uint32_t STAGE = (tr + tn) * GB;
+    const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
+    const uint32_t wr = warp / GS_WN, wn = warp % GS_WN;
+    const uint32_t m0 = blockIdx.y * tr, n0 = blockIdx.x * tn;
+    const uint32_t rows_blk = min(tr, m_rows - m0), outs_blk = min(tn, n_rows - n0);
+    const bool active = wr * 16u * GS_TR < rows_blk && wn * 8u * GS_TN < outs_blk;
+    const uint32_t spans = k_cols >> 5, stages = (spans + FP8_SPS - 1u) / FP8_SPS;
+    const uint8_t* xa = x8 + static_cast<size_t>(m0) * k_cols;
+    const uint8_t* wb = w + static_cast<size_t>(n0) * k_cols;
+    const size_t row_bytes = static_cast<size_t>(k_cols);
+
+    // Precompute per-lane `ldmatrix.x4` offsets once outside K-loop!
+    const uint32_t a_lane_row = lane & 15u;
+    const uint32_t a_lane_c = lane >> 4; // 0 for lanes 0..15, 1 for lanes 16..31
+    const uint32_t b_lane_row = ((lane >> 4) * 8u) + (lane & 7u);
+    const uint32_t b_lane_c = (lane >> 3) & 1u;
+    uint32_t a_safe_row[GS_TR];
+    bool a_row_valid[GS_TR];
+    #pragma unroll
+    for (uint32_t r = 0u; r < GS_TR; ++r) {
+        uint32_t rb = wr * 16u * GS_TR + 16u * r;
+        a_row_valid[r] = (rb < rows_blk);
+        a_safe_row[r] = min(rb + a_lane_row, tr - 1u);
+    }
+    uint32_t b_safe_row[GS_TN / 2u];
+    #pragma unroll
+    for (uint32_t jp = 0u; jp < GS_TN / 2u; ++jp) {
+        uint32_t ob = wn * 8u * GS_TN + 16u * jp;
+        b_safe_row[jp] = min(ob + b_lane_row, tn - 1u);
+    }
+
+    auto stage = [&](uint32_t q) {
+        uint8_t* sa = gsm + (q & 1u) * STAGE;
+        uint8_t* sb = sa + tr * GB;
+        const uint32_t nsp_q = min(FP8_SPS, spans - q * FP8_SPS);
+        const uint32_t units = nsp_q * 2u; // 2..8 x 16B per row
+        const size_t q_off = static_cast<size_t>(q) * GB;
+        if (units == 8u) {
+            for (uint32_t u = tid; u < 8u * rows_blk; u += GS_THREADS) {
+                uint32_t row = u >> 3, part = u & 7u;
+                st_cp_async16(
+                    sa + row * GB + ((part ^ (row & 7u)) << 4),
+                    xa + row * row_bytes + q_off + (part << 4)
+                );
+            }
+            for (uint32_t u = tid; u < 8u * outs_blk; u += GS_THREADS) {
+                uint32_t out = u >> 3, part = u & 7u;
+                st_cp_async16(
+                    sb + out * GB + ((part ^ (out & 7u)) << 4),
+                    wb + out * row_bytes + q_off + (part << 4)
+                );
+            }
+        } else {
+            for (uint32_t u = tid; u < 8u * rows_blk; u += GS_THREADS) {
+                uint32_t row = u >> 3, part = u & 7u;
+                if (part < units) {
+                    st_cp_async16(
+                        sa + row * GB + ((part ^ (row & 7u)) << 4),
+                        xa + row * row_bytes + q_off + (part << 4)
+                    );
+                }
+            }
+            for (uint32_t u = tid; u < 8u * outs_blk; u += GS_THREADS) {
+                uint32_t out = u >> 3, part = u & 7u;
+                if (part < units) {
+                    st_cp_async16(
+                        sb + out * GB + ((part ^ (out & 7u)) << 4),
+                        wb + out * row_bytes + q_off + (part << 4)
+                    );
+                }
+            }
+        }
+        st_cp_async_commit();
+    };
+
+    float c[GS_TR][GS_TN][4];
+    #pragma unroll
+    for (uint32_t r = 0u; r < GS_TR; ++r) {
+        #pragma unroll
+        for (uint32_t j = 0u; j < GS_TN; ++j) {
+            c[r][j][0] = 0.0f; c[r][j][1] = 0.0f; c[r][j][2] = 0.0f; c[r][j][3] = 0.0f;
+        }
+    }
+    stage(0u);
+    for (uint32_t q = 0u; q < stages; ++q) {
+        st_cp_async_wait(0u);
+        __syncthreads();
+        if (q + 1u < stages) stage(q + 1u);
+        if (!active) continue;
+        const uint8_t* sa = gsm + (q & 1u) * STAGE;
+        const uint8_t* sb = sa + tr * GB;
+        const uint32_t nsp = min(FP8_SPS, spans - q * FP8_SPS);
+        #pragma unroll
+        for (uint32_t ss = 0u; ss < FP8_SPS; ++ss) {
+            if (ss < nsp) {
+                const uint32_t cb = ss * 2u;
+                uint32_t b0[GS_TN], b1[GS_TN];
+                #pragma unroll
+                for (uint32_t jp = 0u; jp < GS_TN / 2u; ++jp) {
+                    uint32_t br = b_safe_row[jp];
+                    uint32_t bc = (cb + b_lane_c) ^ (br & 7u);
+                    gs_ldmatrix_x4(b0[jp * 2u], b1[jp * 2u], b0[jp * 2u + 1u], b1[jp * 2u + 1u],
+                                   sb + br * GB + (bc << 4));
+                }
+                #pragma unroll
+                for (uint32_t r = 0u; r < GS_TR; ++r) {
+                    if (a_row_valid[r]) {
+                        uint32_t ar = a_safe_row[r];
+                        uint32_t ac = (cb + a_lane_c) ^ (ar & 7u);
+                        uint32_t a0, a1, a2, a3;
+                        gs_ldmatrix_x4(a0, a1, a2, a3, sa + ar * GB + (ac << 4));
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < GS_TN; ++j) {
+                            asm volatile(
+                                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                                : "=f"(c[r][j][0]), "=f"(c[r][j][1]), "=f"(c[r][j][2]), "=f"(c[r][j][3])
+                                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0[j]), "r"(b1[j]),
+                                  "f"(c[r][j][0]), "f"(c[r][j][1]), "f"(c[r][j][2]), "f"(c[r][j][3])
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!active) return;
+    const bool f2_aligned = ((n_rows & 1u) == 0u) && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0u);
+    #pragma unroll
+    for (uint32_t r = 0u; r < GS_TR; ++r) {
+        const uint32_t row_lo = wr * 16u * GS_TR + 16u * r + g, row_hi = row_lo + 8u;
+        const float xs_lo = (row_lo < rows_blk) ? x_scales[m0 + row_lo] : 0.0f;
+        const float xs_hi = (row_hi < rows_blk) ? x_scales[m0 + row_hi] : 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0u; j < GS_TN; ++j) {
+            const uint32_t out = wn * 8u * GS_TN + 8u * j + 2u * t;
+            if (out >= outs_blk) continue;
+            const bool two = out + 1u < outs_blk;
+            const float sc0 = row_scales[n0 + out];
+            const float sc1 = two ? row_scales[n0 + out + 1u] : 0.0f;
+            if (row_lo < rows_blk) {
+                float* d = y + static_cast<size_t>(m0 + row_lo) * n_rows + n0 + out;
+                if (two && f2_aligned) {
+                    *reinterpret_cast<float2*>(d) = make_float2(c[r][j][0] * (sc0 * xs_lo), c[r][j][1] * (sc1 * xs_lo));
+                } else {
+                    d[0] = c[r][j][0] * (sc0 * xs_lo);
+                    if (two) d[1] = c[r][j][1] * (sc1 * xs_lo);
+                }
+            }
+            if (row_hi < rows_blk) {
+                float* d = y + static_cast<size_t>(m0 + row_hi) * n_rows + n0 + out;
+                if (two && f2_aligned) {
+                    *reinterpret_cast<float2*>(d) = make_float2(c[r][j][2] * (sc0 * xs_hi), c[r][j][3] * (sc1 * xs_hi));
+                } else {
+                    d[0] = c[r][j][2] * (sc0 * xs_hi);
+                    if (two) d[1] = c[r][j][3] * (sc1 * xs_hi);
+                }
+            }
+        }
+    }
+#endif
+}
+
+// Grid: (ceil(n_rows / tn), ceil(m_rows / tr)), Block: GS_THREADS (512), Shared: 2 * (tr * 80 + 64 * (tn + 16)) bytes.
+// Neuron-major (`W_T[k_cols, n_rows]`) native FP8 E4M3 Tensor Core prefill GEMM (`sm_89+`).
 template <bool W_NEURON_MAJOR>
 __device__ __forceinline__ void gemm_fp8_e4m3_staged_body(
     float* __restrict__ y,
@@ -535,21 +734,6 @@ __device__ __forceinline__ void gemm_fp8_e4m3_staged_body(
         }
     }
 #endif
-}
-
-extern "C" __global__ void smalltide_gemm_fp8_e4m3_staged(
-    float* __restrict__ y,
-    const uint8_t* __restrict__ x8,
-    const float* __restrict__ x_scales,
-    const uint8_t* __restrict__ w,
-    const float* __restrict__ row_scales,
-    uint32_t m_rows,
-    uint32_t n_rows,
-    uint32_t k_cols,
-    uint32_t tr,
-    uint32_t tn
-) {
-    gemm_fp8_e4m3_staged_body<false>(y, x8, x_scales, w, row_scales, m_rows, n_rows, k_cols, tr, tn);
 }
 
 // Neuron-major (`W_T[k_cols, n_rows]`) native FP8 E4M3 Tensor Core prefill GEMM (`sm_89+`).
