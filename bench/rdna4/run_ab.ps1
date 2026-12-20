@@ -5,7 +5,10 @@ param(
     [Parameter(Mandatory = $true)][string]$Workload,
     [ValidateSet("base", "cand")][string]$First = "base",
     [string]$SeedSalt = "ab1",
-    [switch]$Greedy
+    [switch]$Greedy,
+    [int]$Runs = 0,
+    [int]$Warmup = -1,
+    [ValidateSet("base", "cand", "both")][string]$Only = "both"
 )
 $ErrorActionPreference = "Continue"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -33,13 +36,13 @@ function Invoke-One([string]$Tag, [string]$Exe) {
             Start-Sleep -Seconds 3
         }
         if (-not $ready) { throw "server ($Tag) not ready; see $errLog" }
-        if ($Greedy) {
-            $json = "results\ab0_${Workload}_${Tag}.json"
-            cmd /c ".\smalltide.cmd bench --base http://127.0.0.1:7606 --workload $Workload --label $Tag --seed-salt $SeedSalt --temperature 0 --seed 42 --out $json"
-        } else {
-            $json = "results\ab_${Workload}_${Tag}.json"
-            cmd /c ".\smalltide.cmd bench --base http://127.0.0.1:7606 --workload $Workload --label $Tag --seed-salt $SeedSalt --out $json"
-        }
+        $prefix = if ($Runs -gt 0) { "ab7" } elseif ($Greedy) { "ab0" } else { "ab" }
+        $json = "results\${prefix}_${Workload}_${Tag}.json"
+        $extra = ""
+        if ($Greedy) { $extra += " --temperature 0 --seed 42" }
+        if ($Runs -gt 0) { $extra += " --runs $Runs" }
+        if ($Warmup -ge 0) { $extra += " --warmup $Warmup" }
+        cmd /c ".\smalltide.cmd bench --base http://127.0.0.1:7606 --workload $Workload --label $Tag --seed-salt $SeedSalt$extra --out $json"
         "=== $Workload $Tag ($LASTEXITCODE)"
     } finally {
         if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $p.WaitForExit(15000) | Out-Null }
@@ -47,7 +50,7 @@ function Invoke-One([string]$Tag, [string]$Exe) {
     }
 }
 
-$order = if ($First -eq "base") { @("base", "cand") } else { @("cand", "base") }
+$order = if ($Only -ne "both") { @($Only) } elseif ($First -eq "base") { @("base", "cand") } else { @("cand", "base") }
 foreach ($tag in $order) {
     Invoke-One $tag $(if ($tag -eq "base") { $BaseExe } else { $CandExe })
 }

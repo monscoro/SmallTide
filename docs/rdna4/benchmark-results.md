@@ -467,6 +467,43 @@ den positiven Trend (+1,4 % Median, TPOT −1,4 %). Kein Regressionsbeleg
 in irgendeinem Workload; die Suite kann Effekte <5 % weiterhin nicht
 sauber auflösen.
 
+### Statistik-Läufe (7 gepaarte Runs, greedy, 2026-12-20)
+
+Methodik: je Workload 7 gemessene Runs + 1 Warmup je Binary
+(`run_ab.ps1 -Greedy -Runs 7`, Auswertung `bench/rdna4/ab_stats.py`).
+Gepaart über den Run-Index (gleiche Prompts/Seeds). Pro Metrik:
+Median der Paardifferenzen, Vorzeichentest (exakt, binomisch, zweiseitig)
+und exakter Sign-Flip-Permutationstest auf die mittlere Differenz
+(2⁷=128, kleinstmöglicher p-Wert 0,016).
+
+| Workload | Metrik | Median base→cand | Median-Diff | Zeichen +/7 | sign_p | perm_p |
+|---|---|---|---|---|---|---|
+| edit | decode tok/s | 147,2→154,1 (+4,7 %) | +1,7 % | 7/7 | 0,016 | 0,016 |
+| edit | verify ms | 43,0→39,6 (−7,8 %) | −7,8 % | 0/7 | 0,016 | 0,016 |
+| edit | ttft ms | 3123→3158 | +1,1 % | 5/7 | 0,453 | 0,375 |
+| prose | decode tok/s | 62,2→65,1 | +6,5 % | 4/7 | 1,000 | 0,594 |
+| prose | verify ms | 24,1→24,2 | −1,0 % | 3/7 | 1,000 | 0,828 |
+| mario | decode tok/s | 105,0→117,7 | +5,9 % | 4/7 | 1,000 | 0,781 |
+| mario | verify ms | 33,0→32,5 | −4,1 % | 3/7 | 1,000 | 0,375 |
+
+Befund:
+
+- **edit: signifikant.** Alle 7 Paare schneller im Decode *und* alle 7
+  mit kürzerem Verify (keine Überlappung der Ranges: base verify
+  42,6–44,6 ms vs. cand 39,0–40,9 ms). Beide Tests am Signifikanzminimum
+  für n=7. TTFT neutral.
+- **prose/mario: keine signifikante Differenz** (alle p ≥ 0,375),
+  Punktschätzer durchweg zugunsten des Kandidaten, aber
+  Acceptance-Streuung (Ausreißer bis 170 bzw. 154 tok/s) dominiert.
+- **Keine Regression irgendwo**: kein Workload/Metrik-Kollektiv mit
+  signifikant negativem Vorzeichen; gepoolt `verify_ms` 15/21 Paare
+  zugunsten Kandidat (zweiseitig p≈0,08 über alle Workloads).
+
+Damit ist der Suite-Level-Claim „schneller ohne Regression" für edit
+statistisch belegt; für prose/mario bleibt er Punktschätzung ohne
+Signifikanz — konsistent mit den Kernelmessungen (Verify-Pfad profitiert
+von LM-Head/HC-Interleave, Acceptance-Rauschen überdeckt es dort).
+
 ## 5. Verworfene Hypothesen
 
 - „Template-Spezialisierung rows 5–8 ist schneller" — widerlegt (§1).
