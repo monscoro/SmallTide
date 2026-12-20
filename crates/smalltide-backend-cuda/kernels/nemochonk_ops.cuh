@@ -3219,7 +3219,9 @@ __device__ __forceinline__ void nc_moe_mxfp4_body(
     uint32_t N,
     uint32_t top_k,
     uint32_t pair_sub = 0u,
-    uint32_t n_tile_override = 0xFFFFFFFFu
+    uint32_t n_tile_override = 0xFFFFFFFFu,
+    uint16_t* __restrict__ nz_bm16 = nullptr,
+    float sparse_eps = 0.0f
 ) {
     uint32_t wi = SplitW2 ? blockIdx.x / 4u : blockIdx.x;
     uint32_t sub_half = SplitW2 ? (blockIdx.x & 3u) : pair_sub;
@@ -3265,44 +3267,72 @@ __device__ __forceinline__ void nc_moe_mxfp4_body(
             const uint4* wv = reinterpret_cast<const uint4*>(w_base + static_cast<size_t>(out_row) * wrow);
             const uint8_t* sv = s_base + static_cast<size_t>(out_row) * srow;
             uint32_t n_blk = K >> 5;
-            for (uint32_t b = sub; b < n_blk; b += 2u) {
-                uint4 w16 = __ldg(wv + b);
-                float bs = decode_ue8m0(sv[b]);
+            if (sub < n_blk) {
+                uint4 w16 = __ldg(wv + sub);
+                uint8_t s_cur = __ldg(sv + sub);
+                for (uint32_t b = sub; b < n_blk; b += 2u) {
+                    uint32_t bn = b + 2u;
+                    uint4 w16_nxt = (bn < n_blk) ? __ldg(wv + bn) : make_uint4(0u, 0u, 0u, 0u);
+                    uint8_t s_nxt = (bn < n_blk) ? __ldg(sv + bn) : 0u;
+                    float bs = decode_ue8m0(s_cur);
 
-                uint32_t xoff = b << 2;
-                uint4 xa = __ldg(xv + xoff + 0u);
-                uint4 xb = __ldg(xv + xoff + 1u);
-                uint4 xc = __ldg(xv + xoff + 2u);
-                uint4 xd = __ldg(xv + xoff + 3u);
+                    uint32_t xoff = b << 2;
+                    uint4 xa = __ldg(xv + xoff + 0u);
+                    uint4 xb = __ldg(xv + xoff + 1u);
+                    uint4 xc = __ldg(xv + xoff + 2u);
+                    uint4 xd = __ldg(xv + xoff + 3u);
 
-                float dot = 0.0f;
-                auto dot8 = [&](uint32_t ww, uint4 xw) {
-                    float4 ev, od;
-                    e2m1x8(ww, ev, od);
-                    float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&xw.x));
-                    float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&xw.y));
-                    float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&xw.z));
-                    float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&xw.w));
-                    dot = fmaf(ev.x, f0.x, fmaf(od.x, f0.y, dot));
-                    dot = fmaf(ev.y, f1.x, fmaf(od.y, f1.y, dot));
-                    dot = fmaf(ev.z, f2.x, fmaf(od.z, f2.y, dot));
-                    dot = fmaf(ev.w, f3.x, fmaf(od.w, f3.y, dot));
-                };
-                dot8(w16.x, xa);
-                dot8(w16.y, xb);
-                dot8(w16.z, xc);
-                dot8(w16.w, xd);
-                acc = fmaf(dot, bs, acc);
+                    float dot = 0.0f;
+                    auto dot8 = [&](uint32_t ww, uint4 xw) {
+                        uint32_t h0, h1, h2, h3;
+                        nc_e2m1x8_to_f16x2_unscaled(ww, h0, h1, h2, h3);
+                        float2 w0 = __half22float2(*reinterpret_cast<const half2*>(&h0));
+                        float2 w1 = __half22float2(*reinterpret_cast<const half2*>(&h1));
+                        float2 w2 = __half22float2(*reinterpret_cast<const half2*>(&h2));
+                        float2 w3 = __half22float2(*reinterpret_cast<const half2*>(&h3));
+                        float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&xw.x));
+                        float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&xw.y));
+                        float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&xw.z));
+                        float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&xw.w));
+                        dot = fmaf(w0.x, f0.x, fmaf(w0.y, f0.y, dot));
+                        dot = fmaf(w1.x, f1.x, fmaf(w1.y, f1.y, dot));
+                        dot = fmaf(w2.x, f2.x, fmaf(w2.y, f2.y, dot));
+                        dot = fmaf(w3.x, f3.x, fmaf(w3.y, f3.y, dot));
+                    };
+                    dot8(w16.x, xa);
+                    dot8(w16.y, xb);
+                    dot8(w16.z, xc);
+                    dot8(w16.w, xd);
+                    acc = fmaf(dot, bs, acc);
+                    w16 = w16_nxt;
+                    s_cur = s_nxt;
+                }
             }
         }
         acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+        float out_v = 0.0f;
         if (sub == 0u && out_row < N) {
             if constexpr (IS_W1) {
+                out_v = nc_clamped_relu2(acc, 16.0f);
+                if (out_v <= sparse_eps) out_v = 0.0f;
                 __half* dst = reinterpret_cast<__half*>(out_ptr);
-                dst[static_cast<size_t>(q0) * N + out_row] = __float2half_rn(nc_clamped_relu2(acc, 16.0f));
+                dst[static_cast<size_t>(q0) * N + out_row] = __float2half_rn(out_v);
             } else {
                 float* dst = reinterpret_cast<float*>(out_ptr);
                 dst[static_cast<size_t>(q0) * N + out_row] = acc;
+            }
+        }
+        if constexpr (IS_W1) {
+            if (nz_bm16 != nullptr && np_all <= 4u && N == 4096u) {
+                uint32_t b32 = __ballot_sync(0xFFFFFFFFu, sub == 0u && out_row < N && out_v > sparse_eps);
+                if (lane == 0u) {
+                    uint16_t m16 = 0u;
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        m16 |= static_cast<uint16_t>(((b32 >> (j * 2u)) & 1u) << j);
+                    }
+                    nz_bm16[static_cast<size_t>(wi) * 256u + blockIdx.y * 4u + wid] = m16;
+                }
             }
         }
         return;
@@ -3382,28 +3412,52 @@ __device__ __forceinline__ void nc_moe_mxfp4_body(
     }
 
     uint32_t m0 = t4 * 2u, m1 = m0 + 1u, m2 = 8u + m0, m3 = m2 + 1u;
-    auto write_elem = [&](uint32_t m_idx, uint32_t out_n, float val) {
+    auto write_elem = [&](uint32_t m_idx, uint32_t out_n, float val) -> float {
         size_t dst_idx = static_cast<size_t>(s_pairs[m_idx]) * N + out_n;
         if constexpr (IS_W1) {
-            reinterpret_cast<__half*>(out_ptr)[dst_idx] = __float2half_rn(nc_clamped_relu2(val, 16.0f));
+            float v = nc_clamped_relu2(val, 16.0f);
+            if (v <= sparse_eps) v = 0.0f;
+            reinterpret_cast<__half*>(out_ptr)[dst_idx] = __float2half_rn(v);
+            return v;
         } else {
             reinterpret_cast<float*>(out_ptr)[dst_idx] = val;
+            return val;
         }
     };
+    float v_lo0 = 0.0f, v_lo1 = 0.0f, v_hi0 = 0.0f, v_hi1 = 0.0f;
     if (blo) {
-        if (m0 < np) write_elem(m0, nl, c.v[0]);
-        if (m1 < np) write_elem(m1, nl, c.v[1]);
+        if (m0 < np) v_lo0 = write_elem(m0, nl, c.v[0]);
+        if (m1 < np) v_lo1 = write_elem(m1, nl, c.v[1]);
         if (!skip_hi) {
             if (m2 < np) write_elem(m2, nl, c.v[4]);
             if (m3 < np) write_elem(m3, nl, c.v[5]);
         }
     }
     if (bhi) {
-        if (m0 < np) write_elem(m0, nh, c.v[2]);
-        if (m1 < np) write_elem(m1, nh, c.v[3]);
+        if (m0 < np) v_hi0 = write_elem(m0, nh, c.v[2]);
+        if (m1 < np) v_hi1 = write_elem(m1, nh, c.v[3]);
         if (!skip_hi) {
             if (m2 < np) write_elem(m2, nh, c.v[6]);
             if (m3 < np) write_elem(m3, nh, c.v[7]);
+        }
+    }
+    if constexpr (IS_W1) {
+        if (nz_bm16 != nullptr && np_all <= 4u && N == 4096u) {
+            uint32_t act_lo = (blo && ((m0 < np && v_lo0 > sparse_eps) || (m1 < np && v_lo1 > sparse_eps))) ? 1u : 0u;
+            uint32_t act_hi = (bhi && ((m0 < np && v_hi0 > sparse_eps) || (m1 < np && v_hi1 > sparse_eps))) ? 1u : 0u;
+            act_lo |= __shfl_xor_sync(0xFFFFFFFFu, act_lo, 1);
+            act_hi |= __shfl_xor_sync(0xFFFFFFFFu, act_hi, 1);
+            uint32_t b_lo = __ballot_sync(0xFFFFFFFFu, t4 == 0u && act_lo != 0u);
+            uint32_t b_hi = __ballot_sync(0xFFFFFFFFu, t4 == 0u && act_hi != 0u);
+            if (lane == 0u) {
+                uint16_t m16 = 0u;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    m16 |= static_cast<uint16_t>(((b_lo >> (j * 4u)) & 1u) << j);
+                    m16 |= static_cast<uint16_t>(((b_hi >> (j * 4u)) & 1u) << (8u + j));
+                }
+                nz_bm16[static_cast<size_t>(wi) * 256u + blockIdx.y * 4u + wid] = m16;
+            }
         }
     }
 }
@@ -3422,6 +3476,25 @@ extern "C" __global__ void smalltide_nemochonk_moe_w1_mxfp4_grouped(
 ) {
     st_pdl_wait();
     nc_moe_mxfp4_body<true>(mid16, x16, pool, work, pairs, slab_stride, hidden, inter, top_k);
+}
+
+// Bitmask-emitting W1 (`np_all <= 4`, `inter == 4096`): writes 512B active-neuron bitmask per work item
+// so all 12 Y-blocks of W2 skip zero neurons BEFORE scanning `mid16`! Supports 2-tier `sparse_eps`.
+extern "C" __global__ void smalltide_nemochonk_moe_w1_mxfp4_grouped_bm(
+    __half* __restrict__ mid16,
+    const __half* __restrict__ x16,
+    const uint8_t* __restrict__ pool,
+    const uint32_t* __restrict__ work,
+    const uint32_t* __restrict__ pairs,
+    uint16_t* __restrict__ nz_bm16,
+    uint64_t slab_stride,
+    uint32_t hidden,
+    uint32_t inter,
+    uint32_t top_k,
+    float sparse_eps
+) {
+    st_pdl_wait();
+    nc_moe_mxfp4_body<true>(mid16, x16, pool, work, pairs, slab_stride, hidden, inter, top_k, 0u, 0xFFFFFFFFu, nz_bm16, sparse_eps);
 }
 
 // 32-pair prefill grouper (`rows >= 128`): groups up to 32 pairs per expert work item so W1 loads
@@ -3930,7 +4003,8 @@ __device__ __forceinline__ void nc_moe_w2_neuron_major_sparse(
     uint32_t np,
     uint32_t hidden,
     uint32_t inter,
-    uint32_t tile_col0_override = 0xFFFFFFFFu
+    uint32_t tile_col0_override = 0xFFFFFFFFu,
+    const uint16_t* __restrict__ nz_bm16_wi = nullptr
 ) {
     uint32_t tid = threadIdx.x;
     uint32_t wid = tid >> 5;
@@ -3980,7 +4054,9 @@ __device__ __forceinline__ void nc_moe_w2_neuron_major_sparse(
             uint32_t chunk_len = min(4096u, inter - k_chunk);
             uint32_t k_rel = tid * 16u;
             uint32_t mask16 = 0u;
-            if (k_rel < chunk_len) {
+            if (nz_bm16_wi != nullptr && np <= 4u && inter == 4096u && k_chunk == 0u) {
+                mask16 = static_cast<uint32_t>(__ldg(nz_bm16_wi + tid));
+            } else if (k_rel < chunk_len) {
                 uint32_t k_abs = k_chunk + k_rel;
                 #pragma unroll
                 for (uint32_t u = 0u; u < 2u; ++u) {
@@ -4247,6 +4323,38 @@ extern "C" __global__ void smalltide_nemochonk_moe_w2_mxfp4_grouped(
     if (hdr->_reserved[0] == 1u) {
         uint32_t p0 = work[wi * 4u + 1u];
         nc_moe_w2_neuron_major_sparse(tmp, mid16, slab, hdr, pairs + p0, np, hidden, inter);
+        return;
+    }
+    nc_moe_mxfp4_body<false>(tmp, mid16, pool, work, pairs, slab_stride, inter, hidden, top_k);
+}
+
+// Bitmask-consuming W2 (`np <= 4`, `inter == 4096`): reads pre-built 512B bitmask from W1
+// instead of redundantly scanning 8-32 KB of `mid16` across all 12 Y-blocks!
+extern "C" __global__ void smalltide_nemochonk_moe_w2_mxfp4_grouped_bm(
+    float* __restrict__ tmp,
+    const __half* __restrict__ mid16,
+    const uint8_t* __restrict__ pool,
+    const uint32_t* __restrict__ work,
+    const uint32_t* __restrict__ pairs,
+    const uint16_t* __restrict__ nz_bm16,
+    uint64_t slab_stride,
+    uint32_t hidden,
+    uint32_t inter,
+    uint32_t top_k
+) {
+    st_pdl_wait();
+    uint32_t wi = blockIdx.x;
+    uint32_t np = work[wi * 4u + 2u];
+    if (np == 0u) return;
+    uint32_t slot = work[wi * 4u + 0u];
+    const uint8_t* slab = pool + static_cast<size_t>(slot) * slab_stride;
+    const ExpertSlabHeaderGpu* hdr = reinterpret_cast<const ExpertSlabHeaderGpu*>(slab);
+    if (hdr->_reserved[0] == 1u) {
+        uint32_t p0 = work[wi * 4u + 1u];
+        const uint16_t* bm_wi = (nz_bm16 != nullptr && np <= 4u && inter == 4096u)
+            ? (nz_bm16 + static_cast<size_t>(wi) * 256u)
+            : nullptr;
+        nc_moe_w2_neuron_major_sparse(tmp, mid16, slab, hdr, pairs + p0, np, hidden, inter, 0xFFFFFFFFu, bm_wi);
         return;
     }
     nc_moe_mxfp4_body<false>(tmp, mid16, pool, work, pairs, slab_stride, inter, hidden, top_k);

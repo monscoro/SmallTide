@@ -375,7 +375,8 @@ extern "C" __global__ void smalltide_f32_to_fp8_rows(
 
 // Grid: (ceil(n_rows / tn), ceil(m_rows / tr)), Block: GS_THREADS (512), Shared: 2 * (tr * 64 + tn * 64) bytes.
 // Requires `sm_89+`, `k_cols % 32 == 0`, `1 <= tr <= GS_MAX_ROWS`, `tn` multiple of 32 up to `GS_MAX_OUTS`.
-extern "C" __global__ void smalltide_gemm_fp8_e4m3_staged(
+template <bool W_NEURON_MAJOR>
+__device__ __forceinline__ void gemm_fp8_e4m3_staged_body(
     float* __restrict__ y,
     const uint8_t* __restrict__ x8,
     const float* __restrict__ x_scales,
@@ -391,7 +392,8 @@ extern "C" __global__ void smalltide_gemm_fp8_e4m3_staged(
     extern __shared__ __align__(16) uint8_t gsm[];
     const uint32_t GB = GS_SPS * 32u; // 64 B/row/stage (64 FP8) in global memory
     const uint32_t RB = GB + 16u;     // 80 B/row/stage (20 banks) in SMEM -> 16B aligned & 0 bank conflicts!
-    const uint32_t STAGE = (tr + tn) * RB;
+    const uint32_t SB_STRIDE = tn + 16u; // for W_NEURON_MAJOR: [64][tn+16] (16B aligned)
+    const uint32_t STAGE = W_NEURON_MAJOR ? (tr * RB + GB * SB_STRIDE) : ((tr + tn) * RB);
     const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     const uint32_t wr = warp / GS_WN, wn = warp % GS_WN;
     const uint32_t m0 = blockIdx.y * tr, n0 = blockIdx.x * tn;
@@ -399,7 +401,7 @@ extern "C" __global__ void smalltide_gemm_fp8_e4m3_staged(
     const bool active = wr * 16u * GS_TR < rows_blk && wn * 8u * GS_TN < outs_blk;
     const uint32_t spans = k_cols >> 5, stages = (spans + GS_SPS - 1u) / GS_SPS;
     const uint8_t* xa = x8 + static_cast<size_t>(m0) * k_cols;
-    const uint8_t* wb = w + static_cast<size_t>(n0) * k_cols;
+    const uint8_t* wb = W_NEURON_MAJOR ? (w + n0) : (w + static_cast<size_t>(n0) * k_cols);
     const size_t row_bytes = static_cast<size_t>(k_cols);
 
     auto stage = [&](uint32_t q) {
@@ -416,13 +418,26 @@ extern "C" __global__ void smalltide_gemm_fp8_e4m3_staged(
                 );
             }
         }
-        for (uint32_t u = tid; u < 2u * GS_SPS * outs_blk; u += GS_THREADS) {
-            uint32_t out = u / (2u * GS_SPS), part = u % (2u * GS_SPS);
-            if (part < units) {
+        if constexpr (W_NEURON_MAJOR) {
+            const uint32_t k_cnt = nsp_q * 32u;
+            const uint32_t n_u16 = outs_blk >> 4;
+            const size_t k_base = static_cast<size_t>(q) * GB;
+            for (uint32_t u = tid; u < k_cnt * n_u16; u += GS_THREADS) {
+                uint32_t kk = u / n_u16, c16 = u % n_u16;
                 st_cp_async16(
-                    sb + out * RB + part * 16u,
-                    wb + out * row_bytes + static_cast<size_t>(q) * GB + part * 16u
+                    sb + kk * SB_STRIDE + c16 * 16u,
+                    wb + (k_base + kk) * static_cast<size_t>(n_rows) + c16 * 16u
                 );
+            }
+        } else {
+            for (uint32_t u = tid; u < 2u * GS_SPS * outs_blk; u += GS_THREADS) {
+                uint32_t out = u / (2u * GS_SPS), part = u % (2u * GS_SPS);
+                if (part < units) {
+                    st_cp_async16(
+                        sb + out * RB + part * 16u,
+                        wb + out * row_bytes + static_cast<size_t>(q) * GB + part * 16u
+                    );
+                }
             }
         }
         st_cp_async_commit();
@@ -451,9 +466,23 @@ extern "C" __global__ void smalltide_gemm_fp8_e4m3_staged(
                 uint32_t b0[GS_TN], b1[GS_TN];
                 #pragma unroll
                 for (uint32_t j = 0u; j < GS_TN; ++j) {
-                    const uint32_t* bp = reinterpret_cast<const uint32_t*>(sb + (wn * 8u * GS_TN + 8u * j + g) * RB + ss * 32u);
-                    b0[j] = bp[t];
-                    b1[j] = bp[4u + t];
+                    if constexpr (W_NEURON_MAJOR) {
+                        const uint32_t out_col = wn * 8u * GS_TN + 8u * j + g;
+                        const uint32_t k0 = ss * 32u + 4u * t;
+                        const uint32_t k1 = k0 + 16u;
+                        b0[j] = static_cast<uint32_t>(sb[(k0 + 0u) * SB_STRIDE + out_col])
+                              | (static_cast<uint32_t>(sb[(k0 + 1u) * SB_STRIDE + out_col]) << 8)
+                              | (static_cast<uint32_t>(sb[(k0 + 2u) * SB_STRIDE + out_col]) << 16)
+                              | (static_cast<uint32_t>(sb[(k0 + 3u) * SB_STRIDE + out_col]) << 24);
+                        b1[j] = static_cast<uint32_t>(sb[(k1 + 0u) * SB_STRIDE + out_col])
+                              | (static_cast<uint32_t>(sb[(k1 + 1u) * SB_STRIDE + out_col]) << 8)
+                              | (static_cast<uint32_t>(sb[(k1 + 2u) * SB_STRIDE + out_col]) << 16)
+                              | (static_cast<uint32_t>(sb[(k1 + 3u) * SB_STRIDE + out_col]) << 24);
+                    } else {
+                        const uint32_t* bp = reinterpret_cast<const uint32_t*>(sb + (wn * 8u * GS_TN + 8u * j + g) * RB + ss * 32u);
+                        b0[j] = bp[t];
+                        b1[j] = bp[4u + t];
+                    }
                 }
                 #pragma unroll
                 for (uint32_t r = 0u; r < GS_TR; ++r) {
@@ -506,6 +535,37 @@ extern "C" __global__ void smalltide_gemm_fp8_e4m3_staged(
         }
     }
 #endif
+}
+
+extern "C" __global__ void smalltide_gemm_fp8_e4m3_staged(
+    float* __restrict__ y,
+    const uint8_t* __restrict__ x8,
+    const float* __restrict__ x_scales,
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ row_scales,
+    uint32_t m_rows,
+    uint32_t n_rows,
+    uint32_t k_cols,
+    uint32_t tr,
+    uint32_t tn
+) {
+    gemm_fp8_e4m3_staged_body<false>(y, x8, x_scales, w, row_scales, m_rows, n_rows, k_cols, tr, tn);
+}
+
+// Neuron-major (`W_T[k_cols, n_rows]`) native FP8 E4M3 Tensor Core prefill GEMM (`sm_89+`).
+extern "C" __global__ void smalltide_gemm_fp8_e4m3_nt_staged(
+    float* __restrict__ y,
+    const uint8_t* __restrict__ x8,
+    const float* __restrict__ x_scales,
+    const uint8_t* __restrict__ w_t,
+    const float* __restrict__ row_scales,
+    uint32_t m_rows,
+    uint32_t n_rows,
+    uint32_t k_cols,
+    uint32_t tr,
+    uint32_t tn
+) {
+    gemm_fp8_e4m3_staged_body<true>(y, x8, x_scales, w_t, row_scales, m_rows, n_rows, k_cols, tr, tn);
 }
 
 // ---------------------------------------------------------------------------

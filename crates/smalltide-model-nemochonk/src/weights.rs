@@ -38,6 +38,15 @@ pub enum NemoChonkLinearWeight {
         n_rows: usize,
         k_cols: usize,
     },
+    /// Neuron-major (transposed `[k_cols, n_rows]`) FP8 E4M3FN with per-output-row `scales[n_rows]`.
+    /// Zero extra VRAM vs `Fp8`; enables active-neuron zero-skipping on decode (`rows <= 8`) and
+    /// coalesced `W_T` Tensor Core GEMM on prefill (`rows > 8`).
+    Fp8Nm {
+        w: DeviceBuf,
+        scales: DeviceBuf,
+        n_rows: usize,
+        k_cols: usize,
+    },
     Bf16 {
         w: DeviceBuf,
         n_rows: usize,
@@ -52,9 +61,15 @@ pub enum NemoChonkLinearWeight {
 
 impl NemoChonkLinearWeight {
     #[inline]
+    pub fn is_neuron_major(&self) -> bool {
+        matches!(*self, Self::Fp8Nm { .. })
+    }
+
+    #[inline]
     pub fn dims(&self) -> (usize, usize) {
         match *self {
             Self::Fp8 { n_rows, k_cols, .. }
+            | Self::Fp8Nm { n_rows, k_cols, .. }
             | Self::Bf16 { n_rows, k_cols, .. }
             | Self::F32 { n_rows, k_cols, .. } => (n_rows, k_cols),
         }
@@ -73,7 +88,9 @@ impl NemoChonkLinearWeight {
     #[inline]
     pub fn vram_bytes(&self) -> usize {
         match *self {
-            Self::Fp8 { n_rows, k_cols, .. } => n_rows * k_cols + n_rows * 4,
+            Self::Fp8 { n_rows, k_cols, .. } | Self::Fp8Nm { n_rows, k_cols, .. } => {
+                n_rows * k_cols + n_rows * 4
+            }
             Self::Bf16 { n_rows, k_cols, .. } => n_rows * k_cols * 2,
             Self::F32 { n_rows, k_cols, .. } => n_rows * k_cols * 4,
         }
@@ -91,6 +108,9 @@ impl NemoChonkLinearWeight {
                 k_cols,
                 is_bf16: false,
             },
+            Self::Fp8Nm { .. } => {
+                panic!("Fp8Nm (neuron-major) cannot be packed into row-major GemvSegment; use matmul_rows_sparse / matmul_rows")
+            }
             Self::Bf16 { w, n_rows, k_cols } => GemvSegment {
                 w,
                 row_scales: None,
@@ -124,6 +144,9 @@ impl NemoChonkLinearWeight {
                     n_rows: n,
                     k_cols,
                 }
+            }
+            Self::Fp8Nm { .. } => {
+                panic!("slice_first_rows is not supported on Fp8Nm")
             }
             Self::Bf16 { w, n_rows, k_cols } => {
                 let n = n_sub.min(n_rows);
@@ -161,6 +184,9 @@ impl NemoChonkLinearWeight {
                 } else {
                     backend.gemm_fp8_rows(y, x, w, scales, rows, n_rows, k_cols, stream)
                 }
+            }
+            Self::Fp8Nm { w, scales, n_rows, k_cols } => {
+                backend.gemm_fp8_nt_rows(y, x, w, scales, rows, n_rows, k_cols, stream)
             }
             Self::Bf16 { w, n_rows, k_cols } => {
                 if rows == 1 {
@@ -202,9 +228,53 @@ impl NemoChonkLinearWeight {
         }
     }
 
+    /// Fused `matmul_rows` + `clamped_relu2` + pre-built active-neuron index for downstream `Fp8Nm` W2.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_rows_clamped_relu2_idx<B: ComputeBackend>(
+        &self,
+        backend: &B,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        nz_meta: DeviceBuf,
+        next_nz_meta: Option<DeviceBuf>,
+        zero_y: Option<DeviceBuf>,
+        zero_n: usize,
+        rows: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        match *self {
+            Self::Fp8 { w, scales, n_rows, k_cols } if (1..=8).contains(&rows) => {
+                backend.gemm_fp8_rows_decode_relu2_idx(
+                    y, x, w, scales, nz_meta, next_nz_meta, zero_y, zero_n, rows, n_rows, k_cols, clamp_scale, stream,
+                )
+            }
+            _ => self.matmul_rows_clamped_relu2(backend, y, x, rows, clamp_scale, stream),
+        }
+    }
+
+    /// Sparse neuron-major W2 decode (`1 <= rows <= 8`, skipping zero neurons via `nz_meta`);
+    /// falls back cleanly to dense `matmul_rows` for prefill (`rows > 8`) or non-`Fp8Nm` weights.
+    pub fn matmul_rows_sparse<B: ComputeBackend>(
+        &self,
+        backend: &B,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        nz_meta: DeviceBuf,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        match *self {
+            Self::Fp8Nm { w, scales, n_rows, k_cols } if (1..=8).contains(&rows) => {
+                backend.gemm_fp8_w2_sparse(y, x, w, scales, nz_meta, rows, n_rows, k_cols, stream)
+            }
+            _ => self.matmul_rows(backend, y, x, rows, stream),
+        }
+    }
+
     fn free<B: ComputeBackend>(&self, backend: &B) {
         match *self {
-            Self::Fp8 { w, scales, .. } => {
+            Self::Fp8 { w, scales, .. } | Self::Fp8Nm { w, scales, .. } => {
                 let _ = backend.free_device(w);
                 let _ = backend.free_device(scales);
             }
@@ -642,6 +712,80 @@ impl<'a, B: ComputeBackend> WeightUploader<'a, B> {
         })
     }
 
+    fn load_linear_dense_nm(
+        &mut self,
+        st: &mut ShardedSafetensors,
+        name: &str,
+        exp_n: usize,
+        exp_k: usize,
+        prec: DensePrecision,
+    ) -> Result<NemoChonkLinearWeight> {
+        if prec != DensePrecision::Fp8 || !self.backend.supports_fp8_sparse_w2() || exp_n % 16 != 0 || exp_k % 32 != 0 {
+            return self.load_linear_dense(st, name, exp_n, exp_k, prec);
+        }
+        let (_, _, byte_len, dtype, shape) = st.tensor_meta(name)?;
+        if shape.as_slice() != [exp_n, exp_k] {
+            return Err(SmallTideError::InvalidModel(format!(
+                "tensor '{name}' shape mismatch: expected [{exp_n}, {exp_k}], got {shape:?}"
+            )));
+        }
+        if dtype != "BF16" {
+            return Err(SmallTideError::InvalidModel(format!(
+                "expected BF16 for '{name}', got {dtype}"
+            )));
+        }
+        if self.raw_scratch.len() < byte_len {
+            self.raw_scratch.resize(byte_len, 0);
+        }
+        st.read_tensor_into(name, &mut self.raw_scratch[..byte_len])?;
+        let n_elem = exp_n * exp_k;
+        if self.fp8_scratch.len() < n_elem {
+            self.fp8_scratch.resize(n_elem, 0);
+        }
+        if self.scales_scratch.len() < exp_n {
+            self.scales_scratch.resize(exp_n, 0.0);
+        }
+        quantize_bf16_bytes_to_fp8_rows_par(
+            &self.raw_scratch[..byte_len],
+            exp_n,
+            exp_k,
+            &mut self.fp8_scratch[..n_elem],
+            &mut self.scales_scratch[..exp_n],
+        );
+        // Transpose `[exp_n, exp_k]` -> neuron-major `[exp_k, exp_n]` at load time (zero extra VRAM!).
+        let mut nm_buf = vec![0u8; n_elem];
+        let src_ref = &self.fp8_scratch[..n_elem];
+        let n_threads = std::thread::available_parallelism()
+            .map(|p| p.get().clamp(1, 16))
+            .unwrap_or(4);
+        let k_per_t = exp_k.div_ceil(n_threads).max(1);
+        std::thread::scope(|s| {
+            for (ti, dst_chunk) in nm_buf.chunks_mut(k_per_t * exp_n).enumerate() {
+                let k0 = ti * k_per_t;
+                let k_cnt = dst_chunk.len() / exp_n;
+                s.spawn(move || {
+                    for dk in 0..k_cnt {
+                        let k = k0 + dk;
+                        let dst_row = &mut dst_chunk[dk * exp_n..(dk + 1) * exp_n];
+                        for n in 0..exp_n {
+                            dst_row[n] = src_ref[n * exp_k + k];
+                        }
+                    }
+                });
+            }
+        });
+        let w = self.upload_bytes(&nm_buf)?;
+        let sc = std::mem::take(&mut self.scales_scratch);
+        let scales = self.upload_f32_slice(&sc[..exp_n]);
+        self.scales_scratch = sc;
+        Ok(NemoChonkLinearWeight::Fp8Nm {
+            w,
+            scales: scales?,
+            n_rows: exp_n,
+            k_cols: exp_k,
+        })
+    }
+
     fn load_linear_dense(
         &mut self,
         st: &mut ShardedSafetensors,
@@ -949,7 +1093,7 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
                         h,
                         precision,
                     )?;
-                    let w2 = up.load_linear_dense(
+                    let w2 = up.load_linear_dense_nm(
                         &mut st,
                         &format!("{f_pfx}.ffn.ffn.w2.weight"),
                         h,
@@ -1014,7 +1158,7 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
                         h,
                         precision,
                     )?;
-                    let shared_w2 = up.load_linear_dense(
+                    let shared_w2 = up.load_linear_dense_nm(
                         &mut st,
                         &format!("{m_pfx}.shared_experts.w2.weight"),
                         h,
@@ -1102,7 +1246,7 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
                 h,
                 precision,
             )?;
-            let shared_w2 = up.load_linear_dense(
+            let shared_w2 = up.load_linear_dense_nm(
                 &mut st,
                 &format!("{mpfx}.shared_experts.w2.weight"),
                 h,

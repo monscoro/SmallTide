@@ -2357,6 +2357,68 @@ pub trait ComputeBackend: Send + Sync {
         self.nemochonk_clamped_relu2(y, y, rows * n_rows, clamp_scale, stream)
     }
 
+    /// True if this backend supports neuron-major sparse FP8 W2 (`W_T[k_cols, n_rows]`) decode + prefill.
+    fn supports_fp8_sparse_w2(&self) -> bool {
+        false
+    }
+
+    /// Fused FP8 decode W1 (`1 <= rows <= 8`) + `clamped_relu2` + pre-built active-neuron index
+    /// (`nz_meta[0] = nnz`, `nz_meta[1..1+nnz] = active_k`) for downstream `gemm_fp8_w2_sparse`.
+    /// Also resets `next_nz_meta[0] = 0` (ping-pong) and zeroes `zero_y[0..rows * zero_n]` in parallel.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_rows_decode_relu2_idx(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        _nz_meta: DeviceBuf,
+        _next_nz_meta: Option<DeviceBuf>,
+        _zero_y: Option<DeviceBuf>,
+        _zero_n: usize,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        self.gemm_fp8_rows_decode_relu2(y, x, w_fp8, row_scales, rows, n_rows, k_cols, clamp_scale, stream)
+    }
+
+    /// Neuron-major sparse FP8 W2 decode (`W_T[k_cols, n_rows]`, `1 <= rows <= 8`): skips zero neurons
+    /// using `nz_meta` BEFORE touching `x` or `W_T` in VRAM.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_w2_sparse(
+        &self,
+        _y: DeviceBuf,
+        _x: DeviceBuf,
+        _w_fp8_nm: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _nz_meta: DeviceBuf,
+        _rows: usize,
+        _n_rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("gemm_fp8_w2_sparse".into()))
+    }
+
+    /// Neuron-major dense FP8 prefill GEMM (`Y[rows, n_rows] = X[rows, k_cols] @ W_T[k_cols, n_rows]`).
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_nt_rows(
+        &self,
+        _y: DeviceBuf,
+        _x: DeviceBuf,
+        _w_fp8_nm: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _rows: usize,
+        _n_rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("gemm_fp8_nt_rows".into()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn nemochonk_gdp_recurrent(
         &self,

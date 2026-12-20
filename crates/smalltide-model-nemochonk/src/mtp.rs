@@ -220,42 +220,22 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
 
     // 5. Shared Expert (`rms_norm(res1) -> w1 -> clamped_relu2 -> w2`) + Routed MXFP4 MoE (`moe_layer_idx = 28`)
     backend.rms_norm(sc.x_ffn, sc.mtp_res, mtp.ffn_norm_w, rows, h, cfg.norm_eps, stream)?;
-    mtp.shared_w1
-        .matmul_rows(backend, sc.ffn_inter, sc.x_ffn, rows, stream)?;
-    backend.nemochonk_clamped_relu2(
-        sc.ffn_inter,
-        sc.ffn_inter,
-        rows * cfg.moe_intermediate_size,
-        cfg.clamp_scale,
-        stream,
-    )?;
-    if pager.all_resident {
-        finish_routed_moe_experts(
+    if rows <= 8 && mtp.shared_w2.is_neuron_major() {
+        backend.zero_f32(sc.mtp_nz_meta, 1, stream)?;
+        mtp.shared_w1.matmul_rows_clamped_relu2_idx(
             backend,
-            cfg,
-            pager,
-            sc,
-            mtp.moe_layer_idx,
-            mtp.routed_norm_w,
-            Some(mtp.router_biases),
+            sc.ffn_inter,
+            sc.x_ffn,
+            sc.mtp_nz_meta,
+            None,
+            Some(sc.u_ffn),
+            h,
             rows,
-            doorbell_step,
-            early_route_recorded,
-            false,
+            cfg.clamp_scale,
             stream,
         )?;
-        matmul_multi_rows(
-            backend,
-            &[
-                (&mtp.shared_w2, sc.ffn_inter, sc.u_ffn),
-                (&mtp.up_proj, sc.moe_z_norm, sc.u_routed),
-            ],
-            rows,
-            stream,
-        )?;
-    } else {
         mtp.shared_w2
-            .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+            .matmul_rows_sparse(backend, sc.u_ffn, sc.ffn_inter, sc.mtp_nz_meta, rows, stream)?;
         finish_routed_moe_experts(
             backend,
             cfg,
@@ -263,7 +243,7 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
             sc,
             mtp.moe_layer_idx,
             mtp.routed_norm_w,
-            if rows > 16 { Some(mtp.router_biases) } else { None },
+            if pager.all_resident || rows > 16 { Some(mtp.router_biases) } else { None },
             rows,
             doorbell_step,
             early_route_recorded,
@@ -272,6 +252,67 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
         )?;
         mtp.up_proj
             .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+    } else {
+        mtp.shared_w1
+            .matmul_rows(backend, sc.ffn_inter, sc.x_ffn, rows, stream)?;
+        backend.nemochonk_clamped_relu2(
+            sc.ffn_inter,
+            sc.ffn_inter,
+            rows * cfg.moe_intermediate_size,
+            cfg.clamp_scale,
+            stream,
+        )?;
+        if pager.all_resident {
+            finish_routed_moe_experts(
+                backend,
+                cfg,
+                pager,
+                sc,
+                mtp.moe_layer_idx,
+                mtp.routed_norm_w,
+                Some(mtp.router_biases),
+                rows,
+                doorbell_step,
+                early_route_recorded,
+                false,
+                stream,
+            )?;
+            if mtp.shared_w2.is_neuron_major() {
+                mtp.shared_w2
+                    .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+                mtp.up_proj
+                    .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+            } else {
+                matmul_multi_rows(
+                    backend,
+                    &[
+                        (&mtp.shared_w2, sc.ffn_inter, sc.u_ffn),
+                        (&mtp.up_proj, sc.moe_z_norm, sc.u_routed),
+                    ],
+                    rows,
+                    stream,
+                )?;
+            }
+        } else {
+            mtp.shared_w2
+                .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+            finish_routed_moe_experts(
+                backend,
+                cfg,
+                pager,
+                sc,
+                mtp.moe_layer_idx,
+                mtp.routed_norm_w,
+                if rows > 16 { Some(mtp.router_biases) } else { None },
+                rows,
+                doorbell_step,
+                early_route_recorded,
+                false,
+                stream,
+            )?;
+            mtp.up_proj
+                .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+        }
     }
 
     // `res2 = res1 + u_shared + u_routed` -> `h_out = rms_norm(res2, mtp_norm.weight)`

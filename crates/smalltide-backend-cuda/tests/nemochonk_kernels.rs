@@ -2738,3 +2738,179 @@ fn nemochonk_wave5_decode_wmma_and_pdl() {
 
     b.destroy_stream(stream).unwrap();
 }
+
+#[test]
+fn nemochonk_wave6_sparse_w2_and_bitmask() {
+    let b = CudaBackend::new(0).expect("CUDA backend");
+    let stream = b.create_stream(QueueKind::Compute).unwrap();
+    assert!(b.supports_fp8_sparse_w2(), "sm_120 must support fp8 sparse w2");
+
+    // 1. Parity: w1_relu2_idx -> w2_sparse (rows=1, 4, 8) vs dense w1_relu2 -> w2_dense, plus ping-pong slot reset!
+    {
+        let h = 3072usize;
+        let inter = 4096usize;
+        let w1_fp8: Vec<u8> = (0..inter * h)
+            .map(|i| {
+                // Make ~85% of neurons negative-biased so ReLU2 produces realistic ~80-90% sparsity!
+                let n = i / h;
+                let bias = if n % 7 == 0 { 0.08f32 } else { -0.10f32 };
+                let v = ((((i * 17 + 7) % 101) as f32 - 50.0) * 0.01) + bias;
+                smalltide_io::quant::f32_to_fp8_e4m3fn(v)
+            })
+            .collect();
+        let s1_h: Vec<f32> = (0..inter).map(|n| 0.03 + ((n * 11 % 19) as f32) * 0.002).collect();
+        let w2_nk: Vec<u8> = (0..h * inter)
+            .map(|i| smalltide_io::quant::f32_to_fp8_e4m3fn((((i * 23 + 3) % 97) as f32 - 48.0) * 0.05))
+            .collect();
+        let mut w2_kn = vec![0u8; inter * h];
+        for n in 0..h {
+            for k in 0..inter {
+                w2_kn[k * h + n] = w2_nk[n * inter + k];
+            }
+        }
+        let s2_h: Vec<f32> = (0..h).map(|n| 0.02 + ((n * 7 % 17) as f32) * 0.003).collect();
+
+        let d_w1 = b.alloc_device(w1_fp8.len()).unwrap();
+        let d_s1 = b.alloc_device(s1_h.len() * 4).unwrap();
+        let d_w2_nk = b.alloc_device(w2_nk.len()).unwrap();
+        let d_w2_kn = b.alloc_device(w2_kn.len()).unwrap();
+        let d_s2 = b.alloc_device(s2_h.len() * 4).unwrap();
+        let d_nz0 = b.alloc_device((1 + inter) * 4).unwrap();
+        let d_nz1 = b.alloc_device((1 + inter) * 4).unwrap();
+        upload(&b, d_w1, &w1_fp8, stream);
+        upload_f32(&b, d_s1, &s1_h, stream);
+        upload(&b, d_w2_nk, &w2_nk, stream);
+        upload(&b, d_w2_kn, &w2_kn, stream);
+        upload_f32(&b, d_s2, &s2_h, stream);
+        b.zero_f32(d_nz0, 1, stream).unwrap();
+        b.zero_f32(d_nz1, 1, stream).unwrap();
+
+        for (step_idx, &rows) in [1usize, 4, 8, 4].iter().enumerate() {
+            let x_h: Vec<f32> = (0..rows * h).map(|i| 0.25 + (((i * 29 + step_idx * 13) % 89) as f32 - 44.0) * 0.01).collect();
+            let d_x = b.alloc_device(x_h.len() * 4).unwrap();
+            let d_mid_ref = b.alloc_device(rows * inter * 4).unwrap();
+            let d_mid_sp = b.alloc_device(rows * inter * 4).unwrap();
+            let d_y_ref = b.alloc_device(rows * h * 4).unwrap();
+            let d_y_sp = b.alloc_device(rows * h * 4).unwrap();
+            upload_f32(&b, d_x, &x_h, stream);
+
+            // Reference dense: w1 -> relu2 -> w2 (row-major)
+            if rows == 1 {
+                b.gemv_fp8(d_mid_ref, d_x, d_w1, d_s1, inter, h, stream).unwrap();
+                b.nemochonk_clamped_relu2(d_mid_ref, d_mid_ref, inter, 16.0, stream).unwrap();
+                b.gemv_fp8(d_y_ref, d_mid_ref, d_w2_nk, d_s2, h, inter, stream).unwrap();
+            } else {
+                b.gemm_fp8_rows_decode_relu2(d_mid_ref, d_x, d_w1, d_s1, rows, inter, h, 16.0, stream).unwrap();
+                b.gemm_fp8_rows_decode(d_y_ref, d_mid_ref, d_w2_nk, d_s2, rows, h, inter, stream).unwrap();
+            }
+
+            // Wave 6 sparse: w1_relu2_idx -> w2_sparse (neuron-major, ping-pong slots!)
+            let (cur_nz, nxt_nz) = if step_idx % 2 == 0 { (d_nz0, d_nz1) } else { (d_nz1, d_nz0) };
+            b.gemm_fp8_rows_decode_relu2_idx(
+                d_mid_sp, d_x, d_w1, d_s1, cur_nz, Some(nxt_nz), Some(d_y_sp), h, rows, inter, h, 16.0, stream,
+            ).unwrap();
+            b.gemm_fp8_w2_sparse(d_y_sp, d_mid_sp, d_w2_kn, d_s2, cur_nz, rows, h, inter, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+
+            let mut nnz_u32 = [0u32; 1];
+            let mut nnz_bytes = [0u8; 4];
+            let p_host = b.alloc_pinned(4).unwrap();
+            b.memcpy_d2h_async(p_host, 0, cur_nz, 0, 4, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            unsafe { nnz_bytes.copy_from_slice(&b.pinned_as_mut_slice(p_host).unwrap()[..4]); }
+            nnz_u32[0] = u32::from_le_bytes(nnz_bytes);
+            b.free_pinned(p_host).unwrap();
+            let sparsity = 100.0 * (1.0 - nnz_u32[0] as f64 / inter as f64);
+            assert!(nnz_u32[0] > 0 && (nnz_u32[0] as usize) < inter, "expected nontrivial sparsity, got nnz={}", nnz_u32[0]);
+
+            let got = download_f32(&b, d_y_sp, rows * h, stream);
+            let exp = download_f32(&b, d_y_ref, rows * h, stream);
+            let (md, cos) = metrics(&format!("wave6_sparse_w2_r{rows}_step{step_idx} (nnz={}/{inter}, {sparsity:.1}% zero)", nnz_u32[0]), &got, &exp);
+            assert!(cos > 0.99999 && md < 0.15, "sparse w2 mismatch at r={rows}: md={md} cos={cos}");
+            for buf in [d_x, d_mid_ref, d_mid_sp, d_y_ref, d_y_sp] { b.free_device(buf).unwrap(); }
+        }
+
+        // 2. Prefill parity: gemm_fp8_nt_rows (W_T[inter, h]) vs gemm_fp8_rows (W[h, inter]) at rows=130!
+        {
+            let pr = 130usize;
+            let px_h: Vec<f32> = (0..pr * inter).map(|i| (((i * 31 + 5) % 97) as f32 - 48.0) * 0.03).collect();
+            let d_px = b.alloc_device(px_h.len() * 4).unwrap();
+            let d_py_ref = b.alloc_device(pr * h * 4).unwrap();
+            let d_py_nt = b.alloc_device(pr * h * 4).unwrap();
+            upload_f32(&b, d_px, &px_h, stream);
+            b.gemm_fp8_rows(d_py_ref, d_px, d_w2_nk, d_s2, pr, h, inter, stream).unwrap();
+            b.gemm_fp8_nt_rows(d_py_nt, d_px, d_w2_kn, d_s2, pr, h, inter, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let got = download_f32(&b, d_py_nt, pr * h, stream);
+            let exp = download_f32(&b, d_py_ref, pr * h, stream);
+            let (md, cos) = metrics("wave6_prefill_fp8_nt_vs_tt(130x3072x4096)", &got, &exp);
+            assert!(md < 1e-4 && cos > 0.999999, "prefill fp8_nt mismatch: md={md} cos={cos}");
+            for buf in [d_px, d_py_ref, d_py_nt] { b.free_device(buf).unwrap(); }
+        }
+
+        // 3. Cold-GDDR7 speed bench: w2_sparse at 85% sparsity vs dense s16k8 (`3072x4096` and `3072x12288`)
+        for &(label, rows, k_inter, keep_pct) in &[
+            ("draft_shared_w2 ", 1usize, 4096usize, 15usize),
+            ("verify_shared_w2", 4usize, 4096usize, 25usize),
+            ("verify_dense_w2 ", 4usize, 12288usize, 25usize),
+        ] {
+            let mat_bytes = h * k_inter;
+            let n_ring = (256usize * 1024 * 1024 / mat_bytes).clamp(4, 24);
+            let ring_nk: Vec<DeviceBuf> = (0..n_ring).map(|_| b.alloc_device(mat_bytes).unwrap()).collect();
+            let ring_kn: Vec<DeviceBuf> = (0..n_ring).map(|_| b.alloc_device(mat_bytes).unwrap()).collect();
+            let d_bx = b.alloc_device(rows * k_inter * 4).unwrap();
+            let d_by = b.alloc_device(rows * h * 4).unwrap();
+            let d_bnz = b.alloc_device((1 + k_inter) * 4).unwrap();
+            b.zero_f32(d_bx, rows * k_inter, stream).unwrap();
+            b.zero_f32(d_by, rows * h, stream).unwrap();
+            let nnz = (k_inter * keep_pct) / 100;
+            let mut nz_h = Vec::with_capacity(1 + k_inter);
+            nz_h.push(nnz as u32);
+            for i in 0..nnz {
+                nz_h.push(((i * 100) / keep_pct).min(k_inter - 1) as u32);
+            }
+            upload(&b, d_bnz, as_bytes(&nz_h), stream);
+            b.sync_stream(stream).unwrap();
+
+            for i in 0..n_ring {
+                if rows == 1 {
+                    b.gemv_fp8(d_by, d_bx, ring_nk[i], d_s2, h, k_inter, stream).unwrap();
+                } else {
+                    b.gemm_fp8_rows_decode(d_by, d_bx, ring_nk[i], d_s2, rows, h, k_inter, stream).unwrap();
+                }
+            }
+            b.sync_stream(stream).unwrap();
+            let t0 = std::time::Instant::now();
+            for i in 0..n_ring {
+                if rows == 1 {
+                    b.gemv_fp8(d_by, d_bx, ring_nk[i], d_s2, h, k_inter, stream).unwrap();
+                } else {
+                    b.gemm_fp8_rows_decode(d_by, d_bx, ring_nk[i], d_s2, rows, h, k_inter, stream).unwrap();
+                }
+            }
+            b.sync_stream(stream).unwrap();
+            let dense_us = t0.elapsed().as_secs_f64() * 1e6 / n_ring as f64;
+
+            for i in 0..n_ring {
+                b.gemm_fp8_w2_sparse(d_by, d_bx, ring_kn[i], d_s2, d_bnz, rows, h, k_inter, stream).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let t1 = std::time::Instant::now();
+            for i in 0..n_ring {
+                b.gemm_fp8_w2_sparse(d_by, d_bx, ring_kn[i], d_s2, d_bnz, rows, h, k_inter, stream).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let sparse_us = t1.elapsed().as_secs_f64() * 1e6 / n_ring as f64;
+            eprintln!(
+                "[wave6-bench] {label} (r={rows}, {h}x{k_inter}, active={keep_pct}%): dense={dense_us:5.1}us -> sparse={sparse_us:5.1}us ({:.2}x faster!)",
+                dense_us / sparse_us
+            );
+            for w in ring_nk.into_iter().chain(ring_kn.into_iter()) { b.free_device(w).unwrap(); }
+            for buf in [d_bx, d_by, d_bnz] { b.free_device(buf).unwrap(); }
+        }
+
+        for buf in [d_w1, d_s1, d_w2_nk, d_w2_kn, d_s2, d_nz0, d_nz1] { b.free_device(buf).unwrap(); }
+    }
+
+    b.destroy_stream(stream).unwrap();
+}

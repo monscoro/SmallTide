@@ -861,6 +861,7 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
         }
     }
 
+    let mut ffn_sparse_idx = 0usize;
     for (bi, bw) in weights.blocks.iter().enumerate() {
         // ---- Step 1: Early Router/Doorbell for non-resident Shortcut MoE (`x_mix`/`x_sc` already computed) ----
         let mut early_route_recorded = false;
@@ -1001,16 +1002,36 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
                     cfg.norm_eps,
                     stream,
                 )?;
-                ffn.w1.matmul_rows_clamped_relu2(
-                    backend,
-                    sc.ffn_inter,
-                    sc.x_ffn,
-                    rows,
-                    cfg.clamp_scale,
-                    stream,
-                )?;
-                ffn.w2
-                    .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+                if rows <= 8 && ffn.w2.is_neuron_major() {
+                    let cur_nz = sc.ffn_nz_meta[ffn_sparse_idx & 1];
+                    let nxt_nz = sc.ffn_nz_meta[(ffn_sparse_idx + 1) & 1];
+                    ffn_sparse_idx += 1;
+                    ffn.w1.matmul_rows_clamped_relu2_idx(
+                        backend,
+                        sc.ffn_inter,
+                        sc.x_ffn,
+                        cur_nz,
+                        Some(nxt_nz),
+                        Some(sc.u_ffn),
+                        h,
+                        rows,
+                        cfg.clamp_scale,
+                        stream,
+                    )?;
+                    ffn.w2
+                        .matmul_rows_sparse(backend, sc.u_ffn, sc.ffn_inter, cur_nz, rows, stream)?;
+                } else {
+                    ffn.w1.matmul_rows_clamped_relu2(
+                        backend,
+                        sc.ffn_inter,
+                        sc.x_ffn,
+                        rows,
+                        cfg.clamp_scale,
+                        stream,
+                    )?;
+                    ffn.w2
+                        .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+                }
                 (sc.u_ffn, None, ffn.conn.write_gamma, ffn.conn.write_w)
             }
             NemoChonkFfnWeights::ShortcutMoe(ref moe) => {
@@ -1028,67 +1049,148 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
                     cfg.norm_eps,
                     stream,
                 )?;
-                moe.shared_w1.matmul_rows_clamped_relu2(
-                    backend,
-                    sc.ffn_inter,
-                    sc.x_ffn,
-                    rows,
-                    cfg.clamp_scale,
-                    stream,
-                )?;
-                if pager.all_resident {
-                    // Resident fast path: in AutoGraph (`parallel_routed`), run routed experts in
-                    // parallel with the mixer + `shared_w1`, then join into ONE fused `shared_w2 + up_proj`!
-                    if parallel_routed {
-                        backend.auto_graph_branch(stream);
-                    }
-                    finish_routed_moe_experts(
+                let sparse_w2 = rows <= 8 && moe.shared_w2.is_neuron_major();
+                if sparse_w2 {
+                    let cur_nz = sc.ffn_nz_meta[ffn_sparse_idx & 1];
+                    let nxt_nz = sc.ffn_nz_meta[(ffn_sparse_idx + 1) & 1];
+                    ffn_sparse_idx += 1;
+                    moe.shared_w1.matmul_rows_clamped_relu2_idx(
                         backend,
-                        cfg,
-                        pager,
-                        sc,
-                        moe.moe_layer_idx,
-                        moe.routed_norm_w,
-                        Some(moe.router_biases),
+                        sc.ffn_inter,
+                        sc.x_ffn,
+                        cur_nz,
+                        Some(nxt_nz),
+                        Some(sc.u_ffn),
+                        h,
                         rows,
-                        doorbell_step,
-                        early_route_recorded,
-                        watch_this,
+                        cfg.clamp_scale,
                         stream,
                     )?;
-                    if parallel_routed {
-                        backend.auto_graph_join(stream);
+                    if pager.all_resident {
+                        // Run sparse `shared_w2` INSIDE the Mixer+Shared branch BEFORE switching to
+                        // the parallel Routed MoE + `up_proj` branch -> BOTH run concurrently!
+                        moe.shared_w2.matmul_rows_sparse(
+                            backend,
+                            sc.u_ffn,
+                            sc.ffn_inter,
+                            cur_nz,
+                            rows,
+                            stream,
+                        )?;
+                        if parallel_routed {
+                            backend.auto_graph_branch(stream);
+                        }
+                        finish_routed_moe_experts(
+                            backend,
+                            cfg,
+                            pager,
+                            sc,
+                            moe.moe_layer_idx,
+                            moe.routed_norm_w,
+                            Some(moe.router_biases),
+                            rows,
+                            doorbell_step,
+                            early_route_recorded,
+                            watch_this,
+                            stream,
+                        )?;
+                        moe.up_proj
+                            .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+                        if parallel_routed {
+                            backend.auto_graph_join(stream);
+                        }
+                    } else {
+                        moe.shared_w2.matmul_rows_sparse(
+                            backend,
+                            sc.u_ffn,
+                            sc.ffn_inter,
+                            cur_nz,
+                            rows,
+                            stream,
+                        )?;
+                        finish_routed_moe_experts(
+                            backend,
+                            cfg,
+                            pager,
+                            sc,
+                            moe.moe_layer_idx,
+                            moe.routed_norm_w,
+                            if rows > 16 { Some(moe.router_biases) } else { None },
+                            rows,
+                            doorbell_step,
+                            early_route_recorded,
+                            watch_this,
+                            stream,
+                        )?;
+                        moe.up_proj
+                            .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
                     }
-                    matmul_multi_rows(
-                        backend,
-                        &[
-                            (&moe.shared_w2, sc.ffn_inter, sc.u_ffn),
-                            (&moe.up_proj, sc.moe_z_norm, sc.u_routed),
-                        ],
-                        rows,
-                        stream,
-                    )?;
                 } else {
-                    // Non-resident offload path: keep `shared_w2` BEFORE waiting on doorbell / PCIe
-                    // rescues so `shared_experts` overlaps with cache-miss transfers/CPU compute!
-                    moe.shared_w2
-                        .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
-                    finish_routed_moe_experts(
+                    moe.shared_w1.matmul_rows_clamped_relu2(
                         backend,
-                        cfg,
-                        pager,
-                        sc,
-                        moe.moe_layer_idx,
-                        moe.routed_norm_w,
-                        if rows > 16 { Some(moe.router_biases) } else { None },
+                        sc.ffn_inter,
+                        sc.x_ffn,
                         rows,
-                        doorbell_step,
-                        early_route_recorded,
-                        watch_this,
+                        cfg.clamp_scale,
                         stream,
                     )?;
-                    moe.up_proj
-                        .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+                    if pager.all_resident {
+                        if parallel_routed {
+                            backend.auto_graph_branch(stream);
+                        }
+                        finish_routed_moe_experts(
+                            backend,
+                            cfg,
+                            pager,
+                            sc,
+                            moe.moe_layer_idx,
+                            moe.routed_norm_w,
+                            Some(moe.router_biases),
+                            rows,
+                            doorbell_step,
+                            early_route_recorded,
+                            watch_this,
+                            stream,
+                        )?;
+                        if parallel_routed {
+                            backend.auto_graph_join(stream);
+                        }
+                        if moe.shared_w2.is_neuron_major() {
+                            moe.shared_w2
+                                .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+                            moe.up_proj
+                                .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+                        } else {
+                            matmul_multi_rows(
+                                backend,
+                                &[
+                                    (&moe.shared_w2, sc.ffn_inter, sc.u_ffn),
+                                    (&moe.up_proj, sc.moe_z_norm, sc.u_routed),
+                                ],
+                                rows,
+                                stream,
+                            )?;
+                        }
+                    } else {
+                        moe.shared_w2
+                            .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+                        finish_routed_moe_experts(
+                            backend,
+                            cfg,
+                            pager,
+                            sc,
+                            moe.moe_layer_idx,
+                            moe.routed_norm_w,
+                            if rows > 16 { Some(moe.router_biases) } else { None },
+                            rows,
+                            doorbell_step,
+                            early_route_recorded,
+                            watch_this,
+                            stream,
+                        )?;
+                        moe.up_proj
+                            .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+                    }
                 }
                 (
                     sc.u_ffn,
@@ -1151,6 +1253,9 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
                 stream,
             )?;
         }
+    }
+    if (ffn_sparse_idx & 1) == 1 {
+        backend.zero_f32(sc.ffn_nz_meta[0], 1, stream)?;
     }
 
     if doorbell_step.is_none() && rows <= 16 && !pager.all_resident {
@@ -1374,6 +1479,7 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
     }
 
     // Track per-lane `dsa_topk` validity for `Shared` DSA blocks (`[max_rows, topk]`: row `b` owns lane `b`!).
+    let mut ffn_sparse_idx = 0usize;
     for (bi, bw) in weights.blocks.iter().enumerate() {
         let mut early_route_recorded = false;
         if let NemoChonkFfnWeights::ShortcutMoe(ref moe) = bw.ffn {
@@ -1644,16 +1750,36 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
                     cfg.norm_eps,
                     stream,
                 )?;
-                ffn.w1.matmul_rows_clamped_relu2(
-                    backend,
-                    sc.ffn_inter,
-                    sc.x_ffn,
-                    rows,
-                    cfg.clamp_scale,
-                    stream,
-                )?;
-                ffn.w2
-                    .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+                if rows <= 8 && ffn.w2.is_neuron_major() {
+                    let cur_nz = sc.ffn_nz_meta[ffn_sparse_idx & 1];
+                    let nxt_nz = sc.ffn_nz_meta[(ffn_sparse_idx + 1) & 1];
+                    ffn_sparse_idx += 1;
+                    ffn.w1.matmul_rows_clamped_relu2_idx(
+                        backend,
+                        sc.ffn_inter,
+                        sc.x_ffn,
+                        cur_nz,
+                        Some(nxt_nz),
+                        Some(sc.u_ffn),
+                        h,
+                        rows,
+                        cfg.clamp_scale,
+                        stream,
+                    )?;
+                    ffn.w2
+                        .matmul_rows_sparse(backend, sc.u_ffn, sc.ffn_inter, cur_nz, rows, stream)?;
+                } else {
+                    ffn.w1.matmul_rows_clamped_relu2(
+                        backend,
+                        sc.ffn_inter,
+                        sc.x_ffn,
+                        rows,
+                        cfg.clamp_scale,
+                        stream,
+                    )?;
+                    ffn.w2
+                        .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+                }
                 (sc.u_ffn, None, ffn.conn.write_gamma, ffn.conn.write_w)
             }
             NemoChonkFfnWeights::ShortcutMoe(ref moe) => {
@@ -1671,41 +1797,25 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
                     cfg.norm_eps,
                     stream,
                 )?;
-                moe.shared_w1.matmul_rows_clamped_relu2(
-                    backend,
-                    sc.ffn_inter,
-                    sc.x_ffn,
-                    rows,
-                    cfg.clamp_scale,
-                    stream,
-                )?;
-                if pager.all_resident {
-                    finish_routed_moe_experts(
+                let sparse_w2 = rows <= 8 && moe.shared_w2.is_neuron_major();
+                if sparse_w2 {
+                    let cur_nz = sc.ffn_nz_meta[ffn_sparse_idx & 1];
+                    let nxt_nz = sc.ffn_nz_meta[(ffn_sparse_idx + 1) & 1];
+                    ffn_sparse_idx += 1;
+                    moe.shared_w1.matmul_rows_clamped_relu2_idx(
                         backend,
-                        cfg,
-                        pager,
-                        sc,
-                        moe.moe_layer_idx,
-                        moe.routed_norm_w,
-                        Some(moe.router_biases),
+                        sc.ffn_inter,
+                        sc.x_ffn,
+                        cur_nz,
+                        Some(nxt_nz),
+                        Some(sc.u_ffn),
+                        h,
                         rows,
-                        doorbell_step,
-                        early_route_recorded,
-                        false,
+                        cfg.clamp_scale,
                         stream,
                     )?;
-                    matmul_multi_rows(
-                        backend,
-                        &[
-                            (&moe.shared_w2, sc.ffn_inter, sc.u_ffn),
-                            (&moe.up_proj, sc.moe_z_norm, sc.u_routed),
-                        ],
-                        rows,
-                        stream,
-                    )?;
-                } else {
                     moe.shared_w2
-                        .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+                        .matmul_rows_sparse(backend, sc.u_ffn, sc.ffn_inter, cur_nz, rows, stream)?;
                     finish_routed_moe_experts(
                         backend,
                         cfg,
@@ -1713,7 +1823,7 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
                         sc,
                         moe.moe_layer_idx,
                         moe.routed_norm_w,
-                        None,
+                        if pager.all_resident { Some(moe.router_biases) } else { None },
                         rows,
                         doorbell_step,
                         early_route_recorded,
@@ -1722,6 +1832,66 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
                     )?;
                     moe.up_proj
                         .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+                } else {
+                    moe.shared_w1.matmul_rows_clamped_relu2(
+                        backend,
+                        sc.ffn_inter,
+                        sc.x_ffn,
+                        rows,
+                        cfg.clamp_scale,
+                        stream,
+                    )?;
+                    if pager.all_resident {
+                        finish_routed_moe_experts(
+                            backend,
+                            cfg,
+                            pager,
+                            sc,
+                            moe.moe_layer_idx,
+                            moe.routed_norm_w,
+                            Some(moe.router_biases),
+                            rows,
+                            doorbell_step,
+                            early_route_recorded,
+                            false,
+                            stream,
+                        )?;
+                        if moe.shared_w2.is_neuron_major() {
+                            moe.shared_w2
+                                .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+                            moe.up_proj
+                                .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+                        } else {
+                            matmul_multi_rows(
+                                backend,
+                                &[
+                                    (&moe.shared_w2, sc.ffn_inter, sc.u_ffn),
+                                    (&moe.up_proj, sc.moe_z_norm, sc.u_routed),
+                                ],
+                                rows,
+                                stream,
+                            )?;
+                        }
+                    } else {
+                        moe.shared_w2
+                            .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+                        finish_routed_moe_experts(
+                            backend,
+                            cfg,
+                            pager,
+                            sc,
+                            moe.moe_layer_idx,
+                            moe.routed_norm_w,
+                            None,
+                            rows,
+                            doorbell_step,
+                            early_route_recorded,
+                            false,
+                            stream,
+                        )?;
+                        moe.up_proj
+                            .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+                    }
                 }
                 (
                     sc.u_ffn,
@@ -1783,6 +1953,9 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
                 stream,
             )?;
         }
+    }
+    if (ffn_sparse_idx & 1) == 1 {
+        backend.zero_f32(sc.ffn_nz_meta[0], 1, stream)?;
     }
 
     if doorbell_step.is_none() && !pager.all_resident {

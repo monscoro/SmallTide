@@ -696,8 +696,10 @@ pub struct NemoChonkScratch<B: ComputeBackend> {
     pub dsa_part_l: DeviceBuf, // [16, n_q_heads, max_splits] f32
     pub dsa_out: DeviceBuf,    // [max_rows, 4096] f32
 
-    // Dense FFN (12288) & Shared Expert (4096) intermediate buffer
-    pub ffn_inter: DeviceBuf,  // [max_rows, 12288] f32
+    // Dense FFN (12288) & Shared Expert (4096) intermediate buffer + sparse W2 active-neuron indices
+    pub ffn_inter: DeviceBuf,       // [max_rows, 12288] f32
+    pub ffn_nz_meta: [DeviceBuf; 2], // 2x [1 + 12288] u32 ping-pong active-neuron lists for trunk
+    pub mtp_nz_meta: DeviceBuf,     // [1 + 4096] u32 active-neuron list for MTP draft/verify
 
     // Latent Shortcut MoE (512 experts, top-10, latent=768, inter=4096)
     pub moe_z_in: DeviceBuf,      // [max_rows, 768] f32
@@ -752,7 +754,8 @@ impl<B: ComputeBackend> NemoChonkScratch<B> {
         let latent = cfg.moe_latent_dim;
         let max_pairs = max_rows * top_k;
         let max_work = max_pairs.min(max_pairs / 16 + 528).max(32);
-        let moe_desc_stride = (max_work * 16 + max_pairs * 4 + 1024).next_multiple_of(256);
+        // Reserve extra 48 * 512 B for decode MoE W1->W2 active-neuron bitmask (`rows <= 4`, `inter == 4096`).
+        let moe_desc_stride = (max_work * 16 + max_pairs * 4 + 48 * 512 + 1024).next_multiple_of(256);
 
         let mut vram = 0usize;
         let mut alloc = |bytes: usize| -> Result<DeviceBuf> {
@@ -797,7 +800,18 @@ impl<B: ComputeBackend> NemoChonkScratch<B> {
         let dsa_part_l = alloc(16 * cfg.n_q_heads * max_splits * 4)?;
         let dsa_out = alloc(max_rows * q_dim * 4)?;
 
-        let ffn_inter = alloc(max_rows * cfg.dense_inter_size.max(cfg.moe_intermediate_size) * 4)?;
+        let max_inter = cfg.dense_inter_size.max(cfg.moe_intermediate_size);
+        let ffn_inter = alloc(max_rows * max_inter * 4)?;
+        let ffn_nz_meta = [alloc((1 + max_inter) * 4)?, alloc((1 + max_inter) * 4)?];
+        let mtp_nz_meta = alloc((1 + cfg.moe_intermediate_size) * 4)?;
+        {
+            let init_stream = backend.create_stream(smalltide_core::backend::QueueKind::Compute)?;
+            backend.zero_f32(ffn_nz_meta[0], 1, init_stream)?;
+            backend.zero_f32(ffn_nz_meta[1], 1, init_stream)?;
+            backend.zero_f32(mtp_nz_meta, 1, init_stream)?;
+            backend.sync_stream(init_stream)?;
+            backend.destroy_stream(init_stream)?;
+        }
 
         let moe_z_in = alloc(max_rows * latent * 4)?;
         let moe_z_norm = alloc(max_rows * latent * 4)?;
@@ -866,6 +880,8 @@ impl<B: ComputeBackend> NemoChonkScratch<B> {
             dsa_part_l,
             dsa_out,
             ffn_inter,
+            ffn_nz_meta,
+            mtp_nz_meta,
             moe_z_in,
             moe_z_norm,
             router_logits,
@@ -941,6 +957,9 @@ impl<B: ComputeBackend> Drop for NemoChonkScratch<B> {
             self.dsa_part_l,
             self.dsa_out,
             self.ffn_inter,
+            self.ffn_nz_meta[0],
+            self.ffn_nz_meta[1],
+            self.mtp_nz_meta,
             self.moe_z_in,
             self.moe_z_norm,
             self.router_logits,
