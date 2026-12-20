@@ -143,7 +143,7 @@ pub fn run_dsa_mqa_single<B: ComputeBackend>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_dsa_mqa_single_inner<B: ComputeBackend>(
+pub(crate) fn run_dsa_mqa_single_inner<B: ComputeBackend>(
     backend: &B,
     cfg: &NemoChonkConfig,
     dsa: &NemoChonkDsaWeights,
@@ -829,6 +829,13 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
 
     backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
     sc.mark_pinned_uploads(stream)?;
+    if is_verify {
+        // Key AutoGraph by GDP ping-pong buffer ID so full-accept pointer swaps hit a second
+        // cached graph instead of patching all 32 `nemochonk_gdp_recurrent_f32` nodes per step!
+        if let Some(g0) = state.gdp.first() {
+            backend.tag_auto_graph(stream, g0.recur.id);
+        }
+    }
     backend.qwen4_repeat_hc(sc.streams, sc.emb_in, rows, cfg.num_residuals, h, stream)?;
 
     // Prime block 0's pre-mixer read (all subsequent reads fuse directly with the preceding wide_write!).
@@ -1135,6 +1142,10 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
                         stream,
                     )?;
                     if pager.all_resident {
+                        // Run dense `shared_w2` INSIDE Branch 1 (Mixer+Shared) BEFORE switching to
+                        // Branch 2 (Routed MoE + `up_proj`) so BOTH overlap 100% inside AutoGraph!
+                        moe.shared_w2
+                            .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
                         if parallel_routed {
                             backend.auto_graph_branch(stream);
                         }
@@ -1152,24 +1163,10 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
                             watch_this,
                             stream,
                         )?;
+                        moe.up_proj
+                            .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
                         if parallel_routed {
                             backend.auto_graph_join(stream);
-                        }
-                        if moe.shared_w2.is_neuron_major() {
-                            moe.shared_w2
-                                .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
-                            moe.up_proj
-                                .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
-                        } else {
-                            matmul_multi_rows(
-                                backend,
-                                &[
-                                    (&moe.shared_w2, sc.ffn_inter, sc.u_ffn),
-                                    (&moe.up_proj, sc.moe_z_norm, sc.u_routed),
-                                ],
-                                rows,
-                                stream,
-                            )?;
                         }
                     } else {
                         moe.shared_w2

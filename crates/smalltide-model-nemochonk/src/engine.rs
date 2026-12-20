@@ -166,7 +166,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         }
 
         let mtp_depth = if cfg.has_mtp && weights.mtp.is_some() {
-            ecfg.mtp_depth.min(3)
+            ecfg.mtp_depth.min(NC_VERIFY_MAX_ROWS - 1)
         } else {
             0
         };
@@ -772,6 +772,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         if chunk.is_empty() {
             return Ok(None);
         }
+        self.flush_pending_mtp_sync_lane(lane)?;
         let ktiming = chunk.len() >= 128
             && std::env::var("SMALLTIDE_PREFILL_KTIMING").is_ok_and(|v| v.trim() != "0");
         if ktiming {
@@ -911,6 +912,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
 
     /// Single-token decode step returning full `[vocab_size]` f32 logits on `lane`.
     pub fn decode_step_lane(&mut self, lane: usize, token: u32) -> Result<Vec<f32>> {
+        self.flush_pending_mtp_sync_lane(lane)?;
         let pos0 = self.lanes[lane].pos;
         let h = self.cfg.hidden_size;
         self.ensure_kv_pages_for(lane, pos0 + 1)?;
@@ -970,6 +972,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
 
     /// Fast GPU-side greedy argmax decode step on `lane` (`4`-byte D2H readback!).
     pub fn decode_step_greedy_lane(&mut self, lane: usize, token: u32) -> Result<u32> {
+        self.flush_pending_mtp_sync_lane(lane)?;
         let pos0 = self.lanes[lane].pos;
         let h = self.cfg.hidden_size;
         self.ensure_kv_pages_for(lane, pos0 + 1)?;
@@ -1053,12 +1056,45 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
             && self.sc.verify.is_some()
             && st.pos > 0
             && st.has_last_trunk_h
-            && st.mtp_pos + 1 == st.pos
+            && st.mtp_pos + st.pending_mtp_tokens.len() + 1 == st.pos
             && st.pos + self.mtp_depth + 1 < st.max_seq
     }
 
-    /// Refreshes MTP KV positions `[pos0 .. pos0 + accepted_drafts)` with exact trunk-teacher-forced
-    /// `verify_trunk_h[0..accepted_drafts]` after speculative verification!
+    /// Flushes any deferred accepted-draft MTP KV refresh on `lane` before a non-speculative step.
+    fn flush_pending_mtp_sync_lane(&mut self, lane: usize) -> Result<()> {
+        let n = self.lanes[lane].pending_mtp_tokens.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let toks = std::mem::take(&mut self.lanes[lane].pending_mtp_tokens);
+        if let Some(ref mtp_w) = self.weights.mtp {
+            let mtp_pos0 = self.lanes[lane].mtp_pos;
+            let h_in = self.lanes[lane]
+                .pending_mtp_h
+                .slice(0, n * self.cfg.hidden_size * 4);
+            nemochonk_mtp_forward_rows(
+                &*self.backend,
+                &self.cfg,
+                &self.weights,
+                mtp_w,
+                &mut self.pager,
+                &mut self.kv_pool,
+                &self.ik_pool,
+                &mut self.lanes[lane],
+                &self.sc,
+                &toks,
+                h_in,
+                self.sc.u_ffn,
+                mtp_pos0,
+                self.compute_stream,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Defers MTP KV refresh for `[pos0 .. pos0 + accepted_drafts)` into `state.pending_mtp_*`
+    /// so it fuses directly with the next step's `draft d = 0` (`accepted_drafts + 1` batched rows),
+    /// eliminating an entire redundant `mtp_layers.0` weight pass per accepted speculative step!
     fn finalize_speculative_verify_lane(
         &mut self,
         lane: usize,
@@ -1081,30 +1117,23 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
             self.compute_stream,
         )?;
 
-        if accepted_drafts > 0 {
-            if let Some(ref mtp_w) = self.weights.mtp {
-                let verify_trunk_h = self.sc.verify.as_ref().unwrap().verify_trunk_h;
-                let h_in = verify_trunk_h.slice(0, accepted_drafts * self.cfg.hidden_size * 4);
-                nemochonk_mtp_forward_rows(
-                    &*self.backend,
-                    &self.cfg,
-                    &self.weights,
-                    mtp_w,
-                    &mut self.pager,
-                    &mut self.kv_pool,
-                    &self.ik_pool,
-                    &mut self.lanes[lane],
-                    &self.sc,
-                    &drafts[..accepted_drafts],
-                    h_in,
-                    self.sc.u_ffn,
-                    pos0,
-                    self.compute_stream,
-                )?;
-            }
+        if accepted_drafts > 0 && self.weights.mtp.is_some() {
+            let verify_trunk_h = self.sc.verify.as_ref().unwrap().verify_trunk_h;
+            let h = self.cfg.hidden_size;
+            self.backend.vec_copy(
+                self.lanes[lane].pending_mtp_h,
+                verify_trunk_h,
+                keep_rows * h,
+                self.compute_stream,
+            )?;
+            self.lanes[lane].pending_mtp_tokens.clear();
+            self.lanes[lane]
+                .pending_mtp_tokens
+                .extend_from_slice(&drafts[..accepted_drafts]);
         } else {
-            self.lanes[lane].mtp_pos = pos0;
+            self.lanes[lane].pending_mtp_tokens.clear();
         }
+        self.lanes[lane].mtp_pos = pos0;
         Ok(())
     }
 
@@ -1321,9 +1350,10 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         self.pager.flush_pending_doorbell(self.compute_stream)?;
 
         let d2h_bytes = (m + 2 * m * FILTER_CAP) * 4;
-        let mut raw = vec![0u8; d2h_bytes];
+        let mut raw_buf = [0u8; NC_VERIFY_MAX_ROWS * (1 + 2 * FILTER_CAP) * 4];
+        let raw = &mut raw_buf[..d2h_bytes];
         self.backend.memcpy_d2h_sync(
-            &mut raw,
+            raw,
             fbuf.slice(d2h_base, d2h_bytes),
             0,
             self.compute_stream,
@@ -1398,6 +1428,10 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
             return Ok(Vec::new());
         }
         assert!(n <= NC_VERIFY_MAX_ROWS, "decode_step_batch supports <= 8 lanes");
+
+        for r in reqs.iter() {
+            self.flush_pending_mtp_sync_lane(r.lane)?;
+        }
 
         let h = self.cfg.hidden_size;
         let mut batch = [(0usize, 0u32); NC_VERIFY_MAX_ROWS];

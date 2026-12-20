@@ -3063,16 +3063,20 @@ impl CudaBackend {
                     | "gemv_multi_wmma_n32_nw1_relu2"
                     | "gemv_multi_f32_few_kw"
                     | "qwen4_gdn_conv1d_silu_f32"
+                    | "nemochonk_wide_read_rmsnorm_f32"
                     | "nemochonk_wide_write_read_rmsnorm_f32"
                     | "nemochonk_wide_write_read_dual_rmsnorm_f32"
                     | "nemochonk_gdp_recurrent_f32"
                     | "nemochonk_gdp_rmsnorm_gated_f32"
+                    | "nemochonk_dsa_kv_store_f32"
+                    | "nemochonk_dsa_mqa_attn_wmma_f32"
                     | "nemochonk_router_topk10_group_512_f32"
                     | "nemochonk_moe_w1_mxfp4_grouped"
                     | "nemochonk_moe_w1_mxfp4_grouped_bm"
                     | "nemochonk_moe_w2_mxfp4_grouped"
                     | "nemochonk_moe_w2_mxfp4_grouped_bm"
                     | "nemochonk_moe_reduce_norm_f32"
+                    | "nemochonk_mtp_input_norm_cat_f32"
             )
         };
         let mut events: Vec<CuEvent> = Vec::new();
@@ -3788,11 +3792,12 @@ impl ComputeBackend for CudaBackend {
         if dst.is_empty() {
             return self.sync_stream(stream);
         }
-        // Single-sync stream-ordered bounce for tiny readbacks (<= 4 KiB: argmax, scalar status).
-        // Larger D2H copies (> 4 KiB, e.g. 131 KiB filtered logits) sync `stream` FIRST so a
-        // queued Copy-Engine D2H waiting on `compute_stream` can never block `copy_stream`'s
-        // concurrent H2D DMAs during mapped-doorbell execution on WDDM.
-        const MAX_INLINE_BOUNCE_BYTES: usize = 4096;
+        // Single-sync stream-ordered bounce for small readbacks (<= 16 KiB: argmax, scalar status,
+        // and multi-row `logits_filter_rows` payloads up to 8 KiB for `m = 4` verify).
+        // Larger D2H copies (> 16 KiB, e.g. 131 KiB+ logits) sync `stream` FIRST so a queued
+        // Copy-Engine D2H waiting on `compute_stream` can never block `copy_stream`'s concurrent
+        // H2D DMAs during mapped-doorbell execution on WDDM.
+        const MAX_INLINE_BOUNCE_BYTES: usize = 16384;
         if dst.len() <= MAX_INLINE_BOUNCE_BYTES {
             self.bind();
             {
@@ -9302,7 +9307,7 @@ impl ComputeBackend for CudaBackend {
             params.top_k as u32,
         );
         let bm_off = (pairs_off_bytes + pairs_bytes).next_multiple_of(64);
-        let use_bm = rows <= 4
+        let use_bm = rows <= 8
             && params.intermediate_size == 4096
             && desc.size_bytes >= bm_off + max_work * 512
             && self.kernels.nemochonk_moe_w1_mxfp4_grouped_bm.is_some()

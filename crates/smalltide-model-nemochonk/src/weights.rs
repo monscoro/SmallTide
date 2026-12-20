@@ -720,7 +720,14 @@ impl<'a, B: ComputeBackend> WeightUploader<'a, B> {
         exp_k: usize,
         prec: DensePrecision,
     ) -> Result<NemoChonkLinearWeight> {
-        if prec != DensePrecision::Fp8 || !self.backend.supports_fp8_sparse_w2() || exp_n % 16 != 0 || exp_k % 32 != 0 {
+        let sparse_w2_optin = std::env::var("SMALLTIDE_SPARSE_W2")
+            .is_ok_and(|v| v.trim() == "1");
+        if !sparse_w2_optin
+            || prec != DensePrecision::Fp8
+            || !self.backend.supports_fp8_sparse_w2()
+            || exp_n % 16 != 0
+            || exp_k % 32 != 0
+        {
             return self.load_linear_dense(st, name, exp_n, exp_k, prec);
         }
         let (_, _, byte_len, dtype, shape) = st.tensor_meta(name)?;

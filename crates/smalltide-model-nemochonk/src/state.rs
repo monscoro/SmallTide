@@ -309,6 +309,8 @@ pub struct NemoChonkPrefixCheckpoint {
     pub gdp_recur: Vec<u8>,
     pub gdp_conv: Vec<u8>,
     pub last_trunk_h: Vec<u8>,
+    pub pending_mtp_tokens: Vec<u32>,
+    pub pending_mtp_h: Vec<u8>,
     pub logits: Option<Vec<f32>>,
 }
 
@@ -318,6 +320,8 @@ impl NemoChonkPrefixCheckpoint {
             + self.gdp_recur.len()
             + self.gdp_conv.len()
             + self.last_trunk_h.len()
+            + self.pending_mtp_tokens.len() * 4
+            + self.pending_mtp_h.len()
             + self.logits.as_ref().map_or(0, |l| l.len() * 4)
     }
 }
@@ -348,6 +352,11 @@ pub struct NemoChonkSeqState<B: ComputeBackend> {
     pub gdp: Vec<NemoChonkGdpLayerState>,
     /// Post-`final_norm` hidden state `[3072]` f32 of token `pos - 1` (paired with token `pos` in MTP!).
     pub last_trunk_h: DeviceBuf,
+    /// Deferred teacher-forced trunk hidden states `[NC_VERIFY_MAX_ROWS, 3072]` f32 (`0..accepted_drafts+1`)
+    /// so `finalize_speculative_verify_lane` fuses its MTP KV refresh directly into the next step's `draft d=0`!
+    pub pending_mtp_h: DeviceBuf,
+    /// Deferred accepted draft tokens awaiting fused MTP KV refresh (`mtp_pos + pending_mtp_tokens.len() + 1 == pos`).
+    pub pending_mtp_tokens: Vec<u32>,
     pub vram_bytes: usize,
     /// Prefill-only image embeddings for this lane (Host RAM; cleared once the prompt is prefilled).
     pub images: Vec<NemoChonkImageSpan>,
@@ -395,7 +404,8 @@ impl<B: ComputeBackend> NemoChonkSeqState<B> {
         }
 
         let last_trunk_h = backend.alloc_device(cfg.hidden_size * 4)?;
-        vram_bytes += cfg.hidden_size * 4;
+        let pending_mtp_h = backend.alloc_device(NC_VERIFY_MAX_ROWS * cfg.hidden_size * 4)?;
+        vram_bytes += (1 + NC_VERIFY_MAX_ROWS) * cfg.hidden_size * 4;
 
         Ok(Self {
             backend,
@@ -408,6 +418,8 @@ impl<B: ComputeBackend> NemoChonkSeqState<B> {
             page_table_pinned,
             gdp,
             last_trunk_h,
+            pending_mtp_h,
+            pending_mtp_tokens: Vec::with_capacity(NC_VERIFY_MAX_ROWS),
             vram_bytes,
             images: Vec::new(),
         })
@@ -452,6 +464,7 @@ impl<B: ComputeBackend> NemoChonkSeqState<B> {
         self.pos = 0;
         self.mtp_pos = 0;
         self.has_last_trunk_h = false;
+        self.pending_mtp_tokens.clear();
         let recur_elems = cfg.gdp_heads * cfg.gdp_v_dim * cfg.gdp_qk_dim;
         let conv_elems = (cfg.gdp_conv_kernel - 1) * cfg.gdp_conv_dim();
         for g in &self.gdp {
@@ -544,6 +557,22 @@ impl<B: ComputeBackend> NemoChonkSeqState<B> {
             pinned,
             stream,
         )?;
+        let pending_mtp_tokens = self.pending_mtp_tokens.clone();
+        let pending_mtp_h = if !pending_mtp_tokens.is_empty() {
+            let bytes = (pending_mtp_tokens.len() + 1) * self.last_trunk_h.size_bytes;
+            let mut buf = vec![0u8; bytes];
+            d2h_via_pinned(
+                &*self.backend,
+                &mut buf,
+                self.pending_mtp_h,
+                0,
+                pinned,
+                stream,
+            )?;
+            buf
+        } else {
+            Vec::new()
+        };
         Ok(NemoChonkPrefixCheckpoint {
             pos: self.pos,
             mtp_pos: self.mtp_pos,
@@ -552,6 +581,8 @@ impl<B: ComputeBackend> NemoChonkSeqState<B> {
             gdp_recur,
             gdp_conv,
             last_trunk_h,
+            pending_mtp_tokens,
+            pending_mtp_h,
             logits,
         })
     }
@@ -594,6 +625,17 @@ impl<B: ComputeBackend> NemoChonkSeqState<B> {
         self.pos = cp.pos;
         self.mtp_pos = cp.mtp_pos;
         self.has_last_trunk_h = cp.has_last_trunk_h;
+        self.pending_mtp_tokens = cp.pending_mtp_tokens.clone();
+        if !cp.pending_mtp_h.is_empty() {
+            h2d_via_pinned(
+                &*self.backend,
+                self.pending_mtp_h,
+                0,
+                &cp.pending_mtp_h,
+                pinned,
+                stream,
+            )?;
+        }
         self.truncate_pages_to(cp.pos.max(cp.mtp_pos), kv_pool, stream)?;
         Ok(())
     }
@@ -652,6 +694,7 @@ impl<B: ComputeBackend> Drop for NemoChonkSeqState<B> {
             let _ = self.backend.free_device(g.conv);
         }
         let _ = self.backend.free_device(self.last_trunk_h);
+        let _ = self.backend.free_device(self.pending_mtp_h);
     }
 }
 
@@ -754,8 +797,8 @@ impl<B: ComputeBackend> NemoChonkScratch<B> {
         let latent = cfg.moe_latent_dim;
         let max_pairs = max_rows * top_k;
         let max_work = max_pairs.min(max_pairs / 16 + 528).max(32);
-        // Reserve extra 48 * 512 B for decode MoE W1->W2 active-neuron bitmask (`rows <= 4`, `inter == 4096`).
-        let moe_desc_stride = (max_work * 16 + max_pairs * 4 + 48 * 512 + 1024).next_multiple_of(256);
+        // Reserve extra 80 * 512 B for decode MoE W1->W2 active-neuron bitmask (`rows <= 8`, `inter == 4096`).
+        let moe_desc_stride = (max_work * 16 + max_pairs * 4 + 80 * 512 + 1024).next_multiple_of(256);
 
         let mut vram = 0usize;
         let mut alloc = |bytes: usize| -> Result<DeviceBuf> {

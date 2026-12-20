@@ -8,8 +8,8 @@
 //!   `qwen4_lmhead_argmax` for greedy or `logits_filter_rows` for stochastic `q_dists`!).
 
 use crate::config::{NemoChonkConfig, NemoChonkDsaSharing};
-use crate::forward::{finish_routed_moe_experts, run_dsa_mqa_single};
-use crate::state::{NemoChonkIkPool, NemoChonkScratch, NemoChonkSeqState};
+use crate::forward::{finish_routed_moe_experts, run_dsa_mqa_single_inner};
+use crate::state::{NemoChonkIkPool, NemoChonkScratch, NemoChonkSeqState, NC_VERIFY_MAX_ROWS};
 use crate::weights::{matmul_multi_rows, DensePrecision, NemoChonkDenseWeights, NemoChonkLinearWeight, NemoChonkMtpWeights};
 use smalltide_core::{ComputeBackend, DeviceBuf, Result, Stream};
 use smalltide_tide::fp8_kv_pool::Fp8KvPool;
@@ -192,12 +192,13 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
         };
 
     // 4. Sparse MQA + DSA Indexer (`dsa_layer_idx = 8`) -> `sc.u_mix`, then `res1 = res0 + u_mix`
+    let parallel_routed = pager.all_resident && rows <= 16;
     let mtp_sharing = if mtp.dsa.indexer.is_some() {
         NemoChonkDsaSharing::Full
     } else {
         NemoChonkDsaSharing::Off
     };
-    run_dsa_mqa_single(
+    run_dsa_mqa_single_inner(
         backend,
         cfg,
         &mtp.dsa,
@@ -214,6 +215,7 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
         extra_slice,
         mtp_pos0,
         rows,
+        parallel_routed,
         stream,
     )?;
     backend.vec_add(sc.mtp_res, sc.mtp_res, sc.u_mix, rows * h, stream)?;
@@ -236,6 +238,9 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
         )?;
         mtp.shared_w2
             .matmul_rows_sparse(backend, sc.u_ffn, sc.ffn_inter, sc.mtp_nz_meta, rows, stream)?;
+        if parallel_routed {
+            backend.auto_graph_branch(stream);
+        }
         finish_routed_moe_experts(
             backend,
             cfg,
@@ -252,17 +257,24 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
         )?;
         mtp.up_proj
             .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+        if parallel_routed {
+            backend.auto_graph_join(stream);
+        }
     } else {
-        mtp.shared_w1
-            .matmul_rows(backend, sc.ffn_inter, sc.x_ffn, rows, stream)?;
-        backend.nemochonk_clamped_relu2(
+        mtp.shared_w1.matmul_rows_clamped_relu2(
+            backend,
             sc.ffn_inter,
-            sc.ffn_inter,
-            rows * cfg.moe_intermediate_size,
+            sc.x_ffn,
+            rows,
             cfg.clamp_scale,
             stream,
         )?;
         if pager.all_resident {
+            mtp.shared_w2
+                .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+            if parallel_routed {
+                backend.auto_graph_branch(stream);
+            }
             finish_routed_moe_experts(
                 backend,
                 cfg,
@@ -277,21 +289,10 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
                 false,
                 stream,
             )?;
-            if mtp.shared_w2.is_neuron_major() {
-                mtp.shared_w2
-                    .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
-                mtp.up_proj
-                    .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
-            } else {
-                matmul_multi_rows(
-                    backend,
-                    &[
-                        (&mtp.shared_w2, sc.ffn_inter, sc.u_ffn),
-                        (&mtp.up_proj, sc.moe_z_norm, sc.u_routed),
-                    ],
-                    rows,
-                    stream,
-                )?;
+            mtp.up_proj
+                .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+            if parallel_routed {
+                backend.auto_graph_join(stream);
             }
         } else {
             mtp.shared_w2
@@ -346,8 +347,10 @@ pub fn nemochonk_mtp_draft_greedy<B: ComputeBackend>(
     use_fused_lmhead: bool,
     stream: Stream,
 ) -> Result<Vec<u32>> {
-    let depth = depth.clamp(1, 3);
+    let depth = depth.clamp(1, NC_VERIFY_MAX_ROWS - 1);
     let base_mtp_pos = state.mtp_pos;
+    let pending = state.pending_mtp_tokens.len();
+    let rows0 = pending + 1;
     let vocab = resolve_mtp_draft_vocab(cfg.vocab_size);
     let draft_lm_head = weights.lm_head.slice_first_rows(vocab);
     let h = cfg.hidden_size;
@@ -356,30 +359,61 @@ pub fn nemochonk_mtp_draft_greedy<B: ComputeBackend>(
 
     let mut drafts = Vec::with_capacity(depth);
     let mut cur_tok = anchor;
+    let mut cur_slot = pending;
 
     for d in 0..depth {
-        let h_in = if d == 0 {
-            state.last_trunk_h
+        let h_out = if d == 0 {
+            let mut toks0 = [0u32; NC_VERIFY_MAX_ROWS];
+            toks0[..pending].copy_from_slice(&state.pending_mtp_tokens);
+            toks0[pending] = anchor;
+            let h_in = if pending > 0 {
+                state.pending_mtp_h.slice(0, rows0 * h * 4)
+            } else {
+                state.last_trunk_h
+            };
+            let h_out_all = sc.mtp_h_in.slice(0, rows0 * h * 4);
+            nemochonk_mtp_forward_rows(
+                backend,
+                cfg,
+                weights,
+                mtp,
+                pager,
+                kv_pool,
+                ik_pool,
+                state,
+                sc,
+                &toks0[..rows0],
+                h_in,
+                h_out_all,
+                base_mtp_pos,
+                stream,
+            )?;
+            state.pending_mtp_tokens.clear();
+            cur_slot = pending;
+            sc.mtp_h_in.slice(pending * h * 4, h * 4)
         } else {
-            sc.mtp_h_in.slice(0, h * 4)
+            let h_in = sc.mtp_h_in.slice(cur_slot * h * 4, h * 4);
+            let next_slot = if cur_slot == 0 { 1 } else { 0 };
+            let h_out_d = sc.mtp_h_in.slice(next_slot * h * 4, h * 4);
+            nemochonk_mtp_forward_rows(
+                backend,
+                cfg,
+                weights,
+                mtp,
+                pager,
+                kv_pool,
+                ik_pool,
+                state,
+                sc,
+                &[cur_tok],
+                h_in,
+                h_out_d,
+                base_mtp_pos + rows0 + (d - 1),
+                stream,
+            )?;
+            cur_slot = next_slot;
+            h_out_d
         };
-        let h_out = sc.mtp_h_in.slice(h * 4, h * 4);
-        nemochonk_mtp_forward_rows(
-            backend,
-            cfg,
-            weights,
-            mtp,
-            pager,
-            kv_pool,
-            ik_pool,
-            state,
-            sc,
-            &[cur_tok],
-            h_in,
-            h_out,
-            base_mtp_pos + d,
-            stream,
-        )?;
 
         let next_id = if use_fused_lmhead && weights.precision == DensePrecision::Fp8 {
             if let NemoChonkLinearWeight::Fp8 {
@@ -437,15 +471,12 @@ pub fn nemochonk_mtp_draft_greedy<B: ComputeBackend>(
 
         drafts.push(next_id);
         cur_tok = next_id;
-        if d + 1 < depth {
-            backend.vec_copy(sc.mtp_h_in.slice(0, h * 4), h_out, h, stream)?;
-        }
     }
 
-    // Rewind `state.mtp_pos` to `base_mtp_pos + 1`: position `base_mtp_pos` (`(anchor, last_trunk_h)`)
-    // ALREADY holds exact trunk-teacher-forced KV! Positions `base_mtp_pos + 1 ..` will be refreshed
-    // with `verify_trunk_h[0..accepted]` after trunk verification!
-    state.mtp_pos = base_mtp_pos + 1;
+    // Rewind `state.mtp_pos` to `base_mtp_pos + rows0`: positions `[base_mtp_pos .. base_mtp_pos + rows0)`
+    // ALREADY hold exact trunk-teacher-forced KV! Positions `base_mtp_pos + rows0 ..` will be refreshed
+    // with `verify_trunk_h[0..accepted]` on the next step's fused `d = 0` pass!
+    state.mtp_pos = base_mtp_pos + rows0;
     Ok(drafts)
 }
 
@@ -493,8 +524,10 @@ pub fn nemochonk_mtp_draft_sampled<B: ComputeBackend>(
     }
 
     const FILTER_CAP: usize = 256;
-    let depth = depth.clamp(1, 3);
+    let depth = depth.clamp(1, NC_VERIFY_MAX_ROWS - 1);
     let base_mtp_pos = state.mtp_pos;
+    let pending = state.pending_mtp_tokens.len();
+    let rows0 = pending + 1;
     let vocab = resolve_mtp_draft_vocab(cfg.vocab_size);
     let draft_lm_head = weights.lm_head.slice_first_rows(vocab);
     let h = cfg.hidden_size;
@@ -504,33 +537,64 @@ pub fn nemochonk_mtp_draft_sampled<B: ComputeBackend>(
     let cutoff = mtp_confidence();
     let mut confidence = 1.0;
     let mut cur_tok = anchor;
-    let mut raw_filter = vec![0u8; (1 + 2 * FILTER_CAP) * 4];
+    let mut cur_slot = pending;
+    let mut raw_filter = [0u8; (1 + 2 * FILTER_CAP) * 4];
     let inv_t = 1.0 / temperature;
     let margin = (20.0 * temperature.max(0.05)).max(1.0);
 
     for d in 0..depth {
-        let h_in = if d == 0 {
-            state.last_trunk_h
+        let h_out = if d == 0 {
+            let mut toks0 = [0u32; NC_VERIFY_MAX_ROWS];
+            toks0[..pending].copy_from_slice(&state.pending_mtp_tokens);
+            toks0[pending] = anchor;
+            let h_in = if pending > 0 {
+                state.pending_mtp_h.slice(0, rows0 * h * 4)
+            } else {
+                state.last_trunk_h
+            };
+            let h_out_all = sc.mtp_h_in.slice(0, rows0 * h * 4);
+            nemochonk_mtp_forward_rows(
+                backend,
+                cfg,
+                weights,
+                mtp,
+                pager,
+                kv_pool,
+                ik_pool,
+                state,
+                sc,
+                &toks0[..rows0],
+                h_in,
+                h_out_all,
+                base_mtp_pos,
+                stream,
+            )?;
+            state.pending_mtp_tokens.clear();
+            cur_slot = pending;
+            sc.mtp_h_in.slice(pending * h * 4, h * 4)
         } else {
-            sc.mtp_h_in.slice(0, h * 4)
+            let h_in = sc.mtp_h_in.slice(cur_slot * h * 4, h * 4);
+            let next_slot = if cur_slot == 0 { 1 } else { 0 };
+            let h_out_d = sc.mtp_h_in.slice(next_slot * h * 4, h * 4);
+            nemochonk_mtp_forward_rows(
+                backend,
+                cfg,
+                weights,
+                mtp,
+                pager,
+                kv_pool,
+                ik_pool,
+                state,
+                sc,
+                &[cur_tok],
+                h_in,
+                h_out_d,
+                base_mtp_pos + rows0 + (d - 1),
+                stream,
+            )?;
+            cur_slot = next_slot;
+            h_out_d
         };
-        let h_out = sc.mtp_h_in.slice(h * 4, h * 4);
-        nemochonk_mtp_forward_rows(
-            backend,
-            cfg,
-            weights,
-            mtp,
-            pager,
-            kv_pool,
-            ik_pool,
-            state,
-            sc,
-            &[cur_tok],
-            h_in,
-            h_out,
-            base_mtp_pos + d,
-            stream,
-        )?;
 
         draft_lm_head.matmul_rows(backend, sc.logits, h_out, 1, stream)?;
 
@@ -595,10 +659,9 @@ pub fn nemochonk_mtp_draft_sampled<B: ComputeBackend>(
             break;
         }
         cur_tok = next_id;
-        backend.vec_copy(sc.mtp_h_in.slice(0, h * 4), h_out, h, stream)?;
     }
 
-    state.mtp_pos = base_mtp_pos + 1;
+    state.mtp_pos = base_mtp_pos + rows0;
     Ok((drafts, q_dists))
 }
 
