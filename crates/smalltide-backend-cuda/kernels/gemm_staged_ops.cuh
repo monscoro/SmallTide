@@ -393,7 +393,7 @@ __device__ __forceinline__ void gs_ldmatrix_x4(
 // - Zero-padding XOR swizzle `col16 ^ (row & 7u)` -> 16B aligned & 0 bank conflicts on both `cp.async` & `ldmatrix.x4`!
 // - `ldmatrix.sync.aligned.m8n8.x4` loads all 4 A-regs in 1 instruction and 2 B-tiles (16 cols) in 1 instruction!
 // Grid: `(ceil(n_rows / tn), ceil(m_rows / tr))`, Block: `GS_THREADS (512)`, Shared: `2 * (tr + tn) * 128` bytes.
-extern "C" __global__ void smalltide_gemm_fp8_e4m3_staged(
+extern "C" __global__ __launch_bounds__(GS_THREADS, 1) void smalltide_gemm_fp8_e4m3_staged(
     float* __restrict__ y,
     const uint8_t* __restrict__ x8,
     const float* __restrict__ x_scales,
