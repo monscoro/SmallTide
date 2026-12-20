@@ -9106,6 +9106,10 @@ impl ComputeBackend for CudaBackend {
         )
     }
 
+    fn supports_nemochonk_direct_pcie_decode(&self) -> bool {
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn nemochonk_moe_mxfp4_grouped(
         &self,
@@ -9117,6 +9121,28 @@ impl ComputeBackend for CudaBackend {
         slot_table: DeviceBuf,
         pool: DeviceBuf,
         desc: DeviceBuf,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        self.nemochonk_moe_mxfp4_grouped_direct(
+            mid, tmp, z_in, xscratch, route, slot_table, pool, desc, None, None, rows, params, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_moe_mxfp4_grouped_direct(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        host_slabs: Option<DeviceBuf>,
+        hit_counts: Option<DeviceBuf>,
         rows: usize,
         params: MoeDispatchParams,
         stream: Stream,
@@ -9138,7 +9164,9 @@ impl ComputeBackend for CudaBackend {
                 message: format!("nemochonk_moe_mxfp4_grouped: desc {}B too small for {total_pairs} pairs", desc.size_bytes),
             });
         }
-        let use_p64 = rows >= 1024
+        let use_direct = host_slabs.is_some();
+        let use_p64 = !use_direct
+            && rows >= 1024
             && self.kernels.nemochonk_moe_group_512_p64.is_some()
             && self.kernels.nemochonk_moe_w1_mxfp4_p64.is_some()
             && self.kernels.nemochonk_moe_w2_mxfp4_p64.is_some()
@@ -9148,7 +9176,8 @@ impl ComputeBackend for CudaBackend {
             && self.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8.is_some()
             && self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf8.is_some()
             && env_cached("SMALLTIDE_NC_MOE_MXF8").map_or(true, |v| v.trim() != "0");
-        let use_p32 = !use_p64
+        let use_p32 = !use_direct
+            && !use_p64
             && rows >= 128
             && self.kernels.nemochonk_moe_group_512_p32.is_some()
             && self.kernels.nemochonk_moe_w1_mxfp4_p32.is_some()
@@ -9187,27 +9216,43 @@ impl ComputeBackend for CudaBackend {
         } else {
             0
         };
-        let mut gargs = [
-            arg(&mut pdesc), arg(&mut proute), arg(&mut pslot), arg(&mut px16), arg(&mut pzin),
-            arg(&mut r), arg(&mut h), arg(&mut tk), arg(&mut po_u32), arg(&mut mw), arg(&mut nlw),
-        ];
-        let (grp_fn, grp_name) = if use_p64_mxf8 {
-            (self.kernels.nemochonk_moe_group_512_p64_mxf8, "nemochonk_moe_group_512_p64_mxf8")
-        } else if use_p64 {
-            (self.kernels.nemochonk_moe_group_512_p64, "nemochonk_moe_group_512_p64")
-        } else if use_p32 {
-            (self.kernels.nemochonk_moe_group_512_p32, "nemochonk_moe_group_512_p32")
+        let mut phost = self.opt_dev_ptr(host_slabs)?;
+        let mut phits = self.opt_dev_ptr(hit_counts)?;
+        if use_p64_mxf8 || use_p64 || use_p32 {
+            let mut gargs = [
+                arg(&mut pdesc), arg(&mut proute), arg(&mut pslot), arg(&mut px16), arg(&mut pzin),
+                arg(&mut r), arg(&mut h), arg(&mut tk), arg(&mut po_u32), arg(&mut mw), arg(&mut nlw),
+            ];
+            let (grp_fn, grp_name) = if use_p64_mxf8 {
+                (self.kernels.nemochonk_moe_group_512_p64_mxf8, "nemochonk_moe_group_512_p64_mxf8")
+            } else if use_p64 {
+                (self.kernels.nemochonk_moe_group_512_p64, "nemochonk_moe_group_512_p64")
+            } else {
+                (self.kernels.nemochonk_moe_group_512_p32, "nemochonk_moe_group_512_p32")
+            };
+            self.launch(
+                grp_fn,
+                (1 + extra_blocks, 1, 1),
+                512,
+                &mut gargs,
+                stream,
+                grp_name,
+            )?;
         } else {
-            (self.kernels.nemochonk_moe_group_512, "nemochonk_moe_group_512")
-        };
-        self.launch(
-            grp_fn,
-            (1 + extra_blocks, 1, 1),
-            512,
-            &mut gargs,
-            stream,
-            grp_name,
-        )?;
+            let mut gargs = [
+                arg(&mut pdesc), arg(&mut proute), arg(&mut pslot), arg(&mut px16), arg(&mut pzin),
+                arg(&mut r), arg(&mut h), arg(&mut tk), arg(&mut po_u32), arg(&mut mw), arg(&mut nlw),
+                arg(&mut phost), arg(&mut phits),
+            ];
+            self.launch(
+                self.kernels.nemochonk_moe_group_512,
+                (1 + extra_blocks, 1, 1),
+                512,
+                &mut gargs,
+                stream,
+                "nemochonk_moe_group_512",
+            )?;
+        }
 
         let (mut pmid, mut ptmp, mut ppool) = (
             self.dev_ptr(mid)?,
@@ -9244,25 +9289,38 @@ impl ComputeBackend for CudaBackend {
                 "nemochonk_moe_w2_mxfp4_p64_mxf8",
             );
         }
-        let mut w1args = [
-            arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
-            arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk),
-        ];
-        let (w1_fn, w1_block, w1_name) = if use_p64 {
-            (self.kernels.nemochonk_moe_w1_mxfp4_p64, 128, "nemochonk_moe_w1_mxfp4_p64")
-        } else if use_p32 {
-            (self.kernels.nemochonk_moe_w1_mxfp4_p32, 128, "nemochonk_moe_w1_mxfp4_p32")
+        if use_p64 || use_p32 {
+            let mut w1args = [
+                arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk),
+            ];
+            let (w1_fn, w1_name) = if use_p64 {
+                (self.kernels.nemochonk_moe_w1_mxfp4_p64, "nemochonk_moe_w1_mxfp4_p64")
+            } else {
+                (self.kernels.nemochonk_moe_w1_mxfp4_p32, "nemochonk_moe_w1_mxfp4_p32")
+            };
+            self.launch(
+                w1_fn,
+                (n_launch_work, inter.div_ceil(64), 1),
+                128,
+                &mut w1args,
+                stream,
+                w1_name,
+            )?;
         } else {
-            (self.kernels.nemochonk_moe_w1_mxfp4_grouped, 128, "nemochonk_moe_w1_mxfp4_grouped")
-        };
-        self.launch(
-            w1_fn,
-            (n_launch_work, inter.div_ceil(64), 1),
-            w1_block,
-            &mut w1args,
-            stream,
-            w1_name,
-        )?;
+            let mut w1args = [
+                arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk), arg(&mut phost),
+            ];
+            self.launch(
+                self.kernels.nemochonk_moe_w1_mxfp4_grouped,
+                (n_launch_work, inter.div_ceil(64), 1),
+                128,
+                &mut w1args,
+                stream,
+                "nemochonk_moe_w1_mxfp4_grouped",
+            )?;
+        }
 
         let mut w2args = [
             arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
@@ -9288,7 +9346,7 @@ impl ComputeBackend for CudaBackend {
                 "nemochonk_moe_w2_mxfp4_p32",
             );
         }
-        if rows >= 128 {
+        if rows >= 128 && !use_direct {
             return self.launch(
                 self.kernels.nemochonk_moe_w2_mxfp4_prefill,
                 (n_launch_work * 4, h.div_ceil(64), 1),
@@ -9298,11 +9356,15 @@ impl ComputeBackend for CudaBackend {
                 "nemochonk_moe_w2_mxfp4_prefill",
             );
         }
+        let mut w2args_d = [
+            arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+            arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk), arg(&mut phost),
+        ];
         self.launch(
             self.kernels.nemochonk_moe_w2_mxfp4_grouped,
             (n_launch_work, h.div_ceil(64), 1),
             256,
-            &mut w2args,
+            &mut w2args_d,
             stream,
             "nemochonk_moe_w2_mxfp4_grouped",
         )
@@ -9328,6 +9390,35 @@ impl ComputeBackend for CudaBackend {
         params: MoeDispatchParams,
         stream: Stream,
     ) -> Result<()> {
+        self.nemochonk_router_moe_mxfp4_grouped_direct(
+            mid, tmp, z_in, xscratch, route, router_logits, router_biases,
+            routed_scale, bias_in_logit_space, num_experts, slot_table, pool, desc,
+            None, None, rows, params, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_router_moe_mxfp4_grouped_direct(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        router_logits: DeviceBuf,
+        router_biases: DeviceBuf,
+        routed_scale: f32,
+        bias_in_logit_space: bool,
+        num_experts: usize,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        host_slabs: Option<DeviceBuf>,
+        hit_counts: Option<DeviceBuf>,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
         if rows == 0 || params.top_k == 0 {
             return Ok(());
         }
@@ -9346,8 +9437,9 @@ impl ComputeBackend for CudaBackend {
                 rows,
                 stream,
             )?;
-            return self.nemochonk_moe_mxfp4_grouped(
-                mid, tmp, z_in, xscratch, route, slot_table, pool, desc, rows, params, stream,
+            return self.nemochonk_moe_mxfp4_grouped_direct(
+                mid, tmp, z_in, xscratch, route, slot_table, pool, desc,
+                host_slabs, hit_counts, rows, params, stream,
             );
         }
         if params.hidden_size % 32 != 0 || params.intermediate_size % 32 != 0 {
@@ -9388,11 +9480,14 @@ impl ComputeBackend for CudaBackend {
             max_work as u32,
             n_launch_work,
         );
+        let mut phost = self.opt_dev_ptr(host_slabs)?;
+        let mut phits = self.opt_dev_ptr(hit_counts)?;
         let mut gargs = [
             arg(&mut pdesc), arg(&mut proute), arg(&mut px16), arg(&mut plogits),
             arg(&mut pbiases), arg(&mut pslot), arg(&mut pzin),
             arg(&mut sc_f), arg(&mut bls), arg(&mut r), arg(&mut h),
             arg(&mut po_u32), arg(&mut mw), arg(&mut nlw),
+            arg(&mut phost), arg(&mut phits),
         ];
         self.launch(
             self.kernels.nemochonk_router_topk10_group_512_f32,
@@ -9427,6 +9522,7 @@ impl ComputeBackend for CudaBackend {
             let mut w1args = [
                 arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
                 arg(&mut pbm), arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk), arg(&mut eps),
+                arg(&mut phost),
             ];
             self.launch(
                 self.kernels.nemochonk_moe_w1_mxfp4_grouped_bm,
@@ -9439,6 +9535,7 @@ impl ComputeBackend for CudaBackend {
             let mut w2args = [
                 arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
                 arg(&mut pbm), arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk),
+                arg(&mut phost),
             ];
             return self.launch(
                 self.kernels.nemochonk_moe_w2_mxfp4_grouped_bm,
@@ -9451,7 +9548,7 @@ impl ComputeBackend for CudaBackend {
         }
         let mut w1args = [
             arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
-            arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk),
+            arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk), arg(&mut phost),
         ];
         self.launch(
             self.kernels.nemochonk_moe_w1_mxfp4_grouped,
@@ -9464,7 +9561,7 @@ impl ComputeBackend for CudaBackend {
 
         let mut w2args = [
             arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
-            arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk),
+            arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk), arg(&mut phost),
         ];
         self.launch(
             self.kernels.nemochonk_moe_w2_mxfp4_grouped,

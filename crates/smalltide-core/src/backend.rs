@@ -2643,6 +2643,10 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::SmallTideError::Unsupported("nemochonk_doorbell_wait_scatter".into()))
     }
 
+    fn supports_nemochonk_direct_pcie_decode(&self) -> bool {
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn nemochonk_moe_mxfp4_grouped(
         &self,
@@ -2659,6 +2663,34 @@ pub trait ComputeBackend: Send + Sync {
         _stream: Stream,
     ) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("nemochonk_moe_mxfp4_grouped".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_moe_mxfp4_grouped_direct(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        host_slabs: Option<DeviceBuf>,
+        hit_counts: Option<DeviceBuf>,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        let _ = hit_counts;
+        if host_slabs.is_some() {
+            return Err(crate::SmallTideError::Unsupported(
+                "nemochonk_moe_mxfp4_grouped_direct".into(),
+            ));
+        }
+        self.nemochonk_moe_mxfp4_grouped(
+            mid, tmp, z_in, xscratch, route, slot_table, pool, desc, rows, params, stream,
+        )
     }
 
     /// Fused `nemochonk_router_topk10` + `nemochonk_moe_mxfp4_grouped` (for all-resident `rows <= 16`).
@@ -2695,6 +2727,40 @@ pub trait ComputeBackend: Send + Sync {
         )?;
         self.nemochonk_moe_mxfp4_grouped(
             mid, tmp, z_in, xscratch, route, slot_table, pool, desc, rows, params, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_router_moe_mxfp4_grouped_direct(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        router_logits: DeviceBuf,
+        router_biases: DeviceBuf,
+        routed_scale: f32,
+        bias_in_logit_space: bool,
+        num_experts: usize,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        host_slabs: Option<DeviceBuf>,
+        hit_counts: Option<DeviceBuf>,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        let _ = hit_counts;
+        if host_slabs.is_some() {
+            return Err(crate::SmallTideError::Unsupported(
+                "nemochonk_router_moe_mxfp4_grouped_direct".into(),
+            ));
+        }
+        self.nemochonk_router_moe_mxfp4_grouped(
+            mid, tmp, z_in, xscratch, route, router_logits, router_biases,
+            routed_scale, bias_in_logit_space, num_experts, slot_table, pool, desc, rows, params, stream,
         )
     }
 

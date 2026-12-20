@@ -2894,6 +2894,21 @@ extern "C" __global__ void smalltide_nemochonk_doorbell_wait_scatter_f32(
     }
 }
 
+// Resolve expert slab pointer: VRAM pool when `slot != 0xFFFFFFFFu`, otherwise direct zero-copy
+// GPU-mapped Pinned Host RAM pointer (`cuMemHostGetDevicePointer`) indexed by `exp_id` (`work[3]`).
+__device__ __forceinline__ const uint8_t* nc_resolve_slab(
+    const uint8_t* __restrict__ pool,
+    const uint64_t* __restrict__ host_slabs,
+    uint64_t slab_stride,
+    uint32_t slot,
+    uint32_t exp_id
+) {
+    if (slot != 0xFFFFFFFFu) {
+        return pool + static_cast<size_t>(slot) * slab_stride;
+    }
+    return reinterpret_cast<const uint8_t*>(__ldg(host_slabs + exp_id));
+}
+
 // 512-expert GPU grouper + z_in (f32 -> f16 in xscratch) in ONE launch for all `rows >= 1`.
 // Grid: (1 + extra_f16_blocks, 1, 1), Block: 512.
 extern "C" __global__ void smalltide_nemochonk_moe_group_512(
@@ -2907,7 +2922,9 @@ extern "C" __global__ void smalltide_nemochonk_moe_group_512(
     uint32_t top_k,
     uint32_t pairs_off_u32,
     uint32_t max_work,
-    uint32_t n_launch_work
+    uint32_t n_launch_work,
+    const uint64_t* __restrict__ host_slabs,
+    uint32_t* __restrict__ layer_hit_counts
 ) {
     uint32_t tid = threadIdx.x;
 
@@ -2958,9 +2975,15 @@ extern "C" __global__ void smalltide_nemochonk_moe_group_512(
     }
     __syncthreads();
 
+    uint32_t raw_cnt = s_cnt[tid];
+    if (layer_hit_counts != nullptr && raw_cnt > 0u) {
+        layer_hit_counts[tid] += raw_cnt;
+    }
     uint32_t slot = slot_table[tid];
-    s_slot[tid] = slot;
-    uint32_t c = (slot != 0xFFFFFFFFu) ? s_cnt[tid] : 0u;
+    bool has_host = (slot == 0xFFFFFFFFu && host_slabs != nullptr && __ldg(host_slabs + tid) != 0ull);
+    uint32_t elig_slot = (slot != 0xFFFFFFFFu) ? slot : (has_host ? 0xFFFFFFFFu : 0xFFFFFFFEu);
+    s_slot[tid] = elig_slot;
+    uint32_t c = (elig_slot != 0xFFFFFFFEu) ? raw_cnt : 0u;
     uint32_t nw = (c + 15u) >> 4;
 
     uint32_t wid = tid >> 5;
@@ -3018,7 +3041,7 @@ extern "C" __global__ void smalltide_nemochonk_moe_group_512(
                 work[wi * 4u + 0u] = slot;
                 work[wi * 4u + 1u] = off + p;
                 work[wi * 4u + 2u] = min(16u, c - p);
-                work[wi * 4u + 3u] = 0u;
+                work[wi * 4u + 3u] = tid;
             }
         }
     }
@@ -3035,7 +3058,7 @@ extern "C" __global__ void smalltide_nemochonk_moe_group_512(
         uint32_t r = q / top_k;
         uint32_t k = q - r * top_k;
         uint32_t e = route[static_cast<size_t>(r) * stride_words + k];
-        if (e < 512u && s_slot[e] != 0xFFFFFFFFu) {
+        if (e < 512u && s_slot[e] != 0xFFFFFFFEu) {
             uint32_t pos = atomicAdd(&s_cur[e], 1u);
             pairs[pos] = q;
         }
@@ -3059,7 +3082,9 @@ extern "C" __global__ void smalltide_nemochonk_router_topk10_group_512_f32(
     uint32_t hidden,
     uint32_t pairs_off_u32,
     uint32_t max_work,
-    uint32_t n_launch_work
+    uint32_t n_launch_work,
+    const uint64_t* __restrict__ host_slabs,
+    uint32_t* __restrict__ layer_hit_counts
 ) {
     uint32_t tid = threadIdx.x;
     uint32_t wid = tid >> 5;
@@ -3167,9 +3192,15 @@ extern "C" __global__ void smalltide_nemochonk_router_topk10_group_512_f32(
     }
     __syncthreads();
 
+    uint32_t raw_cnt = s_cnt[tid];
+    if (layer_hit_counts != nullptr && raw_cnt > 0u) {
+        layer_hit_counts[tid] += raw_cnt;
+    }
     uint32_t slot = slot_table[tid];
-    s_slot[tid] = slot;
-    uint32_t c = (slot != 0xFFFFFFFFu) ? s_cnt[tid] : 0u;
+    bool has_host = (slot == 0xFFFFFFFFu && host_slabs != nullptr && __ldg(host_slabs + tid) != 0ull);
+    uint32_t elig_slot = (slot != 0xFFFFFFFFu) ? slot : (has_host ? 0xFFFFFFFFu : 0xFFFFFFFEu);
+    s_slot[tid] = elig_slot;
+    uint32_t c = (elig_slot != 0xFFFFFFFEu) ? raw_cnt : 0u;
     uint32_t nw = (c + 15u) >> 4;
 
     uint32_t w_inc = nw, o_inc = c;
@@ -3225,7 +3256,7 @@ extern "C" __global__ void smalltide_nemochonk_router_topk10_group_512_f32(
                 work[wi * 4u + 0u] = slot;
                 work[wi * 4u + 1u] = off + p;
                 work[wi * 4u + 2u] = min(16u, c - p);
-                work[wi * 4u + 3u] = 0u;
+                work[wi * 4u + 3u] = tid;
             }
         }
     }
@@ -3243,7 +3274,7 @@ extern "C" __global__ void smalltide_nemochonk_router_topk10_group_512_f32(
         uint32_t r = tid / 10u;
         uint32_t k = tid - r * 10u;
         uint32_t e = s_row_exp[r][k];
-        if (e < 512u && s_slot[e] != 0xFFFFFFFFu) {
+        if (e < 512u && s_slot[e] != 0xFFFFFFFEu) {
             uint32_t pos = atomicAdd(&s_cur[e], 1u);
             pairs[pos] = tid;
         }
@@ -3289,13 +3320,15 @@ __device__ __forceinline__ void nc_moe_mxfp4_body(
     uint32_t pair_sub = 0u,
     uint32_t n_tile_override = 0xFFFFFFFFu,
     uint16_t* __restrict__ nz_bm16 = nullptr,
-    float sparse_eps = 0.0f
+    float sparse_eps = 0.0f,
+    const uint64_t* __restrict__ host_slabs = nullptr
 ) {
     uint32_t wi = SplitW2 ? blockIdx.x / 4u : blockIdx.x;
     uint32_t sub_half = SplitW2 ? (blockIdx.x & 3u) : pair_sub;
     uint32_t slot = work[wi * 4u + 0u];
     uint32_t p0_all = work[wi * 4u + 1u];
     uint32_t np_all = work[wi * 4u + 2u];
+    uint32_t exp_id = work[wi * 4u + 3u];
     if (sub_half * 16u >= np_all) return;
     if (SplitW2 && sub_half >= 2u) return;
     uint32_t p0 = p0_all + sub_half * 16u;
@@ -3314,7 +3347,7 @@ __device__ __forceinline__ void nc_moe_mxfp4_body(
     uint32_t n_base = (n_tile_override != 0xFFFFFFFFu) ? n_tile_override : (blockIdx.y * 64u);
     uint32_t n0 = n_base + wid * 16u;
 
-    const uint8_t* slab = pool + static_cast<size_t>(slot) * slab_stride;
+    const uint8_t* slab = nc_resolve_slab(pool, host_slabs, slab_stride, slot, exp_id);
     const ExpertSlabHeaderGpu* hdr = reinterpret_cast<const ExpertSlabHeaderGpu*>(slab);
     const uint8_t* w_base = slab + (IS_W1 ? hdr->w13_weight_offset : hdr->w2_weight_offset);
     const uint8_t* s_base = slab + (IS_W1 ? hdr->w13_scale_offset : hdr->w2_scale_offset);
@@ -3641,10 +3674,11 @@ extern "C" __global__ void smalltide_nemochonk_moe_w1_mxfp4_grouped(
     uint64_t slab_stride,
     uint32_t hidden,
     uint32_t inter,
-    uint32_t top_k
+    uint32_t top_k,
+    const uint64_t* __restrict__ host_slabs
 ) {
     st_pdl_wait();
-    nc_moe_mxfp4_body<true>(mid16, x16, pool, work, pairs, slab_stride, hidden, inter, top_k);
+    nc_moe_mxfp4_body<true>(mid16, x16, pool, work, pairs, slab_stride, hidden, inter, top_k, 0u, 0xFFFFFFFFu, nullptr, 0.0f, host_slabs);
 }
 
 // Bitmask-emitting W1 (`np_all <= 4`, `inter == 4096`): writes 512B active-neuron bitmask per work item
@@ -3660,10 +3694,11 @@ extern "C" __global__ void smalltide_nemochonk_moe_w1_mxfp4_grouped_bm(
     uint32_t hidden,
     uint32_t inter,
     uint32_t top_k,
-    float sparse_eps
+    float sparse_eps,
+    const uint64_t* __restrict__ host_slabs
 ) {
     st_pdl_wait();
-    nc_moe_mxfp4_body<true>(mid16, x16, pool, work, pairs, slab_stride, hidden, inter, top_k, 0u, 0xFFFFFFFFu, nz_bm16, sparse_eps);
+    nc_moe_mxfp4_body<true>(mid16, x16, pool, work, pairs, slab_stride, hidden, inter, top_k, 0u, 0xFFFFFFFFu, nz_bm16, sparse_eps, host_slabs);
 }
 
 // 32-pair prefill grouper (`rows >= 128`): groups up to 32 pairs per expert work item so W1 loads
@@ -4564,21 +4599,23 @@ extern "C" __global__ void smalltide_nemochonk_moe_w2_mxfp4_grouped(
     uint64_t slab_stride,
     uint32_t hidden,
     uint32_t inter,
-    uint32_t top_k
+    uint32_t top_k,
+    const uint64_t* __restrict__ host_slabs
 ) {
     st_pdl_wait();
     uint32_t wi = blockIdx.x;
     uint32_t np = work[wi * 4u + 2u];
     if (np == 0u) return;
     uint32_t slot = work[wi * 4u + 0u];
-    const uint8_t* slab = pool + static_cast<size_t>(slot) * slab_stride;
+    uint32_t exp_id = work[wi * 4u + 3u];
+    const uint8_t* slab = nc_resolve_slab(pool, host_slabs, slab_stride, slot, exp_id);
     const ExpertSlabHeaderGpu* hdr = reinterpret_cast<const ExpertSlabHeaderGpu*>(slab);
     if (hdr->_reserved[0] == 1u) {
         uint32_t p0 = work[wi * 4u + 1u];
         nc_moe_w2_neuron_major_sparse<64u>(tmp, mid16, slab, hdr, pairs + p0, np, hidden, inter);
         return;
     }
-    nc_moe_mxfp4_body<false>(tmp, mid16, pool, work, pairs, slab_stride, inter, hidden, top_k);
+    nc_moe_mxfp4_body<false>(tmp, mid16, pool, work, pairs, slab_stride, inter, hidden, top_k, 0u, 0xFFFFFFFFu, nullptr, 0.0f, host_slabs);
 }
 
 // Bitmask-consuming W2 (`np <= 4`, `inter == 4096`): reads pre-built 512B bitmask from W1
@@ -4593,14 +4630,16 @@ extern "C" __global__ void smalltide_nemochonk_moe_w2_mxfp4_grouped_bm(
     uint64_t slab_stride,
     uint32_t hidden,
     uint32_t inter,
-    uint32_t top_k
+    uint32_t top_k,
+    const uint64_t* __restrict__ host_slabs
 ) {
     st_pdl_wait();
     uint32_t wi = blockIdx.x;
     uint32_t np = work[wi * 4u + 2u];
     if (np == 0u) return;
     uint32_t slot = work[wi * 4u + 0u];
-    const uint8_t* slab = pool + static_cast<size_t>(slot) * slab_stride;
+    uint32_t exp_id = work[wi * 4u + 3u];
+    const uint8_t* slab = nc_resolve_slab(pool, host_slabs, slab_stride, slot, exp_id);
     const ExpertSlabHeaderGpu* hdr = reinterpret_cast<const ExpertSlabHeaderGpu*>(slab);
     if (hdr->_reserved[0] == 1u) {
         uint32_t p0 = work[wi * 4u + 1u];
@@ -4610,7 +4649,7 @@ extern "C" __global__ void smalltide_nemochonk_moe_w2_mxfp4_grouped_bm(
         nc_moe_w2_neuron_major_sparse<64u>(tmp, mid16, slab, hdr, pairs + p0, np, hidden, inter, 0xFFFFFFFFu, bm_wi);
         return;
     }
-    nc_moe_mxfp4_body<false>(tmp, mid16, pool, work, pairs, slab_stride, inter, hidden, top_k);
+    nc_moe_mxfp4_body<false>(tmp, mid16, pool, work, pairs, slab_stride, inter, hidden, top_k, 0u, 0xFFFFFFFFu, nullptr, 0.0f, host_slabs);
 }
 
 extern "C" __global__ void smalltide_nemochonk_moe_w2_mxfp4_prefill(

@@ -143,7 +143,9 @@ fn nemochonk_mtp_forward_rows_impl<B: ComputeBackend>(
     }
 
     pager.wait_pending_adapt(stream)?;
-    let doorbell_step = if !pager.all_resident && rows <= 8 {
+    let direct_pcie_step = !pager.all_resident && rows <= 16 && pager.direct_pcie_mtp_draft_enabled();
+    let gpu_self_contained = pager.all_resident || direct_pcie_step;
+    let doorbell_step = if !gpu_self_contained && rows <= 8 {
         pager.doorbell_begin_step_range(mtp.moe_layer_idx, mtp.moe_layer_idx + 1)
     } else {
         None
@@ -182,7 +184,7 @@ fn nemochonk_mtp_forward_rows_impl<B: ComputeBackend>(
     )?;
 
     let mut early_route_recorded = false;
-    if !pager.all_resident && rows <= 16 {
+    if !gpu_self_contained && rows <= 16 {
         matmul_multi_rows(
             backend,
             &[
@@ -202,7 +204,7 @@ fn nemochonk_mtp_forward_rows_impl<B: ComputeBackend>(
             rows,
             stream,
         )?;
-        if let Some((db_seq, db_ring)) = doorbell_step {
+        if let Some((_db_seq, db_ring)) = doorbell_step {
             backend.nemochonk_doorbell_publish(
                 db_ring,
                 Some(sc.d_mc_vram),
@@ -212,7 +214,7 @@ fn nemochonk_mtp_forward_rows_impl<B: ComputeBackend>(
                 mtp.moe_layer_idx,
                 rows,
                 cfg.moe_latent_dim,
-                db_seq,
+                0,
                 stream,
             )?;
         } else {
@@ -226,14 +228,14 @@ fn nemochonk_mtp_forward_rows_impl<B: ComputeBackend>(
         (&mtp.down_proj, sc.x_sc, sc.moe_z_in),
     ];
     let extra_slice: &[(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)] =
-        if pager.all_resident || rows > 16 {
+        if gpu_self_contained || rows > 16 {
             &fused_sc_projs
         } else {
             &[]
         };
 
     // 4. Sparse MQA + DSA Indexer (`dsa_layer_idx = 8`) -> `sc.u_mix`, then `res1 = res0 + u_mix`
-    let parallel_routed = pager.all_resident && rows <= 16;
+    let parallel_routed = gpu_self_contained && rows <= 16;
     let mtp_sharing = if mtp.dsa.indexer.is_some() {
         NemoChonkDsaSharing::Full
     } else {
@@ -289,7 +291,7 @@ fn nemochonk_mtp_forward_rows_impl<B: ComputeBackend>(
             sc,
             mtp.moe_layer_idx,
             mtp.routed_norm_w,
-            if pager.all_resident || rows > 16 { Some(mtp.router_biases) } else { None },
+            if gpu_self_contained || rows > 16 { Some(mtp.router_biases) } else { None },
             rows,
             doorbell_step,
             early_route_recorded,
@@ -310,7 +312,7 @@ fn nemochonk_mtp_forward_rows_impl<B: ComputeBackend>(
             cfg.clamp_scale,
             stream,
         )?;
-        if pager.all_resident {
+        if gpu_self_contained {
             mtp.shared_w2
                 .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
             if parallel_routed {
@@ -365,6 +367,121 @@ fn nemochonk_mtp_forward_rows_impl<B: ComputeBackend>(
     if let Some((db_seq, _)) = doorbell_step {
         pager.doorbell_finish_step(db_seq, rows, stream)?;
     }
+    state.mtp_pos = mtp_pos0 + rows;
+    Ok(())
+}
+
+/// Lossless KV/IK-only MTP cache synchronization for prefill and non-speculative steps where the
+/// post-MTP hidden output is unused: computes ONLY `mtp_input_norm_cat -> mtp.linear -> attn_norm ->
+/// [dsa.wk, dsa.wv, indexer.wk] -> nemochonk_dsa_kv_store` and advances `state.mtp_pos`, skipping
+/// dead `wq` / attention / `wo` / shared FFN / routed MoE (layer 28) work completely!
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_mtp_kv_sync_rows<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    mtp: &NemoChonkMtpWeights,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    state: &mut NemoChonkSeqState<B>,
+    sc: &NemoChonkScratch<B>,
+    tokens: &[u32],
+    h_in_gpu: DeviceBuf,
+    mtp_pos0: usize,
+    stream: Stream,
+) -> Result<()> {
+    let rows = tokens.len();
+    if rows == 0 {
+        return Ok(());
+    }
+    let h = cfg.hidden_size;
+    state.ensure_pages((mtp_pos0 + rows).max(state.pos), kv_pool, stream)?;
+
+    // 1. Lookup shifted token embeddings in Host RAM -> async H2D into `sc.emb_in`.
+    let emb_bytes = rows * h * 4;
+    sc.wait_pinned_uploads()?;
+    unsafe {
+        let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
+        let dst = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, rows * h);
+        weights.embed_tokens_into_f32(tokens, dst);
+        state.overlay_image_rows(mtp_pos0 + 1, tokens, h, dst);
+    }
+    backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
+    sc.mark_pinned_uploads(stream)?;
+
+    // 2. `cat_eh -> mtp.linear -> rms_norm(attn_norm_w)` -> `sc.x_mix`.
+    backend.nemochonk_mtp_input_norm_cat(
+        sc.mtp_cat,
+        sc.emb_in,
+        h_in_gpu,
+        mtp.norm_e_w,
+        mtp.norm_h_w,
+        rows,
+        h,
+        cfg.norm_eps,
+        stream,
+    )?;
+    mtp.linear
+        .matmul_rows(backend, sc.mtp_res, sc.mtp_cat, rows, stream)?;
+    backend.rms_norm(
+        sc.x_mix,
+        sc.mtp_res,
+        mtp.attn_norm_w,
+        rows,
+        h,
+        cfg.norm_eps,
+        stream,
+    )?;
+
+    // 3. Project ONLY `wk`, `wv`, and (if present) `indexer.wk`, then store into MTP KV + IK cache!
+    let mut projs: Vec<(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)> = Vec::with_capacity(3);
+    projs.push((&mtp.dsa.wk, sc.x_mix, sc.dsa_k));
+    projs.push((&mtp.dsa.wv, sc.x_mix, sc.dsa_v));
+    if let Some(ref idx) = mtp.dsa.indexer {
+        projs.push((&idx.wk, sc.x_mix, sc.dsa_k_idx));
+    }
+    matmul_multi_rows(backend, &projs, rows, stream)?;
+
+    if let Some(ref idx) = mtp.dsa.indexer {
+        backend.nemochonk_dsa_kv_store(
+            kv_pool.k_cache[mtp.dsa_layer_idx],
+            kv_pool.k_scales[mtp.dsa_layer_idx],
+            kv_pool.v_cache[mtp.dsa_layer_idx],
+            kv_pool.v_scales[mtp.dsa_layer_idx],
+            ik_pool.ik_cache[mtp.dsa_layer_idx],
+            sc.dsa_k,
+            sc.dsa_v,
+            sc.dsa_k_idx,
+            idx.k_ln_w,
+            idx.k_ln_b,
+            state.page_table_gpu,
+            mtp_pos0,
+            rows,
+            cfg.mtp_dsa_norm_eps,
+            stream,
+        )?;
+    } else {
+        backend.zero_f32(sc.dsa_k_idx, (rows * cfg.dsa_head_dim).max(cfg.dsa_head_dim), stream)?;
+        let dummy_ln = sc.dsa_k_idx.slice(0, cfg.dsa_head_dim * 4);
+        backend.nemochonk_dsa_kv_store(
+            kv_pool.k_cache[mtp.dsa_layer_idx],
+            kv_pool.k_scales[mtp.dsa_layer_idx],
+            kv_pool.v_cache[mtp.dsa_layer_idx],
+            kv_pool.v_scales[mtp.dsa_layer_idx],
+            ik_pool.ik_cache[mtp.dsa_layer_idx],
+            sc.dsa_k,
+            sc.dsa_v,
+            sc.dsa_k_idx,
+            dummy_ln,
+            dummy_ln,
+            state.page_table_gpu,
+            mtp_pos0,
+            rows,
+            cfg.mtp_dsa_norm_eps,
+            stream,
+        )?;
+    }
+
     state.mtp_pos = mtp_pos0 + rows;
     Ok(())
 }

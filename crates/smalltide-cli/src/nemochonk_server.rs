@@ -128,7 +128,7 @@ impl HybridServingEngine for NemoChonkServingAdapter {
     }
 
     fn prefill_chunk(&self) -> usize {
-        self.engine.prefill_chunk
+        self.engine.effective_prefill_chunk()
     }
 
     fn is_stop_token(&self, id: u32) -> bool {

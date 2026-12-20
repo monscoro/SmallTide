@@ -7,14 +7,14 @@
 //! - True `c=2..8` hardware-batched multi-lane concurrent decode + Host-RAM prefix/KV snapshots
 //! - Live OS VRAM-pressure hysteresis (`DXGI` on Windows WDDM / `amdgpu` sysfs on Linux)
 
-use crate::config::NemoChonkConfig;
+use crate::config::{NemoChonkConfig, NemoChonkDsaSharing};
 use crate::forward::{
     nemochonk_commit_or_rollback_verify, nemochonk_forward_decode_batch, nemochonk_forward_rows,
-    nemochonk_forward_rows_preloaded_emb,
+    nemochonk_forward_rows_preloaded_emb, nemochonk_forward_super_chunk, SuperPrefillWorkspace,
 };
 use crate::mtp::{
     mtp_confidence, nemochonk_mtp_draft_greedy, nemochonk_mtp_draft_greedy_zero_sync,
-    nemochonk_mtp_draft_sampled, nemochonk_mtp_draft_sampled_zero_sync, nemochonk_mtp_forward_rows,
+    nemochonk_mtp_draft_sampled, nemochonk_mtp_draft_sampled_zero_sync, nemochonk_mtp_kv_sync_rows,
 };
 use crate::packer::NEMOCHONK_STIDE_FILENAME;
 use crate::state::{
@@ -750,7 +750,35 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         Ok(out)
     }
 
-    /// Prefills one chunk of tokens (`1 <= chunk.len() <= prefill_chunk`) on `lane`, automatically
+    /// Effective prefill chunk size exposed to the server scheduler: on non-resident GPUs,
+    /// returns the Wave 9B-v2 layer-wise super-chunk limit (up to `16384`, bounded by free VRAM)
+    /// so long prompts stream each missing expert over PCIe ONCE instead of once per `1024` tokens!
+    pub fn effective_prefill_chunk(&self) -> usize {
+        let base = self.prefill_chunk.max(self.sc.max_rows);
+        if self.pager.all_resident
+            || self
+                .cfg
+                .blocks
+                .iter()
+                .any(|b| b.dsa_sharing == NemoChonkDsaSharing::Shared)
+        {
+            return base;
+        }
+        let super_wanted = std::env::var("SMALLTIDE_SUPER_PREFILL")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .unwrap_or(true);
+        if !super_wanted {
+            return base;
+        }
+        let max_super_env = std::env::var("SMALLTIDE_SUPER_PREFILL_TOKENS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(18432);
+        max_super_env.max(base)
+    }
+
+    /// Prefills one chunk of tokens (`1 <= chunk.len() <= effective_prefill_chunk()`) on `lane`, automatically
     /// syncing `mtp_layers.0`'s paged KV cache (`mtp_pos == pos - 1`) when MTP is enabled!
     pub fn prefill_chunk_lane(
         &mut self,
@@ -786,8 +814,82 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         let step_cap = self.sc.max_rows;
         let mut offset = 0usize;
 
+        // Wave 9B-v2: On non-resident GPUs, when the prompt spans multiple chunks (`chunk.len() > step_cap`),
+        // allocate a bounded transient `SuperPrefillWorkspace` (freed on drop, 0 persistent VRAM) and run
+        // 1-Pass Layer-Wise Super-Chunk Prefill so each MoE layer streams missing experts ONCE per super-chunk!
+        let super_wanted = std::env::var("SMALLTIDE_SUPER_PREFILL")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .unwrap_or(true);
+        let super_ws: Option<SuperPrefillWorkspace<B>> = if super_wanted
+            && !self.pager.all_resident
+            && chunk.len() > step_cap
+            && !self.cfg.blocks.iter().any(|b| b.dsa_sharing == NemoChonkDsaSharing::Shared)
+        {
+            let latent = self.cfg.moe_latent_dim;
+            let top_k = self.cfg.num_experts_per_tok;
+            let per_tok_bytes = (self.cfg.num_residuals * h + latent + top_k * latent + 2 * top_k) * 4;
+            let max_super_env = std::env::var("SMALLTIDE_SUPER_PREFILL_TOKENS")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(18432);
+            let free_bytes = self
+                .backend
+                .device_info()
+                .map(|d| d.free_vram_bytes)
+                .unwrap_or(0);
+            let avail_bytes = free_bytes.saturating_sub(512usize << 20);
+            let max_by_vram = avail_bytes / per_tok_bytes;
+            let super_cap = max_super_env.min(max_by_vram).min(chunk.len());
+            if super_cap > step_cap {
+                SuperPrefillWorkspace::allocate(Arc::clone(&self.backend), &self.cfg, super_cap).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         while offset < chunk.len() {
-            let take = (chunk.len() - offset).min(step_cap);
+            let rem = chunk.len() - offset;
+            if let Some(ref ws) = super_ws {
+                if rem > step_cap {
+                    let take = rem.min(ws.max_rows);
+                    let sub = &chunk[offset..offset + take];
+                    let is_last = offset + take == chunk.len();
+                    let pos0 = self.lanes[lane].pos;
+                    self.ensure_kv_pages_for(lane, pos0 + take)?;
+                    let can_sync_mtp = self.mtp_depth > 0
+                        && self.weights.mtp.is_some()
+                        && ((pos0 == 0 && self.lanes[lane].mtp_pos == 0)
+                            || (pos0 > 0
+                                && self.lanes[lane].has_last_trunk_h
+                                && self.lanes[lane].mtp_pos + 1 == pos0));
+                    let compute_lr = usize::from(is_last && return_logits);
+                    nemochonk_forward_super_chunk(
+                        &*self.backend,
+                        &self.cfg,
+                        &self.weights,
+                        &mut self.pager,
+                        &mut self.kv_pool,
+                        &self.ik_pool,
+                        &mut self.lanes[lane],
+                        &self.sc,
+                        ws,
+                        sub,
+                        compute_lr,
+                        can_sync_mtp,
+                        self.compute_stream,
+                    )?;
+                    if is_last && return_logits {
+                        out_logits = Some(self.download_logits_row(0)?);
+                    }
+                    offset += take;
+                    continue;
+                }
+            }
+
+            let take = rem.min(step_cap);
             let sub = &chunk[offset..offset + take];
             let is_last = offset + take == chunk.len();
 
@@ -827,8 +929,6 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                 self.compute_stream,
             )?;
 
-            // Read back logits BEFORE running MTP sync (MTP reuses shared activation buffers, not `sc.logits`,
-            // so reading after or before is safe, and reading after overlaps GPU MTP compute!).
             if can_sync_mtp {
                 let mtp_w = self.weights.mtp.as_ref().unwrap();
                 if pos0 == 0 {
@@ -840,19 +940,17 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                             n_mtp * h,
                             self.compute_stream,
                         )?;
-                        nemochonk_mtp_forward_rows(
+                        nemochonk_mtp_kv_sync_rows(
                             &*self.backend,
                             &self.cfg,
                             &self.weights,
                             mtp_w,
-                            &mut self.pager,
                             &mut self.kv_pool,
                             &self.ik_pool,
                             &mut self.lanes[lane],
                             &self.sc,
                             &sub[1..],
                             self.sc.mtp_h_in,
-                            self.sc.u_ffn,
                             0,
                             self.compute_stream,
                         )?;
@@ -867,19 +965,17 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                         )?;
                     }
                     let mtp_pos0 = self.lanes[lane].mtp_pos;
-                    nemochonk_mtp_forward_rows(
+                    nemochonk_mtp_kv_sync_rows(
                         &*self.backend,
                         &self.cfg,
                         &self.weights,
                         mtp_w,
-                        &mut self.pager,
                         &mut self.kv_pool,
                         &self.ik_pool,
                         &mut self.lanes[lane],
                         &self.sc,
                         sub,
                         self.sc.mtp_h_in,
-                        self.sc.u_ffn,
                         mtp_pos0,
                         self.compute_stream,
                     )?;
@@ -891,6 +987,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
             }
             offset += take;
         }
+        drop(super_ws);
         if ktiming {
             let _ = self.backend.sync_stream(self.compute_stream);
             let kt = self.backend.take_kernel_times();
@@ -952,24 +1049,24 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         if sync_mtp {
             let mtp_w = self.weights.mtp.as_ref().unwrap();
             let mtp_pos0 = self.lanes[lane].mtp_pos;
-            nemochonk_mtp_forward_rows(
+            nemochonk_mtp_kv_sync_rows(
                 &*self.backend,
                 &self.cfg,
                 &self.weights,
                 mtp_w,
-                &mut self.pager,
                 &mut self.kv_pool,
                 &self.ik_pool,
                 &mut self.lanes[lane],
                 &self.sc,
                 &[token],
                 self.sc.mtp_h_in,
-                self.sc.u_ffn,
                 mtp_pos0,
                 self.compute_stream,
             )?;
         }
-        self.download_logits_row(0)
+        let out = self.download_logits_row(0)?;
+        self.pager.sync_direct_pcie_hits_and_adapt(self.compute_stream, 1)?;
+        Ok(out)
     }
 
     /// Fast GPU-side greedy argmax decode step on `lane` (`4`-byte D2H readback!).
@@ -1026,19 +1123,17 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         if sync_mtp {
             let mtp_w = self.weights.mtp.as_ref().unwrap();
             let mtp_pos0 = self.lanes[lane].mtp_pos;
-            nemochonk_mtp_forward_rows(
+            nemochonk_mtp_kv_sync_rows(
                 &*self.backend,
                 &self.cfg,
                 &self.weights,
                 mtp_w,
-                &mut self.pager,
                 &mut self.kv_pool,
                 &self.ik_pool,
                 &mut self.lanes[lane],
                 &self.sc,
                 &[token],
                 self.sc.mtp_h_in,
-                self.sc.u_ffn,
                 mtp_pos0,
                 self.compute_stream,
             )?;
@@ -1047,6 +1142,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         let mut raw = [0u8; 4];
         self.backend
             .memcpy_d2h_sync(&mut raw, self.sc.argmax_ids.slice(0, 4), 0, self.compute_stream)?;
+        self.pager.sync_direct_pcie_hits_and_adapt(self.compute_stream, 1)?;
         Ok(u32::from_le_bytes(raw))
     }
 
@@ -1074,19 +1170,17 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
             let h_in = self.lanes[lane]
                 .pending_mtp_h
                 .slice(0, n * self.cfg.hidden_size * 4);
-            nemochonk_mtp_forward_rows(
+            nemochonk_mtp_kv_sync_rows(
                 &*self.backend,
                 &self.cfg,
                 &self.weights,
                 mtp_w,
-                &mut self.pager,
                 &mut self.kv_pool,
                 &self.ik_pool,
                 &mut self.lanes[lane],
                 &self.sc,
                 &toks,
                 h_in,
-                self.sc.u_ffn,
                 mtp_pos0,
                 self.compute_stream,
             )?;
@@ -1136,6 +1230,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
             self.lanes[lane].pending_mtp_tokens.clear();
         }
         self.lanes[lane].mtp_pos = pos0;
+        self.pager.sync_direct_pcie_hits_and_adapt(self.compute_stream, keep_rows)?;
         Ok(())
     }
 
@@ -1149,7 +1244,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         let depth = self.mtp_depth;
         self.ensure_kv_pages_for(lane, pos0 + depth + 1)?;
 
-        let use_zero_sync = self.pager.all_resident
+        let use_zero_sync = (self.pager.all_resident || self.pager.direct_pcie_mtp_draft_enabled())
             && self.weights.draft_emb_dev.is_some()
             && self.lanes[lane].images.is_empty()
             && self.backend.supports_nemochonk_zero_sync_draft();
@@ -1176,7 +1271,8 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
 
             let m = 1 + depth;
             let t_ver = Instant::now();
-            nemochonk_forward_rows_preloaded_emb(
+            self.pager.defer_doorbell_finish = true;
+            let fwd_res = nemochonk_forward_rows_preloaded_emb(
                 &*self.backend,
                 &self.cfg,
                 &self.weights,
@@ -1189,7 +1285,9 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                 m,
                 true,
                 self.compute_stream,
-            )?;
+            );
+            self.pager.defer_doorbell_finish = false;
+            fwd_res?;
             self.backend.argmax_rows_fast(
                 self.sc.spec_d2h_buf.slice(32, m * 4),
                 self.sc.argmax_scratch,
@@ -1198,6 +1296,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                 self.cfg.vocab_size,
                 self.compute_stream,
             )?;
+            self.pager.flush_pending_doorbell(self.compute_stream)?;
             let mut raw64 = [0u8; 64];
             self.backend.memcpy_d2h_sync(
                 &mut raw64,
@@ -1353,7 +1452,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         const FILTER_CAP: usize = 256;
         const Q_SLOT_WORDS: usize = 1 + 2 * FILTER_CAP;
         const Q_SLOT_BYTES: usize = Q_SLOT_WORDS * 4;
-        let use_zero_sync = self.pager.all_resident
+        let use_zero_sync = (self.pager.all_resident || self.pager.direct_pcie_mtp_draft_enabled())
             && self.weights.draft_emb_dev.is_some()
             && self.lanes[lane].images.is_empty()
             && self.backend.supports_nemochonk_zero_sync_draft()
@@ -1388,7 +1487,8 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
 
             let m = 1 + depth;
             let t_ver = Instant::now();
-            nemochonk_forward_rows_preloaded_emb(
+            self.pager.defer_doorbell_finish = true;
+            let fwd_res = nemochonk_forward_rows_preloaded_emb(
                 &*self.backend,
                 &self.cfg,
                 &self.weights,
@@ -1401,7 +1501,9 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                 m,
                 true,
                 self.compute_stream,
-            )?;
+            );
+            self.pager.defer_doorbell_finish = false;
+            fwd_res?;
 
             let vocab = self.cfg.vocab_size;
             let fbuf = self.sc.logits_filter_buf;
@@ -1428,6 +1530,9 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                 FILTER_CAP,
                 self.compute_stream,
             )?;
+            let t_rec_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
+            self.pager.flush_pending_doorbell(self.compute_stream)?;
+            let t_fl_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
 
             let total_d2h = ver_off + (m + 2 * m * FILTER_CAP) * 4;
             self.backend.memcpy_d2h_sync(
@@ -1436,7 +1541,20 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                 0,
                 self.compute_stream,
             )?;
-            self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
+            let t_tot_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
+            self.spec_stats.verify_ms += t_tot_ms;
+            if std::env::var("SMALLTIDE_DOORBELL_PROF").is_ok_and(|v| v.trim() == "1")
+                && (self.spec_stats.steps < 5 || self.spec_stats.steps % 16 == 0)
+            {
+                eprintln!(
+                    "[ver-prof] step={} rec={:.2}ms flush_db={:.2}ms d2h={:.2}ms tot={:.2}ms",
+                    self.spec_stats.steps,
+                    t_rec_ms,
+                    t_fl_ms - t_rec_ms,
+                    t_tot_ms - t_fl_ms,
+                    t_tot_ms
+                );
+            }
 
             let mut drafts = Vec::with_capacity(depth);
             let mut q_dists = Vec::with_capacity(depth);
@@ -1669,19 +1787,17 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                 if mtp_was_synced[i] {
                     let (lane_idx, tok) = batch[i];
                     let mtp_pos0 = self.lanes[lane_idx].mtp_pos;
-                    nemochonk_mtp_forward_rows(
+                    nemochonk_mtp_kv_sync_rows(
                         &*self.backend,
                         &self.cfg,
                         &self.weights,
                         mtp_w,
-                        &mut self.pager,
                         &mut self.kv_pool,
                         &self.ik_pool,
                         &mut self.lanes[lane_idx],
                         &self.sc,
                         &[tok],
                         self.sc.mtp_h_in.slice(i * h * 4, h * 4),
-                        self.sc.u_ffn,
                         mtp_pos0,
                         self.compute_stream,
                     )?;
