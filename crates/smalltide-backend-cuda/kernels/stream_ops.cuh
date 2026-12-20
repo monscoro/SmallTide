@@ -729,6 +729,64 @@ extern "C" __global__ void smalltide_gemv_multi_f32_few(GemvMultiArgs a, uint32_
     }
 }
 
+// Split-K warp-cooperative multi-segment F32 GEMV for small output counts (`total_rows <= 512`, `1 <= m_rows <= 8`).
+// Each CTA owns 1 output row with `kw = blockDim.x / 32` (2..8) warps collaborating across K,
+// saturating wide GPUs (e.g. 170-188 SMs) on tiny control matrices (`w_decay+w_beta`, `router_gate`).
+// Grid: (total_rows, 1, 1), Block: kw * 32.
+extern "C" __global__ void smalltide_gemv_multi_f32_few_kw(GemvMultiArgs a, uint32_t m_rows) {
+    const uint32_t n0 = blockIdx.x;
+    if (n0 >= a.total_rows) return;
+    uint32_t si = 0u;
+    #pragma unroll
+    for (uint32_t s = 1u; s < 8u; ++s) {
+        if (s < a.n_seg && n0 >= a.seg[s].row_start) si = s;
+    }
+    const GemvSeg sg = a.seg[si];
+    const uint32_t n = n0 - sg.row_start;
+    if (n >= sg.n_rows) return;
+
+    const uint32_t kw = blockDim.x >> 5;
+    const uint32_t wid = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t bm = min(8u, m_rows);
+    const float4* wv = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(sg.w) + static_cast<size_t>(n) * sg.k_cols);
+    const uint32_t nq = sg.k_cols >> 2;
+    const uint32_t stride = kw * 32u;
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t i = wid * 32u + lane;
+    if (i < nq) {
+        float4 w_cur = __ldg(wv + i);
+        for (; i < nq; i += stride) {
+            uint32_t i_next = i + stride;
+            float4 w_nxt = (i_next < nq) ? __ldg(wv + i_next) : make_float4(0, 0, 0, 0);
+            #pragma unroll
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                if (r < bm) {
+                    float4 b = __ldg(reinterpret_cast<const float4*>(sg.x + static_cast<size_t>(r) * sg.k_cols) + i);
+                    acc[r] = fmaf(w_cur.x, b.x, fmaf(w_cur.y, b.y, fmaf(w_cur.z, b.z, fmaf(w_cur.w, b.w, acc[r]))));
+                }
+            }
+            w_cur = w_nxt;
+        }
+    }
+
+    __shared__ float s_red[8][8];
+    #pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        if (r < bm) {
+            float s = wave32_sum(acc[r]);
+            if (lane == 0u) s_red[wid][r] = s;
+        }
+    }
+    __syncthreads();
+    if (wid == 0u && lane < bm) {
+        float tot = 0.0f;
+        for (uint32_t w = 0u; w < kw; ++w) tot += s_red[w][lane];
+        sg.y[static_cast<size_t>(lane) * sg.n_rows + n] = tot;
+    }
+}
+
 // 9 to 64 rows (several streams decoding together, small prefill chunks): the weights are still
 // what has to be read once, so each warp streams 8 weight rows directly as above, but the rows'
 // activations no longer fit in shared memory whole. They arrive BF16 in global memory (`seg.x`

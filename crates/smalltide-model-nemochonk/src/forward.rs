@@ -120,6 +120,49 @@ pub fn run_dsa_mqa_single<B: ComputeBackend>(
     rows: usize,
     stream: Stream,
 ) -> Result<()> {
+    run_dsa_mqa_single_inner(
+        backend,
+        cfg,
+        dsa,
+        sharing,
+        dsa_layer_idx,
+        topk,
+        ln_eps,
+        kv_pool,
+        ik_pool,
+        page_table,
+        sc,
+        x_in,
+        u_out,
+        extra_projs,
+        pos0,
+        rows,
+        false,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dsa_mqa_single_inner<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    dsa: &NemoChonkDsaWeights,
+    sharing: NemoChonkDsaSharing,
+    dsa_layer_idx: usize,
+    topk: usize,
+    ln_eps: f32,
+    kv_pool: &Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    page_table: DeviceBuf,
+    sc: &NemoChonkScratch<B>,
+    x_in: DeviceBuf,
+    u_out: DeviceBuf,
+    extra_projs: &[(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)],
+    pos0: usize,
+    rows: usize,
+    fork_after_proj: bool,
+    stream: Stream,
+) -> Result<()> {
     let mut projs: Vec<(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)> =
         Vec::with_capacity(6 + extra_projs.len());
     projs.extend_from_slice(extra_projs);
@@ -131,6 +174,9 @@ pub fn run_dsa_mqa_single<B: ComputeBackend>(
         projs.push((&idx.weights_proj, x_in, sc.dsa_w_idx));
     }
     matmul_multi_rows(backend, &projs, rows, stream)?;
+    if fork_after_proj {
+        backend.auto_graph_fork(stream);
+    }
 
     if let Some(ref idx) = dsa.indexer {
         backend.nemochonk_dsa_kv_store(
@@ -244,6 +290,7 @@ fn run_gdp_single<B: ComputeBackend>(
     extra_projs: &[(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)],
     rows: usize,
     is_verify: bool,
+    fork_after_proj: bool,
     stream: Stream,
 ) -> Result<()> {
     let conv_dim = cfg.gdp_conv_dim();
@@ -266,6 +313,9 @@ fn run_gdp_single<B: ComputeBackend>(
     projs.push((&gdp.w_decay, sc.x_mix, a_dst));
     projs.push((&gdp.w_beta, sc.x_mix, b_dst));
     matmul_multi_rows(backend, &projs, rows, stream)?;
+    if fork_after_proj {
+        backend.auto_graph_fork(stream);
+    }
 
     if is_verify {
         let v = sc.verify.as_ref().expect("verify scratch");
@@ -314,21 +364,45 @@ fn run_gdp_single<B: ComputeBackend>(
             rows,
             stream,
         )?;
-        backend.nemochonk_gdp_recurrent(
-            sc.gdp_out,
-            state.gdp[gdp_idx].recur,
-            state.gdp[gdp_idx].recur,
-            conv_out,
-            a_dst,
-            b_dst,
-            gdp.a_log,
-            gdp.dt_bias,
-            cfg.gdp_heads,
-            cfg.gdp_householder,
-            decay_lb,
-            rows,
-            stream,
-        )?;
+        if rows >= 64 && cfg.gdp_heads == 24 && cfg.gdp_householder == 3 {
+            let wy_scratch = if conv_out.id == sc.moe_mid.id {
+                sc.gdp_qkv
+            } else {
+                sc.moe_mid
+            };
+            backend.nemochonk_gdp_prefill_wy(
+                sc.gdp_out,
+                state.gdp[gdp_idx].recur,
+                state.gdp[gdp_idx].recur,
+                conv_out,
+                a_dst,
+                b_dst,
+                gdp.a_log,
+                gdp.dt_bias,
+                wy_scratch,
+                cfg.gdp_heads,
+                cfg.gdp_householder,
+                decay_lb,
+                rows,
+                stream,
+            )?;
+        } else {
+            backend.nemochonk_gdp_recurrent(
+                sc.gdp_out,
+                state.gdp[gdp_idx].recur,
+                state.gdp[gdp_idx].recur,
+                conv_out,
+                a_dst,
+                b_dst,
+                gdp.a_log,
+                gdp.dt_bias,
+                cfg.gdp_heads,
+                cfg.gdp_householder,
+                decay_lb,
+                rows,
+                stream,
+            )?;
+        }
     }
 
     backend.nemochonk_gdp_rmsnorm_gated(
@@ -359,6 +433,7 @@ pub fn finish_routed_moe_experts<B: ComputeBackend>(
     sc: &NemoChonkScratch<B>,
     moe_layer_idx: usize,
     routed_norm_w: DeviceBuf,
+    fused_router_biases: Option<DeviceBuf>,
     rows: usize,
     // `(step_seq, ring)` of this step's doorbell: the kernels get the step number explicitly, never
     // the ring header, which the host already rewrites when it arms the next step.
@@ -380,29 +455,66 @@ pub fn finish_routed_moe_experts<B: ComputeBackend>(
     };
 
     if pager.all_resident {
-        if watch_this && rows == 1 {
-            let r_host = download_u32(backend, sc.route, sc.pinned_route, stride_words, stream)?;
-            pager.record_layer_route(moe_layer_idx, &r_host);
+        let can_fuse_router = fused_router_biases.is_some()
+            && rows <= 16
+            && !(watch_this && rows == 1)
+            && !pager.priors_update;
+        if can_fuse_router {
+            backend.nemochonk_router_moe_mxfp4_grouped(
+                sc.moe_mid,
+                sc.moe_tmp,
+                sc.moe_z_in,
+                sc.moe_x16,
+                sc.route,
+                sc.router_logits,
+                fused_router_biases.unwrap(),
+                cfg.routed_scale,
+                cfg.bias_in_logit_space,
+                cfg.num_experts,
+                pager.layer_slot_table(moe_layer_idx),
+                pager.expert_pool,
+                sc.moe_desc,
+                rows,
+                moe_params,
+                stream,
+            )?;
+        } else {
+            if let Some(router_biases) = fused_router_biases {
+                backend.nemochonk_router_topk10(
+                    sc.route,
+                    sc.router_logits,
+                    router_biases,
+                    cfg.routed_scale,
+                    cfg.bias_in_logit_space,
+                    cfg.num_experts,
+                    rows,
+                    stream,
+                )?;
+            }
+            if watch_this && rows == 1 {
+                let r_host = download_u32(backend, sc.route, sc.pinned_route, stride_words, stream)?;
+                pager.record_layer_route(moe_layer_idx, &r_host);
+            }
+            if pager.priors_update {
+                let r_host =
+                    download_u32(backend, sc.route, sc.pinned_route, rows * stride_words, stream)?;
+                let copy_s = pager.copy_stream;
+                let _ = pager.try_stage_rescues_split(moe_layer_idx, &r_host, rows, copy_s)?;
+            }
+            backend.nemochonk_moe_mxfp4_grouped(
+                sc.moe_mid,
+                sc.moe_tmp,
+                sc.moe_z_in,
+                sc.moe_x16,
+                sc.route,
+                pager.layer_slot_table(moe_layer_idx),
+                pager.expert_pool,
+                sc.moe_desc,
+                rows,
+                moe_params,
+                stream,
+            )?;
         }
-        if pager.priors_update {
-            let r_host =
-                download_u32(backend, sc.route, sc.pinned_route, rows * stride_words, stream)?;
-            let copy_s = pager.copy_stream;
-            let _ = pager.try_stage_rescues_split(moe_layer_idx, &r_host, rows, copy_s)?;
-        }
-        backend.nemochonk_moe_mxfp4_grouped(
-            sc.moe_mid,
-            sc.moe_tmp,
-            sc.moe_z_in,
-            sc.moe_x16,
-            sc.route,
-            pager.layer_slot_table(moe_layer_idx),
-            pager.expert_pool,
-            sc.moe_desc,
-            rows,
-            moe_params,
-            stream,
-        )?;
         backend.nemochonk_moe_reduce_norm(
             sc.moe_z_norm,
             sc.moe_tmp,
@@ -416,6 +528,19 @@ pub fn finish_routed_moe_experts<B: ComputeBackend>(
             stream,
         )?;
         return Ok(());
+    }
+
+    if let Some(router_biases) = fused_router_biases {
+        backend.nemochonk_router_topk10(
+            sc.route,
+            sc.router_logits,
+            router_biases,
+            cfg.routed_scale,
+            cfg.bias_in_logit_space,
+            cfg.num_experts,
+            rows,
+            stream,
+        )?;
     }
 
     if let Some((db_seq, db_ring)) = doorbell {
@@ -706,24 +831,40 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
     sc.mark_pinned_uploads(stream)?;
     backend.qwen4_repeat_hc(sc.streams, sc.emb_in, rows, cfg.num_residuals, h, stream)?;
 
-    for bw in &weights.blocks {
-        // ---- Step 1: Pre-Mixer Read (+ Fused Shortcut MoE Read & Early Router/Doorbell!) ----
-        let mut early_route_recorded = false;
-        if let NemoChonkFfnWeights::ShortcutMoe(ref moe) = bw.ffn {
+    // Prime block 0's pre-mixer read (all subsequent reads fuse directly with the preceding wide_write!).
+    if let Some(bw0) = weights.blocks.first() {
+        if let NemoChonkFfnWeights::ShortcutMoe(ref moe0) = bw0.ffn {
             backend.nemochonk_wide_read_dual_rmsnorm(
                 sc.x_mix,
                 sc.x_sc,
                 sc.streams,
-                bw.attn_conn.read_alpha,
-                bw.attn_norm_w,
-                moe.shortcut_alpha,
-                moe.shortcut_pre_norm_w,
+                bw0.attn_conn.read_alpha,
+                bw0.attn_norm_w,
+                moe0.shortcut_alpha,
+                moe0.shortcut_pre_norm_w,
                 rows,
                 h,
                 cfg.norm_eps,
                 stream,
             )?;
+        } else {
+            backend.nemochonk_wide_read_rmsnorm(
+                sc.x_mix,
+                sc.streams,
+                bw0.attn_conn.read_alpha,
+                Some(bw0.attn_norm_w),
+                rows,
+                h,
+                cfg.norm_eps,
+                stream,
+            )?;
+        }
+    }
 
+    for (bi, bw) in weights.blocks.iter().enumerate() {
+        // ---- Step 1: Early Router/Doorbell for non-resident Shortcut MoE (`x_mix`/`x_sc` already computed) ----
+        let mut early_route_recorded = false;
+        if let NemoChonkFfnWeights::ShortcutMoe(ref moe) = bw.ffn {
             if !pager.all_resident && rows <= 16 {
                 // Non-resident streaming / Doorbell mode: launch `gate + down_proj -> router`
                 // BEFORE the mixer so CPU/PCIe/NVMe rescues overlap with the ENTIRE mixer + shared expert!
@@ -764,17 +905,6 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
                     early_route_recorded = true;
                 }
             }
-        } else {
-            backend.nemochonk_wide_read_rmsnorm(
-                sc.x_mix,
-                sc.streams,
-                bw.attn_conn.read_alpha,
-                Some(bw.attn_norm_w),
-                rows,
-                h,
-                cfg.norm_eps,
-                stream,
-            )?;
         }
 
         // When `pager.all_resident` (or `rows > 16`), fuse `moe.gate + moe.down_proj` directly into
@@ -795,6 +925,16 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
                 &[]
             };
 
+        // On resident decode/verify (`rows <= 16`), ShortcutMoE's routed experts (`router_logits`,
+        // `moe_z_in`) are ready immediately after the mixer's initial `matmul_multi_rows` and touch
+        // completely disjoint buffers from both the mixer and the shared expert (`shared_w1`).
+        // Forking in AutoGraph runs the entire routed MoE branch concurrently with the mixer + `shared_w1`!
+        let parallel_routed = matches!(bw.ffn, NemoChonkFfnWeights::ShortcutMoe(_))
+            && pager.all_resident
+            && rows <= 16
+            && !(watch_this && rows == 1)
+            && !pager.priors_update;
+
         // ---- Step 2: GDP or DSA-MQA Mixer ----
         match bw.mixer {
             NemoChonkMixerWeights::Gdp(ref gdp) => {
@@ -808,11 +948,12 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
                     extra_slice,
                     rows,
                     is_verify,
+                    parallel_routed,
                     stream,
                 )?;
             }
             NemoChonkMixerWeights::Dsa(ref dsa) => {
-                run_dsa_mqa_single(
+                run_dsa_mqa_single_inner(
                     backend,
                     cfg,
                     dsa,
@@ -829,30 +970,30 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
                     extra_slice,
                     pos0,
                     rows,
+                    parallel_routed,
                     stream,
                 )?;
             }
         }
 
-        // Write mixer update -> `streams_mid`
-        backend.nemochonk_wide_write(
-            sc.streams,
-            sc.u_mix,
-            None,
-            bw.attn_conn.write_gamma,
-            bw.attn_conn.write_w,
-            rows,
-            h,
-            stream,
-        )?;
-
         // ---- Step 3: Optional Dense FFN or Shortcut MoE + Shared Expert ----
-        match bw.ffn {
-            NemoChonkFfnWeights::None => {}
+        // Fuse mixer's `wide_write` directly with FFN's `wide_read_rmsnorm` (when FFN exists),
+        // and carry the final pending wide_write of this block to fuse with block `bi + 1` (or final readout)!
+        let (pend_u1, pend_u2, pend_gamma, pend_w) = match bw.ffn {
+            NemoChonkFfnWeights::None => (
+                sc.u_mix,
+                None,
+                bw.attn_conn.write_gamma,
+                bw.attn_conn.write_w,
+            ),
             NemoChonkFfnWeights::Dense(ref ffn) => {
-                backend.nemochonk_wide_read_rmsnorm(
+                backend.nemochonk_wide_write_read_rmsnorm(
                     sc.x_ffn,
                     sc.streams,
+                    sc.u_mix,
+                    None,
+                    bw.attn_conn.write_gamma,
+                    bw.attn_conn.write_w,
                     ffn.conn.read_alpha,
                     Some(ffn.ffn_norm_w),
                     rows,
@@ -860,47 +1001,26 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
                     cfg.norm_eps,
                     stream,
                 )?;
-                ffn.w1
-                    .matmul_rows(backend, sc.ffn_inter, sc.x_ffn, rows, stream)?;
-                backend.nemochonk_clamped_relu2(
+                ffn.w1.matmul_rows_clamped_relu2(
+                    backend,
                     sc.ffn_inter,
-                    sc.ffn_inter,
-                    rows * cfg.dense_inter_size,
+                    sc.x_ffn,
+                    rows,
                     cfg.clamp_scale,
                     stream,
                 )?;
                 ffn.w2
                     .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
-                backend.nemochonk_wide_write(
-                    sc.streams,
-                    sc.u_ffn,
-                    None,
-                    ffn.conn.write_gamma,
-                    ffn.conn.write_w,
-                    rows,
-                    h,
-                    stream,
-                )?;
+                (sc.u_ffn, None, ffn.conn.write_gamma, ffn.conn.write_w)
             }
             NemoChonkFfnWeights::ShortcutMoe(ref moe) => {
-                if pager.all_resident || rows > 16 {
-                    backend.nemochonk_router_topk10(
-                        sc.route,
-                        sc.router_logits,
-                        moe.router_biases,
-                        cfg.routed_scale,
-                        cfg.bias_in_logit_space,
-                        cfg.num_experts,
-                        rows,
-                        stream,
-                    )?;
-                }
-
-                // Queue `shared_experts` BEFORE waiting on doorbell / copy_stream rescues so
-                // `shared_experts` (`3072 -> 4096 -> 3072`) ALSO overlaps with cache-miss rescues!
-                backend.nemochonk_wide_read_rmsnorm(
+                backend.nemochonk_wide_write_read_rmsnorm(
                     sc.x_ffn,
                     sc.streams,
+                    sc.u_mix,
+                    None,
+                    bw.attn_conn.write_gamma,
+                    bw.attn_conn.write_w,
                     moe.ffn_conn.read_alpha,
                     Some(moe.ffn_norm_w),
                     rows,
@@ -908,47 +1028,128 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
                     cfg.norm_eps,
                     stream,
                 )?;
-                moe.shared_w1
-                    .matmul_rows(backend, sc.ffn_inter, sc.x_ffn, rows, stream)?;
-                backend.nemochonk_clamped_relu2(
+                moe.shared_w1.matmul_rows_clamped_relu2(
+                    backend,
                     sc.ffn_inter,
-                    sc.ffn_inter,
-                    rows * cfg.moe_intermediate_size,
+                    sc.x_ffn,
+                    rows,
                     cfg.clamp_scale,
                     stream,
                 )?;
-                moe.shared_w2
-                    .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
-
-                // Finish routed MXFP4 MoE -> `sc.moe_z_norm` -> `up_proj` -> `sc.u_routed`
-                finish_routed_moe_experts(
-                    backend,
-                    cfg,
-                    pager,
-                    sc,
-                    moe.moe_layer_idx,
-                    moe.routed_norm_w,
-                    rows,
-                    doorbell_step,
-                    early_route_recorded,
-                    watch_this,
-                    stream,
-                )?;
-                moe.up_proj
-                    .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
-
-                // Fused `u_ffn (shared) + u_routed` 3-stream Wide Residual write!
-                backend.nemochonk_wide_write(
-                    sc.streams,
+                if pager.all_resident {
+                    // Resident fast path: in AutoGraph (`parallel_routed`), run routed experts in
+                    // parallel with the mixer + `shared_w1`, then join into ONE fused `shared_w2 + up_proj`!
+                    if parallel_routed {
+                        backend.auto_graph_branch(stream);
+                    }
+                    finish_routed_moe_experts(
+                        backend,
+                        cfg,
+                        pager,
+                        sc,
+                        moe.moe_layer_idx,
+                        moe.routed_norm_w,
+                        Some(moe.router_biases),
+                        rows,
+                        doorbell_step,
+                        early_route_recorded,
+                        watch_this,
+                        stream,
+                    )?;
+                    if parallel_routed {
+                        backend.auto_graph_join(stream);
+                    }
+                    matmul_multi_rows(
+                        backend,
+                        &[
+                            (&moe.shared_w2, sc.ffn_inter, sc.u_ffn),
+                            (&moe.up_proj, sc.moe_z_norm, sc.u_routed),
+                        ],
+                        rows,
+                        stream,
+                    )?;
+                } else {
+                    // Non-resident offload path: keep `shared_w2` BEFORE waiting on doorbell / PCIe
+                    // rescues so `shared_experts` overlaps with cache-miss transfers/CPU compute!
+                    moe.shared_w2
+                        .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+                    finish_routed_moe_experts(
+                        backend,
+                        cfg,
+                        pager,
+                        sc,
+                        moe.moe_layer_idx,
+                        moe.routed_norm_w,
+                        if rows > 16 { Some(moe.router_biases) } else { None },
+                        rows,
+                        doorbell_step,
+                        early_route_recorded,
+                        watch_this,
+                        stream,
+                    )?;
+                    moe.up_proj
+                        .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+                }
+                (
                     sc.u_ffn,
                     Some(sc.u_routed),
                     moe.ffn_conn.write_gamma,
                     moe.ffn_conn.write_w,
+                )
+            }
+        };
+
+        // ---- Step 4: Flush this block's wide_write FUSED with next block's read (or final readout!) ----
+        if let Some(next_bw) = weights.blocks.get(bi + 1) {
+            if let NemoChonkFfnWeights::ShortcutMoe(ref next_moe) = next_bw.ffn {
+                backend.nemochonk_wide_write_read_dual_rmsnorm(
+                    sc.x_mix,
+                    sc.x_sc,
+                    sc.streams,
+                    pend_u1,
+                    pend_u2,
+                    pend_gamma,
+                    pend_w,
+                    next_bw.attn_conn.read_alpha,
+                    next_bw.attn_norm_w,
+                    next_moe.shortcut_alpha,
+                    next_moe.shortcut_pre_norm_w,
                     rows,
                     h,
+                    cfg.norm_eps,
+                    stream,
+                )?;
+            } else {
+                backend.nemochonk_wide_write_read_rmsnorm(
+                    sc.x_mix,
+                    sc.streams,
+                    pend_u1,
+                    pend_u2,
+                    pend_gamma,
+                    pend_w,
+                    next_bw.attn_conn.read_alpha,
+                    Some(next_bw.attn_norm_w),
+                    rows,
+                    h,
+                    cfg.norm_eps,
                     stream,
                 )?;
             }
+        } else {
+            backend.nemochonk_wide_write_read_rmsnorm(
+                sc.final_h,
+                sc.streams,
+                pend_u1,
+                pend_u2,
+                pend_gamma,
+                pend_w,
+                weights.readout_alpha,
+                Some(weights.final_norm_w),
+                rows,
+                h,
+                cfg.norm_eps,
+                stream,
+            )?;
         }
     }
 
@@ -956,17 +1157,18 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
         pager.maybe_adapt_after_decode_window(rows, stream)?;
     }
 
-    // ---- Final Wide-Residual Readout + Final RMSNorm (`sc.final_h [rows, 3072]`) ----
-    backend.nemochonk_wide_read_rmsnorm(
-        sc.final_h,
-        sc.streams,
-        weights.readout_alpha,
-        Some(weights.final_norm_w),
-        rows,
-        h,
-        cfg.norm_eps,
-        stream,
-    )?;
+    if weights.blocks.is_empty() {
+        backend.nemochonk_wide_read_rmsnorm(
+            sc.final_h,
+            sc.streams,
+            weights.readout_alpha,
+            Some(weights.final_norm_w),
+            rows,
+            h,
+            cfg.norm_eps,
+            stream,
+        )?;
+    }
 
     if is_verify {
         let v = sc.verify.as_ref().expect("verify scratch");
@@ -1031,14 +1233,19 @@ pub fn nemochonk_commit_or_rollback_verify<B: ComputeBackend>(
             std::mem::swap(&mut g.recur, snap);
         }
     } else {
-        for (i, g) in state.gdp.iter().enumerate() {
-            backend.vec_copy(
-                g.conv,
-                v.gdp_conv_hist[i].slice(keep_rows * conv_dim * 4, 3 * conv_dim * 4),
-                3 * conv_dim,
-                stream,
-            )?;
-        }
+        let conv_copies: Vec<(DeviceBuf, DeviceBuf, usize)> = state
+            .gdp
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                (
+                    g.conv,
+                    v.gdp_conv_hist[i].slice(keep_rows * conv_dim * 4, 3 * conv_dim * 4),
+                    3 * conv_dim,
+                )
+            })
+            .collect();
+        backend.vec_copy_batch(&conv_copies, stream)?;
         let mut rb_layers = Vec::with_capacity(cfg.num_gdp_blocks);
         for bw in &weights.blocks {
             if let NemoChonkMixerWeights::Gdp(ref gdp) = bw.mixer {
@@ -1137,24 +1344,39 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
     sc.mark_pinned_uploads(stream)?;
     backend.qwen4_repeat_hc(sc.streams, sc.emb_in, rows, cfg.num_residuals, h, stream)?;
 
-    // Track per-lane `dsa_topk` validity for `Shared` DSA blocks (`[max_rows, topk]`: row `b` owns lane `b`!).
-    for bw in &weights.blocks {
-        let mut early_route_recorded = false;
-        if let NemoChonkFfnWeights::ShortcutMoe(ref moe) = bw.ffn {
+    if let Some(bw0) = weights.blocks.first() {
+        if let NemoChonkFfnWeights::ShortcutMoe(ref moe0) = bw0.ffn {
             backend.nemochonk_wide_read_dual_rmsnorm(
                 sc.x_mix,
                 sc.x_sc,
                 sc.streams,
-                bw.attn_conn.read_alpha,
-                bw.attn_norm_w,
-                moe.shortcut_alpha,
-                moe.shortcut_pre_norm_w,
+                bw0.attn_conn.read_alpha,
+                bw0.attn_norm_w,
+                moe0.shortcut_alpha,
+                moe0.shortcut_pre_norm_w,
                 rows,
                 h,
                 cfg.norm_eps,
                 stream,
             )?;
+        } else {
+            backend.nemochonk_wide_read_rmsnorm(
+                sc.x_mix,
+                sc.streams,
+                bw0.attn_conn.read_alpha,
+                Some(bw0.attn_norm_w),
+                rows,
+                h,
+                cfg.norm_eps,
+                stream,
+            )?;
+        }
+    }
 
+    // Track per-lane `dsa_topk` validity for `Shared` DSA blocks (`[max_rows, topk]`: row `b` owns lane `b`!).
+    for (bi, bw) in weights.blocks.iter().enumerate() {
+        let mut early_route_recorded = false;
+        if let NemoChonkFfnWeights::ShortcutMoe(ref moe) = bw.ffn {
             if !pager.all_resident {
                 matmul_multi_rows(
                     backend,
@@ -1193,17 +1415,6 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
                     early_route_recorded = true;
                 }
             }
-        } else {
-            backend.nemochonk_wide_read_rmsnorm(
-                sc.x_mix,
-                sc.streams,
-                bw.attn_conn.read_alpha,
-                Some(bw.attn_norm_w),
-                rows,
-                h,
-                cfg.norm_eps,
-                stream,
-            )?;
         }
 
         let fused_sc_projs: [(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf); 2];
@@ -1411,23 +1622,21 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
             }
         }
 
-        backend.nemochonk_wide_write(
-            sc.streams,
-            sc.u_mix,
-            None,
-            bw.attn_conn.write_gamma,
-            bw.attn_conn.write_w,
-            rows,
-            h,
-            stream,
-        )?;
-
-        match bw.ffn {
-            NemoChonkFfnWeights::None => {}
+        let (pend_u1, pend_u2, pend_gamma, pend_w) = match bw.ffn {
+            NemoChonkFfnWeights::None => (
+                sc.u_mix,
+                None,
+                bw.attn_conn.write_gamma,
+                bw.attn_conn.write_w,
+            ),
             NemoChonkFfnWeights::Dense(ref ffn) => {
-                backend.nemochonk_wide_read_rmsnorm(
+                backend.nemochonk_wide_write_read_rmsnorm(
                     sc.x_ffn,
                     sc.streams,
+                    sc.u_mix,
+                    None,
+                    bw.attn_conn.write_gamma,
+                    bw.attn_conn.write_w,
                     ffn.conn.read_alpha,
                     Some(ffn.ffn_norm_w),
                     rows,
@@ -1435,44 +1644,26 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
                     cfg.norm_eps,
                     stream,
                 )?;
-                ffn.w1
-                    .matmul_rows(backend, sc.ffn_inter, sc.x_ffn, rows, stream)?;
-                backend.nemochonk_clamped_relu2(
+                ffn.w1.matmul_rows_clamped_relu2(
+                    backend,
                     sc.ffn_inter,
-                    sc.ffn_inter,
-                    rows * cfg.dense_inter_size,
+                    sc.x_ffn,
+                    rows,
                     cfg.clamp_scale,
                     stream,
                 )?;
                 ffn.w2
                     .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
-                backend.nemochonk_wide_write(
-                    sc.streams,
-                    sc.u_ffn,
-                    None,
-                    ffn.conn.write_gamma,
-                    ffn.conn.write_w,
-                    rows,
-                    h,
-                    stream,
-                )?;
+                (sc.u_ffn, None, ffn.conn.write_gamma, ffn.conn.write_w)
             }
             NemoChonkFfnWeights::ShortcutMoe(ref moe) => {
-                if pager.all_resident {
-                    backend.nemochonk_router_topk10(
-                        sc.route,
-                        sc.router_logits,
-                        moe.router_biases,
-                        cfg.routed_scale,
-                        cfg.bias_in_logit_space,
-                        cfg.num_experts,
-                        rows,
-                        stream,
-                    )?;
-                }
-                backend.nemochonk_wide_read_rmsnorm(
+                backend.nemochonk_wide_write_read_rmsnorm(
                     sc.x_ffn,
                     sc.streams,
+                    sc.u_mix,
+                    None,
+                    bw.attn_conn.write_gamma,
+                    bw.attn_conn.write_w,
                     moe.ffn_conn.read_alpha,
                     Some(moe.ffn_norm_w),
                     rows,
@@ -1480,44 +1671,117 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
                     cfg.norm_eps,
                     stream,
                 )?;
-                moe.shared_w1
-                    .matmul_rows(backend, sc.ffn_inter, sc.x_ffn, rows, stream)?;
-                backend.nemochonk_clamped_relu2(
+                moe.shared_w1.matmul_rows_clamped_relu2(
+                    backend,
                     sc.ffn_inter,
-                    sc.ffn_inter,
-                    rows * cfg.moe_intermediate_size,
+                    sc.x_ffn,
+                    rows,
                     cfg.clamp_scale,
                     stream,
                 )?;
-                moe.shared_w2
-                    .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
-
-                finish_routed_moe_experts(
-                    backend,
-                    cfg,
-                    pager,
-                    sc,
-                    moe.moe_layer_idx,
-                    moe.routed_norm_w,
-                    rows,
-                    doorbell_step,
-                    early_route_recorded,
-                    false,
-                    stream,
-                )?;
-                moe.up_proj
-                    .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
-                backend.nemochonk_wide_write(
-                    sc.streams,
+                if pager.all_resident {
+                    finish_routed_moe_experts(
+                        backend,
+                        cfg,
+                        pager,
+                        sc,
+                        moe.moe_layer_idx,
+                        moe.routed_norm_w,
+                        Some(moe.router_biases),
+                        rows,
+                        doorbell_step,
+                        early_route_recorded,
+                        false,
+                        stream,
+                    )?;
+                    matmul_multi_rows(
+                        backend,
+                        &[
+                            (&moe.shared_w2, sc.ffn_inter, sc.u_ffn),
+                            (&moe.up_proj, sc.moe_z_norm, sc.u_routed),
+                        ],
+                        rows,
+                        stream,
+                    )?;
+                } else {
+                    moe.shared_w2
+                        .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+                    finish_routed_moe_experts(
+                        backend,
+                        cfg,
+                        pager,
+                        sc,
+                        moe.moe_layer_idx,
+                        moe.routed_norm_w,
+                        None,
+                        rows,
+                        doorbell_step,
+                        early_route_recorded,
+                        false,
+                        stream,
+                    )?;
+                    moe.up_proj
+                        .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+                }
+                (
                     sc.u_ffn,
                     Some(sc.u_routed),
                     moe.ffn_conn.write_gamma,
                     moe.ffn_conn.write_w,
+                )
+            }
+        };
+
+        if let Some(next_bw) = weights.blocks.get(bi + 1) {
+            if let NemoChonkFfnWeights::ShortcutMoe(ref next_moe) = next_bw.ffn {
+                backend.nemochonk_wide_write_read_dual_rmsnorm(
+                    sc.x_mix,
+                    sc.x_sc,
+                    sc.streams,
+                    pend_u1,
+                    pend_u2,
+                    pend_gamma,
+                    pend_w,
+                    next_bw.attn_conn.read_alpha,
+                    next_bw.attn_norm_w,
+                    next_moe.shortcut_alpha,
+                    next_moe.shortcut_pre_norm_w,
                     rows,
                     h,
+                    cfg.norm_eps,
+                    stream,
+                )?;
+            } else {
+                backend.nemochonk_wide_write_read_rmsnorm(
+                    sc.x_mix,
+                    sc.streams,
+                    pend_u1,
+                    pend_u2,
+                    pend_gamma,
+                    pend_w,
+                    next_bw.attn_conn.read_alpha,
+                    Some(next_bw.attn_norm_w),
+                    rows,
+                    h,
+                    cfg.norm_eps,
                     stream,
                 )?;
             }
+        } else {
+            backend.nemochonk_wide_write_read_rmsnorm(
+                sc.final_h,
+                sc.streams,
+                pend_u1,
+                pend_u2,
+                pend_gamma,
+                pend_w,
+                weights.readout_alpha,
+                Some(weights.final_norm_w),
+                rows,
+                h,
+                cfg.norm_eps,
+                stream,
+            )?;
         }
     }
 
@@ -1525,16 +1789,18 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
         pager.maybe_adapt_after_decode_window(rows, stream)?;
     }
 
-    backend.nemochonk_wide_read_rmsnorm(
-        sc.final_h,
-        sc.streams,
-        weights.readout_alpha,
-        Some(weights.final_norm_w),
-        rows,
-        h,
-        cfg.norm_eps,
-        stream,
-    )?;
+    if weights.blocks.is_empty() {
+        backend.nemochonk_wide_read_rmsnorm(
+            sc.final_h,
+            sc.streams,
+            weights.readout_alpha,
+            Some(weights.final_norm_w),
+            rows,
+            h,
+            cfg.norm_eps,
+            stream,
+        )?;
+    }
     weights
         .lm_head
         .matmul_rows(backend, sc.logits, sc.final_h, rows, stream)?;
@@ -1543,13 +1809,19 @@ pub fn nemochonk_forward_decode_batch<B: ComputeBackend>(
         pager.doorbell_finish_step(db_seq, rows, stream)?;
     }
 
+    let last_h_copies: Vec<(DeviceBuf, DeviceBuf, usize)> = batch
+        .iter()
+        .enumerate()
+        .map(|(b, &(lane_idx, _))| {
+            (
+                lanes[lane_idx].last_trunk_h,
+                sc.final_h.slice(b * h * 4, h * 4),
+                h,
+            )
+        })
+        .collect();
+    backend.vec_copy_batch(&last_h_copies, stream)?;
     for (b, &(lane_idx, _)) in batch.iter().enumerate() {
-        backend.vec_copy(
-            lanes[lane_idx].last_trunk_h,
-            sc.final_h.slice(b * h * 4, h * 4),
-            h,
-            stream,
-        )?;
         lanes[lane_idx].has_last_trunk_h = true;
         lanes[lane_idx].pos = pos_list[b] + 1;
     }

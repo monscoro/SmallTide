@@ -17,6 +17,34 @@ use smalltide_tide::moe_pager::TideExpertPager;
 use smalltide_tide::sampling::{finalize_scaled_probs_min_p, sample_from_probs};
 use std::sync::OnceLock;
 
+fn parse_confidence(value: &str) -> f32 {
+    value
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| (0.0..=1.0).contains(v))
+        .unwrap_or(0.0)
+}
+
+pub(crate) fn mtp_confidence() -> f32 {
+    static CUTOFF: OnceLock<f32> = OnceLock::new();
+    *CUTOFF.get_or_init(|| {
+        std::env::var("SMALLTIDE_MTP_CONFIDENCE")
+            .map(|v| parse_confidence(&v))
+            .unwrap_or(0.0)
+    })
+}
+
+// Product of peak probabilities is a confidence heuristic, not an acceptance
+// probability. Both sampling paths return normalized candidates in descending order.
+fn continue_drafting(confidence: &mut f32, q: &[(u32, f32)], cutoff: f32) -> bool {
+    if cutoff == 0.0 {
+        return true;
+    }
+    *confidence *= q.first().map_or(0.0, |&(_, p)| p);
+    *confidence >= cutoff
+}
+
 /// Number of leading `lm_head` rows the MTP drafter scores (`SMALLTIDE_MTP_DRAFT_VOCAB`, default
 /// `32768`, clamped to `1024..=full_vocab`; `0` means the full vocab).
 ///
@@ -191,19 +219,6 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
     backend.vec_add(sc.mtp_res, sc.mtp_res, sc.u_mix, rows * h, stream)?;
 
     // 5. Shared Expert (`rms_norm(res1) -> w1 -> clamped_relu2 -> w2`) + Routed MXFP4 MoE (`moe_layer_idx = 28`)
-    if pager.all_resident || rows > 16 {
-        backend.nemochonk_router_topk10(
-            sc.route,
-            sc.router_logits,
-            mtp.router_biases,
-            cfg.routed_scale,
-            cfg.bias_in_logit_space,
-            cfg.num_experts,
-            rows,
-            stream,
-        )?;
-    }
-
     backend.rms_norm(sc.x_ffn, sc.mtp_res, mtp.ffn_norm_w, rows, h, cfg.norm_eps, stream)?;
     mtp.shared_w1
         .matmul_rows(backend, sc.ffn_inter, sc.x_ffn, rows, stream)?;
@@ -214,24 +229,50 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
         cfg.clamp_scale,
         stream,
     )?;
-    mtp.shared_w2
-        .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
-
-    finish_routed_moe_experts(
-        backend,
-        cfg,
-        pager,
-        sc,
-        mtp.moe_layer_idx,
-        mtp.routed_norm_w,
-        rows,
-        doorbell_step,
-        early_route_recorded,
-        false,
-        stream,
-    )?;
-    mtp.up_proj
-        .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+    if pager.all_resident {
+        finish_routed_moe_experts(
+            backend,
+            cfg,
+            pager,
+            sc,
+            mtp.moe_layer_idx,
+            mtp.routed_norm_w,
+            Some(mtp.router_biases),
+            rows,
+            doorbell_step,
+            early_route_recorded,
+            false,
+            stream,
+        )?;
+        matmul_multi_rows(
+            backend,
+            &[
+                (&mtp.shared_w2, sc.ffn_inter, sc.u_ffn),
+                (&mtp.up_proj, sc.moe_z_norm, sc.u_routed),
+            ],
+            rows,
+            stream,
+        )?;
+    } else {
+        mtp.shared_w2
+            .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, rows, stream)?;
+        finish_routed_moe_experts(
+            backend,
+            cfg,
+            pager,
+            sc,
+            mtp.moe_layer_idx,
+            mtp.routed_norm_w,
+            if rows > 16 { Some(mtp.router_biases) } else { None },
+            rows,
+            doorbell_step,
+            early_route_recorded,
+            false,
+            stream,
+        )?;
+        mtp.up_proj
+            .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, rows, stream)?;
+    }
 
     // `res2 = res1 + u_shared + u_routed` -> `h_out = rms_norm(res2, mtp_norm.weight)`
     backend.vec_add(sc.mtp_res, sc.mtp_res, sc.u_ffn, rows * h, stream)?;
@@ -419,6 +460,8 @@ pub fn nemochonk_mtp_draft_sampled<B: ComputeBackend>(
 
     let mut drafts = Vec::with_capacity(depth);
     let mut q_dists = Vec::with_capacity(depth);
+    let cutoff = mtp_confidence();
+    let mut confidence = 1.0;
     let mut cur_tok = anchor;
     let mut raw_filter = vec![0u8; (1 + 2 * FILTER_CAP) * 4];
     let inv_t = 1.0 / temperature;
@@ -502,14 +545,46 @@ pub fn nemochonk_mtp_draft_sampled<B: ComputeBackend>(
             )
         };
         let next_id = sample_from_probs(&q, rng_state);
+        // Always keep the current proposal and its unmodified distribution for
+        // rejection sampling. Only skip future proposals and their KV writes.
+        let extend = d + 1 < depth && continue_drafting(&mut confidence, &q, cutoff);
         drafts.push(next_id);
         q_dists.push(q);
-        cur_tok = next_id;
-        if d + 1 < depth {
-            backend.vec_copy(sc.mtp_h_in.slice(0, h * 4), h_out, h, stream)?;
+        if !extend {
+            break;
         }
+        cur_tok = next_id;
+        backend.vec_copy(sc.mtp_h_in.slice(0, h * 4), h_out, h, stream)?;
     }
 
     state.mtp_pos = base_mtp_pos + 1;
     Ok((drafts, q_dists))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_cutoffs_keep_fixed_depth() {
+        for value in ["", "off", "-0.1", "1.01", "NaN", "inf", "0"] {
+            assert_eq!(parse_confidence(value), 0.0);
+        }
+        assert_eq!(parse_confidence(" 0.5 "), 0.5);
+        assert_eq!(parse_confidence("1"), 1.0);
+    }
+
+    #[test]
+    fn cutoff_only_limits_future_drafts() {
+        let mut score = 1.0;
+        let uncertain = [(2, 0.5), (1, 0.5)];
+        assert!(continue_drafting(&mut score, &uncertain, 0.0));
+        assert!(!continue_drafting(&mut score, &uncertain, 0.7));
+        let mut score = 1.0;
+        assert!(continue_drafting(&mut score, &uncertain, 0.5));
+        assert!(!continue_drafting(&mut score, &uncertain, 0.5));
+        let mut score = 1.0;
+        assert!(continue_drafting(&mut score, &[(7, 1.0)], 1.0));
+        assert!(continue_drafting(&mut score, &[(8, 1.0)], 1.0));
+    }
 }

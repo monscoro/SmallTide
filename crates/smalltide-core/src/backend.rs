@@ -1803,6 +1803,13 @@ pub trait ComputeBackend: Send + Sync {
     /// Optional backend hint: tags subsequent auto-captured CUDA/HIP graph launches by lane/key.
     fn tag_auto_graph(&self, _stream: Stream, _tag: u64) {}
 
+    /// Optional backend hint: starts a fork-join region in AutoGraph so independent branches can
+    /// execute concurrently on the GPU. Strictly a no-op outside AutoGraph replay (eager mode runs
+    /// branches sequentially on `stream`, so callers must only fork truly data-independent work).
+    fn auto_graph_fork(&self, _stream: Stream) {}
+    fn auto_graph_branch(&self, _stream: Stream) {}
+    fn auto_graph_join(&self, _stream: Stream) {}
+
     /// GPU-side 256-expert prefill MoE grouper (`all_resident == true`, zero D2H route sync!).
     #[allow(clippy::too_many_arguments)]
     fn qwen4_moe_group_prefill_256(
@@ -2270,6 +2277,55 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::SmallTideError::Unsupported("nemochonk_wide_write".into()))
     }
 
+    /// Fused `nemochonk_wide_write` + immediately following `nemochonk_wide_read_rmsnorm`.
+    /// Default fallback issues the two ops sequentially (preserving HIP/CPU compatibility).
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_rmsnorm(
+        &self,
+        out: DeviceBuf,
+        streams: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha: [f32; 3],
+        norm_w: Option<DeviceBuf>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        self.nemochonk_wide_write(streams, update, add_update2, gamma, w, rows, hidden, stream)?;
+        self.nemochonk_wide_read_rmsnorm(out, streams, alpha, norm_w, rows, hidden, eps, stream)
+    }
+
+    /// Fused `nemochonk_wide_write` + immediately following `nemochonk_wide_read_dual_rmsnorm`.
+    /// Default fallback issues the two ops sequentially (preserving HIP/CPU compatibility).
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_dual_rmsnorm(
+        &self,
+        out_a: DeviceBuf,
+        out_b: DeviceBuf,
+        streams: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha_a: [f32; 3],
+        norm_w_a: DeviceBuf,
+        alpha_b: [f32; 3],
+        norm_w_b: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        self.nemochonk_wide_write(streams, update, add_update2, gamma, w, rows, hidden, stream)?;
+        self.nemochonk_wide_read_dual_rmsnorm(
+            out_a, out_b, streams, alpha_a, norm_w_a, alpha_b, norm_w_b, rows, hidden, eps, stream,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn nemochonk_clamped_relu2(
         &self,
@@ -2280,6 +2336,25 @@ pub trait ComputeBackend: Send + Sync {
         _stream: Stream,
     ) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("nemochonk_clamped_relu2".into()))
+    }
+
+    /// Fused FP8 decode GEMM (`2 <= rows <= 8`) + `clamped_relu2(clamp_scale)` epilogue.
+    /// Default fallback runs `gemm_fp8_rows_decode` + `nemochonk_clamped_relu2`.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_rows_decode_relu2(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        self.gemm_fp8_rows_decode(y, x, w_fp8, row_scales, rows, n_rows, k_cols, stream)?;
+        self.nemochonk_clamped_relu2(y, y, rows * n_rows, clamp_scale, stream)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2300,6 +2375,43 @@ pub trait ComputeBackend: Send + Sync {
         _stream: Stream,
     ) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("nemochonk_gdp_recurrent".into()))
+    }
+
+    /// Chunkwise WY Tensor Core GDP prefill (`rows >= 64`, `H=24`, `P=3`), reusing caller-provided
+    /// scratch (`>= rows * 61_536` bytes, zero extra VRAM!). Default fallback calls `nemochonk_gdp_recurrent`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_prefill_wy(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        qkv_conv: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        _wy_scratch: DeviceBuf,
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        self.nemochonk_gdp_recurrent(
+            out,
+            state_out,
+            state_in,
+            qkv_conv,
+            a_raw,
+            b_raw,
+            a_log,
+            dt_bias,
+            num_heads,
+            num_householder,
+            decay_lower_bound,
+            rows,
+            stream,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2485,6 +2597,43 @@ pub trait ComputeBackend: Send + Sync {
         _stream: Stream,
     ) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("nemochonk_moe_mxfp4_grouped".into()))
+    }
+
+    /// Fused `nemochonk_router_topk10` + `nemochonk_moe_mxfp4_grouped` (for all-resident `rows <= 16`).
+    /// Default fallback runs router then grouped MoE sequentially.
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_router_moe_mxfp4_grouped(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        router_logits: DeviceBuf,
+        router_biases: DeviceBuf,
+        routed_scale: f32,
+        bias_in_logit_space: bool,
+        num_experts: usize,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        self.nemochonk_router_topk10(
+            route,
+            router_logits,
+            router_biases,
+            routed_scale,
+            bias_in_logit_space,
+            num_experts,
+            rows,
+            stream,
+        )?;
+        self.nemochonk_moe_mxfp4_grouped(
+            mid, tmp, z_in, xscratch, route, slot_table, pool, desc, rows, params, stream,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

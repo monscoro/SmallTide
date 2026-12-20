@@ -772,6 +772,12 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         if chunk.is_empty() {
             return Ok(None);
         }
+        let ktiming = chunk.len() >= 128
+            && std::env::var("SMALLTIDE_PREFILL_KTIMING").is_ok_and(|v| v.trim() != "0");
+        if ktiming {
+            let _ = self.backend.set_kernel_timing(true);
+            let _ = self.backend.take_kernel_times();
+        }
         let h = self.cfg.hidden_size;
         let mut out_logits = None;
         let step_cap = self.sc.max_rows;
@@ -881,6 +887,16 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                 out_logits = Some(self.download_logits_row(0)?);
             }
             offset += take;
+        }
+        if ktiming {
+            let _ = self.backend.sync_stream(self.compute_stream);
+            let kt = self.backend.take_kernel_times();
+            let _ = self.backend.set_kernel_timing(false);
+            let tot: f64 = kt.iter().map(|k| k.2).sum();
+            eprintln!("[prefill-ktiming] chunk={} total={tot:.1} ms:", chunk.len());
+            for (nm, c, ms) in kt.iter().take(24) {
+                eprintln!("  {nm:<38} {c:>5}x  {ms:>7.2} ms  ({:>6.1} us avg)", ms * 1000.0 / (*c).max(1) as f64);
+            }
         }
         Ok(out_logits)
     }
@@ -1584,6 +1600,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
             ("kv_pages", self.kv_pool.used_page_count() as f64),
             ("kv_cap", self.kv_pool.total_pages as f64),
             ("mtp_depth", self.mtp_depth as f64),
+            ("mtp_confidence", crate::mtp::mtp_confidence() as f64),
         ];
         if self.vram_pressure.enabled {
             let ps = self.vram_pressure_stats();

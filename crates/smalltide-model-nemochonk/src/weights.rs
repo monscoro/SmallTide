@@ -179,6 +179,29 @@ impl NemoChonkLinearWeight {
         }
     }
 
+    /// Fused `matmul_rows` + `nemochonk_clamped_relu2(clamp_scale)` (uses fused FP8 decode epilogue for `2 <= rows <= 8`).
+    pub fn matmul_rows_clamped_relu2<B: ComputeBackend>(
+        &self,
+        backend: &B,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        rows: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        match *self {
+            Self::Fp8 { w, scales, n_rows, k_cols } if (2..=8).contains(&rows) => {
+                backend.gemm_fp8_rows_decode_relu2(
+                    y, x, w, scales, rows, n_rows, k_cols, clamp_scale, stream,
+                )
+            }
+            _ => {
+                self.matmul_rows(backend, y, x, rows, stream)?;
+                backend.nemochonk_clamped_relu2(y, y, rows * self.n_rows(), clamp_scale, stream)
+            }
+        }
+    }
+
     fn free<B: ComputeBackend>(&self, backend: &B) {
         match *self {
             Self::Fp8 { w, scales, .. } => {
@@ -258,6 +281,15 @@ pub fn matmul_multi_rows<B: ComputeBackend>(
         }
     }
 
+    let fork_f32 = rows <= 16
+        && (!fp8_wmma.is_empty() || !bf16_wmma.is_empty())
+        && !rest_items.is_empty()
+        && rest_segs
+            .iter()
+            .all(|sg| !sg.is_bf16 && sg.row_scales.is_none());
+    if fork_f32 {
+        backend.auto_graph_fork(stream);
+    }
     if !fp8_wmma.is_empty() {
         backend.gemv_multi_rows(&fp8_wmma, rows, stream)?;
     }
@@ -265,6 +297,9 @@ pub fn matmul_multi_rows<B: ComputeBackend>(
         backend.gemv_multi_rows(&bf16_wmma, rows, stream)?;
     }
     if !rest_items.is_empty() {
+        if fork_f32 {
+            backend.auto_graph_branch(stream);
+        }
         if rest_segs.len() > 1
             && rows <= 8
             && rest_segs
@@ -276,6 +311,9 @@ pub fn matmul_multi_rows<B: ComputeBackend>(
             for (w, x, y) in rest_items {
                 w.matmul_rows(backend, y, x, rows, stream)?;
             }
+        }
+        if fork_f32 {
+            backend.auto_graph_join(stream);
         }
     }
     Ok(())

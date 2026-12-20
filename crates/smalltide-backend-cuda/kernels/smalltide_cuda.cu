@@ -620,7 +620,8 @@ extern "C" __global__ void smalltide_gemv_multi_wmma_m32(GemvMultiArgs a, uint32
 extern "C" __global__ void smalltide_gemv_multi_wmma_m64(GemvMultiArgs a, uint32_t m_rows) { gemv_multi_wmma_rg<4u>(a, m_rows); }
 
 // High-occupancy N=8 multi-segment FP8 WMMA kernel for small decode/verify batches (`m_rows <= 8`, `k_cols % 64 == 0`).
-extern "C" __global__ __launch_bounds__(256, 4) void smalltide_gemv_multi_wmma_n8(GemvMultiArgs a, uint32_t m_rows) {
+template <bool APPLY_RELU2>
+__device__ __forceinline__ void gemv_multi_wmma_n8_body(GemvMultiArgs a, uint32_t m_rows, float clamp_scale) {
     uint32_t warp = threadIdx.x >> 5, l = threadIdx.x & 31u;
     uint32_t g = l >> 2, tid = l & 3u;
     uint32_t kw = blockDim.x >> 5;
@@ -686,16 +687,39 @@ extern "C" __global__ __launch_bounds__(256, 4) void smalltide_gemv_multi_wmma_n
         uint32_t c0 = n_local + tid * 2u;
         uint32_t c1 = c0 + 1u;
         float* yr = sg.y + static_cast<size_t>(g) * sg.n_rows;
-        if (c0 < sg.n_rows) yr[c0] = d0 * (sg.scale ? __ldg(sg.scale + c0) : 1.0f);
-        if (c1 < sg.n_rows) yr[c1] = d1 * (sg.scale ? __ldg(sg.scale + c1) : 1.0f);
+        if (c0 < sg.n_rows) {
+            float v = d0 * (sg.scale ? __ldg(sg.scale + c0) : 1.0f);
+            if constexpr (APPLY_RELU2) {
+                v = (v <= 0.0f) ? 0.0f : (clamp_scale * tanhf(v / clamp_scale));
+                v *= v;
+            }
+            yr[c0] = v;
+        }
+        if (c1 < sg.n_rows) {
+            float v = d1 * (sg.scale ? __ldg(sg.scale + c1) : 1.0f);
+            if constexpr (APPLY_RELU2) {
+                v = (v <= 0.0f) ? 0.0f : (clamp_scale * tanhf(v / clamp_scale));
+                v *= v;
+            }
+            yr[c1] = v;
+        }
     }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void smalltide_gemv_multi_wmma_n8(GemvMultiArgs a, uint32_t m_rows) {
+    gemv_multi_wmma_n8_body<false>(a, m_rows, 0.0f);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void smalltide_gemv_multi_wmma_n8_relu2(GemvMultiArgs a, uint32_t m_rows, float clamp_scale) {
+    gemv_multi_wmma_n8_body<true>(a, m_rows, clamp_scale);
 }
 
 // Zero-SMEM, zero-barrier 4-warp/block N=8 multi-segment FP8 WMMA kernel for wide projections
 // (`total_rows >= 4096`, e.g. `lm_head [248320, 2048]`, `Gdn QKV+Z [12288, 2048]`, `m_rows <= 8`).
 // Each warp owns 8 independent output rows -> ZERO `__syncthreads()`, ZERO `s_red` SMEM, 3-ahead __ldg!
 // Grid: (ceil(total_rows / 32), 1, 1), Block: 128.
-extern "C" __global__ __launch_bounds__(128, 6) void smalltide_gemv_multi_wmma_n8_nw4(GemvMultiArgs a, uint32_t m_rows) {
+template <bool APPLY_RELU2>
+__device__ __forceinline__ void gemv_multi_wmma_n8_nw4_body(GemvMultiArgs a, uint32_t m_rows, float clamp_scale) {
     uint32_t warp = threadIdx.x >> 5, l = threadIdx.x & 31u;
     uint32_t g = l >> 2, tid = l & 3u;
     uint32_t n0 = (blockIdx.x * 4u + warp) * 8u;
@@ -746,9 +770,138 @@ extern "C" __global__ __launch_bounds__(128, 6) void smalltide_gemv_multi_wmma_n
         uint32_t c0 = n_local + tid * 2u;
         uint32_t c1 = c0 + 1u;
         float* yr = sg.y + static_cast<size_t>(g) * sg.n_rows;
-        if (c0 < sg.n_rows) yr[c0] = d0 * (sg.scale ? __ldg(sg.scale + c0) : 1.0f);
-        if (c1 < sg.n_rows) yr[c1] = d1 * (sg.scale ? __ldg(sg.scale + c1) : 1.0f);
+        if (c0 < sg.n_rows) {
+            float v = d0 * (sg.scale ? __ldg(sg.scale + c0) : 1.0f);
+            if constexpr (APPLY_RELU2) {
+                v = (v <= 0.0f) ? 0.0f : (clamp_scale * tanhf(v / clamp_scale));
+                v *= v;
+            }
+            yr[c0] = v;
+        }
+        if (c1 < sg.n_rows) {
+            float v = d1 * (sg.scale ? __ldg(sg.scale + c1) : 1.0f);
+            if constexpr (APPLY_RELU2) {
+                v = (v <= 0.0f) ? 0.0f : (clamp_scale * tanhf(v / clamp_scale));
+                v *= v;
+            }
+            yr[c1] = v;
+        }
     }
+}
+
+extern "C" __global__ __launch_bounds__(128, 6) void smalltide_gemv_multi_wmma_n8_nw4(GemvMultiArgs a, uint32_t m_rows) {
+    gemv_multi_wmma_n8_nw4_body<false>(a, m_rows, 0.0f);
+}
+
+extern "C" __global__ __launch_bounds__(128, 6) void smalltide_gemv_multi_wmma_n8_nw4_relu2(GemvMultiArgs a, uint32_t m_rows, float clamp_scale) {
+    gemv_multi_wmma_n8_nw4_body<true>(a, m_rows, clamp_scale);
+}
+
+// Transposed zero-SMEM, zero-barrier N=16 FP8 decode WMMA (`m_rows <= 8`, `k_cols % 64 == 0`, each `seg.n_rows % 16 == 0`).
+// Swaps MMA operands to `A = W [16 output rows]`, `B = X [<= 8 batch rows]` so all 4 output accumulators (`d0..d3`)
+// are productive: halves `x` global loads, halves FP32->FP16 conversions, and halves `mma.m16n8k16` instructions vs N=8!
+// Grid: `(ceil(total_rows / (NW * 16)), 1, 1)`, Block: `NW * 32`.
+template <uint32_t NW, bool APPLY_RELU2>
+__device__ __forceinline__ void gemv_multi_wmma_n16_body(GemvMultiArgs a, uint32_t m_rows, float clamp_scale) {
+    uint32_t warp = threadIdx.x >> 5, l = threadIdx.x & 31u;
+    uint32_t g = l >> 2, tid = l & 3u;
+    uint32_t n0 = (blockIdx.x * NW + warp) * 16u;
+    if (n0 >= a.total_rows) return;
+    uint32_t si = 0u;
+    #pragma unroll
+    for (uint32_t i = 1u; i < 8u; ++i) {
+        if (i < a.n_seg && n0 >= a.seg[i].row_start) si = i;
+    }
+    const GemvSeg sg = a.seg[si];
+    uint32_t n_local = n0 - sg.row_start;
+    uint32_t nl = n_local + g;
+    uint32_t nh = nl + 8u;
+    bool blo = nl < sg.n_rows;
+    bool bhi = nh < sg.n_rows;
+    const uint8_t* wlo = reinterpret_cast<const uint8_t*>(sg.w) + static_cast<size_t>(blo ? nl : 0u) * sg.k_cols;
+    const uint8_t* whi = reinterpret_cast<const uint8_t*>(sg.w) + static_cast<size_t>(bhi ? nh : 0u) * sg.k_cols;
+    bool oka = g < m_rows;
+    const float* xr0 = sg.x + static_cast<size_t>(oka ? g : 0u) * sg.k_cols;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 wl0 = (blo && 0u < sg.k_cols) ? __ldg(reinterpret_cast<const uint4*>(wlo + tid * 16u)) : zero4;
+    uint4 wh0 = (bhi && 0u < sg.k_cols) ? __ldg(reinterpret_cast<const uint4*>(whi + tid * 16u)) : zero4;
+    uint4 wl1 = (blo && 64u < sg.k_cols) ? __ldg(reinterpret_cast<const uint4*>(wlo + 64u + tid * 16u)) : zero4;
+    uint4 wh1 = (bhi && 64u < sg.k_cols) ? __ldg(reinterpret_cast<const uint4*>(whi + 64u + tid * 16u)) : zero4;
+    for (uint32_t k = 0u; k < sg.k_cols; k += 64u) {
+        uint32_t k2 = k + 128u;
+        uint4 wl2 = (blo && k2 < sg.k_cols) ? __ldg(reinterpret_cast<const uint4*>(wlo + k2 + tid * 16u)) : zero4;
+        uint4 wh2 = (bhi && k2 < sg.k_cols) ? __ldg(reinterpret_cast<const uint4*>(whi + k2 + tid * 16u)) : zero4;
+        const float4* xp = reinterpret_cast<const float4*>(xr0 + k + tid * 16u);
+        float4 x0 = oka ? __ldg(xp + 0) : make_float4(0, 0, 0, 0);
+        float4 x1 = oka ? __ldg(xp + 1) : make_float4(0, 0, 0, 0);
+        float4 x2 = oka ? __ldg(xp + 2) : make_float4(0, 0, 0, 0);
+        float4 x3 = oka ? __ldg(xp + 3) : make_float4(0, 0, 0, 0);
+
+        st_mma_m16n8k16_f16(d0, d1, d2, d3,
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl0.x & 0xFFFFu)),
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh0.x & 0xFFFFu)),
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl0.x >> 16)),
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh0.x >> 16)),
+            pack_f16x2_rn(x0.x, x0.y), pack_f16x2_rn(x0.z, x0.w), d0, d1, d2, d3);
+        st_mma_m16n8k16_f16(d0, d1, d2, d3,
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl0.y & 0xFFFFu)),
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh0.y & 0xFFFFu)),
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl0.y >> 16)),
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh0.y >> 16)),
+            pack_f16x2_rn(x1.x, x1.y), pack_f16x2_rn(x1.z, x1.w), d0, d1, d2, d3);
+        st_mma_m16n8k16_f16(d0, d1, d2, d3,
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl0.z & 0xFFFFu)),
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh0.z & 0xFFFFu)),
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl0.z >> 16)),
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh0.z >> 16)),
+            pack_f16x2_rn(x2.x, x2.y), pack_f16x2_rn(x2.z, x2.w), d0, d1, d2, d3);
+        st_mma_m16n8k16_f16(d0, d1, d2, d3,
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl0.w & 0xFFFFu)),
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh0.w & 0xFFFFu)),
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wl0.w >> 16)),
+            decode_fp8x2_half2_bits(static_cast<uint16_t>(wh0.w >> 16)),
+            pack_f16x2_rn(x3.x, x3.y), pack_f16x2_rn(x3.z, x3.w), d0, d1, d2, d3);
+
+        wl0 = wl1; wh0 = wh1;
+        wl1 = wl2; wh1 = wh2;
+    }
+    uint32_t r0 = tid * 2u;
+    uint32_t r1 = r0 + 1u;
+    float sc_lo = (blo && sg.scale) ? __ldg(sg.scale + nl) : 1.0f;
+    float sc_hi = (bhi && sg.scale) ? __ldg(sg.scale + nh) : 1.0f;
+    auto apply = [&](float v) -> float {
+        if constexpr (APPLY_RELU2) {
+            v = (v <= 0.0f) ? 0.0f : (clamp_scale * tanhf(v / clamp_scale));
+            return v * v;
+        } else {
+            return v;
+        }
+    };
+    if (r0 < m_rows) {
+        float* yr = sg.y + static_cast<size_t>(r0) * sg.n_rows;
+        if (blo) yr[nl] = apply(d0 * sc_lo);
+        if (bhi) yr[nh] = apply(d2 * sc_hi);
+    }
+    if (r1 < m_rows) {
+        float* yr = sg.y + static_cast<size_t>(r1) * sg.n_rows;
+        if (blo) yr[nl] = apply(d1 * sc_lo);
+        if (bhi) yr[nh] = apply(d3 * sc_hi);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 6) void smalltide_gemv_multi_wmma_n16_nw4(GemvMultiArgs a, uint32_t m_rows) {
+    gemv_multi_wmma_n16_body<4u, false>(a, m_rows, 0.0f);
+}
+extern "C" __global__ __launch_bounds__(128, 6) void smalltide_gemv_multi_wmma_n16_nw4_relu2(GemvMultiArgs a, uint32_t m_rows, float clamp_scale) {
+    gemv_multi_wmma_n16_body<4u, true>(a, m_rows, clamp_scale);
+}
+extern "C" __global__ __launch_bounds__(64, 8) void smalltide_gemv_multi_wmma_n16_nw2(GemvMultiArgs a, uint32_t m_rows) {
+    gemv_multi_wmma_n16_body<2u, false>(a, m_rows, 0.0f);
+}
+extern "C" __global__ __launch_bounds__(64, 8) void smalltide_gemv_multi_wmma_n16_nw2_relu2(GemvMultiArgs a, uint32_t m_rows, float clamp_scale) {
+    gemv_multi_wmma_n16_body<2u, true>(a, m_rows, clamp_scale);
 }
 
 template <uint32_t RG>

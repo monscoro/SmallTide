@@ -801,6 +801,59 @@ fn nemochonk_dsa_layernorm_kv_indexer_and_mqa_attn_parity() {
         eprintln!("[nemochonk-test] dsa_indexer_topk_r{r}(pos={pos}): unique={topk} min_sel={min_sel_score:.5} >= max_unsel={max_unsel_score:.5}");
     }
 
+    // Compare prefill against single-row scoring on the same permuted pages.
+    // Cross the dense/sparse boundary and end on partial key and query tiles.
+    for (pos0, rows) in [(2045usize, 13usize), (2471, 64)] {
+        let stride = pos0 + rows + 7;
+        let mut seed = 12345u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / 4194304.0 - 2.0
+        };
+        let queries: Vec<_> = (0..rows * 512).map(|_| sample()).collect();
+        let weights: Vec<_> = (0..rows * 4).map(|_| sample()).collect();
+        let q = b.alloc_device(queries.len() * 4).unwrap();
+        let w = b.alloc_device(weights.len() * 4).unwrap();
+        let scores = b.alloc_device(rows * stride * 4).unwrap();
+        let indices = b.alloc_device(rows * topk * 4).unwrap();
+        upload_f32(&b, q, &queries, stream);
+        upload_f32(&b, w, &weights, stream);
+        let sentinel = -12345.0;
+        upload_f32(&b, scores, &vec![sentinel; rows * stride], stream);
+        b.nemochonk_dsa_indexer_topk(
+            scores, indices, q, w, d_ikc, d_pt, pos0, rows, stride, topk, stream,
+        ).unwrap();
+        let tiled = download_f32(&b, scores, rows * stride, stream);
+        let selected = download_u32(&b, indices, rows * topk, stream);
+        for r in 0..rows {
+            let n = pos0 + r + 1;
+            let row = &tiled[r * stride..(r + 1) * stride];
+            let valid = if n > topk { n } else { 0 };
+            assert!(row[valid..].iter().all(|&x| x == sentinel), "noncausal write at row {r}");
+            if valid == 0 { continue; }
+            b.nemochonk_dsa_indexer_topk(
+                scores, indices, q.slice(r * 512 * 4, 512 * 4), w.slice(r * 16, 16),
+                d_ikc, d_pt, pos0 + r, 1, stride, topk, stream,
+            ).unwrap();
+            let scalar = download_f32(&b, scores, n, stream);
+            let mut seen = vec![false; n];
+            let mut floor = f32::INFINITY;
+            for &id in &selected[r * topk..(r + 1) * topk] {
+                let s = id as usize;
+                assert!(s < n && !seen[s]);
+                seen[s] = true;
+                floor = floor.min(row[s]);
+            }
+            for s in 0..n {
+                assert!((row[s] - scalar[s]).abs() < 1e-4, "score mismatch at ({r}, {s})");
+                assert!(seen[s] || row[s] <= floor, "missed top-k score at ({r}, {s})");
+            }
+        }
+        for buf in [q, w, scores, indices] {
+            b.free_device(buf).unwrap();
+        }
+    }
+
     // 3. dsa_mqa_attn across regimes:
     // Dense (pos <= 2048): rows=1 (splits=16), rows=4 (splits=8), rows=32 (splits=1)
     // Sparse (pos > 2048): rows=1 (splits=16), rows=3 (splits=8)
@@ -864,6 +917,73 @@ fn nemochonk_dsa_layernorm_kv_indexer_and_mqa_attn_parity() {
     }
 
     for buf in [d_pt, d_ln_w, d_ln_b, d_kc, d_ks, d_vc, d_vs, d_ikc, d_kin, d_vin, d_ikr, d_qidx, d_widx, d_scores, d_topk, d_q_attn, d_out_attn, d_po, d_pm, d_pl] {
+        b.free_device(buf).unwrap();
+    }
+    b.destroy_stream(stream).unwrap();
+}
+
+#[test]
+fn nemochonk_dsa_topk_long_rows_and_cutoff_ties() {
+    let Ok(b) = CudaBackend::new(0) else { return };
+    let stream = b.create_stream(QueueKind::Compute).unwrap();
+    let pos0 = 65534usize;
+    let rows = 3;
+    let stride = pos0 + rows;
+    let pages: Vec<u32> = (0..stride.div_ceil(64) as u32).collect();
+    // With a single nonzero query component, the score is proportional to
+    // the first channel. Test positive scores, negative scores and all ties.
+    // Both extremes occur less than 2048 times, with a large tie in between.
+    let levels: Vec<i32> = (0..stride)
+        .map(|s| match s % 64 {
+            0 => 1,
+            63 => 3,
+            _ => 2,
+        })
+        .collect();
+    let mut keys = vec![0u16; pages.len() * 64 * 128];
+    for (s, &level) in levels.iter().enumerate() {
+        keys[s * 128] = f32_to_f16_rne(level as f32);
+    }
+    let mut queries = vec![0.0; rows * 512];
+    let mut weights = vec![0.0; rows * 4];
+    let signs = [1, -1, 0];
+    for (r, &sign) in signs.iter().enumerate() {
+        queries[r * 512] = 1.0;
+        weights[r * 4] = sign as f32;
+    }
+    let pt = b.alloc_device(pages.len() * 4).unwrap();
+    let ik = b.alloc_device(keys.len() * 2).unwrap();
+    let q = b.alloc_device(queries.len() * 4).unwrap();
+    let w = b.alloc_device(weights.len() * 4).unwrap();
+    let scores = b.alloc_device(rows * stride * 4).unwrap();
+    let indices = b.alloc_device(rows * 2048 * 4).unwrap();
+    upload(&b, pt, as_bytes(&pages), stream);
+    upload(&b, ik, as_bytes(&keys), stream);
+    upload_f32(&b, q, &queries, stream);
+    upload_f32(&b, w, &weights, stream);
+    for k in [1, 1024, 2048] {
+        upload(&b, indices, as_bytes(&vec![u32::MAX; rows * k]), stream);
+        b.nemochonk_dsa_indexer_topk(
+            scores, indices, q, w, ik, pt, pos0, rows, stride, k, stream,
+        ).unwrap();
+        let selected = download_u32(&b, indices, rows * k, stream);
+        for (r, &sign) in signs.iter().enumerate() {
+            let n = pos0 + r + 1;
+            let mut seen = vec![false; n];
+            let mut actual = Vec::with_capacity(k);
+            for &id in &selected[r * k..(r + 1) * k] {
+                let s = id as usize;
+                assert!(s < n && !seen[s], "invalid or duplicate index {s} at row {r}");
+                seen[s] = true;
+                actual.push(sign * levels[s]);
+            }
+            let mut expected: Vec<_> = levels[..n].iter().map(|v| v * sign).collect();
+            expected.sort_unstable();
+            actual.sort_unstable();
+            assert_eq!(actual, &expected[n - k..], "row {r}, k={k}");
+        }
+    }
+    for buf in [pt, ik, q, w, scores, indices] {
         b.free_device(buf).unwrap();
     }
     b.destroy_stream(stream).unwrap();
@@ -1773,6 +1893,612 @@ fn nemochonk_hardware_throughput_microbench() {
     }
 
     for buf in [d_pool, d_zin, d_x16, d_mid, d_tmp, d_mout, d_mnw, d_route, d_slot, d_desc, d_gout, d_gsin, d_gsout, d_gqkv, d_gar, d_gbr, d_gal, d_gdt] {
+        b.free_device(buf).unwrap();
+    }
+    b.destroy_stream(stream).unwrap();
+}
+
+#[test]
+fn nemochonk_wave1_fusions_parity_and_prefill_probe() {
+    let b = CudaBackend::new(0).expect("CUDA GPU required");
+    let stream = b.create_stream(QueueKind::Compute).unwrap();
+
+    // 1. Parity: wide_write_read_rmsnorm & wide_write_read_dual_rmsnorm (rows=4, H=3072)
+    let rows = 4usize;
+    let h = 3072usize;
+    let streams_init: Vec<f32> = (0..rows * 3 * h).map(|i| ((i * 17 % 101) as f32 - 50.0) * 0.03).collect();
+    let u1: Vec<f32> = (0..rows * h).map(|i| ((i * 31 % 89) as f32 - 44.0) * 0.02).collect();
+    let u2: Vec<f32> = (0..rows * h).map(|i| ((i * 23 % 97) as f32 - 48.0) * 0.015).collect();
+    let nw_a: Vec<f32> = (0..h).map(|i| 0.8 + (i % 13) as f32 * 0.03).collect();
+    let nw_b: Vec<f32> = (0..h).map(|i| 1.1 - (i % 11) as f32 * 0.02).collect();
+    let gamma = [0.95f32, 0.92, 0.98];
+    let ww = [0.4f32, -0.25, 0.6];
+    let aa = [0.5f32, 0.3, 0.2];
+    let ab = [0.2f32, 0.5, 0.3];
+
+    let d_s_ref = b.alloc_device(streams_init.len() * 4).unwrap();
+    let d_s_fus = b.alloc_device(streams_init.len() * 4).unwrap();
+    let d_u1 = b.alloc_device(u1.len() * 4).unwrap();
+    let d_u2 = b.alloc_device(u2.len() * 4).unwrap();
+    let d_nwa = b.alloc_device(h * 4).unwrap();
+    let d_nwb = b.alloc_device(h * 4).unwrap();
+    let d_oa_ref = b.alloc_device(rows * h * 4).unwrap();
+    let d_ob_ref = b.alloc_device(rows * h * 4).unwrap();
+    let d_oa_fus = b.alloc_device(rows * h * 4).unwrap();
+    let d_ob_fus = b.alloc_device(rows * h * 4).unwrap();
+    upload_f32(&b, d_u1, &u1, stream);
+    upload_f32(&b, d_u2, &u2, stream);
+    upload_f32(&b, d_nwa, &nw_a, stream);
+    upload_f32(&b, d_nwb, &nw_b, stream);
+
+    // 1a: single read + u2=Some
+    upload_f32(&b, d_s_ref, &streams_init, stream);
+    upload_f32(&b, d_s_fus, &streams_init, stream);
+    b.nemochonk_wide_write(d_s_ref, d_u1, Some(d_u2), gamma, ww, rows, h, stream).unwrap();
+    b.nemochonk_wide_read_rmsnorm(d_oa_ref, d_s_ref, aa, Some(d_nwa), rows, h, 1e-5, stream).unwrap();
+    b.nemochonk_wide_write_read_rmsnorm(d_oa_fus, d_s_fus, d_u1, Some(d_u2), gamma, ww, aa, Some(d_nwa), rows, h, 1e-5, stream).unwrap();
+    b.sync_stream(stream).unwrap();
+    let (md, cos) = metrics("wide_write_read_rmsnorm(out)", &download_f32(&b, d_oa_fus, rows * h, stream), &download_f32(&b, d_oa_ref, rows * h, stream));
+    assert!(md < 1e-6 && cos > 0.9999999);
+    let (md, cos) = metrics("wide_write_read_rmsnorm(streams)", &download_f32(&b, d_s_fus, rows * 3 * h, stream), &download_f32(&b, d_s_ref, rows * 3 * h, stream));
+    assert!(md < 1e-6 && cos > 0.9999999);
+
+    // 1b: dual read + u2=Some
+    upload_f32(&b, d_s_ref, &streams_init, stream);
+    upload_f32(&b, d_s_fus, &streams_init, stream);
+    b.nemochonk_wide_write(d_s_ref, d_u1, Some(d_u2), gamma, ww, rows, h, stream).unwrap();
+    b.nemochonk_wide_read_dual_rmsnorm(d_oa_ref, d_ob_ref, d_s_ref, aa, d_nwa, ab, d_nwb, rows, h, 1e-5, stream).unwrap();
+    b.nemochonk_wide_write_read_dual_rmsnorm(d_oa_fus, d_ob_fus, d_s_fus, d_u1, Some(d_u2), gamma, ww, aa, d_nwa, ab, d_nwb, rows, h, 1e-5, stream).unwrap();
+    b.sync_stream(stream).unwrap();
+    let (md, cos) = metrics("wide_write_read_dual(out_a)", &download_f32(&b, d_oa_fus, rows * h, stream), &download_f32(&b, d_oa_ref, rows * h, stream));
+    assert!(md < 1e-6 && cos > 0.9999999);
+    let (md, cos) = metrics("wide_write_read_dual(out_b)", &download_f32(&b, d_ob_fus, rows * h, stream), &download_f32(&b, d_ob_ref, rows * h, stream));
+    assert!(md < 1e-6 && cos > 0.9999999);
+
+    // 2. Parity: gemv_multi_f32_few_kw (w_decay[24,3072] + w_beta[72,3072], rows=4)
+    let k_f32 = 3072usize;
+    let n1 = 24usize;
+    let n2 = 72usize;
+    let x_f32: Vec<f32> = (0..rows * k_f32).map(|i| ((i * 13 % 53) as f32 - 26.0) * 0.02).collect();
+    let w1_f32: Vec<f32> = (0..n1 * k_f32).map(|i| ((i * 7 % 41) as f32 - 20.0) * 0.01).collect();
+    let w2_f32: Vec<f32> = (0..n2 * k_f32).map(|i| ((i * 11 % 47) as f32 - 23.0) * 0.01).collect();
+    let d_xf = b.alloc_device(x_f32.len() * 4).unwrap();
+    let d_w1f = b.alloc_device(w1_f32.len() * 4).unwrap();
+    let d_w2f = b.alloc_device(w2_f32.len() * 4).unwrap();
+    let d_y1f = b.alloc_device(rows * n1 * 4).unwrap();
+    let d_y2f = b.alloc_device(rows * n2 * 4).unwrap();
+    upload_f32(&b, d_xf, &x_f32, stream);
+    upload_f32(&b, d_w1f, &w1_f32, stream);
+    upload_f32(&b, d_w2f, &w2_f32, stream);
+    let segs = [
+        smalltide_core::backend::GemvSegment { y: d_y1f, w: d_w1f, x: d_xf, row_scales: None, n_rows: n1, k_cols: k_f32, is_bf16: false },
+        smalltide_core::backend::GemvSegment { y: d_y2f, w: d_w2f, x: d_xf, row_scales: None, n_rows: n2, k_cols: k_f32, is_bf16: false },
+    ];
+    b.gemv_multi_rows(&segs, rows, stream).unwrap();
+    b.sync_stream(stream).unwrap();
+    let mut ref1 = vec![0.0f32; rows * n1];
+    let mut ref2 = vec![0.0f32; rows * n2];
+    for r in 0..rows {
+        for n in 0..n1 {
+            let mut s = 0.0f64;
+            for k in 0..k_f32 { s += x_f32[r * k_f32 + k] as f64 * w1_f32[n * k_f32 + k] as f64; }
+            ref1[r * n1 + n] = s as f32;
+        }
+        for n in 0..n2 {
+            let mut s = 0.0f64;
+            for k in 0..k_f32 { s += x_f32[r * k_f32 + k] as f64 * w2_f32[n * k_f32 + k] as f64; }
+            ref2[r * n2 + n] = s as f32;
+        }
+    }
+    let (md1, cos1) = metrics("gemv_multi_f32_few_kw(seg0)", &download_f32(&b, d_y1f, rows * n1, stream), &ref1);
+    let (md2, cos2) = metrics("gemv_multi_f32_few_kw(seg1)", &download_f32(&b, d_y2f, rows * n2, stream), &ref2);
+    assert!(md1 < 1e-4 && cos1 > 0.999999 && md2 < 1e-4 && cos2 > 0.999999);
+
+    // 3. Parity: nemochonk_router_moe_mxfp4_grouped vs unfused router_topk10 + moe_mxfp4_grouped
+    let num_exp = 512usize;
+    let top_k = 10usize;
+    let latent = 768usize;
+    let inter = 128usize;
+    let n_slots = 8usize;
+    let w1_w_bytes = inter * (latent / 2);
+    let w1_s_bytes = inter * (latent / 32);
+    let w2_w_bytes = latent * (inter / 2);
+    let w2_s_bytes = latent * (inter / 32);
+    let w1_w_off = 64usize;
+    let w1_s_off = align_up(w1_w_off + w1_w_bytes, 64);
+    let w2_w_off = align_up(w1_s_off + w1_s_bytes, 64);
+    let w2_s_off = align_up(w2_w_off + w2_w_bytes, 64);
+    let slab_bytes = align_up(w2_s_off + w2_s_bytes, 4096);
+    let mut pool = vec![0u8; n_slots * slab_bytes];
+    for s in 0..n_slots {
+        let base = s * slab_bytes;
+        let hdr = ExpertSlabHeader {
+            w13_outer_scale: 1.0, w2_outer_scale: 1.0,
+            w13_weight_offset: w1_w_off as u32, w13_scale_offset: w1_s_off as u32,
+            w2_weight_offset: w2_w_off as u32, w2_scale_offset: w2_s_off as u32,
+            dtype_tag: 4, _reserved: [0; 9],
+        };
+        pool[base..base + 64].copy_from_slice(as_bytes(&[hdr]));
+        for i in 0..w1_w_bytes { pool[base + w1_w_off + i] = (((s * 37 + i * 13) & 0xFF) as u8) & 0x77; }
+        for i in 0..w1_s_bytes { pool[base + w1_s_off + i] = 124; }
+        for i in 0..w2_w_bytes { pool[base + w2_w_off + i] = (((s * 29 + i * 17) & 0xFF) as u8) & 0x77; }
+        for i in 0..w2_s_bytes { pool[base + w2_s_off + i] = 124; }
+    }
+    let logits: Vec<f32> = (0..rows * num_exp).map(|i| ((i * 19 % 127) as f32 - 63.0) * 0.05).collect();
+    let biases: Vec<f32> = (0..num_exp).map(|i| ((i * 11 % 31) as f32 - 15.0) * 0.01).collect();
+    let slot_table: Vec<u32> = (0..num_exp).map(|e| (e % n_slots) as u32).collect();
+    let zin: Vec<f32> = (0..rows * latent).map(|i| ((i * 23 % 71) as f32 - 35.0) * 0.02).collect();
+    let d_pool = b.alloc_device(pool.len()).unwrap();
+    let d_logits = b.alloc_device(logits.len() * 4).unwrap();
+    let d_biases = b.alloc_device(biases.len() * 4).unwrap();
+    let d_slot = b.alloc_device(num_exp * 4).unwrap();
+    let d_zin = b.alloc_device(zin.len() * 4).unwrap();
+    let d_x16 = b.alloc_device(rows * latent * 2).unwrap();
+    let d_mid = b.alloc_device(rows * top_k * inter * 2).unwrap();
+    let d_tmp_ref = b.alloc_device(rows * top_k * latent * 4).unwrap();
+    let d_tmp_fus = b.alloc_device(rows * top_k * latent * 4).unwrap();
+    let d_rt_ref = b.alloc_device(rows * 20 * 4).unwrap();
+    let d_rt_fus = b.alloc_device(rows * 20 * 4).unwrap();
+    let d_desc = b.alloc_device(rows * top_k * 20 + 8192).unwrap();
+    upload(&b, d_pool, &pool, stream);
+    upload_f32(&b, d_logits, &logits, stream);
+    upload_f32(&b, d_biases, &biases, stream);
+    upload(&b, d_slot, as_bytes(&slot_table), stream);
+    upload_f32(&b, d_zin, &zin, stream);
+    let mp = MoeDispatchParams {
+        batch_size: rows, hidden_size: latent, intermediate_size: inter, top_k,
+        weight_dtype: DType::MXFP4, expert_stride_bytes: slab_bytes,
+    };
+    b.nemochonk_router_topk10(d_rt_ref, d_logits, d_biases, 3.16, false, num_exp, rows, stream).unwrap();
+    b.nemochonk_moe_mxfp4_grouped(d_mid, d_tmp_ref, d_zin, d_x16, d_rt_ref, d_slot, d_pool, d_desc, rows, mp, stream).unwrap();
+    b.nemochonk_router_moe_mxfp4_grouped(d_mid, d_tmp_fus, d_zin, d_x16, d_rt_fus, d_logits, d_biases, 3.16, false, num_exp, d_slot, d_pool, d_desc, rows, mp, stream).unwrap();
+    b.sync_stream(stream).unwrap();
+    assert_eq!(download_u32(&b, d_rt_fus, rows * 20, stream), download_u32(&b, d_rt_ref, rows * 20, stream));
+    let (md, cos) = metrics("router_moe_mxfp4_grouped(tmp)", &download_f32(&b, d_tmp_fus, rows * top_k * latent, stream), &download_f32(&b, d_tmp_ref, rows * top_k * latent, stream));
+    assert!(md < 1e-5 && cos > 0.999999);
+
+    // 4. Quick Prefill (rows=1024) microbench probe for GDP & DSA to guide Wave 2!
+    let pre_rows = 1024usize;
+    let n_heads = 24usize;
+    let qkv_dim = n_heads * 128 + 3 * n_heads * (128 + 64);
+    let d_gout = b.alloc_device(pre_rows * n_heads * 64 * 4).unwrap();
+    let d_gs = b.alloc_device(n_heads * 128 * 64 * 4).unwrap();
+    let d_gqkv = b.alloc_device(pre_rows * qkv_dim * 4).unwrap();
+    let d_gar = b.alloc_device(pre_rows * n_heads * 4).unwrap();
+    let d_gbr = b.alloc_device(pre_rows * 3 * n_heads * 4).unwrap();
+    let d_gal = b.alloc_device(n_heads * 4).unwrap();
+    let d_gdt = b.alloc_device(n_heads * 4).unwrap();
+    b.zero_f32(d_gs, n_heads * 128 * 64, stream).unwrap();
+    b.zero_f32(d_gqkv, pre_rows * qkv_dim, stream).unwrap();
+    b.zero_f32(d_gar, pre_rows * n_heads, stream).unwrap();
+    b.zero_f32(d_gbr, pre_rows * 3 * n_heads, stream).unwrap();
+    b.zero_f32(d_gal, n_heads, stream).unwrap();
+    b.zero_f32(d_gdt, n_heads, stream).unwrap();
+    for _ in 0..3 {
+        b.nemochonk_gdp_recurrent(d_gout, d_gs, d_gs, d_gqkv, d_gar, d_gbr, d_gal, d_gdt, n_heads, 3, -1e30, pre_rows, stream).unwrap();
+    }
+    b.sync_stream(stream).unwrap();
+    let t0 = std::time::Instant::now();
+    for _ in 0..10 {
+        b.nemochonk_gdp_recurrent(d_gout, d_gs, d_gs, d_gqkv, d_gar, d_gbr, d_gal, d_gdt, n_heads, 3, -1e30, pre_rows, stream).unwrap();
+    }
+    b.sync_stream(stream).unwrap();
+    let gdp_ms = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
+    eprintln!("[prefill-probe] gdp_prefill_serial(rows=1024): {gdp_ms:.2} ms/layer | 32L = {:.1} ms/1K chunk | 8K = {:.1} ms", gdp_ms * 32.0, gdp_ms * 32.0 * 8.0);
+
+    // 4b. Parity & speed: Chunkwise WY Tensor Core GDP Prefill vs exact sequential FP32 GDP!
+    {
+        let wy_rows = 70usize; // non-multiple of 16 to test tail chunk!
+        let wy_qkv: Vec<f32> = (0..wy_rows * qkv_dim).map(|i| ((i * 29 % 97) as f32 - 48.0) * 0.03).collect();
+        let wy_a: Vec<f32> = (0..wy_rows * n_heads).map(|i| ((i * 17 % 41) as f32 - 20.0) * 0.1).collect();
+        let wy_b: Vec<f32> = (0..wy_rows * 3 * n_heads).map(|i| ((i * 13 % 37) as f32 - 18.0) * 0.15).collect();
+        let wy_al: Vec<f32> = (0..n_heads).map(|i| -2.0 + (i as f32) * 0.05).collect();
+        let wy_dt: Vec<f32> = (0..n_heads).map(|i| -0.5 + (i as f32) * 0.02).collect();
+        let wy_s0: Vec<f32> = (0..n_heads * 128 * 64).map(|i| ((i * 11 % 67) as f32 - 33.0) * 0.01).collect();
+        let d_wqkv = b.alloc_device(wy_qkv.len() * 4).unwrap();
+        let d_wa = b.alloc_device(wy_a.len() * 4).unwrap();
+        let d_wb = b.alloc_device(wy_b.len() * 4).unwrap();
+        let d_wal = b.alloc_device(wy_al.len() * 4).unwrap();
+        let d_wdt = b.alloc_device(wy_dt.len() * 4).unwrap();
+        let d_ws_in = b.alloc_device(wy_s0.len() * 4).unwrap();
+        let d_ws_ref = b.alloc_device(wy_s0.len() * 4).unwrap();
+        let d_ws_wy = b.alloc_device(wy_s0.len() * 4).unwrap();
+        let d_wo_ref = b.alloc_device(wy_rows * n_heads * 64 * 4).unwrap();
+        let d_wo_wy = b.alloc_device(wy_rows * n_heads * 64 * 4).unwrap();
+        let d_wscr = b.alloc_device(pre_rows * 67_584).unwrap();
+        upload_f32(&b, d_wqkv, &wy_qkv, stream);
+        upload_f32(&b, d_wa, &wy_a, stream);
+        upload_f32(&b, d_wb, &wy_b, stream);
+        upload_f32(&b, d_wal, &wy_al, stream);
+        upload_f32(&b, d_wdt, &wy_dt, stream);
+        upload_f32(&b, d_ws_in, &wy_s0, stream);
+        b.nemochonk_gdp_recurrent(d_wo_ref, d_ws_ref, d_ws_in, d_wqkv, d_wa, d_wb, d_wal, d_wdt, n_heads, 3, -1e30, wy_rows, stream).unwrap();
+        b.nemochonk_gdp_prefill_wy(d_wo_wy, d_ws_wy, d_ws_in, d_wqkv, d_wa, d_wb, d_wal, d_wdt, d_wscr, n_heads, 3, -1e30, wy_rows, stream).unwrap();
+        b.sync_stream(stream).unwrap();
+        let (md_o, cos_o) = metrics("gdp_prefill_wy(rows=70,out)", &download_f32(&b, d_wo_wy, wy_rows * n_heads * 64, stream), &download_f32(&b, d_wo_ref, wy_rows * n_heads * 64, stream));
+        let (md_s, cos_s) = metrics("gdp_prefill_wy(rows=70,state)", &download_f32(&b, d_ws_wy, wy_s0.len(), stream), &download_f32(&b, d_ws_ref, wy_s0.len(), stream));
+        assert!(md_o < 5e-3 && cos_o > 0.9999, "gdp_wy out mismatch: md={md_o} cos={cos_o}");
+        assert!(md_s < 5e-3 && cos_s > 0.9999, "gdp_wy state mismatch: md={md_s} cos={cos_s}");
+
+        let _ = b.set_kernel_timing(true);
+        for _ in 0..3 {
+            b.nemochonk_gdp_prefill_wy(d_gout, d_gs, d_gs, d_gqkv, d_gar, d_gbr, d_gal, d_gdt, d_wscr, n_heads, 3, -1e30, pre_rows, stream).unwrap();
+        }
+        b.sync_stream(stream).unwrap();
+        let _ = b.take_kernel_times();
+        let t_wy = std::time::Instant::now();
+        for _ in 0..10 {
+            b.nemochonk_gdp_prefill_wy(d_gout, d_gs, d_gs, d_gqkv, d_gar, d_gbr, d_gal, d_gdt, d_wscr, n_heads, 3, -1e30, pre_rows, stream).unwrap();
+        }
+        b.sync_stream(stream).unwrap();
+        let wy_ms = t_wy.elapsed().as_secs_f64() * 1e3 / 10.0;
+        let wy_kt = b.take_kernel_times();
+        let _ = b.set_kernel_timing(false);
+        eprintln!("[prefill-probe] gdp_prefill_WY(rows=1024): {wy_ms:.2} ms/layer ({:.1}x faster!) | 32L = {:.1} ms/1K chunk | 8K = {:.1} ms", gdp_ms / wy_ms.max(1e-6), wy_ms * 32.0, wy_ms * 32.0 * 8.0);
+        for (nm, c, tot) in wy_kt {
+            eprintln!("    {nm:36} {c}x  {:.3} ms/call  (32L = {:.1} ms)", tot / c as f64, (tot / c as f64) * 32.0);
+        }
+        for buf in [d_wqkv, d_wa, d_wb, d_wal, d_wdt, d_ws_in, d_ws_ref, d_ws_wy, d_wo_ref, d_wo_wy, d_wscr] {
+            b.free_device(buf).unwrap();
+        }
+    }
+
+    // 4c. Parity: gemm_fp8_e4m3_staged (m16n8k32) & gemm_f32_tf32_staged (m16n8k8) vs CPU FP32!
+    {
+        let gm = 130usize;
+        let gn = 96usize;
+        let gk = 256usize;
+        let gx_h: Vec<f32> = (0..gm * gk).map(|i| ((i * 19 % 83) as f32 - 41.0) * 0.04).collect();
+        let gw_f32: Vec<f32> = (0..gn * gk).map(|i| ((i * 23 % 79) as f32 - 39.0) * 0.02).collect();
+        let mut gw_fp8 = vec![0u8; gn * gk];
+        let mut gsc = vec![0.0f32; gn];
+        for n in 0..gn {
+            let mut mx = 0.0f32;
+            for k in 0..gk { mx = mx.max(gw_f32[n * gk + k].abs()); }
+            let sc = (mx / 448.0).max(1e-8);
+            gsc[n] = sc;
+            for k in 0..gk {
+                gw_fp8[n * gk + k] = smalltide_io::quant::f32_to_fp8_e4m3fn(gw_f32[n * gk + k] / sc);
+            }
+        }
+        let mut ref_y = vec![0.0f32; gm * gn];
+        for r in 0..gm {
+            for n in 0..gn {
+                let mut s = 0.0f64;
+                for k in 0..gk { s += gx_h[r * gk + k] as f64 * gw_f32[n * gk + k] as f64; }
+                ref_y[r * gn + n] = s as f32;
+            }
+        }
+        let d_tx = b.alloc_device(gx_h.len() * 4).unwrap();
+        let d_tw8 = b.alloc_device(gw_fp8.len()).unwrap();
+        let d_tsc = b.alloc_device(gsc.len() * 4).unwrap();
+        let d_twf = b.alloc_device(gw_f32.len() * 4).unwrap();
+        let d_ty8 = b.alloc_device(gm * gn * 4).unwrap();
+        let d_tyf = b.alloc_device(gm * gn * 4).unwrap();
+        upload_f32(&b, d_tx, &gx_h, stream);
+        upload(&b, d_tw8, &gw_fp8, stream);
+        upload_f32(&b, d_tsc, &gsc, stream);
+        upload_f32(&b, d_twf, &gw_f32, stream);
+        b.gemm_fp8_rows(d_ty8, d_tx, d_tw8, d_tsc, gm, gn, gk, stream).unwrap();
+        b.gemm_f32_rows(d_tyf, d_tx, d_twf, gm, gn, gk, stream).unwrap();
+        b.sync_stream(stream).unwrap();
+        let (md8, cos8) = metrics("gemm_fp8_e4m3_staged(130x96x256)", &download_f32(&b, d_ty8, gm * gn, stream), &ref_y);
+        let (mdf, cosf) = metrics("gemm_f32_tf32_staged(130x96x256)", &download_f32(&b, d_tyf, gm * gn, stream), &ref_y);
+        assert!(cos8 > 0.999, "gemm_fp8_e4m3 mismatch: md={md8} cos={cos8}");
+        assert!(mdf < 2e-2 && cosf > 0.99999, "gemm_f32_tf32 mismatch: md={mdf} cos={cosf}");
+        for buf in [d_tx, d_tw8, d_tsc, d_twf, d_ty8, d_tyf] { b.free_device(buf).unwrap(); }
+    }
+
+    // 4d. Parity: gemm_fp8_rows_decode[_relu2] (n16_nw2 at N=4096 and n16_nw4 at N=12288) vs CPU FP32!
+    {
+        let dr = 4usize;
+        let dk = 3072usize;
+        for &dn in &[4096usize, 12288usize] {
+            let x_h: Vec<f32> = (0..dr * dk).map(|i| ((i * 29 % 89) as f32 - 44.0) * 0.04).collect();
+            let w_fp8: Vec<u8> = (0..dn * dk).map(|i| {
+                let v = (((i * 17 + 7) % 101) as f32 - 50.0) * 0.06;
+                smalltide_io::quant::f32_to_fp8_e4m3fn(v)
+            }).collect();
+            let sc_h: Vec<f32> = (0..dn).map(|n| 0.02 + ((n * 13 % 23) as f32) * 0.004).collect();
+            let d_x = b.alloc_device(x_h.len() * 4).unwrap();
+            let d_w = b.alloc_device(w_fp8.len()).unwrap();
+            let d_s = b.alloc_device(sc_h.len() * 4).unwrap();
+            let d_y_ref = b.alloc_device(dr * dn * 4).unwrap();
+            let d_y_fus = b.alloc_device(dr * dn * 4).unwrap();
+            upload_f32(&b, d_x, &x_h, stream);
+            upload(&b, d_w, &w_fp8, stream);
+            upload_f32(&b, d_s, &sc_h, stream);
+            b.gemm_fp8_rows_decode(d_y_ref, d_x, d_w, d_s, dr, dn, dk, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let got_lin = download_f32(&b, d_y_ref, dr * dn, stream);
+            // Spot-check first 64 output cols across all 4 rows against CPU FP32 reference!
+            let mut cpu_sub = Vec::with_capacity(dr * 64);
+            let mut gpu_sub = Vec::with_capacity(dr * 64);
+            for r in 0..dr {
+                for n in 0..64 {
+                    let mut s = 0.0f64;
+                    for k in 0..dk {
+                        let wv = decode_fp8_e4m3fn(w_fp8[n * dk + k]) as f64;
+                        s += (x_h[r * dk + k] as f64) * wv;
+                    }
+                    cpu_sub.push((s as f32) * sc_h[n]);
+                    gpu_sub.push(got_lin[r * dn + n]);
+                }
+            }
+            let (md_cpu, cos_cpu) = metrics(&format!("gemm_fp8_n16_vs_cpu(4x{dn}x{dk})"), &gpu_sub, &cpu_sub);
+            assert!(md_cpu < 5e-2 && cos_cpu > 0.99999, "n16 vs CPU mismatch at N={dn}: md={md_cpu} cos={cos_cpu}");
+
+            b.nemochonk_clamped_relu2(d_y_ref, d_y_ref, dr * dn, 16.0, stream).unwrap();
+            b.gemm_fp8_rows_decode_relu2(d_y_fus, d_x, d_w, d_s, dr, dn, dk, 16.0, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let got = download_f32(&b, d_y_fus, dr * dn, stream);
+            let exp = download_f32(&b, d_y_ref, dr * dn, stream);
+            let nz = exp.iter().filter(|&&v| v > 0.0).count();
+            assert!(nz > 0, "vacuous relu2 test at N={dn}");
+            let (md, cos) = metrics(&format!("gemm_fp8_decode_relu2(4x{dn}x{dk})"), &got, &exp);
+            assert!(md < 1e-4 && cos > 0.999999, "relu2 fused mismatch at N={dn}: md={md} cos={cos}");
+            for buf in [d_x, d_w, d_s, d_y_ref, d_y_fus] { b.free_device(buf).unwrap(); }
+        }
+    }
+
+    // DSA MQA prefill probe (rows=1024, dense 1K & sparse topk=2048 at pos0=4096)
+    let kv_slots = 8192usize;
+    let d_q = b.alloc_device(pre_rows * 16 * 256 * 4).unwrap();
+    let d_do = b.alloc_device(pre_rows * 16 * 256 * 4).unwrap();
+    let d_kc = b.alloc_device(kv_slots * 256).unwrap();
+    let d_ks = b.alloc_device(kv_slots * 4).unwrap();
+    let d_vc = b.alloc_device(kv_slots * 256).unwrap();
+    let d_vs = b.alloc_device(kv_slots * 4).unwrap();
+    let d_pt = b.alloc_device((kv_slots / 64) * 4).unwrap();
+    let d_tk = b.alloc_device(pre_rows * 2048 * 4).unwrap();
+    let pt_host: Vec<u32> = (0..(kv_slots / 64) as u32).collect();
+    let tk_host: Vec<u32> = (0..pre_rows * 2048).map(|i| (i % 2048) as u32).collect();
+    upload(&b, d_pt, as_bytes(&pt_host), stream);
+    upload(&b, d_tk, as_bytes(&tk_host), stream);
+    b.zero_f32(d_q, pre_rows * 16 * 256, stream).unwrap();
+    b.zero_f32(d_ks, kv_slots, stream).unwrap();
+    b.zero_f32(d_vs, kv_slots, stream).unwrap();
+    for _ in 0..2 {
+        b.nemochonk_dsa_mqa_attn(d_do, d_do, d_ks, d_vs, d_q, d_kc, d_ks, d_vc, d_vs, d_pt, Some(d_tk), 16, 4096, pre_rows, 2048, 1, stream).unwrap();
+    }
+    b.sync_stream(stream).unwrap();
+    let t1 = std::time::Instant::now();
+    for _ in 0..5 {
+        b.nemochonk_dsa_mqa_attn(d_do, d_do, d_ks, d_vs, d_q, d_kc, d_ks, d_vc, d_vs, d_pt, Some(d_tk), 16, 4096, pre_rows, 2048, 1, stream).unwrap();
+    }
+    b.sync_stream(stream).unwrap();
+    let dsa_ms = t1.elapsed().as_secs_f64() * 1e3 / 5.0;
+    eprintln!("[prefill-probe] dsa_mqa_attn(rows=1024, sparse topk=2048): {dsa_ms:.2} ms/layer | 8L = {:.1} ms/1K chunk | 6x sparse = {:.1} ms", dsa_ms * 8.0, dsa_ms * 8.0 * 6.0);
+
+    // 5. Prefill pie-chart: MoE W1+W2 (rows=1024, inter=4096, v1 neuron-major) & Dense FP8 GEMMs & DSA Indexer
+    {
+        let r = 1024usize;
+        let lat = 768usize;
+        let inter = 4096usize;
+        let tk = 10usize;
+        let n_slots_p = 64usize;
+        let w1_w_b = inter * (lat / 2);
+        let w1_s_b = inter * (lat / 32);
+        let w2_w_b = inter * (lat / 2);
+        let w2_s_b = (inter / 32) * lat;
+        let o1w = 64usize;
+        let o1s = align_up(o1w + w1_w_b, 64);
+        let o2w = align_up(o1s + w1_s_b, 64);
+        let o2s = align_up(o2w + w2_w_b, 64);
+        let sb = align_up(o2s + w2_s_b, 4096);
+        let mut p_v1 = vec![0u8; n_slots_p * sb];
+        let mut p_v0 = vec![0u8; n_slots_p * sb];
+        for s in 0..n_slots_p {
+            let base = s * sb;
+            let mut res1 = [0u32; 9];
+            res1[0] = MXFP4_W2_NEURON_MAJOR_FLAG;
+            let h1 = ExpertSlabHeader {
+                w13_outer_scale: 1.0, w2_outer_scale: 1.0,
+                w13_weight_offset: o1w as u32, w13_scale_offset: o1s as u32,
+                w2_weight_offset: o2w as u32, w2_scale_offset: o2s as u32,
+                dtype_tag: 4, _reserved: res1,
+            };
+            let h0 = ExpertSlabHeader { _reserved: [0; 9], ..h1 };
+            p_v1[base..base + 64].copy_from_slice(as_bytes(&[h1]));
+            p_v0[base..base + 64].copy_from_slice(as_bytes(&[h0]));
+            // Fill ~20% active W1 so ClampedReLU^2 has ~80% sparsity
+            for i in 0..w1_w_b {
+                let v = if (i + s) % 5 == 0 { 0x11u8 } else { 0x99u8 }; // 0x9 = -0.5, 0x1 = +0.5
+                p_v1[base + o1w + i] = v;
+                p_v0[base + o1w + i] = v;
+            }
+            for i in 0..w1_s_b { p_v1[base + o1s + i] = 127; p_v0[base + o1s + i] = 127; }
+            for i in 0..w2_w_b { p_v0[base + o2w + i] = ((i * 7 + s * 13) & 0x77) as u8; }
+            for i in 0..w2_s_b { p_v0[base + o2s + i] = (124 + ((i + s) % 4)) as u8; }
+            let (w2_dst, s2_dst) = p_v1[base + o2w..].split_at_mut(o2s - o2w);
+            transpose_mxfp4_w2_neuron_major(
+                &p_v0[base + o2w..base + o2w + w2_w_b],
+                &p_v0[base + o2s..base + o2s + w2_s_b],
+                lat,
+                inter,
+                &mut w2_dst[..w2_w_b],
+                &mut s2_dst[..w2_s_b],
+            );
+        }
+        let d_ppool = b.alloc_device(p_v1.len()).unwrap();
+        let d_pzin = b.alloc_device(r * lat * 4).unwrap();
+        let d_px16 = b.alloc_device(r * lat * 2).unwrap();
+        let d_pmid = b.alloc_device(r * tk * inter * 2).unwrap();
+        let d_ptmp = b.alloc_device(r * tk * lat * 4).unwrap();
+        let d_prt = b.alloc_device(r * 20 * 4).unwrap();
+        let d_pslot = b.alloc_device(512 * 4).unwrap();
+        let d_pdesc = b.alloc_device((r * tk / 16 + 512) * 16 + r * tk * 4 + 4096).unwrap();
+        let zin_h: Vec<f32> = (0..r * lat).map(|i| if i % 2 == 0 { 0.1f32 } else { 0.05f32 }).collect();
+        let mut rt_h = vec![0u32; r * 20];
+        for row in 0..r {
+            for k in 0..tk {
+                rt_h[row * 20 + k] = ((row * 17 + k * 53) % 512) as u32;
+                rt_h[row * 20 + 10 + k] = (0.1f32).to_bits();
+            }
+        }
+        let sl_h: Vec<u32> = (0..512).map(|e| (e % n_slots_p) as u32).collect();
+        upload_f32(&b, d_pzin, &zin_h, stream);
+        upload(&b, d_prt, as_bytes(&rt_h), stream);
+        upload(&b, d_pslot, as_bytes(&sl_h), stream);
+        let mp_p = MoeDispatchParams {
+            batch_size: r, hidden_size: lat, intermediate_size: inter, top_k: tk,
+            weight_dtype: DType::MXFP4, expert_stride_bytes: sb,
+        };
+        for (lbl, buf) in [("v1_nm", &p_v1), ("v0_rm", &p_v0)] {
+            upload(&b, d_ppool, buf, stream);
+            let _ = b.set_kernel_timing(true);
+            b.nemochonk_moe_mxfp4_grouped(d_pmid, d_ptmp, d_pzin, d_px16, d_prt, d_pslot, d_ppool, d_pdesc, r, mp_p, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let _ = b.take_kernel_times();
+            let t0 = std::time::Instant::now();
+            for _ in 0..5 {
+                b.nemochonk_moe_mxfp4_grouped(d_pmid, d_ptmp, d_pzin, d_px16, d_prt, d_pslot, d_ppool, d_pdesc, r, mp_p, stream).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
+            let kt = b.take_kernel_times();
+            let _ = b.set_kernel_timing(false);
+            eprintln!("[prefill-probe] moe_mxfp4[{lbl}](rows=1024): {ms:.2} ms/layer | 28L = {:.1} ms/1K chunk", ms * 28.0);
+            for (nm, c, tot) in kt {
+                eprintln!("    {nm:36} {c}x  {:.3} ms/call  (28L = {:.1} ms)", tot / c as f64, (tot / c as f64) * 28.0);
+            }
+        }
+        // Also verify `p64` parity (`v1_nm` vs `v0_rm`) & speed at `rows = 2048`!
+        {
+            let r2 = 2048usize;
+            let d_p2zin = b.alloc_device(r2 * lat * 4).unwrap();
+            let d_p2x16 = b.alloc_device(r2 * lat * 2).unwrap();
+            let d_p2mid = b.alloc_device(r2 * tk * inter * 2).unwrap();
+            let d_p2tmp_v0 = b.alloc_device(r2 * tk * lat * 4).unwrap();
+            let d_p2tmp_v1 = b.alloc_device(r2 * tk * lat * 4).unwrap();
+            let d_p2rt = b.alloc_device(r2 * 20 * 4).unwrap();
+            let d_p2desc = b.alloc_device((r2 * tk / 16 + 512) * 16 + r2 * tk * 4 + 4096).unwrap();
+            let z2_h: Vec<f32> = (0..r2 * lat).map(|i| (((i * 29 + 7) % 101) as f32 - 50.0) * 0.01).collect();
+            let mut rt2_h = vec![0u32; r2 * 20];
+            for row in 0..r2 {
+                for k in 0..tk {
+                    rt2_h[row * 20 + k] = ((row * 17 + k * 53) % 512) as u32;
+                    rt2_h[row * 20 + 10 + k] = (0.1f32).to_bits();
+                }
+            }
+            upload_f32(&b, d_p2zin, &z2_h, stream);
+            upload(&b, d_p2rt, as_bytes(&rt2_h), stream);
+            let mp_p2 = MoeDispatchParams { batch_size: r2, ..mp_p };
+            upload(&b, d_ppool, &p_v0, stream);
+            b.nemochonk_moe_mxfp4_grouped(d_p2mid, d_p2tmp_v0, d_p2zin, d_p2x16, d_p2rt, d_pslot, d_ppool, d_p2desc, r2, mp_p2, stream).unwrap();
+            upload(&b, d_ppool, &p_v1, stream);
+            b.nemochonk_moe_mxfp4_grouped(d_p2mid, d_p2tmp_v1, d_p2zin, d_p2x16, d_p2rt, d_pslot, d_ppool, d_p2desc, r2, mp_p2, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let g0 = download_f32(&b, d_p2tmp_v0, 4096, stream);
+            let g1 = download_f32(&b, d_p2tmp_v1, 4096, stream);
+            let (md_p64, cos_p64) = metrics("moe_mxfp4_p64_v1_vs_v0(rows=2048)", &g1, &g0);
+            assert!(md_p64 < 1e-4 && cos_p64 > 0.999999, "p64 v1 vs v0 mismatch: md={md_p64} cos={cos_p64}");
+
+            let _ = b.set_kernel_timing(true);
+            b.nemochonk_moe_mxfp4_grouped(d_p2mid, d_p2tmp_v1, d_p2zin, d_p2x16, d_p2rt, d_pslot, d_ppool, d_p2desc, r2, mp_p2, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let _ = b.take_kernel_times();
+            let t0 = std::time::Instant::now();
+            for _ in 0..5 {
+                b.nemochonk_moe_mxfp4_grouped(d_p2mid, d_p2tmp_v1, d_p2zin, d_p2x16, d_p2rt, d_pslot, d_ppool, d_p2desc, r2, mp_p2, stream).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let ms2 = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
+            let kt2 = b.take_kernel_times();
+            let _ = b.set_kernel_timing(false);
+            eprintln!("[prefill-probe] moe_mxfp4[v1_nm](rows=2048, p64): {ms2:.2} ms/layer ({:.2} ms/1K equiv) | 28L = {:.1} ms/2K (8K = {:.1} ms)", ms2 / 2.0, ms2 * 28.0, ms2 * 28.0 * 4.0);
+            for (nm, c, tot) in kt2 {
+                eprintln!("    {nm:36} {c}x  {:.3} ms/call  (28L = {:.1} ms/2K)", tot / c as f64, (tot / c as f64) * 28.0);
+            }
+            for buf in [d_p2zin, d_p2x16, d_p2mid, d_p2tmp_v0, d_p2tmp_v1, d_p2rt, d_p2desc] {
+                b.free_device(buf).unwrap();
+            }
+        }
+        // Dense FP8 GEMM prefill probe: 32 GDP (wqkv 16896 + wo_gate 1536 + wo 3072x1536), 8 DSA (wq 4096 + wk 256 + wv 256 + wo 3072x4096), 12 Dense (12288+3072), 28 MoE (down 768 + up 3072x768 + sh1 4096 + sh2 3072x4096)
+        let d_gx = b.alloc_device(r * 12288 * 4).unwrap();
+        let d_gw = b.alloc_device(16896 * 3072).unwrap();
+        let d_gs_fp8 = b.alloc_device(16896 * 4).unwrap();
+        let d_gy = b.alloc_device(r * 16896 * 4).unwrap();
+        b.zero_f32(d_gx, r * 12288, stream).unwrap();
+        b.zero_f32(d_gs_fp8, 16896, stream).unwrap();
+        let mut total_fp8_ms = 0.0f64;
+        for &(name, n_out, k_in, count) in &[
+            ("gdp_wqkv", 16896usize, 3072usize, 32usize),
+            ("gdp_wo_gate", 1536, 3072, 32),
+            ("gdp_wo", 3072, 1536, 32),
+            ("dsa_wq", 4096, 3072, 8),
+            ("dsa_wo", 3072, 4096, 8),
+            ("dense_w1", 12288, 3072, 12),
+            ("dense_w2", 3072, 12288, 12),
+            ("moe_down", 768, 3072, 28),
+            ("moe_up", 3072, 768, 28),
+            ("sh_w1", 4096, 3072, 28),
+            ("sh_w2", 3072, 4096, 28),
+        ] {
+            for _ in 0..2 { b.gemm_fp8_rows(d_gy, d_gw, d_gx, d_gs_fp8, r, n_out, k_in, stream).unwrap(); }
+            b.sync_stream(stream).unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..10 { b.gemm_fp8_rows(d_gy, d_gw, d_gx, d_gs_fp8, r, n_out, k_in, stream).unwrap(); }
+            b.sync_stream(stream).unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
+            total_fp8_ms += ms * count as f64;
+            eprintln!("[prefill-probe] fp8 {name:12} ({n_out:5}x{k_in:5}): {ms:.3} ms x{count:2} = {:.1} ms/1K", ms * count as f64);
+        }
+        eprintln!("[prefill-probe] TOTAL Dense FP8 GEMMs = {total_fp8_ms:.1} ms/1K chunk (8K = {:.1} ms)", total_fp8_ms * 8.0);
+
+        // F32 control GEMMs at rows=1024 (w_decay 24x3072 x32, w_beta 72x3072 x32, gate 512x3072 x28)
+        let d_fw = b.alloc_device(512 * 3072 * 4).unwrap();
+        b.zero_f32(d_fw, 512 * 3072, stream).unwrap();
+        let mut total_f32_ms = 0.0f64;
+        for &(name, n_out, k_in, count) in &[
+            ("f32_w_decay", 24usize, 3072usize, 32usize),
+            ("f32_w_beta", 72, 3072, 32),
+            ("f32_gate", 512, 3072, 28),
+            ("f32_idx_wk", 128, 3072, 4),
+        ] {
+            for _ in 0..2 { b.gemm_f32_rows(d_gy, d_gx, d_fw, r, n_out, k_in, stream).unwrap(); }
+            b.sync_stream(stream).unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..10 { b.gemm_f32_rows(d_gy, d_gx, d_fw, r, n_out, k_in, stream).unwrap(); }
+            b.sync_stream(stream).unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
+            total_f32_ms += ms * count as f64;
+            eprintln!("[prefill-probe] {name:12} ({n_out:5}x{k_in:5}): {ms:.3} ms x{count:2} = {:.1} ms/1K", ms * count as f64);
+        }
+        eprintln!("[prefill-probe] TOTAL F32 Control GEMMs = {total_f32_ms:.1} ms/1K chunk (8K = {:.1} ms)", total_f32_ms * 8.0);
+
+        // DSA indexer score + topk at rows=1024 (pos0=4096, 16 sub-batches of 64)
+        let d_iq = b.alloc_device(64 * 4 * 128 * 4).unwrap();
+        let d_iw = b.alloc_device(64 * 4 * 4).unwrap();
+        let d_ik = b.alloc_device(8192 * 128 * 2).unwrap();
+        let d_isc = b.alloc_device(64 * 8192 * 4).unwrap();
+        b.zero_f32(d_iq, 64 * 4 * 128, stream).unwrap();
+        b.zero_f32(d_iw, 64 * 4, stream).unwrap();
+        for _ in 0..2 {
+            for sub in 0..16 {
+                b.nemochonk_dsa_indexer_topk(d_isc, d_tk, d_iq, d_iw, d_ik, d_pt, 4096 + sub * 64, 64, 8192, 2048, stream).unwrap();
+            }
+        }
+        b.sync_stream(stream).unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..3 {
+            for sub in 0..16 {
+                b.nemochonk_dsa_indexer_topk(d_isc, d_tk, d_iq, d_iw, d_ik, d_pt, 4096 + sub * 64, 64, 8192, 2048, stream).unwrap();
+            }
+        }
+        b.sync_stream(stream).unwrap();
+        let idx_ms = t0.elapsed().as_secs_f64() * 1e3 / 3.0;
+        eprintln!("[prefill-probe] dsa_indexer(rows=1024, pos0=4096): {idx_ms:.2} ms/layer | 4L = {:.1} ms/1K chunk", idx_ms * 4.0);
+
+        for buf in [d_ppool, d_pzin, d_px16, d_pmid, d_ptmp, d_prt, d_pslot, d_pdesc, d_gx, d_gw, d_gs_fp8, d_gy, d_fw, d_iq, d_iw, d_ik, d_isc] {
+            b.free_device(buf).unwrap();
+        }
+    }
+
+    for buf in [d_s_ref, d_s_fus, d_u1, d_u2, d_nwa, d_nwb, d_oa_ref, d_ob_ref, d_oa_fus, d_ob_fus,
+        d_xf, d_w1f, d_w2f, d_y1f, d_y2f, d_pool, d_logits, d_biases, d_slot, d_zin, d_x16, d_mid,
+        d_tmp_ref, d_tmp_fus, d_rt_ref, d_rt_fus, d_desc, d_gout, d_gs, d_gqkv, d_gar, d_gbr, d_gal,
+        d_gdt, d_q, d_do, d_kc, d_ks, d_vc, d_vs, d_pt, d_tk] {
         b.free_device(buf).unwrap();
     }
     b.destroy_stream(stream).unwrap();
