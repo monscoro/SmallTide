@@ -757,6 +757,7 @@ extern "C" __global__ void smalltide_gemv_multi_f32_few_kw(GemvMultiArgs a, uint
     uint32_t i = wid * 32u + lane;
     if (i < nq) {
         float4 w_cur = __ldg(wv + i);
+        st_pdl_wait();
         for (; i < nq; i += stride) {
             uint32_t i_next = i + stride;
             float4 w_nxt = (i_next < nq) ? __ldg(wv + i_next) : make_float4(0, 0, 0, 0);

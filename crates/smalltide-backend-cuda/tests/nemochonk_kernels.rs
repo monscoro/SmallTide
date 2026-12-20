@@ -2503,3 +2503,238 @@ fn nemochonk_wave1_fusions_parity_and_prefill_probe() {
     }
     b.destroy_stream(stream).unwrap();
 }
+
+#[test]
+fn nemochonk_wave5_decode_wmma_and_pdl() {
+    let b = CudaBackend::new(0).expect("CUDA backend");
+    let stream = b.create_stream(QueueKind::Compute).unwrap();
+
+    // 1. CPU parity for all Wave 5 FP8 decode WMMA variants (`n16_sk` kw=1,2,4, `n32_nw1`, `n32_nw2`, + `_relu2`)
+    {
+        let dr = 4usize;
+        let dk = 3072usize;
+        let dn = 3072usize;
+        let x_h: Vec<f32> = (0..dr * dk).map(|i| ((i * 29 % 89) as f32 - 44.0) * 0.04).collect();
+        let w_fp8: Vec<u8> = (0..dn * dk)
+            .map(|i| smalltide_io::quant::f32_to_fp8_e4m3fn((((i * 17 + 7) % 101) as f32 - 50.0) * 0.06))
+            .collect();
+        let sc_h: Vec<f32> = (0..dn).map(|n| 0.02 + ((n * 13 % 23) as f32) * 0.004).collect();
+        let d_x = b.alloc_device(x_h.len() * 4).unwrap();
+        let d_w = b.alloc_device(w_fp8.len()).unwrap();
+        let d_s = b.alloc_device(sc_h.len() * 4).unwrap();
+        let d_y = b.alloc_device(dr * dn * 4).unwrap();
+        upload_f32(&b, d_x, &x_h, stream);
+        upload(&b, d_w, &w_fp8, stream);
+        upload_f32(&b, d_s, &sc_h, stream);
+
+        // Compute CPU FP32 reference for first 64 and last 64 output cols across all 4 rows
+        let mut ref_lin = Vec::with_capacity(dr * 128);
+        let mut ref_rel = Vec::with_capacity(dr * 128);
+        let cols: Vec<usize> = (0..64).chain(dn - 64..dn).collect();
+        for r in 0..dr {
+            for &n in &cols {
+                let mut s = 0.0f64;
+                for k in 0..dk {
+                    s += (x_h[r * dk + k] as f64) * (decode_fp8_e4m3fn(w_fp8[n * dk + k]) as f64);
+                }
+                let v = (s as f32) * sc_h[n];
+                ref_lin.push(v);
+                let rv = if v <= 0.0 { 0.0 } else { let t = 16.0 * (v / 16.0).tanh(); t * t };
+                ref_rel.push(rv);
+            }
+        }
+
+        for &(var, kw) in &[("n16_sk", 1u32), ("n16_sk", 2), ("n16_sk", 4), ("n32_nw1", 1), ("n32_nw2", 1)] {
+            b.zero_f32(d_y, dr * dn, stream).unwrap();
+            b.launch_fp8_decode_wmma_variant(var, kw, d_y, d_x, d_w, d_s, dr, dn, dk, None, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let got = download_f32(&b, d_y, dr * dn, stream);
+            let got_s = got.as_slice();
+            let sub: Vec<f32> = (0..dr).flat_map(|r| cols.iter().map(move |&n| got_s[r * dn + n])).collect();
+            let (md, cos) = metrics(&format!("wave5_{var}_kw{kw}_lin"), &sub, &ref_lin);
+            assert!(md < 5e-2 && cos > 0.99999, "{var}_kw{kw} lin mismatch: md={md} cos={cos}");
+
+            b.zero_f32(d_y, dr * dn, stream).unwrap();
+            b.launch_fp8_decode_wmma_variant(var, kw, d_y, d_x, d_w, d_s, dr, dn, dk, Some(16.0), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let got_r = download_f32(&b, d_y, dr * dn, stream);
+            let got_rs = got_r.as_slice();
+            let sub_r: Vec<f32> = (0..dr).flat_map(|r| cols.iter().map(move |&n| got_rs[r * dn + n])).collect();
+            let (mdr, cosr) = metrics(&format!("wave5_{var}_kw{kw}_relu2"), &sub_r, &ref_rel);
+            assert!(mdr < 5e-2 && cosr > 0.99999, "{var}_kw{kw} relu2 mismatch: md={mdr} cos={cosr}");
+        }
+        for buf in [d_x, d_w, d_s, d_y] { b.free_device(buf).unwrap(); }
+    }
+
+    // 2. Parity for upgraded vectorized `moe_reduce_norm_f32` at Nemochonk `hidden=3072`
+    {
+        let rows = 4usize;
+        let hidden = 3072usize;
+        let top_k = 10usize;
+        let eps = 1e-5f32;
+        let tmp_h: Vec<f32> = (0..rows * top_k * hidden).map(|i| (((i * 31 + 5) % 199) as f32 - 99.0) * 0.02).collect();
+        let nw_h: Vec<f32> = (0..hidden).map(|i| 0.9 + 0.2 * ((i as f32 * 0.013).sin())).collect();
+        let mut route_h = vec![0u32; rows * 2 * top_k];
+        for r in 0..rows {
+            for k in 0..top_k {
+                route_h[r * 2 * top_k + k] = (r * 13 + k * 7) as u32 % 512;
+                route_h[r * 2 * top_k + top_k + k] = (0.05f32 + 0.01 * k as f32).to_bits();
+            }
+        }
+        let d_tmp = b.alloc_device(tmp_h.len() * 4).unwrap();
+        let d_rt = b.alloc_device(route_h.len() * 4).unwrap();
+        let d_nw = b.alloc_device(nw_h.len() * 4).unwrap();
+        let d_out = b.alloc_device(rows * hidden * 4).unwrap();
+        upload_f32(&b, d_tmp, &tmp_h, stream);
+        upload(&b, d_rt, as_bytes(&route_h), stream);
+        upload_f32(&b, d_nw, &nw_h, stream);
+        b.nemochonk_moe_reduce_norm(d_out, d_tmp, d_rt, None, d_nw, rows, hidden, top_k, eps, stream).unwrap();
+        b.sync_stream(stream).unwrap();
+        let got = download_f32(&b, d_out, rows * hidden, stream);
+        let mut ref_out = vec![0.0f32; rows * hidden];
+        for r in 0..rows {
+            let mut acc = vec![0.0f64; hidden];
+            for k in 0..top_k {
+                let wk = f32::from_bits(route_h[r * 2 * top_k + top_k + k]) as f64;
+                let base = (r * top_k + k) * hidden;
+                for d in 0..hidden {
+                    acc[d] += wk * (tmp_h[base + d] as f64);
+                }
+            }
+            let sq: f64 = acc.iter().map(|v| v * v).sum();
+            let inv = 1.0 / (sq / hidden as f64 + eps as f64).sqrt();
+            for d in 0..hidden {
+                ref_out[r * hidden + d] = (acc[d] * inv * nw_h[d] as f64) as f32;
+            }
+        }
+        let (md, cos) = metrics("wave5_moe_reduce_norm_h3072", &got, &ref_out);
+        assert!(md < 1e-4 && cos > 0.999999, "moe_reduce_norm h3072 mismatch: md={md} cos={cos}");
+        for buf in [d_tmp, d_rt, d_nw, d_out] { b.free_device(buf).unwrap(); }
+    }
+
+    // 3. AutoGraph + Blackwell PDL end-to-end correctness (12-node chain replayed vs eager)
+    {
+        let rows = 4usize;
+        let hidden = 3072usize;
+        let s_init: Vec<f32> = (0..rows * 3 * hidden).map(|i| (((i * 19 + 3) % 127) as f32 - 63.0) * 0.015).collect();
+        let u_init: Vec<f32> = (0..rows * hidden).map(|i| (((i * 23 + 7) % 113) as f32 - 56.0) * 0.01).collect();
+        let nw_h: Vec<f32> = (0..hidden).map(|i| 0.85 + 0.3 * ((i as f32 * 0.011).cos())).collect();
+        let w_fp8: Vec<u8> = (0..hidden * hidden)
+            .map(|i| smalltide_io::quant::f32_to_fp8_e4m3fn((((i * 13 + 5) % 97) as f32 - 48.0) * 0.04))
+            .collect();
+        let sc_h: Vec<f32> = (0..hidden).map(|_| 0.01f32).collect();
+
+        let d_s_eager = b.alloc_device(s_init.len() * 4).unwrap();
+        let d_s_graph = b.alloc_device(s_init.len() * 4).unwrap();
+        let d_u = b.alloc_device(u_init.len() * 4).unwrap();
+        let d_nw = b.alloc_device(nw_h.len() * 4).unwrap();
+        let d_w = b.alloc_device(w_fp8.len()).unwrap();
+        let d_sc = b.alloc_device(sc_h.len() * 4).unwrap();
+        let d_mid = b.alloc_device(rows * hidden * 4).unwrap();
+        let d_out_e = b.alloc_device(rows * hidden * 4).unwrap();
+        let d_out_g = b.alloc_device(rows * hidden * 4).unwrap();
+        upload_f32(&b, d_nw, &nw_h, stream);
+        upload(&b, d_w, &w_fp8, stream);
+        upload_f32(&b, d_sc, &sc_h, stream);
+
+        // Eager reference (single pass of 6 back-to-back norm+gemv pairs)
+        upload_f32(&b, d_s_eager, &s_init, stream);
+        upload_f32(&b, d_u, &u_init, stream);
+        for step in 0..6 {
+            let upd = if step == 0 { d_u } else { d_out_e };
+            b.nemochonk_wide_write_read_rmsnorm(d_mid, d_s_eager, upd, None, [0.9, 0.9, 0.9], [0.1, 0.1, 0.1], [0.4, 0.3, 0.3], Some(d_nw), rows, hidden, 1e-5, stream).unwrap();
+            b.gemm_fp8_rows_decode(d_out_e, d_mid, d_w, d_sc, rows, hidden, hidden, stream).unwrap();
+        }
+        b.sync_stream(stream).unwrap();
+        let ref_e = download_f32(&b, d_out_e, rows * hidden, stream);
+
+        // AutoGraph (captured on iter 2 -> replayed with Blackwell PDL edges on iters 3..6!)
+        let mut got_g = Vec::new();
+        for iter in 0..6u64 {
+            upload_f32(&b, d_s_graph, &s_init, stream);
+            upload_f32(&b, d_u, &u_init, stream);
+            b.sync_stream(stream).unwrap();
+            b.tag_auto_graph(stream, 0x57A7_0001u64);
+            for step in 0..6 {
+                let upd = if step == 0 { d_u } else { d_out_g };
+                b.nemochonk_wide_write_read_rmsnorm(d_mid, d_s_graph, upd, None, [0.9, 0.9, 0.9], [0.1, 0.1, 0.1], [0.4, 0.3, 0.3], Some(d_nw), rows, hidden, 1e-5, stream).unwrap();
+                b.gemm_fp8_rows_decode(d_out_g, d_mid, d_w, d_sc, rows, hidden, hidden, stream).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            if iter == 5 {
+                got_g = download_f32(&b, d_out_g, rows * hidden, stream);
+            }
+        }
+        let (md, cos) = metrics("wave5_autograph_pdl_chain_vs_eager", &got_g, &ref_e);
+        assert!(md < 1e-5 && cos > 0.999999, "AutoGraph PDL mismatch vs eager: md={md} cos={cos}");
+        for buf in [d_s_eager, d_s_graph, d_u, d_nw, d_w, d_sc, d_mid, d_out_e, d_out_g] { b.free_device(buf).unwrap(); }
+    }
+
+    // 4. COLD-GDDR7 Microbenchmark ALL FP8 decode WMMA variants across real Nemochonk shapes (rows=4)!
+    // Rotates through a 384 MiB weight ring (> 96 MiB L2) so every call reads cold GDDR7, matching real 28-layer decode!
+    {
+        let dr = 4usize;
+        let max_k = 14336usize;
+        let max_n = 131072usize;
+        let d_x = b.alloc_device(dr * max_k * 4).unwrap();
+        let d_s = b.alloc_device(max_n * 4).unwrap();
+        let d_y = b.alloc_device(dr * max_n * 4).unwrap();
+        b.zero_f32(d_x, dr * max_k, stream).unwrap();
+        b.zero_f32(d_s, max_n, stream).unwrap();
+        b.sync_stream(stream).unwrap();
+
+        eprintln!("\n[wave5-bench] COLD-GDDR7 FP8 decode WMMA variants (rows={dr}, >256MiB ring, us/call [GB/s]):");
+        for &(label, dn, dk) in &[
+            ("gdp_out/dsa_o", 3072usize, 3072usize),
+            ("shared_w2    ", 3072, 14336),
+            ("qkv_small    ", 6144, 3072),
+            ("gdp_wqkv     ", 10240, 3072),
+            ("shared_w1    ", 14336, 3072),
+            ("lm_head      ", 131072, 3072),
+        ] {
+            let mat_bytes = dn * dk;
+            let n_ring = (384usize * 1024 * 1024 / mat_bytes).clamp(2, 32);
+            let ring: Vec<DeviceBuf> = (0..n_ring).map(|_| b.alloc_device(mat_bytes).unwrap()).collect();
+            let iters = n_ring.max(8);
+            let mut line = format!("  {label} ({dn:6}x{dk:5}, {:5.1}MB x{n_ring:2}):", mat_bytes as f64 / 1e6);
+            let mut best_name = "";
+            let mut best_us = f64::INFINITY;
+            for &(vname, var, kw) in &[
+                ("n8k2 ", "n8", 2u32),
+                ("n8k4 ", "n8", 4),
+                ("n8k8 ", "n8", 8),
+                ("n8w4 ", "n8_nw4", 1),
+                ("n16w2", "n16_nw2", 1),
+                ("n16w4", "n16_nw4", 1),
+                ("s16k2", "n16_sk", 2),
+                ("s16k4", "n16_sk", 4),
+                ("s16k8", "n16_sk", 8),
+                ("n32w1", "n32_nw1", 1),
+                ("n32w2", "n32_nw2", 1),
+            ] {
+                for i in 0..n_ring {
+                    b.launch_fp8_decode_wmma_variant(var, kw, d_y, d_x, ring[i], d_s, dr, dn, dk, None, stream).unwrap();
+                }
+                b.sync_stream(stream).unwrap();
+                let t0 = std::time::Instant::now();
+                for i in 0..iters {
+                    b.launch_fp8_decode_wmma_variant(var, kw, d_y, d_x, ring[i % n_ring], d_s, dr, dn, dk, None, stream).unwrap();
+                }
+                b.sync_stream(stream).unwrap();
+                let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                if us < best_us {
+                    best_us = us;
+                    best_name = vname.trim();
+                }
+                line.push_str(&format!(" {vname}={us:5.1}"));
+            }
+            let bw_gbs = (mat_bytes as f64 / 1e9) / (best_us * 1e-6);
+            line.push_str(&format!(" | BEST={best_name} ({best_us:.1}us, {bw_gbs:.0} GB/s)"));
+            eprintln!("{line}");
+            for wbuf in ring { b.free_device(wbuf).unwrap(); }
+        }
+        for buf in [d_x, d_s, d_y] { b.free_device(buf).unwrap(); }
+    }
+
+    b.destroy_stream(stream).unwrap();
+}

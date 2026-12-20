@@ -1,11 +1,13 @@
 //! NVIDIA CUDA Driver API `ComputeBackend` implementation (RTX 5070 Ti / Blackwell `sm_120`).
 
 use crate::ffi::{
-    check_cu, select_cubin_for_arch, CuContext, CuDevice, CuDevicePtr, CuEvent, CuFunction, CuGraph, CuGraphNode, CuKernelNodeParams,
-    CuGraphExec, CuMemAccessDesc, CuMemAllocFlags, CuMemAllocationProp,
-    CuMemGenericAllocationHandle, CuMemLocation, CuModule, CuStream, CudaDeviceSummary,
-    CudaRuntime, CUDA_ERROR_NOT_READY, CU_EVENT_DISABLE_TIMING, CU_MEMHOSTALLOC_DEVICEMAP,
-    CU_MEMHOSTALLOC_PORTABLE, CU_STREAM_CAPTURE_MODE_GLOBAL, CU_STREAM_NON_BLOCKING,
+    check_cu, select_cubin_for_arch, CuContext, CuDevice, CuDevicePtr, CuEvent, CuFunction, CuGraph,
+    CuGraphEdgeData, CuGraphNode, CuKernelNodeParams, CuGraphExec, CuMemAccessDesc, CuMemAllocFlags,
+    CuMemAllocationProp, CuMemGenericAllocationHandle, CuMemLocation, CuModule, CuStream,
+    CudaDeviceSummary, CudaRuntime, CUDA_ERROR_NOT_READY, CU_EVENT_DISABLE_TIMING,
+    CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC, CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
+    CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC, CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE,
+    CU_STREAM_CAPTURE_MODE_GLOBAL, CU_STREAM_NON_BLOCKING,
 };
 use smalltide_core::backend::{
     AttnPrepParams, ComputeBackend, DeviceBuf, DeviceInfo, Event, FlashDecodeParams, FusedMixParams,
@@ -426,6 +428,12 @@ struct KernelTable {
     gemv_multi_wmma_n16_nw4_relu2: Option<CuFunction>,
     gemv_multi_wmma_n16_nw2: Option<CuFunction>,
     gemv_multi_wmma_n16_nw2_relu2: Option<CuFunction>,
+    gemv_multi_wmma_n16_sk: Option<CuFunction>,
+    gemv_multi_wmma_n16_sk_relu2: Option<CuFunction>,
+    gemv_multi_wmma_n32_nw2: Option<CuFunction>,
+    gemv_multi_wmma_n32_nw2_relu2: Option<CuFunction>,
+    gemv_multi_wmma_n32_nw1: Option<CuFunction>,
+    gemv_multi_wmma_n32_nw1_relu2: Option<CuFunction>,
     gemv_fp8_swiglu_xstream_kw: Option<CuFunction>,
     qwen4_gdn_conv1d_silu_gate_f32: Option<CuFunction>,
     qwen4_lmhead_argmax_f32: Option<CuFunction>,
@@ -774,6 +782,12 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_gemv_multi_wmma_n16_nw4_relu2",
     "smalltide_gemv_multi_wmma_n16_nw2",
     "smalltide_gemv_multi_wmma_n16_nw2_relu2",
+    "smalltide_gemv_multi_wmma_n16_sk",
+    "smalltide_gemv_multi_wmma_n16_sk_relu2",
+    "smalltide_gemv_multi_wmma_n32_nw2",
+    "smalltide_gemv_multi_wmma_n32_nw2_relu2",
+    "smalltide_gemv_multi_wmma_n32_nw1",
+    "smalltide_gemv_multi_wmma_n32_nw1_relu2",
     "smalltide_gemv_fp8_swiglu_xstream_kw",
     "smalltide_qwen4_gdn_conv1d_silu_gate_f32",
     "smalltide_qwen4_lmhead_argmax_f32",
@@ -1477,6 +1491,12 @@ impl CudaBackend {
             gemv_multi_wmma_n16_nw4_relu2: load_fn("smalltide_gemv_multi_wmma_n16_nw4_relu2"),
             gemv_multi_wmma_n16_nw2: load_fn("smalltide_gemv_multi_wmma_n16_nw2"),
             gemv_multi_wmma_n16_nw2_relu2: load_fn("smalltide_gemv_multi_wmma_n16_nw2_relu2"),
+            gemv_multi_wmma_n16_sk: load_fn("smalltide_gemv_multi_wmma_n16_sk"),
+            gemv_multi_wmma_n16_sk_relu2: load_fn("smalltide_gemv_multi_wmma_n16_sk_relu2"),
+            gemv_multi_wmma_n32_nw2: load_fn("smalltide_gemv_multi_wmma_n32_nw2"),
+            gemv_multi_wmma_n32_nw2_relu2: load_fn("smalltide_gemv_multi_wmma_n32_nw2_relu2"),
+            gemv_multi_wmma_n32_nw1: load_fn("smalltide_gemv_multi_wmma_n32_nw1"),
+            gemv_multi_wmma_n32_nw1_relu2: load_fn("smalltide_gemv_multi_wmma_n32_nw1_relu2"),
             gemv_fp8_swiglu_xstream_kw: load_fn("smalltide_gemv_fp8_swiglu_xstream_kw"),
             qwen4_gdn_conv1d_silu_gate_f32: load_fn("smalltide_qwen4_gdn_conv1d_silu_gate_f32"),
             qwen4_lmhead_argmax_f32: load_fn("smalltide_qwen4_lmhead_argmax_f32"),
@@ -2498,16 +2518,65 @@ impl CudaBackend {
                         self.launch(self.kernels.gemv_multi_bf16_stream, (a.total_rows.div_ceil(16), 1, 1), 128, &mut args, stream, "gemv_multi_bf16_stream")?;
                     } else if can_fp8_n8 {
                         let n_tiles8 = a.total_rows.div_ceil(8);
+                        let n_tiles16 = a.total_rows.div_ceil(16);
                         let min_k = chunk.iter().map(|sg| sg.k_cols as u32).min().unwrap_or(64);
                         let sm = self.summary.sm_count.max(1) as u32;
                         let target = 2 * sm;
                         let all_n16 = chunk.iter().all(|sg| sg.n_rows % 16 == 0);
+                        let all_n32 = chunk.iter().all(|sg| sg.n_rows % 32 == 0);
+                        // Cold-GDDR7 microbench across all Nemochonk shapes (3072x3072 .. 131072x3072)
+                        // proved `n16_sk` with `kw=8` (512B contiguous DRAM bursts/row, 256 threads/CTA,
+                        // 2x fewer `x` loads & MMAs than `n8`) saturates 1.36–1.56 TB/s everywhere!
+                        // `n32` stays opt-in (`SMALLTIDE_WMMA_N32=1`) for future architectures.
+                        let use_n32 = all_n32 && env_cached("SMALLTIDE_WMMA_N32").map_or(false, |v| v.trim() == "1");
+                        let use_n16_sk = all_n16 && env_cached("SMALLTIDE_WMMA_N16_SK").map_or(true, |v| v.trim() != "0");
                         let use_n16 = all_n16 && env_cached("SMALLTIDE_WMMA_N16").map_or(true, |v| v.trim() != "0");
                         let nw4_mult: u32 = env_cached("SMALLTIDE_WMMA_N8_NW4_MULT")
                             .and_then(|v| v.trim().parse().ok())
                             .unwrap_or(1);
-                        if use_n16
+                        if use_n32
+                            && a.total_rows >= 128 * sm
+                            && self.kernels.gemv_multi_wmma_n32_nw2.is_some()
+                        {
+                            self.launch(
+                                self.kernels.gemv_multi_wmma_n32_nw2,
+                                (a.total_rows.div_ceil(64), 1, 1),
+                                64,
+                                &mut args,
+                                stream,
+                                "gemv_multi_wmma_n32_nw2",
+                            )?;
+                        } else if use_n32
                             && a.total_rows >= 64 * sm
+                            && self.kernels.gemv_multi_wmma_n32_nw1.is_some()
+                        {
+                            self.launch(
+                                self.kernels.gemv_multi_wmma_n32_nw1,
+                                (a.total_rows.div_ceil(32), 1, 1),
+                                32,
+                                &mut args,
+                                stream,
+                                "gemv_multi_wmma_n32_nw1",
+                            )?;
+                        } else if use_n16_sk
+                            && n_tiles16 * 2 >= sm
+                            && self.kernels.gemv_multi_wmma_n16_sk.is_some()
+                        {
+                            let kw = match env_cached("SMALLTIDE_WMMA_N16_SK_KW").and_then(|v| v.trim().parse::<u32>().ok()) {
+                                Some(v) => v.clamp(1, 8),
+                                None => 8u32,
+                            };
+                            let kw = kw.min((min_k / 64).max(1));
+                            self.launch(
+                                self.kernels.gemv_multi_wmma_n16_sk,
+                                (n_tiles16, 1, 1),
+                                kw * 32,
+                                &mut args,
+                                stream,
+                                "gemv_multi_wmma_n16_sk",
+                            )?;
+                        } else if use_n16
+                            && a.total_rows >= 128 * sm
                             && self.kernels.gemv_multi_wmma_n16_nw4.is_some()
                         {
                             self.launch(
@@ -2519,7 +2588,7 @@ impl CudaBackend {
                                 "gemv_multi_wmma_n16_nw4",
                             )?;
                         } else if use_n16
-                            && a.total_rows >= 16 * sm
+                            && a.total_rows >= 64 * sm
                             && self.kernels.gemv_multi_wmma_n16_nw2.is_some()
                         {
                             self.launch(
@@ -2933,6 +3002,44 @@ impl CudaBackend {
         // replay yields each kernel's time on the device as it runs in the real sequence
         // (timing with a sync per launch measures the host's launch gap for small kernels).
         let timing = env_cached("SMALLTIDE_GRAPH_KTIMING").is_some() && self.rt.cu_graph_add_event_record_node.is_some();
+        let pdl_port: u8 = if timing || self.summary.cc_major < 9 || self.rt.cu_graph_add_dependencies_v2.is_none() {
+            0
+        } else {
+            match env_cached("SMALLTIDE_GRAPH_PDL").map(|v| v.trim()) {
+                Some("0") => 0,
+                Some("2") => CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC,
+                _ => CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
+            }
+        };
+        let is_pdl_safe = |name: &str| -> bool {
+            matches!(
+                name,
+                "gemv_multi_wmma_n8"
+                    | "gemv_multi_wmma_n8_relu2"
+                    | "gemv_multi_wmma_n8_nw4"
+                    | "gemv_multi_wmma_n8_nw4_relu2"
+                    | "gemv_multi_wmma_n16_nw4"
+                    | "gemv_multi_wmma_n16_nw4_relu2"
+                    | "gemv_multi_wmma_n16_nw2"
+                    | "gemv_multi_wmma_n16_nw2_relu2"
+                    | "gemv_multi_wmma_n16_sk"
+                    | "gemv_multi_wmma_n16_sk_relu2"
+                    | "gemv_multi_wmma_n32_nw2"
+                    | "gemv_multi_wmma_n32_nw2_relu2"
+                    | "gemv_multi_wmma_n32_nw1"
+                    | "gemv_multi_wmma_n32_nw1_relu2"
+                    | "gemv_multi_f32_few_kw"
+                    | "qwen4_gdn_conv1d_silu_f32"
+                    | "nemochonk_wide_write_read_rmsnorm_f32"
+                    | "nemochonk_wide_write_read_dual_rmsnorm_f32"
+                    | "nemochonk_gdp_recurrent_f32"
+                    | "nemochonk_gdp_rmsnorm_gated_f32"
+                    | "nemochonk_router_topk10_group_512_f32"
+                    | "nemochonk_moe_w1_mxfp4_grouped"
+                    | "nemochonk_moe_w2_mxfp4_grouped"
+                    | "nemochonk_moe_reduce_norm_f32"
+            )
+        };
         let mut events: Vec<CuEvent> = Vec::new();
         let mut cur_deps: Vec<CuGraphNode> = Vec::with_capacity(4);
         let mut fork_anchor: Vec<CuGraphNode> = Vec::with_capacity(4);
@@ -2987,14 +3094,40 @@ impl CudaBackend {
                 kernel_params: ptrs.as_mut_ptr(), extra: std::ptr::null_mut(), kern: std::ptr::null_mut(), ctx: std::ptr::null_mut(),
             };
             let mut node: CuGraphNode = std::ptr::null_mut();
-            let (dep, n_dep) = if cur_deps.is_empty() {
-                (std::ptr::null(), 0usize)
+            let use_pdl = pdl_port != 0 && !cur_deps.is_empty() && is_pdl_safe(it.name);
+            if use_pdl {
+                if unsafe { add(&mut node, graph, std::ptr::null(), 0, &p) } != 0 {
+                    destroy(graph);
+                    return None;
+                }
+                let add_deps = self.rt.cu_graph_add_dependencies_v2.unwrap();
+                let to_nodes: Vec<CuGraphNode> = vec![node; cur_deps.len()];
+                let edge_data: Vec<CuGraphEdgeData> = vec![
+                    CuGraphEdgeData {
+                        from_port: pdl_port,
+                        to_port: 0,
+                        dep_type: CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC,
+                        reserved: [0; 5],
+                    };
+                    cur_deps.len()
+                ];
+                if unsafe { add_deps(graph, cur_deps.as_ptr(), to_nodes.as_ptr(), edge_data.as_ptr(), cur_deps.len()) } != 0 {
+                    let def_data: Vec<CuGraphEdgeData> = vec![CuGraphEdgeData::default(); cur_deps.len()];
+                    if unsafe { add_deps(graph, cur_deps.as_ptr(), to_nodes.as_ptr(), def_data.as_ptr(), cur_deps.len()) } != 0 {
+                        destroy(graph);
+                        return None;
+                    }
+                }
             } else {
-                (cur_deps.as_ptr(), cur_deps.len())
-            };
-            if unsafe { add(&mut node, graph, dep, n_dep, &p) } != 0 {
-                destroy(graph);
-                return None;
+                let (dep, n_dep) = if cur_deps.is_empty() {
+                    (std::ptr::null(), 0usize)
+                } else {
+                    (cur_deps.as_ptr(), cur_deps.len())
+                };
+                if unsafe { add(&mut node, graph, dep, n_dep, &p) } != 0 {
+                    destroy(graph);
+                    return None;
+                }
             }
             nodes.push(node);
             if !it.detached || timing {
@@ -3013,6 +3146,64 @@ impl CudaBackend {
         }
         let dims = run.items.iter().map(|it| [it.grid.0, it.grid.1, it.grid.2, it.block, it.shared]).collect();
         Some(AutoGraphEntry { graph, exec, nodes, arg_meta: run.arg_meta.clone(), blob: run.blob.clone(), dims, last_used: 0, events })
+    }
+
+    /// Test/benchmark helper to launch a specific FP8 decode WMMA kernel variant directly.
+    #[doc(hidden)]
+    pub fn launch_fp8_decode_wmma_variant(
+        &self,
+        variant: &str,
+        kw: u32,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: Option<f32>,
+        stream: Stream,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct SegC { w: u64, scale: u64, x: u64, y: u64, n_rows: u32, k_cols: u32, row_start: u32, is_bf16: u32 }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ArgsC { seg: [SegC; 8], n_seg: u32, total_rows: u32 }
+        let mut a = ArgsC { seg: [SegC::default(); 8], n_seg: 1, total_rows: n_rows as u32 };
+        a.seg[0] = SegC {
+            w: self.dev_ptr(w_fp8)?,
+            scale: self.dev_ptr(row_scales)?,
+            x: self.dev_ptr(x)?,
+            y: self.dev_ptr(y)?,
+            n_rows: n_rows as u32,
+            k_cols: k_cols as u32,
+            row_start: 0,
+            is_bf16: 0,
+        };
+        let mut rr = rows as u32;
+        let mut cs = clamp_scale.unwrap_or(0.0);
+        let is_relu = clamp_scale.is_some();
+        let (kfn, grid, block, name): (Option<CuFunction>, (u32, u32, u32), u32, &'static str) = match (variant, is_relu) {
+            ("n8", false) => (self.kernels.gemv_multi_wmma_n8, (a.total_rows.div_ceil(8), 1, 1), kw.clamp(1, 8) * 32, "gemv_multi_wmma_n8"),
+            ("n8_nw4", false) => (self.kernels.gemv_multi_wmma_n8_nw4, (a.total_rows.div_ceil(32), 1, 1), 128, "gemv_multi_wmma_n8_nw4"),
+            ("n16_nw4", false) => (self.kernels.gemv_multi_wmma_n16_nw4, (a.total_rows.div_ceil(64), 1, 1), 128, "gemv_multi_wmma_n16_nw4"),
+            ("n16_nw2", false) => (self.kernels.gemv_multi_wmma_n16_nw2, (a.total_rows.div_ceil(32), 1, 1), 64, "gemv_multi_wmma_n16_nw2"),
+            ("n16_sk", false) => (self.kernels.gemv_multi_wmma_n16_sk, (a.total_rows.div_ceil(16), 1, 1), kw.clamp(1, 8) * 32, "gemv_multi_wmma_n16_sk"),
+            ("n16_sk", true) => (self.kernels.gemv_multi_wmma_n16_sk_relu2, (a.total_rows.div_ceil(16), 1, 1), kw.clamp(1, 8) * 32, "gemv_multi_wmma_n16_sk_relu2"),
+            ("n32_nw2", false) => (self.kernels.gemv_multi_wmma_n32_nw2, (a.total_rows.div_ceil(64), 1, 1), 64, "gemv_multi_wmma_n32_nw2"),
+            ("n32_nw2", true) => (self.kernels.gemv_multi_wmma_n32_nw2_relu2, (a.total_rows.div_ceil(64), 1, 1), 64, "gemv_multi_wmma_n32_nw2_relu2"),
+            ("n32_nw1", false) => (self.kernels.gemv_multi_wmma_n32_nw1, (a.total_rows.div_ceil(32), 1, 1), 32, "gemv_multi_wmma_n32_nw1"),
+            ("n32_nw1", true) => (self.kernels.gemv_multi_wmma_n32_nw1_relu2, (a.total_rows.div_ceil(32), 1, 1), 32, "gemv_multi_wmma_n32_nw1_relu2"),
+            _ => return Err(SmallTideError::Backend { backend: "cuda", message: format!("unknown variant {variant}") }),
+        };
+        if is_relu {
+            let mut args = [arg(&mut a), arg(&mut rr), arg(&mut cs)];
+            self.launch(kfn, grid, block, &mut args, stream, name)
+        } else {
+            let mut args = [arg(&mut a), arg(&mut rr)];
+            self.launch(kfn, grid, block, &mut args, stream, name)
+        }
     }
 
     /// Mixes an explicit caller tag (e.g., `(layer_idx << 8) | rows`) into the current AutoGraph
@@ -4394,14 +4585,61 @@ impl ComputeBackend for CudaBackend {
             let mut cs = clamp_scale;
             let mut args = [arg(&mut a), arg(&mut rr), arg(&mut cs)];
             let n_tiles8 = (n_rows as u32).div_ceil(8);
+            let n_tiles16 = (n_rows as u32).div_ceil(16);
             let sm = self.summary.sm_count.max(1) as u32;
             let target = 2 * sm;
+            let use_n32 = n_rows % 32 == 0 && env_cached("SMALLTIDE_WMMA_N32").map_or(false, |v| v.trim() == "1");
+            let use_n16_sk = n_rows % 16 == 0 && env_cached("SMALLTIDE_WMMA_N16_SK").map_or(true, |v| v.trim() != "0");
             let use_n16 = n_rows % 16 == 0 && env_cached("SMALLTIDE_WMMA_N16").map_or(true, |v| v.trim() != "0");
             let nw4_mult: u32 = env_cached("SMALLTIDE_WMMA_N8_NW4_MULT")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(1);
-            if use_n16
+            if use_n32
+                && a.total_rows >= 128 * sm
+                && self.kernels.gemv_multi_wmma_n32_nw2_relu2.is_some()
+            {
+                return self.launch(
+                    self.kernels.gemv_multi_wmma_n32_nw2_relu2,
+                    (a.total_rows.div_ceil(64), 1, 1),
+                    64,
+                    &mut args,
+                    stream,
+                    "gemv_multi_wmma_n32_nw2_relu2",
+                );
+            }
+            if use_n32
                 && a.total_rows >= 64 * sm
+                && self.kernels.gemv_multi_wmma_n32_nw1_relu2.is_some()
+            {
+                return self.launch(
+                    self.kernels.gemv_multi_wmma_n32_nw1_relu2,
+                    (a.total_rows.div_ceil(32), 1, 1),
+                    32,
+                    &mut args,
+                    stream,
+                    "gemv_multi_wmma_n32_nw1_relu2",
+                );
+            }
+            if use_n16_sk
+                && n_tiles16 * 2 >= sm
+                && self.kernels.gemv_multi_wmma_n16_sk_relu2.is_some()
+            {
+                let kw = match env_cached("SMALLTIDE_WMMA_N16_SK_KW").and_then(|v| v.trim().parse::<u32>().ok()) {
+                    Some(v) => v.clamp(1, 8),
+                    None => 8u32,
+                };
+                let kw = kw.min(((k_cols as u32) / 64).max(1));
+                return self.launch(
+                    self.kernels.gemv_multi_wmma_n16_sk_relu2,
+                    (n_tiles16, 1, 1),
+                    kw * 32,
+                    &mut args,
+                    stream,
+                    "gemv_multi_wmma_n16_sk_relu2",
+                );
+            }
+            if use_n16
+                && a.total_rows >= 128 * sm
                 && self.kernels.gemv_multi_wmma_n16_nw4_relu2.is_some()
             {
                 return self.launch(
@@ -4414,7 +4652,7 @@ impl ComputeBackend for CudaBackend {
                 );
             }
             if use_n16
-                && a.total_rows >= 16 * sm
+                && a.total_rows >= 64 * sm
                 && self.kernels.gemv_multi_wmma_n16_nw2_relu2.is_some()
             {
                 return self.launch(

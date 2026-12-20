@@ -497,6 +497,7 @@ extern "C" __global__ void smalltide_nemochonk_wide_write_read_rmsnorm_f32(
         const float4* pu1 = reinterpret_cast<const float4*>(u1);
         const float4* pu2 = reinterpret_cast<const float4*>(u2);
         float4* po = reinterpret_cast<float4*>(dst);
+        st_pdl_wait();
 
         float4 vreg[3];
         float sq = 0.0f;
@@ -549,6 +550,7 @@ extern "C" __global__ void smalltide_nemochonk_wide_write_read_rmsnorm_f32(
         return;
     }
 
+    st_pdl_wait();
     float sq = 0.0f;
     for (uint32_t d = tid; d < hidden; d += blockDim.x) {
         float u = u1[d] + ((u2 != nullptr) ? u2[d] : 0.0f);
@@ -623,6 +625,7 @@ extern "C" __global__ void smalltide_nemochonk_wide_write_read_dual_rmsnorm_f32(
         && ((reinterpret_cast<uintptr_t>(out_b) & 15u) == 0u)
         && ((reinterpret_cast<uintptr_t>(norm_w_a) & 15u) == 0u)
         && ((reinterpret_cast<uintptr_t>(norm_w_b) & 15u) == 0u);
+    st_pdl_wait();
 
     if (aligned4 && hidden <= 3072u) {
         uint32_t h4 = hidden >> 2;
@@ -856,15 +859,16 @@ extern "C" __global__ void smalltide_nemochonk_gdp_recurrent_f32(
     uint32_t v0 = blockIdx.y * 16u + wid * 4u;
     if (h >= num_heads || v0 + 3u >= 64u) return;
 
+    float a_log_exp = expf(a_log[h]);
+    float dt_b = dt_bias[h];
+    st_pdl_wait();
+
     const float4* sin4 = reinterpret_cast<const float4*>(state_in);
     size_t head_v0 = static_cast<size_t>(h) * 64u + v0;
     float4 s0 = sin4[(head_v0 + 0u) * 32u + lane];
     float4 s1 = sin4[(head_v0 + 1u) * 32u + lane];
     float4 s2 = sin4[(head_v0 + 2u) * 32u + lane];
     float4 s3 = sin4[(head_v0 + 3u) * 32u + lane];
-
-    float a_log_exp = expf(a_log[h]);
-    float dt_b = dt_bias[h];
 
     const float inv_sqrt_128 = 0.08838834764831845f;
     size_t k_off_base = static_cast<size_t>(num_heads) * 128u;
@@ -1652,9 +1656,15 @@ extern "C" __global__ void smalltide_nemochonk_gdp_rmsnorm_gated_f32(
     float* dp = out + row_off;
 
     if (head_dim <= 256u) {
+        float wreg[8];
+        uint32_t k = 0u;
+        for (uint32_t j = lane; j < head_dim; j += 32u, ++k) {
+            wreg[k] = __ldg(wp + j);
+        }
+        st_pdl_wait();
         float m[8];
         float sq = 0.0f;
-        uint32_t k = 0u;
+        k = 0u;
         for (uint32_t j = lane; j < head_dim; j += 32u, ++k) {
             float mj = op[j] * nc_silu(zp[j]);
             m[k] = mj;
@@ -1664,11 +1674,12 @@ extern "C" __global__ void smalltide_nemochonk_gdp_rmsnorm_gated_f32(
         float inv = rsqrtf(tot / static_cast<float>(head_dim) + eps);
         k = 0u;
         for (uint32_t j = lane; j < head_dim; j += 32u, ++k) {
-            dp[j] = m[k] * inv * wp[j];
+            dp[j] = m[k] * inv * wreg[k];
         }
         return;
     }
 
+    st_pdl_wait();
     float sq = 0.0f;
     for (uint32_t j = lane; j < head_dim; j += 32u) {
         float mj = op[j] * nc_silu(zp[j]);
@@ -3036,6 +3047,7 @@ extern "C" __global__ void smalltide_nemochonk_router_topk10_group_512_f32(
     __shared__ uint32_t s_tot_nw;
 
     s_cnt[tid] = 0u;
+    st_pdl_wait();
     // Cast `z_in [rows, hidden]` -> `x16` using all 512 threads while initializing `s_cnt`.
     {
         uint32_t n4 = (rows * hidden) >> 2;
@@ -3408,6 +3420,7 @@ extern "C" __global__ void smalltide_nemochonk_moe_w1_mxfp4_grouped(
     uint32_t inter,
     uint32_t top_k
 ) {
+    st_pdl_wait();
     nc_moe_mxfp4_body<true>(mid16, x16, pool, work, pairs, slab_stride, hidden, inter, top_k);
 }
 
@@ -4224,6 +4237,7 @@ extern "C" __global__ void smalltide_nemochonk_moe_w2_mxfp4_grouped(
     uint32_t inter,
     uint32_t top_k
 ) {
+    st_pdl_wait();
     uint32_t wi = blockIdx.x;
     uint32_t np = work[wi * 4u + 2u];
     if (np == 0u) return;
@@ -4684,6 +4698,23 @@ extern "C" __global__ void smalltide_nemochonk_moe_reduce_norm_f32(
     __shared__ float s_ew[32];
     __shared__ float s_w[8];
 
+    bool aligned4 = ((hidden & 3u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(tmp) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(norm_w) & 15u) == 0u);
+
+    float4 wreg[3];
+    if (aligned4 && hidden <= 3072u) {
+        uint32_t h4 = hidden >> 2;
+        const float4* pw = reinterpret_cast<const float4*>(norm_w);
+        #pragma unroll
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            uint32_t i = tid + c * 256u;
+            wreg[c] = (i < h4) ? __ldg(pw + i) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+    st_pdl_wait();
+
     if (tid == 0u) {
         const uint32_t* ids = route + static_cast<size_t>(r) * (2u * top_k);
         const float* wts = reinterpret_cast<const float*>(ids + top_k);
@@ -4713,34 +4744,42 @@ extern "C" __global__ void smalltide_nemochonk_moe_reduce_norm_f32(
     const float* tmp_r = tmp + static_cast<size_t>(r) * top_k * hidden;
     float* out_r = out + static_cast<size_t>(r) * hidden;
 
-    bool aligned4 = ((hidden & 3u) == 0u)
-        && ((reinterpret_cast<uintptr_t>(tmp) & 15u) == 0u)
-        && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u)
-        && ((reinterpret_cast<uintptr_t>(norm_w) & 15u) == 0u);
-
-    if (aligned4 && hidden <= 1024u) {
+    if (aligned4 && hidden <= 3072u) {
         uint32_t h4 = hidden >> 2;
-        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (tid < h4) {
-            const float4* t4 = reinterpret_cast<const float4*>(tmp_r);
-            for (uint32_t k = 0u; k < top_k; ++k) {
-                float wk = s_ew[k];
-                if (wk != 0.0f) {
-                    float4 v = __ldg(t4 + static_cast<size_t>(k) * h4 + tid);
-                    acc.x = fmaf(wk, v.x, acc.x);
-                    acc.y = fmaf(wk, v.y, acc.y);
-                    acc.z = fmaf(wk, v.z, acc.z);
-                    acc.w = fmaf(wk, v.w, acc.w);
+        const float4* t4 = reinterpret_cast<const float4*>(tmp_r);
+        float4* o4 = reinterpret_cast<float4*>(out_r);
+        float4 acc[3];
+        float sq = 0.0f;
+        #pragma unroll
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            uint32_t i = tid + c * 256u;
+            float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (i < h4) {
+                for (uint32_t k = 0u; k < top_k; ++k) {
+                    float wk = s_ew[k];
+                    if (wk != 0.0f) {
+                        float4 v = __ldg(t4 + static_cast<size_t>(k) * h4 + i);
+                        a.x = fmaf(wk, v.x, a.x);
+                        a.y = fmaf(wk, v.y, a.y);
+                        a.z = fmaf(wk, v.z, a.z);
+                        a.w = fmaf(wk, v.w, a.w);
+                    }
                 }
+                sq = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, sq))));
             }
+            acc[c] = a;
         }
-        float sq = fmaf(acc.x, acc.x, fmaf(acc.y, acc.y, fmaf(acc.z, acc.z, acc.w * acc.w)));
         float inv = rsqrtf(nc_block256_sum(sq, s_w) / static_cast<float>(hidden) + eps);
-        if (tid < h4) {
-            float4 wv = __ldg(reinterpret_cast<const float4*>(norm_w) + tid);
-            reinterpret_cast<float4*>(out_r)[tid] = make_float4(
-                acc.x * inv * wv.x, acc.y * inv * wv.y, acc.z * inv * wv.z, acc.w * inv * wv.w
-            );
+        #pragma unroll
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            uint32_t i = tid + c * 256u;
+            if (i < h4) {
+                float4 wv = wreg[c];
+                float4 a = acc[c];
+                o4[i] = make_float4(
+                    a.x * inv * wv.x, a.y * inv * wv.y, a.z * inv * wv.z, a.w * inv * wv.w
+                );
+            }
         }
         return;
     }

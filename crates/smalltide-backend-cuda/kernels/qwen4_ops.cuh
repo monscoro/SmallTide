@@ -412,6 +412,9 @@ extern "C" __global__ void smalltide_qwen4_gdn_conv1d_silu_f32(
     uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= dim) return;
 
+    float4 w = reinterpret_cast<const float4*>(weight)[c];
+    st_pdl_wait();
+
     float s0 = state[0u * dim + c];
     float s1 = state[1u * dim + c];
     float s2 = state[2u * dim + c];
@@ -420,7 +423,6 @@ extern "C" __global__ void smalltide_qwen4_gdn_conv1d_silu_f32(
         hist[1u * dim + c] = s1;
         hist[2u * dim + c] = s2;
     }
-    float4 w = reinterpret_cast<const float4*>(weight)[c];
 
     for (uint32_t r = 0u; r < rows; ++r) {
         size_t off = static_cast<size_t>(r) * dim + c;

@@ -28,6 +28,22 @@ __device__ __forceinline__ void st_spin_sleep() {
 #endif
 }
 
+// Hopper/Blackwell (`sm_90+`) Programmatic Dependent Launch (PDL) barriers.
+// `st_pdl_wait()` pauses until all upstream kernels on programmatic graph edges have
+// completed and flushed global writes; read-only static weight prefetches may safely
+// execute BEFORE `st_pdl_wait()` to overlap DRAM latency with upstream tail drain.
+__device__ __forceinline__ void st_pdl_wait() {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void st_pdl_launch_dependents() {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
 __device__ __forceinline__ float wave32_sum(float v) {
     v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
     v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
