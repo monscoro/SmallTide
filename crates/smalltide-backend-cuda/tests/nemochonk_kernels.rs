@@ -2914,3 +2914,144 @@ fn nemochonk_wave6_sparse_w2_and_bitmask() {
 
     b.destroy_stream(stream).unwrap();
 }
+
+#[test]
+fn nemochonk_wave8_zero_sync_embed_and_sampler_parity() {
+    let Ok(b) = CudaBackend::new(0) else { return; };
+    assert!(b.supports_nemochonk_zero_sync_draft(), "CUDA must support Wave 8 zero-sync draft kernels");
+    let stream = b.create_stream(QueueKind::Compute).unwrap();
+
+    // 1. Zero-copy Host-Pinned BF16 embedding gather (`nemochonk_embed_from_dev_id_bf16`)
+    let vocab = 1024usize;
+    let hidden = 3072usize;
+    let (emb_dev, emb_pin) = b.alloc_host_mapped(vocab * hidden * 2).unwrap();
+    let mut emb_bf16 = vec![0u16; vocab * hidden];
+    for v in 0..vocab {
+        for d in 0..hidden {
+            let f = (((v * 131 + d * 17) % 1009) as f32 - 504.0) * 0.005;
+            emb_bf16[v * hidden + d] = (f.to_bits() >> 16) as u16;
+        }
+    }
+    unsafe {
+        let sl = b.pinned_as_mut_slice(emb_pin).unwrap();
+        let src = std::slice::from_raw_parts(emb_bf16.as_ptr() as *const u8, emb_bf16.len() * 2);
+        sl[..src.len()].copy_from_slice(src);
+    }
+    let ids = [0u32, 7, 513, 1023];
+    let d_ids = b.alloc_device(ids.len() * 4).unwrap();
+    let d_out = b.alloc_device(ids.len() * hidden * 4).unwrap();
+    upload(&b, d_ids, as_bytes(&ids), stream);
+    b.nemochonk_embed_from_dev_id_bf16(d_out, emb_dev, d_ids, ids.len(), hidden, vocab, stream).unwrap();
+    let got_emb = download_f32(&b, d_out, ids.len() * hidden, stream);
+    for (r, &tok) in ids.iter().enumerate() {
+        for d in 0..hidden {
+            let expected = f32::from_bits((emb_bf16[tok as usize * hidden + d] as u32) << 16);
+            assert_eq!(got_emb[r * hidden + d].to_bits(), expected.to_bits(), "embed mismatch r={r} d={d}");
+        }
+    }
+    eprintln!("[wave8-test] embed_from_dev_id_bf16(rows=4, hidden=3072): bit-exact 0.000e0!");
+
+    // 2. GPU filtered top-p / top-k / min-p sampler parity against CPU reference
+    const CAP: usize = 256;
+    let d_cnt = b.alloc_device(4).unwrap();
+    let d_in_ids = b.alloc_device(CAP * 4).unwrap();
+    let d_in_vals = b.alloc_device(CAP * 4).unwrap();
+    let d_logits = b.alloc_device(vocab * 4).unwrap();
+    let d_out_tok = b.alloc_device(4).unwrap();
+    let d_out_q = b.alloc_device((1 + 2 * CAP) * 4).unwrap();
+
+    let mut logits_h = vec![-10.0f32; vocab];
+    logits_h[42] = 12.5;
+    upload_f32(&b, d_logits, &logits_h, stream);
+
+    let cases: &[(usize, f32, f32, usize, f32, f32)] = &[
+        (37, 0.6, 0.95, 0, 0.05, 0.42),
+        (120, 0.8, 0.90, 20, 0.0, 0.77),
+        (25, 0.5, 1.0, 0, 0.01, 0.03),
+        (12, 0.7, 0.95, 0, 1.0, 0.5),   // min_p >= 1.0 -> greedy
+        (0, 0.6, 0.95, 0, 0.05, 0.5),   // overflow/empty fallback -> argmax(42)
+    ];
+    for &(cnt, temp, top_p, top_k, min_p, u_draw) in cases {
+        let inv_t = 1.0 / temp;
+        let mut h_ids = vec![0u32; CAP];
+        let mut h_vals = vec![0.0f32; CAP];
+        for i in 0..cnt {
+            h_ids[i] = ((i * 29 + 11) % vocab) as u32;
+            h_vals[i] = 8.0 + (((i * 73 + 5) % 41) as f32 - 20.0) * 0.15;
+        }
+        upload(&b, d_cnt, as_bytes(&[cnt as u32]), stream);
+        upload(&b, d_in_ids, as_bytes(&h_ids), stream);
+        upload_f32(&b, d_in_vals, &h_vals, stream);
+
+        b.nemochonk_sample_filtered_topp_minp(
+            d_out_tok, d_out_q, d_cnt, d_in_ids, d_in_vals, d_logits,
+            vocab, CAP, inv_t, top_p, top_k, min_p, u_draw, stream,
+        ).unwrap();
+        let got_tok = download_u32(&b, d_out_tok, 1, stream)[0];
+        let got_q = download_u32(&b, d_out_q, 1 + 2 * CAP, stream);
+        let got_cnt = got_q[0] as usize;
+
+        if cnt == 0 {
+            assert_eq!(got_tok, 42);
+            assert_eq!(got_cnt, 1);
+            assert_eq!(got_q[1], 42);
+            assert!((f32::from_bits(got_q[1 + CAP]) - 1.0).abs() < 1e-6);
+            continue;
+        }
+
+        // Exact CPU reference matching `finalize_scaled_probs_min_p` + `sample_from_probs`
+        let mut pairs: Vec<(u32, f32)> = (0..cnt).map(|i| (h_ids[i], h_vals[i] * inv_t)).collect();
+        let mut max_s = f32::NEG_INFINITY;
+        let mut best_id = pairs[0].0;
+        for &(id, v) in &pairs {
+            if v > max_s || (v == max_s && id < best_id) { max_s = v; best_id = id; }
+        }
+        let ref_q: Vec<(u32, f32)> = if min_p >= 1.0 {
+            vec![(best_id, 1.0)]
+        } else {
+            if min_p > 0.0 {
+                let min_s = max_s + min_p.ln();
+                pairs.retain(|&(id, v)| v >= min_s || id == best_id);
+            }
+            pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let k = if top_k > 0 && top_k < pairs.len() { top_k } else { pairs.len() };
+            pairs.truncate(k);
+            let mut sum = 0.0f32;
+            for (_, v) in &mut pairs { *v = (*v - max_s).exp(); sum += *v; }
+            let inv_sum = 1.0 / sum.max(1e-12);
+            let mut cdf = 0.0f32;
+            let mut cut = pairs.len();
+            for (i, (_, p)) in pairs.iter_mut().enumerate() {
+                *p *= inv_sum;
+                cdf += *p;
+                if top_p < 1.0 && cdf >= top_p { cut = i + 1; break; }
+            }
+            pairs.truncate(cut.max(1));
+            let renorm: f32 = pairs.iter().map(|(_, p)| *p).sum();
+            let inv_r = 1.0 / renorm.max(1e-12);
+            for (_, p) in &mut pairs { *p *= inv_r; }
+            pairs
+        };
+        let mut acc = 0.0f32;
+        let mut ref_tok = ref_q.last().unwrap().0;
+        for &(id, p) in &ref_q {
+            acc += p;
+            if acc >= u_draw { ref_tok = id; break; }
+        }
+        assert_eq!(got_cnt, ref_q.len(), "q len mismatch for cnt={cnt} min_p={min_p}");
+        let mut max_p_diff = 0.0f32;
+        for j in 0..got_cnt {
+            assert_eq!(got_q[1 + j], ref_q[j].0, "q id mismatch at j={j}");
+            max_p_diff = max_p_diff.max((f32::from_bits(got_q[1 + CAP + j]) - ref_q[j].1).abs());
+        }
+        assert!(max_p_diff < 1e-5, "q prob diff {max_p_diff} too large");
+        assert_eq!(got_tok, ref_tok, "sampled token mismatch for cnt={cnt} u={u_draw}");
+        eprintln!("[wave8-test] sample_filtered(cnt={cnt:3}, top_p={top_p}, top_k={top_k:2}, min_p={min_p}): cut={got_cnt:3}, max_p_diff={max_p_diff:.2e}, tok={got_tok} (EXACT!)");
+    }
+
+    for buf in [d_ids, d_out, d_cnt, d_in_ids, d_in_vals, d_logits, d_out_tok, d_out_q, emb_dev] {
+        b.free_device(buf).unwrap();
+    }
+    b.free_pinned(emb_pin).unwrap();
+    b.destroy_stream(stream).unwrap();
+}

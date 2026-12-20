@@ -5073,3 +5073,276 @@ extern "C" __global__ void smalltide_nemochonk_mtp_input_norm_cat_f32(
         dst[d] = src[d] * inv * nw[d];
     }
 }
+
+// ---------------------------------------------------------------------------
+// 7. Zero-Sync GPU MTP Draft & Verify Helpers (0 VRAM extra, sm_80/89/120)
+// ---------------------------------------------------------------------------
+
+// Zero-copy Host-Pinned BF16 embedding gather driven directly by GPU token IDs (`0` VRAM, `0` CPU sync!).
+// Grid: (count, ceil(hidden / 1024), 1), Block: 256.
+extern "C" __global__ void smalltide_nemochonk_embed_from_dev_id_bf16(
+    float* __restrict__ out,
+    const uint16_t* __restrict__ emb_bf16,
+    const uint32_t* __restrict__ token_ids,
+    uint32_t count,
+    uint32_t hidden,
+    uint32_t vocab_cap
+) {
+    uint32_t r = blockIdx.x;
+    if (r >= count) return;
+    st_pdl_wait();
+    uint32_t tok = token_ids[r];
+    if (tok >= vocab_cap) tok = 0u;
+    const uint16_t* src = emb_bf16 + static_cast<size_t>(tok) * hidden;
+    float* dst = out + static_cast<size_t>(r) * hidden;
+    uint32_t tid = threadIdx.x;
+    uint32_t d4 = blockIdx.y * 256u + tid;
+    uint32_t h4 = hidden >> 2;
+    if (((hidden & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(src) & 7u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
+        if (d4 < h4) {
+            uint2 w = *reinterpret_cast<const uint2*>(src + (d4 << 2));
+            *reinterpret_cast<float4*>(dst + (d4 << 2)) = decode_bf16x4(w);
+        }
+        return;
+    }
+    uint32_t d = blockIdx.y * 1024u + tid;
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        uint32_t idx = d + j * 256u;
+        if (idx < hidden) {
+            dst[idx] = __uint_as_float(static_cast<uint32_t>(src[idx]) << 16);
+        }
+    }
+}
+
+// GPU-side exact `finalize_scaled_probs_min_p` + `sample_from_probs` on `logits_filter_rows` output (`cap <= 256`).
+// Writes sampled token ID into `out_token[0]` and normalized `q` distribution `[cnt, ids[cap], probs[cap]]`
+// into `out_q_slot` so multi-step stochastic MTP drafting chains directly into trunk verify with ZERO CPU syncs!
+// Grid: (1, 1, 1), Block: 256.
+extern "C" __global__ void smalltide_nemochonk_sample_filtered_topp_minp(
+    uint32_t* __restrict__ out_token,
+    uint32_t* __restrict__ out_q_slot,
+    const uint32_t* __restrict__ in_cnt,
+    const uint32_t* __restrict__ in_ids,
+    const float* __restrict__ in_vals,
+    const float* __restrict__ logits_fallback,
+    uint32_t vocab,
+    uint32_t cap,
+    float inv_t,
+    float top_p,
+    uint32_t top_k,
+    float min_p,
+    float uniform_u
+) {
+    uint32_t tid = threadIdx.x;
+    uint32_t wid = tid >> 5;
+    uint32_t lane = tid & 31u;
+    st_pdl_wait();
+
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_idx[256];
+    __shared__ float s_cdf[256];
+    __shared__ float s_w[8];
+    __shared__ uint32_t s_wi[8];
+
+    uint32_t cnt = in_cnt[0];
+    if (cnt == 0u || cnt > cap || cap > 256u) {
+        // Rare filter overflow/empty fallback: emit exact argmax as a valid 1-point draft distribution.
+        float best_v = -3.4028234e38f;
+        uint32_t best_i = 0u;
+        for (uint32_t i = tid; i < vocab; i += 256u) {
+            float v = __ldg(logits_fallback + i);
+            if (v > best_v) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        #pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+            uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0u) {
+            s_w[wid] = best_v;
+            s_wi[wid] = best_i;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            float bv = s_w[0];
+            uint32_t bi = s_wi[0];
+            for (uint32_t w = 1u; w < 8u; ++w) {
+                if (s_w[w] > bv || (s_w[w] == bv && s_wi[w] < bi)) {
+                    bv = s_w[w];
+                    bi = s_wi[w];
+                }
+            }
+            out_token[0] = bi;
+            out_q_slot[0] = 1u;
+            out_q_slot[1u] = bi;
+            out_q_slot[1u + cap] = __float_as_uint(1.0f);
+        }
+        return;
+    }
+
+    float my_v = (tid < cnt) ? (in_vals[tid] * inv_t) : -3.4028234e38f;
+    uint32_t my_i = (tid < cnt) ? in_ids[tid] : 0xFFFFFFFFu;
+    s_val[tid] = my_v;
+    s_idx[tid] = my_i;
+
+    // Block-wide max_s and best_id (tie-break: smaller token ID).
+    float bv = my_v;
+    uint32_t bi = my_i;
+    #pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+        uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0u) {
+        s_w[wid] = bv;
+        s_wi[wid] = bi;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float mv = s_w[0];
+        uint32_t mi = s_wi[0];
+        for (uint32_t w = 1u; w < 8u; ++w) {
+            if (s_w[w] > mv || (s_w[w] == mv && s_wi[w] < mi)) {
+                mv = s_w[w];
+                mi = s_wi[w];
+            }
+        }
+        s_w[0] = mv;
+        s_wi[0] = mi;
+    }
+    __syncthreads();
+    float max_s = s_w[0];
+    uint32_t best_id = s_wi[0];
+
+    if (min_p >= 1.0f) {
+        if (tid == 0u) {
+            out_token[0] = best_id;
+            out_q_slot[0] = 1u;
+            out_q_slot[1u] = best_id;
+            out_q_slot[1u + cap] = __float_as_uint(1.0f);
+        }
+        return;
+    }
+
+    if (min_p > 0.0f) {
+        float min_s = max_s + logf(min_p);
+        if (tid < cnt && my_v < min_s && my_i != best_id) {
+            s_val[tid] = -3.4028234e38f;
+            s_idx[tid] = 0xFFFFFFFFu;
+        }
+    }
+    __syncthreads();
+
+    // 256-element parallel Bitonic Sort: descending by s_val, tie-break ascending by s_idx.
+    for (uint32_t k = 2u; k <= 256u; k <<= 1u) {
+        for (uint32_t j = k >> 1; j > 0u; j >>= 1u) {
+            uint32_t ixj = tid ^ j;
+            if (ixj > tid) {
+                float va = s_val[tid], vb = s_val[ixj];
+                uint32_t ia = s_idx[tid], ib = s_idx[ixj];
+                bool a_better = (va > vb) || (va == vb && ia < ib);
+                bool b_better = (vb > va) || (vb == va && ib < ia);
+                bool want_desc = ((tid & k) == 0u);
+                if ((want_desc && b_better) || (!want_desc && a_better)) {
+                    s_val[tid] = vb; s_val[ixj] = va;
+                    s_idx[tid] = ib; s_idx[ixj] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    uint32_t k_lim = (top_k > 0u && top_k < cap) ? top_k : cap;
+    bool active = (tid < k_lim) && (s_idx[tid] != 0xFFFFFFFFu);
+    float w_exp = active ? expf(s_val[tid] - max_s) : 0.0f;
+    float tot_exp = nc_block256_sum(w_exp, s_w);
+    float p = (tot_exp > 1e-12f) ? (w_exp / tot_exp) : ((tid == 0u) ? 1.0f : 0.0f);
+
+    // Parallel inclusive prefix-sum for CDF across 256 threads.
+    float cdf_w = p;
+    #pragma unroll
+    for (uint32_t d = 1u; d < 32u; d <<= 1u) {
+        float u = __shfl_up_sync(0xFFFFFFFFu, cdf_w, d);
+        if (lane >= d) cdf_w += u;
+    }
+    if (lane == 31u) s_w[wid] = cdf_w;
+    __syncthreads();
+    if (wid == 0u) {
+        float wv = (lane < 8u) ? s_w[lane] : 0.0f;
+        float sc = wv;
+        #pragma unroll
+        for (uint32_t d = 1u; d < 8u; d <<= 1u) {
+            float u = __shfl_up_sync(0xFFFFFFFFu, sc, d);
+            if (lane >= d) sc += u;
+        }
+        if (lane < 8u) s_w[lane] = sc - wv;
+    }
+    __syncthreads();
+    float cdf = cdf_w + s_w[wid];
+    s_cdf[tid] = cdf;
+
+    // Count active elements and locate top_p cutoff index in parallel.
+    uint32_t w_act = static_cast<uint32_t>(__popc(__ballot_sync(0xFFFFFFFFu, active)));
+    uint32_t my_cut = (active && top_p < 1.0f && cdf >= top_p) ? (tid + 1u) : 257u;
+    #pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+        my_cut = min(my_cut, __shfl_xor_sync(0xFFFFFFFFu, my_cut, off));
+    }
+    if (lane == 0u) {
+        s_wi[wid] = w_act;
+        s_w[wid] = __uint_as_float(my_cut);
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        uint32_t n_act = 0u;
+        uint32_t f_cut = 257u;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            n_act += s_wi[w];
+            f_cut = min(f_cut, __float_as_uint(s_w[w]));
+        }
+        uint32_t cut = min(n_act, f_cut);
+        if (cut == 0u) cut = 1u;
+        s_wi[0] = cut;
+    }
+    __syncthreads();
+
+    uint32_t cut = s_wi[0];
+    float renorm = fmaxf(s_cdf[cut - 1u], 1e-12f);
+    float inv_r = 1.0f / renorm;
+    float p_fin = (tid < cut) ? (p * inv_r) : 0.0f;
+    float cdf_fin = (tid < cut) ? (cdf * inv_r) : 2.0f;
+
+    if (tid < cut) {
+        out_q_slot[1u + tid] = s_idx[tid];
+        out_q_slot[1u + cap + tid] = __float_as_uint(p_fin);
+    }
+
+    uint32_t my_pick = (tid < cut && cdf_fin >= uniform_u) ? tid : cut;
+    #pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+        my_pick = min(my_pick, __shfl_xor_sync(0xFFFFFFFFu, my_pick, off));
+    }
+    if (lane == 0u) s_wi[wid] = my_pick;
+    __syncthreads();
+    if (tid == 0u) {
+        uint32_t pick = cut;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            pick = min(pick, s_wi[w]);
+        }
+        if (pick >= cut) pick = cut - 1u;
+        out_q_slot[0] = cut;
+        out_token[0] = s_idx[pick];
+    }
+}

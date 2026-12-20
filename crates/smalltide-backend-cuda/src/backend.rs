@@ -516,6 +516,8 @@ struct KernelTable {
     nemochonk_moe_w2_mxfp4_p64: Option<CuFunction>,
     nemochonk_moe_reduce_norm_f32: Option<CuFunction>,
     nemochonk_mtp_input_norm_cat_f32: Option<CuFunction>,
+    nemochonk_embed_from_dev_id_bf16: Option<CuFunction>,
+    nemochonk_sample_filtered_topp_minp: Option<CuFunction>,
 }
 unsafe impl Send for KernelTable {}
 unsafe impl Sync for KernelTable {}
@@ -875,6 +877,8 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_nemochonk_moe_w2_mxfp4_p64",
     "smalltide_nemochonk_moe_reduce_norm_f32",
     "smalltide_nemochonk_mtp_input_norm_cat_f32",
+    "smalltide_nemochonk_embed_from_dev_id_bf16",
+    "smalltide_nemochonk_sample_filtered_topp_minp",
 ];
 
 struct SegTimer {
@@ -1592,6 +1596,8 @@ impl CudaBackend {
             nemochonk_moe_w2_mxfp4_p64: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p64"),
             nemochonk_moe_reduce_norm_f32: load_fn("smalltide_nemochonk_moe_reduce_norm_f32"),
             nemochonk_mtp_input_norm_cat_f32: load_fn("smalltide_nemochonk_mtp_input_norm_cat_f32"),
+            nemochonk_embed_from_dev_id_bf16: load_fn("smalltide_nemochonk_embed_from_dev_id_bf16"),
+            nemochonk_sample_filtered_topp_minp: load_fn("smalltide_nemochonk_sample_filtered_topp_minp"),
         };
 
         // The streaming GEMV sizes its shared memory to the rows it serves (up to 96 KB; the
@@ -3077,6 +3083,8 @@ impl CudaBackend {
                     | "nemochonk_moe_w2_mxfp4_grouped_bm"
                     | "nemochonk_moe_reduce_norm_f32"
                     | "nemochonk_mtp_input_norm_cat_f32"
+                    | "nemochonk_embed_from_dev_id_bf16"
+                    | "nemochonk_sample_filtered_topp_minp"
             )
         };
         let mut events: Vec<CuEvent> = Vec::new();
@@ -3797,7 +3805,7 @@ impl ComputeBackend for CudaBackend {
         // Larger D2H copies (> 16 KiB, e.g. 131 KiB+ logits) sync `stream` FIRST so a queued
         // Copy-Engine D2H waiting on `compute_stream` can never block `copy_stream`'s concurrent
         // H2D DMAs during mapped-doorbell execution on WDDM.
-        const MAX_INLINE_BOUNCE_BYTES: usize = 16384;
+        const MAX_INLINE_BOUNCE_BYTES: usize = 24576;
         if dst.len() <= MAX_INLINE_BOUNCE_BYTES {
             self.bind();
             {
@@ -9442,6 +9450,92 @@ impl ComputeBackend for CudaBackend {
             &mut args,
             stream,
             "nemochonk_mtp_input_norm_cat_f32",
+        )
+    }
+
+    fn supports_nemochonk_zero_sync_draft(&self) -> bool {
+        self.kernels.nemochonk_embed_from_dev_id_bf16.is_some()
+            && self.kernels.nemochonk_sample_filtered_topp_minp.is_some()
+            && env_cached("SMALLTIDE_ZERO_SYNC_DRAFT").map_or(true, |v| v.trim() != "0")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_embed_from_dev_id_bf16(
+        &self,
+        out: DeviceBuf,
+        emb_bf16: DeviceBuf,
+        token_ids: DeviceBuf,
+        count: usize,
+        hidden: usize,
+        vocab_cap: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if count == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pe, mut pt) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(emb_bf16)?,
+            self.dev_ptr(token_ids)?,
+        );
+        let (mut c, mut h, mut vc) = (count as u32, hidden as u32, vocab_cap as u32);
+        let mut args = [arg(&mut po), arg(&mut pe), arg(&mut pt), arg(&mut c), arg(&mut h), arg(&mut vc)];
+        self.launch(
+            self.kernels.nemochonk_embed_from_dev_id_bf16,
+            (c, hidden.div_ceil(1024) as u32, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_embed_from_dev_id_bf16",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_sample_filtered_topp_minp(
+        &self,
+        out_token: DeviceBuf,
+        out_q_slot: DeviceBuf,
+        in_cnt: DeviceBuf,
+        in_ids: DeviceBuf,
+        in_vals: DeviceBuf,
+        logits_fallback: DeviceBuf,
+        vocab: usize,
+        cap: usize,
+        inv_t: f32,
+        top_p: f32,
+        top_k: usize,
+        min_p: f32,
+        uniform_u: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        let (mut pt, mut pq, mut pc, mut pi, mut pv, mut pl) = (
+            self.dev_ptr(out_token)?,
+            self.dev_ptr(out_q_slot)?,
+            self.dev_ptr(in_cnt)?,
+            self.dev_ptr(in_ids)?,
+            self.dev_ptr(in_vals)?,
+            self.dev_ptr(logits_fallback)?,
+        );
+        let (mut vv, mut cc, mut it, mut tp, mut tk, mut mp, mut uu) = (
+            vocab as u32,
+            cap as u32,
+            inv_t,
+            top_p,
+            top_k as u32,
+            min_p,
+            uniform_u,
+        );
+        let mut args = [
+            arg(&mut pt), arg(&mut pq), arg(&mut pc), arg(&mut pi), arg(&mut pv), arg(&mut pl),
+            arg(&mut vv), arg(&mut cc), arg(&mut it), arg(&mut tp), arg(&mut tk), arg(&mut mp), arg(&mut uu),
+        ];
+        self.launch(
+            self.kernels.nemochonk_sample_filtered_topp_minp,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_sample_filtered_topp_minp",
         )
     }
 }

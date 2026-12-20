@@ -760,6 +760,8 @@ pub struct NemoChonkScratch<B: ComputeBackend> {
     pub mtp_h_in: DeviceBuf,  // [max_rows, 3072] f32
     pub mtp_cat: DeviceBuf,   // [max_rows, 6144] f32
     pub mtp_res: DeviceBuf,   // [max_rows, 3072] f32
+    pub verify_emb0: DeviceBuf, // [3072] f32 saved anchor embedding for zero-sync draft->verify
+    pub spec_d2h_buf: DeviceBuf, // [32 KiB] unified single-D2H payload (draft_ids + draft_q + verify_out)
 
     // LM Head & sampling
     pub logits: DeviceBuf,            // [8, vocab_size] f32
@@ -869,6 +871,8 @@ impl<B: ComputeBackend> NemoChonkScratch<B> {
         let mtp_h_in = alloc(max_rows * h * 4)?;
         let mtp_cat = alloc(max_rows * 2 * h * 4)?;
         let mtp_res = alloc(max_rows * h * 4)?;
+        let verify_emb0 = alloc(h * 4)?;
+        let spec_d2h_buf = alloc(32 * 1024)?;
 
         let logits = alloc(NC_VERIFY_MAX_ROWS * cfg.vocab_size * 4)?;
         let argmax_scratch = alloc(NC_VERIFY_MAX_ROWS * 64 * 4)?;
@@ -938,6 +942,8 @@ impl<B: ComputeBackend> NemoChonkScratch<B> {
             mtp_h_in,
             mtp_cat,
             mtp_res,
+            verify_emb0,
+            spec_d2h_buf,
             logits,
             argmax_scratch,
             argmax_ids,
@@ -1015,6 +1021,8 @@ impl<B: ComputeBackend> Drop for NemoChonkScratch<B> {
             self.mtp_h_in,
             self.mtp_cat,
             self.mtp_res,
+            self.verify_emb0,
+            self.spec_d2h_buf,
             self.logits,
             self.argmax_scratch,
             self.argmax_ids,

@@ -2730,4 +2730,43 @@ pub trait ComputeBackend: Send + Sync {
     ) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("nemochonk_mtp_input_norm_cat".into()))
     }
+
+    fn supports_nemochonk_zero_sync_draft(&self) -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_embed_from_dev_id_bf16(
+        &self,
+        _out: DeviceBuf,
+        _emb_bf16: DeviceBuf,
+        _token_ids: DeviceBuf,
+        _count: usize,
+        _hidden: usize,
+        _vocab_cap: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_embed_from_dev_id_bf16".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_sample_filtered_topp_minp(
+        &self,
+        _out_token: DeviceBuf,
+        _out_q_slot: DeviceBuf,
+        _in_cnt: DeviceBuf,
+        _in_ids: DeviceBuf,
+        _in_vals: DeviceBuf,
+        _logits_fallback: DeviceBuf,
+        _vocab: usize,
+        _cap: usize,
+        _inv_t: f32,
+        _top_p: f32,
+        _top_k: usize,
+        _min_p: f32,
+        _uniform_u: f32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("nemochonk_sample_filtered_topp_minp".into()))
+    }
 }

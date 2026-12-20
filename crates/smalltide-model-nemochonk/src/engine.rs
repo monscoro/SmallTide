@@ -10,9 +10,11 @@
 use crate::config::NemoChonkConfig;
 use crate::forward::{
     nemochonk_commit_or_rollback_verify, nemochonk_forward_decode_batch, nemochonk_forward_rows,
+    nemochonk_forward_rows_preloaded_emb,
 };
 use crate::mtp::{
-    nemochonk_mtp_draft_greedy, nemochonk_mtp_draft_sampled, nemochonk_mtp_forward_rows,
+    mtp_confidence, nemochonk_mtp_draft_greedy, nemochonk_mtp_draft_greedy_zero_sync,
+    nemochonk_mtp_draft_sampled, nemochonk_mtp_draft_sampled_zero_sync, nemochonk_mtp_forward_rows,
 };
 use crate::packer::NEMOCHONK_STIDE_FILENAME;
 use crate::state::{
@@ -1147,78 +1149,151 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         let depth = self.mtp_depth;
         self.ensure_kv_pages_for(lane, pos0 + depth + 1)?;
 
-        let t_draft = Instant::now();
-        let mtp_w = self.weights.mtp.as_ref().unwrap();
-        let drafts = nemochonk_mtp_draft_greedy(
-            &*self.backend,
-            &self.cfg,
-            &self.weights,
-            mtp_w,
-            &mut self.pager,
-            &mut self.kv_pool,
-            &self.ik_pool,
-            &mut self.lanes[lane],
-            &self.sc,
-            anchor,
-            depth,
-            self.fused_lmhead_supported,
-            self.compute_stream,
-        )?;
-        self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
+        let use_zero_sync = self.pager.all_resident
+            && self.weights.draft_emb_dev.is_some()
+            && self.lanes[lane].images.is_empty()
+            && self.backend.supports_nemochonk_zero_sync_draft();
 
-        let n_draft = drafts.len();
-        let m = 1 + n_draft;
-        let mut block = Vec::with_capacity(m);
-        block.push(anchor);
-        block.extend_from_slice(&drafts);
+        let (drafts, target_preds, m) = if use_zero_sync {
+            let t_draft = Instant::now();
+            let mtp_w = self.weights.mtp.as_ref().unwrap();
+            nemochonk_mtp_draft_greedy_zero_sync(
+                &*self.backend,
+                &self.cfg,
+                &self.weights,
+                mtp_w,
+                &mut self.pager,
+                &mut self.kv_pool,
+                &self.ik_pool,
+                &mut self.lanes[lane],
+                &self.sc,
+                anchor,
+                depth,
+                self.fused_lmhead_supported,
+                self.compute_stream,
+            )?;
+            self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
 
-        let t_ver = Instant::now();
-        let use_fused = self.lmhead_fused_usable(m);
-        self.pager.defer_doorbell_finish = true;
-        let fwd_res = nemochonk_forward_rows(
-            &*self.backend,
-            &self.cfg,
-            &self.weights,
-            &mut self.pager,
-            &mut self.kv_pool,
-            &self.ik_pool,
-            &mut self.lanes[lane],
-            &self.sc,
-            &block,
-            if use_fused { 0 } else { m },
-            true,
-            self.compute_stream,
-        );
-        self.pager.defer_doorbell_finish = false;
-        fwd_res?;
-
-        if use_fused {
-            self.run_fused_lmhead_argmax(self.sc.final_h, m)?;
-        } else {
+            let m = 1 + depth;
+            let t_ver = Instant::now();
+            nemochonk_forward_rows_preloaded_emb(
+                &*self.backend,
+                &self.cfg,
+                &self.weights,
+                &mut self.pager,
+                &mut self.kv_pool,
+                &self.ik_pool,
+                &mut self.lanes[lane],
+                &self.sc,
+                m,
+                m,
+                true,
+                self.compute_stream,
+            )?;
             self.backend.argmax_rows_fast(
-                self.sc.argmax_ids,
+                self.sc.spec_d2h_buf.slice(32, m * 4),
                 self.sc.argmax_scratch,
                 self.sc.logits,
                 m,
                 self.cfg.vocab_size,
                 self.compute_stream,
             )?;
-        }
-        self.pager.flush_pending_doorbell(self.compute_stream)?;
+            let mut raw64 = [0u8; 64];
+            self.backend.memcpy_d2h_sync(
+                &mut raw64,
+                self.sc.spec_d2h_buf.slice(0, 64),
+                0,
+                self.compute_stream,
+            )?;
+            self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
 
-        let mut raw_ids = [0u8; NC_VERIFY_MAX_ROWS * 4];
-        self.backend.memcpy_d2h_sync(
-            &mut raw_ids[..m * 4],
-            self.sc.argmax_ids.slice(0, m * 4),
-            0,
-            self.compute_stream,
-        )?;
-        self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
+            let mut drafts = Vec::with_capacity(depth);
+            for i in 0..depth {
+                drafts.push(u32::from_le_bytes(raw64[i * 4..(i + 1) * 4].try_into().unwrap()));
+            }
+            let mut target_preds = [0u32; NC_VERIFY_MAX_ROWS];
+            for i in 0..m {
+                target_preds[i] = u32::from_le_bytes(
+                    raw64[32 + i * 4..32 + (i + 1) * 4].try_into().unwrap(),
+                );
+            }
+            (drafts, target_preds, m)
+        } else {
+            let t_draft = Instant::now();
+            let mtp_w = self.weights.mtp.as_ref().unwrap();
+            let drafts = nemochonk_mtp_draft_greedy(
+                &*self.backend,
+                &self.cfg,
+                &self.weights,
+                mtp_w,
+                &mut self.pager,
+                &mut self.kv_pool,
+                &self.ik_pool,
+                &mut self.lanes[lane],
+                &self.sc,
+                anchor,
+                depth,
+                self.fused_lmhead_supported,
+                self.compute_stream,
+            )?;
+            self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
 
-        let mut target_preds = [0u32; NC_VERIFY_MAX_ROWS];
-        for i in 0..m {
-            target_preds[i] = u32::from_le_bytes(raw_ids[i * 4..(i + 1) * 4].try_into().unwrap());
-        }
+            let n_draft = drafts.len();
+            let m = 1 + n_draft;
+            let mut block = Vec::with_capacity(m);
+            block.push(anchor);
+            block.extend_from_slice(&drafts);
+
+            let t_ver = Instant::now();
+            let use_fused = self.lmhead_fused_usable(m);
+            self.pager.defer_doorbell_finish = true;
+            let fwd_res = nemochonk_forward_rows(
+                &*self.backend,
+                &self.cfg,
+                &self.weights,
+                &mut self.pager,
+                &mut self.kv_pool,
+                &self.ik_pool,
+                &mut self.lanes[lane],
+                &self.sc,
+                &block,
+                if use_fused { 0 } else { m },
+                true,
+                self.compute_stream,
+            );
+            self.pager.defer_doorbell_finish = false;
+            fwd_res?;
+
+            if use_fused {
+                self.run_fused_lmhead_argmax(self.sc.final_h, m)?;
+            } else {
+                self.backend.argmax_rows_fast(
+                    self.sc.argmax_ids,
+                    self.sc.argmax_scratch,
+                    self.sc.logits,
+                    m,
+                    self.cfg.vocab_size,
+                    self.compute_stream,
+                )?;
+            }
+            self.pager.flush_pending_doorbell(self.compute_stream)?;
+
+            let mut raw_ids = [0u8; NC_VERIFY_MAX_ROWS * 4];
+            self.backend.memcpy_d2h_sync(
+                &mut raw_ids[..m * 4],
+                self.sc.argmax_ids.slice(0, m * 4),
+                0,
+                self.compute_stream,
+            )?;
+            self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
+
+            let mut target_preds = [0u32; NC_VERIFY_MAX_ROWS];
+            for i in 0..m {
+                target_preds[i] = u32::from_le_bytes(raw_ids[i * 4..(i + 1) * 4].try_into().unwrap());
+            }
+            (drafts, target_preds, m)
+        };
+        let n_draft = drafts.len();
 
         let mut accepted_drafts = 0usize;
         let mut emitted = Vec::with_capacity(m);
@@ -1275,90 +1350,199 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         let depth = self.mtp_depth;
         self.ensure_kv_pages_for(lane, pos0 + depth + 1)?;
 
-        let t_draft = Instant::now();
-        let mtp_w = self.weights.mtp.as_ref().unwrap();
-        let (drafts, q_dists) = nemochonk_mtp_draft_sampled(
-            &*self.backend,
-            &self.cfg,
-            &self.weights,
-            mtp_w,
-            &mut self.pager,
-            &mut self.kv_pool,
-            &self.ik_pool,
-            &mut self.lanes[lane],
-            &self.sc,
-            anchor,
-            depth,
-            draft_temp,
-            top_p,
-            top_k,
-            min_p,
-            self.fused_lmhead_supported,
-            rng_state,
-            self.compute_stream,
-        )?;
-        self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
-
-        let n_draft = drafts.len();
-        let m = 1 + n_draft;
-        let mut block = Vec::with_capacity(m);
-        block.push(anchor);
-        block.extend_from_slice(&drafts);
-
-        let t_ver = Instant::now();
-        self.pager.defer_doorbell_finish = true;
-        let fwd_res = nemochonk_forward_rows(
-            &*self.backend,
-            &self.cfg,
-            &self.weights,
-            &mut self.pager,
-            &mut self.kv_pool,
-            &self.ik_pool,
-            &mut self.lanes[lane],
-            &self.sc,
-            &block,
-            m,
-            true,
-            self.compute_stream,
-        );
-        self.pager.defer_doorbell_finish = false;
-        fwd_res?;
-
         const FILTER_CAP: usize = 256;
-        let vocab = self.cfg.vocab_size;
-        let fbuf = self.sc.logits_filter_buf;
-        let row_max = fbuf.slice(0, m * 4);
-        let scratch = fbuf.slice(m * 4, m * 32 * 4);
-        let d2h_base = (m + m * 32) * 4;
-        let counts = fbuf.slice(d2h_base, m * 4);
-        let out_idx = fbuf.slice(d2h_base + m * 4, m * FILTER_CAP * 4);
-        let out_val = fbuf.slice(d2h_base + m * 4 + m * FILTER_CAP * 4, m * FILTER_CAP * 4);
-        let margin = (20.0 * phase.max_temp().max(0.05)).max(1.0);
-        self.backend.logits_filter_rows(
-            out_idx,
-            out_val,
-            counts,
-            row_max,
-            scratch,
-            self.sc.logits,
-            m,
-            vocab,
-            margin,
-            FILTER_CAP,
-            self.compute_stream,
-        )?;
-        self.pager.flush_pending_doorbell(self.compute_stream)?;
+        const Q_SLOT_WORDS: usize = 1 + 2 * FILTER_CAP;
+        const Q_SLOT_BYTES: usize = Q_SLOT_WORDS * 4;
+        let use_zero_sync = self.pager.all_resident
+            && self.weights.draft_emb_dev.is_some()
+            && self.lanes[lane].images.is_empty()
+            && self.backend.supports_nemochonk_zero_sync_draft()
+            && draft_temp > 1e-4
+            && mtp_confidence() == 0.0
+            && depth <= 4;
 
-        let d2h_bytes = (m + 2 * m * FILTER_CAP) * 4;
-        let mut raw_buf = [0u8; NC_VERIFY_MAX_ROWS * (1 + 2 * FILTER_CAP) * 4];
-        let raw = &mut raw_buf[..d2h_bytes];
-        self.backend.memcpy_d2h_sync(
-            raw,
-            fbuf.slice(d2h_base, d2h_bytes),
-            0,
-            self.compute_stream,
-        )?;
-        self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
+        let mut raw_buf = [0u8; 24 * 1024];
+        let (drafts, q_dists, m, ver_off) = if use_zero_sync {
+            let t_draft = Instant::now();
+            let mtp_w = self.weights.mtp.as_ref().unwrap();
+            nemochonk_mtp_draft_sampled_zero_sync(
+                &*self.backend,
+                &self.cfg,
+                &self.weights,
+                mtp_w,
+                &mut self.pager,
+                &mut self.kv_pool,
+                &self.ik_pool,
+                &mut self.lanes[lane],
+                &self.sc,
+                anchor,
+                depth,
+                draft_temp,
+                top_p,
+                top_k,
+                min_p,
+                rng_state,
+                self.compute_stream,
+            )?;
+            self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
+
+            let m = 1 + depth;
+            let t_ver = Instant::now();
+            nemochonk_forward_rows_preloaded_emb(
+                &*self.backend,
+                &self.cfg,
+                &self.weights,
+                &mut self.pager,
+                &mut self.kv_pool,
+                &self.ik_pool,
+                &mut self.lanes[lane],
+                &self.sc,
+                m,
+                m,
+                true,
+                self.compute_stream,
+            )?;
+
+            let vocab = self.cfg.vocab_size;
+            let fbuf = self.sc.logits_filter_buf;
+            let row_max = fbuf.slice(0, m * 4);
+            let scratch = fbuf.slice(m * 4, m * 32 * 4);
+            let ver_off = 32 + depth * Q_SLOT_BYTES;
+            let counts = self.sc.spec_d2h_buf.slice(ver_off, m * 4);
+            let out_idx = self.sc.spec_d2h_buf.slice(ver_off + m * 4, m * FILTER_CAP * 4);
+            let out_val = self
+                .sc
+                .spec_d2h_buf
+                .slice(ver_off + m * 4 + m * FILTER_CAP * 4, m * FILTER_CAP * 4);
+            let margin = (20.0 * phase.max_temp().max(0.05)).max(1.0);
+            self.backend.logits_filter_rows(
+                out_idx,
+                out_val,
+                counts,
+                row_max,
+                scratch,
+                self.sc.logits,
+                m,
+                vocab,
+                margin,
+                FILTER_CAP,
+                self.compute_stream,
+            )?;
+
+            let total_d2h = ver_off + (m + 2 * m * FILTER_CAP) * 4;
+            self.backend.memcpy_d2h_sync(
+                &mut raw_buf[..total_d2h],
+                self.sc.spec_d2h_buf.slice(0, total_d2h),
+                0,
+                self.compute_stream,
+            )?;
+            self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
+
+            let mut drafts = Vec::with_capacity(depth);
+            let mut q_dists = Vec::with_capacity(depth);
+            for d in 0..depth {
+                drafts.push(u32::from_le_bytes(raw_buf[d * 4..(d + 1) * 4].try_into().unwrap()));
+                let qb = 32 + d * Q_SLOT_BYTES;
+                let qw = |w: usize| {
+                    u32::from_le_bytes(raw_buf[qb + w * 4..qb + (w + 1) * 4].try_into().unwrap())
+                };
+                let cnt = (qw(0) as usize).min(FILTER_CAP);
+                let mut q = Vec::with_capacity(cnt.max(1));
+                for j in 0..cnt {
+                    q.push((qw(1 + j), f32::from_bits(qw(1 + FILTER_CAP + j))));
+                }
+                if q.is_empty() {
+                    q.push((drafts[d], 1.0));
+                }
+                q_dists.push(q);
+            }
+            (drafts, q_dists, m, ver_off)
+        } else {
+            let t_draft = Instant::now();
+            let mtp_w = self.weights.mtp.as_ref().unwrap();
+            let (drafts, q_dists) = nemochonk_mtp_draft_sampled(
+                &*self.backend,
+                &self.cfg,
+                &self.weights,
+                mtp_w,
+                &mut self.pager,
+                &mut self.kv_pool,
+                &self.ik_pool,
+                &mut self.lanes[lane],
+                &self.sc,
+                anchor,
+                depth,
+                draft_temp,
+                top_p,
+                top_k,
+                min_p,
+                self.fused_lmhead_supported,
+                rng_state,
+                self.compute_stream,
+            )?;
+            self.spec_stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1000.0;
+
+            let n_draft = drafts.len();
+            let m = 1 + n_draft;
+            let mut block = Vec::with_capacity(m);
+            block.push(anchor);
+            block.extend_from_slice(&drafts);
+
+            let t_ver = Instant::now();
+            self.pager.defer_doorbell_finish = true;
+            let fwd_res = nemochonk_forward_rows(
+                &*self.backend,
+                &self.cfg,
+                &self.weights,
+                &mut self.pager,
+                &mut self.kv_pool,
+                &self.ik_pool,
+                &mut self.lanes[lane],
+                &self.sc,
+                &block,
+                m,
+                true,
+                self.compute_stream,
+            );
+            self.pager.defer_doorbell_finish = false;
+            fwd_res?;
+
+            let vocab = self.cfg.vocab_size;
+            let fbuf = self.sc.logits_filter_buf;
+            let row_max = fbuf.slice(0, m * 4);
+            let scratch = fbuf.slice(m * 4, m * 32 * 4);
+            let d2h_base = (m + m * 32) * 4;
+            let counts = fbuf.slice(d2h_base, m * 4);
+            let out_idx = fbuf.slice(d2h_base + m * 4, m * FILTER_CAP * 4);
+            let out_val = fbuf.slice(d2h_base + m * 4 + m * FILTER_CAP * 4, m * FILTER_CAP * 4);
+            let margin = (20.0 * phase.max_temp().max(0.05)).max(1.0);
+            self.backend.logits_filter_rows(
+                out_idx,
+                out_val,
+                counts,
+                row_max,
+                scratch,
+                self.sc.logits,
+                m,
+                vocab,
+                margin,
+                FILTER_CAP,
+                self.compute_stream,
+            )?;
+            self.pager.flush_pending_doorbell(self.compute_stream)?;
+
+            let d2h_bytes = (m + 2 * m * FILTER_CAP) * 4;
+            self.backend.memcpy_d2h_sync(
+                &mut raw_buf[..d2h_bytes],
+                fbuf.slice(d2h_base, d2h_bytes),
+                0,
+                self.compute_stream,
+            )?;
+            self.spec_stats.verify_ms += t_ver.elapsed().as_secs_f64() * 1000.0;
+            (drafts, q_dists, m, 0usize)
+        };
+        let n_draft = drafts.len();
+        let raw = &raw_buf[ver_off..];
 
         let word = |w: usize| u32::from_le_bytes(raw[w * 4..(w + 1) * 4].try_into().unwrap());
         let idx_base = m;

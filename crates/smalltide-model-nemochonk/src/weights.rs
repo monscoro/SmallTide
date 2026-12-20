@@ -502,6 +502,10 @@ pub struct NemoChonkDenseWeights<B: ComputeBackend> {
     backend: Arc<B>,
     /// Host-RAM BF16 `tok_embeddings.weight [262144, 3072]` (`1.50 GiB` RAM, **0 VRAM**!).
     pub embed_tokens_bf16: Vec<u16>,
+    /// Zero-copy Host-Pinned leading rows of `tok_embeddings.weight [draft_emb_vocab, 3072]` BF16
+    /// (`0` VRAM via `alloc_host_mapped`) for zero-sync GPU MTP drafting & verify embedding gather!
+    pub draft_emb_dev: Option<(DeviceBuf, PinnedBuf)>,
+    pub draft_emb_vocab: usize,
     pub hidden_size: usize,
     pub vocab_size: usize,
     pub precision: DensePrecision,
@@ -1288,18 +1292,57 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
         let vram_bytes = up.vram_bytes;
         drop(up);
 
+        let (draft_emb_dev, draft_emb_vocab) = if load_mtp && backend.supports_nemochonk_zero_sync_draft() {
+            let dv = crate::mtp::resolve_mtp_draft_vocab(v);
+            if dv <= 65_536 {
+                let dv_bytes = dv * h * 2;
+                match backend.alloc_host_mapped(dv_bytes) {
+                    Ok((dev, pin)) => {
+                        let copy_ok = unsafe {
+                            backend.pinned_as_mut_slice(pin).map(|dst| {
+                                let src = std::slice::from_raw_parts(
+                                    embed_tokens_bf16.as_ptr() as *const u8,
+                                    dv_bytes,
+                                );
+                                dst[..dv_bytes].copy_from_slice(src);
+                            })
+                        };
+                        if copy_ok.is_ok() {
+                            (Some((dev, pin)), dv)
+                        } else {
+                            let _ = backend.free_device(dev);
+                            let _ = backend.free_pinned(pin);
+                            (None, 0)
+                        }
+                    }
+                    Err(_) => (None, 0),
+                }
+            } else {
+                (None, 0)
+            }
+        } else {
+            (None, 0)
+        };
+
         eprintln!(
-            "[nemochonk-weights] Loaded 40 blocks{} ({:?}): dense VRAM = {:.2} GiB | Host-RAM tok_embeddings = {:.2} GiB in {:.2}s",
+            "[nemochonk-weights] Loaded 40 blocks{} ({:?}): dense VRAM = {:.2} GiB | Host-RAM tok_embeddings = {:.2} GiB{} in {:.2}s",
             if mtp.is_some() { " + 1 MTP layer" } else { "" },
             precision,
             vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             emb_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            if draft_emb_dev.is_some() {
+                format!(" (+{}K pinned zero-copy)", draft_emb_vocab / 1024)
+            } else {
+                String::new()
+            },
             t0.elapsed().as_secs_f64()
         );
 
         Ok(Self {
             backend,
             embed_tokens_bf16,
+            draft_emb_dev,
+            draft_emb_vocab,
             hidden_size: h,
             vocab_size: v,
             precision,
@@ -1383,6 +1426,10 @@ impl<B: ComputeBackend> Drop for NemoChonkDenseWeights<B> {
         }
         let _ = b.free_device(self.final_norm_w);
         self.lm_head.free(b);
+        if let Some((dev, pin)) = self.draft_emb_dev {
+            let _ = b.free_device(dev);
+            let _ = b.free_pinned(pin);
+        }
         if let Some(ref m) = self.mtp {
             let _ = b.free_device(m.norm_e_w);
             let _ = b.free_device(m.norm_h_w);

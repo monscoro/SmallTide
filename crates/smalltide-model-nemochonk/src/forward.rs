@@ -788,7 +788,73 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
     is_verify: bool,
     stream: Stream,
 ) -> Result<()> {
-    let rows = tokens.len();
+    nemochonk_forward_rows_impl(
+        backend,
+        cfg,
+        weights,
+        pager,
+        kv_pool,
+        ik_pool,
+        state,
+        sc,
+        Some(tokens),
+        tokens.len(),
+        compute_logits_rows,
+        is_verify,
+        stream,
+    )
+}
+
+/// Same as [`nemochonk_forward_rows`], skipping CPU embedding lookup + H2D upload because
+/// `sc.emb_in[0..rows]` has already been populated directly on GPU (zero-sync MTP verify path).
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_forward_rows_preloaded_emb<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    pager: &mut TideExpertPager<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    state: &mut NemoChonkSeqState<B>,
+    sc: &NemoChonkScratch<B>,
+    rows: usize,
+    compute_logits_rows: usize,
+    is_verify: bool,
+    stream: Stream,
+) -> Result<()> {
+    nemochonk_forward_rows_impl(
+        backend,
+        cfg,
+        weights,
+        pager,
+        kv_pool,
+        ik_pool,
+        state,
+        sc,
+        None,
+        rows,
+        compute_logits_rows,
+        is_verify,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nemochonk_forward_rows_impl<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    pager: &mut TideExpertPager<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    state: &mut NemoChonkSeqState<B>,
+    sc: &NemoChonkScratch<B>,
+    tokens: Option<&[u32]>,
+    rows: usize,
+    compute_logits_rows: usize,
+    is_verify: bool,
+    stream: Stream,
+) -> Result<()> {
     if rows == 0 {
         return Ok(());
     }
@@ -801,14 +867,17 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
     let pos0 = state.pos;
     state.ensure_pages(pos0 + rows, kv_pool, stream)?;
 
-    // 1. Host-RAM BF16 embedding lookup (`0` VRAM!) -> async H2D -> 3-stream Wide Residual init.
-    sc.wait_pinned_uploads()?;
+    // 1. Host-RAM BF16 embedding lookup (`0` VRAM!) -> async H2D -> 3-stream Wide Residual init
+    //    (skipped when `tokens.is_none()`, where `sc.emb_in[0..rows]` is already populated on GPU!).
     let emb_bytes = rows * h * 4;
-    unsafe {
-        let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
-        let dst = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, rows * h);
-        weights.embed_tokens_into_f32(tokens, dst);
-        state.overlay_image_rows(pos0, tokens, h, dst);
+    if let Some(toks) = tokens {
+        sc.wait_pinned_uploads()?;
+        unsafe {
+            let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
+            let dst = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, rows * h);
+            weights.embed_tokens_into_f32(toks, dst);
+            state.overlay_image_rows(pos0, toks, h, dst);
+        }
     }
 
     pager.begin_step_rescues(rows);
@@ -827,8 +896,10 @@ pub fn nemochonk_forward_rows<B: ComputeBackend>(
         None
     };
 
-    backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
-    sc.mark_pinned_uploads(stream)?;
+    if tokens.is_some() {
+        backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
+        sc.mark_pinned_uploads(stream)?;
+    }
     if is_verify {
         // Key AutoGraph by GDP ping-pong buffer ID so full-accept pointer swaps hit a second
         // cached graph instead of patching all 32 `nemochonk_gdp_recurrent_f32` nodes per step!

@@ -14,7 +14,7 @@ use crate::weights::{matmul_multi_rows, DensePrecision, NemoChonkDenseWeights, N
 use smalltide_core::{ComputeBackend, DeviceBuf, Result, Stream};
 use smalltide_tide::fp8_kv_pool::Fp8KvPool;
 use smalltide_tide::moe_pager::TideExpertPager;
-use smalltide_tide::sampling::{finalize_scaled_probs_min_p, sample_from_probs};
+use smalltide_tide::sampling::{finalize_scaled_probs_min_p, next_uniform_f32, sample_from_probs};
 use std::sync::OnceLock;
 
 fn parse_confidence(value: &str) -> f32 {
@@ -51,7 +51,7 @@ fn continue_drafting(confidence: &mut f32, q: &[(u32, f32)], cutoff: f32) -> boo
 /// Tekken orders ids by BPE frequency after the special tokens, so the head of the vocab covers
 /// nearly every draft. Lossless: the trunk always verifies against the full `lm_head`, so a
 /// restricted draft can only lower acceptance, never change the output distribution.
-fn resolve_mtp_draft_vocab(full_vocab: usize) -> usize {
+pub(crate) fn resolve_mtp_draft_vocab(full_vocab: usize) -> usize {
     static DRAFT_VOCAB: OnceLock<usize> = OnceLock::new();
     let requested = *DRAFT_VOCAB.get_or_init(|| {
         std::env::var("SMALLTIDE_MTP_DRAFT_VOCAB")
@@ -85,22 +85,61 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
     mtp_pos0: usize,
     stream: Stream,
 ) -> Result<()> {
-    let rows = tokens.len();
+    nemochonk_mtp_forward_rows_impl(
+        backend,
+        cfg,
+        weights,
+        mtp,
+        pager,
+        kv_pool,
+        ik_pool,
+        state,
+        sc,
+        Some(tokens),
+        tokens.len(),
+        h_in_gpu,
+        h_out_gpu,
+        mtp_pos0,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nemochonk_mtp_forward_rows_impl<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    mtp: &NemoChonkMtpWeights,
+    pager: &mut TideExpertPager<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    state: &mut NemoChonkSeqState<B>,
+    sc: &NemoChonkScratch<B>,
+    tokens: Option<&[u32]>,
+    rows: usize,
+    h_in_gpu: DeviceBuf,
+    h_out_gpu: DeviceBuf,
+    mtp_pos0: usize,
+    stream: Stream,
+) -> Result<()> {
     if rows == 0 {
         return Ok(());
     }
     let h = cfg.hidden_size;
     state.ensure_pages((mtp_pos0 + rows).max(state.pos), kv_pool, stream)?;
 
-    // 1. Lookup shifted token embeddings in Host RAM -> async H2D into `sc.emb_in`.
-    sc.wait_pinned_uploads()?;
+    // 1. Lookup shifted token embeddings in Host RAM -> async H2D into `sc.emb_in`
+    //    (skipped when `tokens.is_none()`, where `sc.emb_in` was already populated on GPU!).
     let emb_bytes = rows * h * 4;
-    unsafe {
-        let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
-        let dst = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, rows * h);
-        weights.embed_tokens_into_f32(tokens, dst);
-        // MTP row `i` pairs trunk h at `mtp_pos0 + i` with the token at `mtp_pos0 + 1 + i`.
-        state.overlay_image_rows(mtp_pos0 + 1, tokens, h, dst);
+    if let Some(toks) = tokens {
+        sc.wait_pinned_uploads()?;
+        unsafe {
+            let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
+            let dst = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, rows * h);
+            weights.embed_tokens_into_f32(toks, dst);
+            // MTP row `i` pairs trunk h at `mtp_pos0 + i` with the token at `mtp_pos0 + 1 + i`.
+            state.overlay_image_rows(mtp_pos0 + 1, toks, h, dst);
+        }
     }
 
     pager.wait_pending_adapt(stream)?;
@@ -110,8 +149,10 @@ pub fn nemochonk_mtp_forward_rows<B: ComputeBackend>(
         None
     };
 
-    backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
-    sc.mark_pinned_uploads(stream)?;
+    if tokens.is_some() {
+        backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
+        sc.mark_pinned_uploads(stream)?;
+    }
 
     // 2. `cat_eh = [RMSNorm(emb_in, norm_e) ; RMSNorm(h_in, norm_h)]` -> `mtp_linear` -> `res0 (sc.mtp_res)`
     backend.nemochonk_mtp_input_norm_cat(
@@ -663,6 +704,341 @@ pub fn nemochonk_mtp_draft_sampled<B: ComputeBackend>(
 
     state.mtp_pos = base_mtp_pos + rows0;
     Ok((drafts, q_dists))
+}
+
+/// Zero-sync GPU greedy MTP drafter: enqueues all `depth` draft steps AND populates `sc.emb_in[0..1+depth]`
+/// for the immediately following trunk verify pass with **ZERO CPU-GPU syncs**!
+/// Writes `draft_ids[0..depth]` into `sc.spec_d2h_buf[0..depth*4]`.
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_mtp_draft_greedy_zero_sync<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    mtp: &NemoChonkMtpWeights,
+    pager: &mut TideExpertPager<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    state: &mut NemoChonkSeqState<B>,
+    sc: &NemoChonkScratch<B>,
+    anchor: u32,
+    depth: usize,
+    use_fused_lmhead: bool,
+    stream: Stream,
+) -> Result<()> {
+    let depth = depth.clamp(1, NC_VERIFY_MAX_ROWS - 1);
+    let (draft_emb_dev, _) = weights.draft_emb_dev.expect("zero-sync requires draft_emb_dev");
+    let draft_emb_vocab = weights.draft_emb_vocab;
+    let base_mtp_pos = state.mtp_pos;
+    let pending = state.pending_mtp_tokens.len();
+    let rows0 = pending + 1;
+    let vocab = resolve_mtp_draft_vocab(cfg.vocab_size).min(draft_emb_vocab);
+    let draft_lm_head = weights.lm_head.slice_first_rows(vocab);
+    let h = cfg.hidden_size;
+    let n_chunks = vocab.div_ceil(128);
+    let part_bytes = n_chunks * 4;
+
+    let mut toks0 = [0u32; NC_VERIFY_MAX_ROWS];
+    toks0[..pending].copy_from_slice(&state.pending_mtp_tokens);
+    toks0[pending] = anchor;
+    state.pending_mtp_tokens.clear();
+
+    // Single H2D upload for `[pending_mtp_tokens..., anchor]`; save `anchor`'s row for verify row 0.
+    sc.wait_pinned_uploads()?;
+    let emb0_bytes = rows0 * h * 4;
+    unsafe {
+        let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
+        let dst = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, rows0 * h);
+        weights.embed_tokens_into_f32(&toks0[..rows0], dst);
+    }
+    backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb0_bytes, stream)?;
+    sc.mark_pinned_uploads(stream)?;
+    backend.vec_copy(
+        sc.verify_emb0,
+        sc.emb_in.slice(pending * h * 4, h * 4),
+        h,
+        stream,
+    )?;
+
+    let mut cur_slot = pending;
+    for d in 0..depth {
+        let h_out = if d == 0 {
+            let h_in = if pending > 0 {
+                state.pending_mtp_h.slice(0, rows0 * h * 4)
+            } else {
+                state.last_trunk_h
+            };
+            let h_out_all = sc.mtp_h_in.slice(0, rows0 * h * 4);
+            nemochonk_mtp_forward_rows_impl(
+                backend,
+                cfg,
+                weights,
+                mtp,
+                pager,
+                kv_pool,
+                ik_pool,
+                state,
+                sc,
+                None,
+                rows0,
+                h_in,
+                h_out_all,
+                base_mtp_pos,
+                stream,
+            )?;
+            cur_slot = pending;
+            sc.mtp_h_in.slice(pending * h * 4, h * 4)
+        } else {
+            backend.nemochonk_embed_from_dev_id_bf16(
+                sc.emb_in,
+                draft_emb_dev,
+                sc.spec_d2h_buf.slice((d - 1) * 4, 4),
+                1,
+                h,
+                draft_emb_vocab,
+                stream,
+            )?;
+            let h_in = sc.mtp_h_in.slice(cur_slot * h * 4, h * 4);
+            let next_slot = if cur_slot == 0 { 1 } else { 0 };
+            let h_out_d = sc.mtp_h_in.slice(next_slot * h * 4, h * 4);
+            nemochonk_mtp_forward_rows_impl(
+                backend,
+                cfg,
+                weights,
+                mtp,
+                pager,
+                kv_pool,
+                ik_pool,
+                state,
+                sc,
+                None,
+                1,
+                h_in,
+                h_out_d,
+                base_mtp_pos + rows0 + (d - 1),
+                stream,
+            )?;
+            cur_slot = next_slot;
+            h_out_d
+        };
+
+        let out_id = sc.spec_d2h_buf.slice(d * 4, 4);
+        if use_fused_lmhead && weights.precision == DensePrecision::Fp8 {
+            if let NemoChonkLinearWeight::Fp8 {
+                w,
+                scales,
+                k_cols,
+                ..
+            } = draft_lm_head
+            {
+                let pv = sc.logits.slice(0, part_bytes);
+                let pi = sc.logits.slice(part_bytes, part_bytes);
+                let ov = sc.logits.slice(part_bytes * 2, 4);
+                backend.qwen4_lmhead_argmax(
+                    out_id, ov, pv, pi, h_out, w, scales, 1, vocab, k_cols, 128, stream,
+                )?;
+            } else {
+                draft_lm_head.matmul_rows(backend, sc.logits, h_out, 1, stream)?;
+                backend.argmax_rows_fast(out_id, sc.argmax_scratch, sc.logits, 1, vocab, stream)?;
+            }
+        } else {
+            draft_lm_head.matmul_rows(backend, sc.logits, h_out, 1, stream)?;
+            backend.argmax_rows_fast(out_id, sc.argmax_scratch, sc.logits, 1, vocab, stream)?;
+        }
+    }
+
+    // Populate `sc.emb_in[0..1+depth]` directly on GPU for the chained trunk verify pass!
+    backend.vec_copy(sc.emb_in.slice(0, h * 4), sc.verify_emb0, h, stream)?;
+    backend.nemochonk_embed_from_dev_id_bf16(
+        sc.emb_in.slice(h * 4, depth * h * 4),
+        draft_emb_dev,
+        sc.spec_d2h_buf.slice(0, depth * 4),
+        depth,
+        h,
+        draft_emb_vocab,
+        stream,
+    )?;
+
+    state.mtp_pos = base_mtp_pos + rows0;
+    Ok(())
+}
+
+/// Zero-sync GPU stochastic MTP drafter: enqueues all `depth` draft steps (with exact GPU
+/// `finalize_scaled_probs_min_p` + `sample_from_probs`) AND populates `sc.emb_in[0..1+depth]`
+/// for the immediately following trunk verify pass with **ZERO CPU-GPU syncs**!
+/// Writes `draft_ids[0..depth]` at `sc.spec_d2h_buf[0..depth*4]` and `draft_q[0..depth]` at
+/// `sc.spec_d2h_buf[32 + d * (1 + 2 * FILTER_CAP) * 4 ..]`.
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_mtp_draft_sampled_zero_sync<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    mtp: &NemoChonkMtpWeights,
+    pager: &mut TideExpertPager<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    state: &mut NemoChonkSeqState<B>,
+    sc: &NemoChonkScratch<B>,
+    anchor: u32,
+    depth: usize,
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    min_p: f32,
+    rng_state: &mut u64,
+    stream: Stream,
+) -> Result<()> {
+    const FILTER_CAP: usize = 256;
+    const Q_SLOT_BYTES: usize = (1 + 2 * FILTER_CAP) * 4;
+    let depth = depth.clamp(1, NC_VERIFY_MAX_ROWS - 1);
+    let (draft_emb_dev, _) = weights.draft_emb_dev.expect("zero-sync requires draft_emb_dev");
+    let draft_emb_vocab = weights.draft_emb_vocab;
+    let base_mtp_pos = state.mtp_pos;
+    let pending = state.pending_mtp_tokens.len();
+    let rows0 = pending + 1;
+    let vocab = resolve_mtp_draft_vocab(cfg.vocab_size).min(draft_emb_vocab);
+    let draft_lm_head = weights.lm_head.slice_first_rows(vocab);
+    let h = cfg.hidden_size;
+    let inv_t = 1.0 / temperature;
+    let margin = (20.0 * temperature.max(0.05)).max(1.0);
+
+    let mut toks0 = [0u32; NC_VERIFY_MAX_ROWS];
+    toks0[..pending].copy_from_slice(&state.pending_mtp_tokens);
+    toks0[pending] = anchor;
+    state.pending_mtp_tokens.clear();
+
+    sc.wait_pinned_uploads()?;
+    let emb0_bytes = rows0 * h * 4;
+    unsafe {
+        let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
+        let dst = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, rows0 * h);
+        weights.embed_tokens_into_f32(&toks0[..rows0], dst);
+    }
+    backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb0_bytes, stream)?;
+    sc.mark_pinned_uploads(stream)?;
+    backend.vec_copy(
+        sc.verify_emb0,
+        sc.emb_in.slice(pending * h * 4, h * 4),
+        h,
+        stream,
+    )?;
+
+    let fbuf = sc.logits_filter_buf;
+    let row_max = fbuf.slice(0, 4);
+    let scratch = fbuf.slice(4, 32 * 4);
+    let d2h_base = 33 * 4;
+    let counts = fbuf.slice(d2h_base, 4);
+    let out_idx = fbuf.slice(d2h_base + 4, FILTER_CAP * 4);
+    let out_val = fbuf.slice(d2h_base + 4 + FILTER_CAP * 4, FILTER_CAP * 4);
+
+    let mut cur_slot = pending;
+    for d in 0..depth {
+        let h_out = if d == 0 {
+            let h_in = if pending > 0 {
+                state.pending_mtp_h.slice(0, rows0 * h * 4)
+            } else {
+                state.last_trunk_h
+            };
+            let h_out_all = sc.mtp_h_in.slice(0, rows0 * h * 4);
+            nemochonk_mtp_forward_rows_impl(
+                backend,
+                cfg,
+                weights,
+                mtp,
+                pager,
+                kv_pool,
+                ik_pool,
+                state,
+                sc,
+                None,
+                rows0,
+                h_in,
+                h_out_all,
+                base_mtp_pos,
+                stream,
+            )?;
+            cur_slot = pending;
+            sc.mtp_h_in.slice(pending * h * 4, h * 4)
+        } else {
+            backend.nemochonk_embed_from_dev_id_bf16(
+                sc.emb_in,
+                draft_emb_dev,
+                sc.spec_d2h_buf.slice((d - 1) * 4, 4),
+                1,
+                h,
+                draft_emb_vocab,
+                stream,
+            )?;
+            let h_in = sc.mtp_h_in.slice(cur_slot * h * 4, h * 4);
+            let next_slot = if cur_slot == 0 { 1 } else { 0 };
+            let h_out_d = sc.mtp_h_in.slice(next_slot * h * 4, h * 4);
+            nemochonk_mtp_forward_rows_impl(
+                backend,
+                cfg,
+                weights,
+                mtp,
+                pager,
+                kv_pool,
+                ik_pool,
+                state,
+                sc,
+                None,
+                1,
+                h_in,
+                h_out_d,
+                base_mtp_pos + rows0 + (d - 1),
+                stream,
+            )?;
+            cur_slot = next_slot;
+            h_out_d
+        };
+
+        draft_lm_head.matmul_rows(backend, sc.logits, h_out, 1, stream)?;
+        backend.logits_filter_rows(
+            out_idx,
+            out_val,
+            counts,
+            row_max,
+            scratch,
+            sc.logits,
+            1,
+            vocab,
+            margin,
+            FILTER_CAP,
+            stream,
+        )?;
+        let u_d = next_uniform_f32(rng_state);
+        backend.nemochonk_sample_filtered_topp_minp(
+            sc.spec_d2h_buf.slice(d * 4, 4),
+            sc.spec_d2h_buf.slice(32 + d * Q_SLOT_BYTES, Q_SLOT_BYTES),
+            counts,
+            out_idx,
+            out_val,
+            sc.logits,
+            vocab,
+            FILTER_CAP,
+            inv_t,
+            top_p,
+            top_k,
+            min_p,
+            u_d,
+            stream,
+        )?;
+    }
+
+    // Populate `sc.emb_in[0..1+depth]` directly on GPU for the chained trunk verify pass!
+    backend.vec_copy(sc.emb_in.slice(0, h * 4), sc.verify_emb0, h, stream)?;
+    backend.nemochonk_embed_from_dev_id_bf16(
+        sc.emb_in.slice(h * 4, depth * h * 4),
+        draft_emb_dev,
+        sc.spec_d2h_buf.slice(0, depth * 4),
+        depth,
+        h,
+        draft_emb_vocab,
+        stream,
+    )?;
+
+    state.mtp_pos = base_mtp_pos + rows0;
+    Ok(())
 }
 
 #[cfg(test)]
