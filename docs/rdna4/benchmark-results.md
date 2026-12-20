@@ -343,6 +343,47 @@ Nebenbefund: `hc_inject_f32` standalone nur 0,5 µs (norm+shared) — das
 ~22-µs/engine-Segment ist Submission-/Queue-Latenz, keine Kernelarbeit.
 Keine Optimierung möglich/sinnvoll auf Kernel-Ebene.
 
+### Publish-Mikrobench + Inter-Token-Sync-Audit (2026-12-20)
+
+`bench/rdna4/publish_bench.hip` (generiert via `gen_publish_bench.py` aus
+dem Produktions-Kernel; gemapptes coherent Ring-Layout wie Backend,
+Burst-Timing):
+
+| Fall | Produktion | Relaxed | Plain | ohne Quantize |
+|---|---|---|---|---|
+| rows1_nomiss | 3,13 µs | 1,84 | 1,79 | 1,74 |
+| rows1_miss1 | 3,38 | 3,14 | 3,14 | 1,80 |
+| rows1_miss8 | 3,24 | 3,00 | 2,90 | 1,65 |
+| rows8_nomiss | 3,54 | 3,22 | 3,14 | 2,18 |
+| rows8_mixed | 5,09 | 4,73 | 4,59 | 1,95 |
+
+Der Publish-Kernel selbst kostet 3–5 µs (Quantize-Anteil ~1,6–3,1 µs,
+Release-Flush nomiss ~1,3 µs) — sein Engine-Segment (17–26 µs) ist
+überwiegend Queue-/Event-Latenz. Eine gelockerte Release-Semantik
+würde ≤1,3 µs/Layer (<0,5 %/Token) bringen, gefährdet aber die
+CPU-Sichtbarkeit der Quantize-Stores — **nicht umgesetzt**.
+
+Sync-Audit (greedy rows=1, PERF=host, 384 tok):
+
+| Konfiguration | tok/s | Syncs/tok |
+|---|---|---|
+| Basis (Ring+Doorbell) | 54,6 | 0,1 |
+| `MAPPED_RING=0` (D2H-Fallback) | 44,3 (−19 %) | 1,1 |
+| `DOORBELL=0` (2-Pass-Rescue) | 38,8 (−29 %) | 0,0* |
+
+*Rescue-Pfad synchronisiert über Events/Kopierpfade außerhalb des
+`sync_stream`-Zählers; tok/s ist der Beleg.
+
+Statische Karte des Greedy-Decodes: genau ein GPU-Wartepunkt pro
+Token (`ring_poll_tokens`: Event-Query-Spin auf `route_ready_event`,
+kein Stream-Sync) plus Koordinator-Finish (`wait_step_done`, spin auf
+gemappter Sequenznummer). Restlücke (`engine_tail` ~0,8–1,0 ms) ist
+Host-Turnaround (Detokenize/Stream-Print/Next-Launch) nach dem
+LM-Head-Readback — strukturell nötig, da das nächste Token vom
+gelesenen Token abhängt. Kein weiterer Niedrigaufwand-Hebel; AutoGraph
+würde den Turnaround nur bei <150 Updates/Token schlagen (gemessen
+neutral bei ~580).
+
 ## 5. Verworfene Hypothesen
 
 - „Template-Spezialisierung rows 5–8 ist schneller" — widerlegt (§1).
