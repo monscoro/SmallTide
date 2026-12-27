@@ -1167,7 +1167,7 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
             backend: hw.backend,
             model_dir,
             mtp_depth: 3,
-            mtp_draft_vocab: 32_768,
+            mtp_draft_vocab: 65_536,
             dense_prec: "fp8",
             max_seq: 262_144,
             kv_initial_tokens: 65_536,
@@ -1194,7 +1194,7 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
             backend: hw.backend,
             model_dir,
             mtp_depth: 3,
-            mtp_draft_vocab: 32_768,
+            mtp_draft_vocab: 65_536,
             dense_prec: "fp8",
             max_seq,
             kv_initial_tokens: 65_536,
@@ -2110,7 +2110,7 @@ mod tests {
         assert_eq!((p96.expert_vram_mb, p96.expert_ram_mb), (0, 0));
         let env96 = render_nemochonk_dotenv(&hw96, &p96);
         assert!(env96.contains("SMALLTIDE_MAX_SEQ=1048576\n"));
-        assert!(env96.contains("SMALLTIDE_MTP_DRAFT_VOCAB=32768\n"));
+        assert!(env96.contains("SMALLTIDE_MTP_DRAFT_VOCAB=65536\n"));
         assert!(!env96.contains("SMALLTIDE_VRAM_PRESSURE"));
         assert!(!env96.contains("SMALLTIDE_RESCUE_MODE"));
 

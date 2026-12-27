@@ -1929,29 +1929,41 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
         drop(up);
 
         let (draft_emb_dev, draft_emb_vocab) = if load_mtp && backend.supports_nemochonk_zero_sync_draft() {
+            let try_pin = |cand_dv: usize| -> Option<((DeviceBuf, PinnedBuf), usize)> {
+                let dv_bytes = cand_dv.checked_mul(h)?.checked_mul(2)?;
+                if dv_bytes > emb_bytes {
+                    return None;
+                }
+                let (dev, pin) = backend.alloc_host_mapped(dv_bytes).ok()?;
+                let copy_ok = unsafe {
+                    backend.pinned_as_mut_slice(pin).map(|dst| {
+                        let src = std::slice::from_raw_parts(
+                            embed_tokens_bf16.as_ptr() as *const u8,
+                            dv_bytes,
+                        );
+                        dst[..dv_bytes].copy_from_slice(src);
+                    })
+                };
+                if copy_ok.is_ok() {
+                    Some(((dev, pin), cand_dv))
+                } else {
+                    let _ = backend.free_device(dev);
+                    let _ = backend.free_pinned(pin);
+                    None
+                }
+            };
             let dv = crate::mtp::resolve_mtp_draft_vocab(v);
-            if dv <= 65_536 {
-                let dv_bytes = dv * h * 2;
-                match backend.alloc_host_mapped(dv_bytes) {
-                    Ok((dev, pin)) => {
-                        let copy_ok = unsafe {
-                            backend.pinned_as_mut_slice(pin).map(|dst| {
-                                let src = std::slice::from_raw_parts(
-                                    embed_tokens_bf16.as_ptr() as *const u8,
-                                    dv_bytes,
-                                );
-                                dst[..dv_bytes].copy_from_slice(src);
-                            })
-                        };
-                        if copy_ok.is_ok() {
-                            (Some((dev, pin)), dv)
-                        } else {
-                            let _ = backend.free_device(dev);
-                            let _ = backend.free_pinned(pin);
-                            (None, 0)
-                        }
-                    }
-                    Err(_) => (None, 0),
+            if let Some((bufs, pinned_dv)) = try_pin(dv) {
+                (Some(bufs), pinned_dv)
+            } else if dv > 65_536 {
+                let fb = dv.min(65_536);
+                eprintln!(
+                    "[nemochonk-weights] alloc_host_mapped failed for draft_emb_vocab={dv} ({:.2} GiB); falling back to {fb}",
+                    (dv * h * 2) as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+                match try_pin(fb) {
+                    Some((bufs, pinned_dv)) => (Some(bufs), pinned_dv),
+                    None => (None, 0),
                 }
             } else {
                 (None, 0)

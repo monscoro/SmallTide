@@ -55,10 +55,11 @@ fn continue_drafting(confidence: &mut f32, q: &[(u32, f32)], cutoff: f32) -> boo
 }
 
 /// Number of leading `lm_head` rows the MTP drafter scores (`SMALLTIDE_MTP_DRAFT_VOCAB`, default
-/// `32768`, clamped to `1024..=full_vocab`; `0` means the full vocab).
+/// `65536`, clamped to `1024..=full_vocab`; `0` means the full vocab).
 ///
 /// Tekken orders ids by BPE frequency after the special tokens, so the head of the vocab covers
-/// nearly every draft. Lossless: the trunk always verifies against the full `lm_head`, so a
+/// most drafts; `65536` substantially lifts code/prose/multilingual acceptance over `32768` with
+/// minimal Q4-draft overhead. Lossless: the trunk always verifies against the full `lm_head`, so a
 /// restricted draft can only lower acceptance, never change the output distribution.
 pub(crate) fn resolve_mtp_draft_vocab(full_vocab: usize) -> usize {
     static DRAFT_VOCAB: OnceLock<usize> = OnceLock::new();
@@ -66,7 +67,7 @@ pub(crate) fn resolve_mtp_draft_vocab(full_vocab: usize) -> usize {
         std::env::var("SMALLTIDE_MTP_DRAFT_VOCAB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(32768)
+            .unwrap_or(65536)
     });
     if requested == 0 || requested >= full_vocab {
         full_vocab

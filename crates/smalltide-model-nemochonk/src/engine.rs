@@ -164,14 +164,15 @@ pub const NC_SUFFIX_LONG_JUMP_MIN_DRAFT: usize = 8;
 /// Default initial per-lane EMA of accepted MTP drafts (`0..=eff_mtp_depth`).
 pub const MTP_ACCEPT_EMA_INIT: f32 = 1.5;
 
-/// Env gate for adaptive per-lane `MTP_DEPTH` (`3 ↔ 5`, `SMALLTIDE_MTP_ADAPTIVE_DEPTH`, default ON = `1`).
+/// Env gate for adaptive per-lane `MTP_DEPTH` (`3 ↔ 5`, `SMALLTIDE_MTP_ADAPTIVE_DEPTH`, default OFF = `0`
+/// so `MTP_DEPTH=3` stays fixed without over-drafting into low-accept depth 4-5 on C4/structured; set `=1` to enable).
 #[inline]
 pub fn adaptive_mtp_depth_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("SMALLTIDE_MTP_ADAPTIVE_DEPTH")
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
-            .unwrap_or(true)
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+            .unwrap_or(false)
     })
 }
 
