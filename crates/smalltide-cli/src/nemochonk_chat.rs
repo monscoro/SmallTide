@@ -1163,6 +1163,10 @@ impl Default for NemoChonkFormatter {
 impl ChatFormatter for NemoChonkFormatter {
     type Image = PreparedImage;
 
+    fn bos_token_id(&self) -> Option<u32> {
+        Some(NC_BOS)
+    }
+
     fn model_id(&self) -> &str {
         &self.model_id
     }

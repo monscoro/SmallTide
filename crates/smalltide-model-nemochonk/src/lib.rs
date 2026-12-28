@@ -10,6 +10,7 @@ pub mod forward;
 pub mod mtp;
 pub mod packer;
 pub mod state;
+pub mod suffix_spec;
 pub mod vision;
 pub mod weights;
 

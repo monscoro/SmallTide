@@ -9,32 +9,63 @@ use smalltide_tide::fp8_kv_pool::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-pub const NC_VERIFY_MAX_ROWS: usize = 8;
+pub const NC_VERIFY_MAX_ROWS: usize = 16;
+/// Max concurrent lanes in batched decode / batched speculative MTP (`NcPtrBatch8`).
+pub const NC_BATCH_MAX_LANES: usize = 8;
+/// Max total rows (`B * (D + 1)`) in a batched MTP draft/verify step (`C=2..4: D=2 -> 6..12`, `C=5..8: D=1 -> 10..16`).
+pub const NC_BATCH_SPEC_MAX_ROWS: usize = 16;
+/// Max verify window rows per lane in batched MTP (`D <= 3` -> `W <= 4`).
+pub const NC_BATCH_VERIFY_LANE_ROWS: usize = 4;
 
-/// Shared paged FP16 DSA Lightning Indexer key cache (`[total_pages * 64, dsa_head_dim]` FP16 per
-/// DSA layer: `8` trunk + `1` MTP = `9` layers).
+/// Shared paged DSA Lightning Indexer key cache (`8` trunk + `1` MTP = `9` layers).
 ///
-/// Indexed by the **exact same** physical page IDs and `page_table_gpu` allocated from [`Fp8KvPool`],
-/// keeping total KV + Indexer footprint at just `6.82 KiB/token` across the entire 95B model!
+/// When `fp8_mode == true` (`SMALLTIDE_NC_FP8_IK=1`, default on CUDA `sm_89+`), stores:
+/// - `ik_cache`: `[total_pages * 64, dsa_head_dim]` FP8 E4M3FN (`8,192 B/page/layer`)
+/// - `ik_scales`: `[total_pages * 64]` `f32` (`256 B/page/layer`)
+/// When `fp8_mode == false`, keeps FP16 `ik_cache` (`16,384 B/page/layer`) with empty `ik_scales`.
+///
+/// Indexed by the **exact same** physical page IDs and `page_table_gpu` allocated from [`Fp8KvPool`].
 pub struct NemoChonkIkPool<B: ComputeBackend> {
     backend: Arc<B>,
     pub num_dsa_layers: usize,
     pub dsa_head_dim: usize,
     pub total_pages: usize,
-    /// Per DSA layer (`0..num_dsa_layers`): `[total_pages * 64, dsa_head_dim]` FP16 (`2` B/elem).
+    pub fp8_mode: bool,
+    /// Per DSA layer (`0..num_dsa_layers`): FP8 E4M3FN (`1` B/elem) or FP16 (`2` B/elem).
     pub ik_cache: Vec<DeviceBuf>,
+    /// Per DSA layer (`0..num_dsa_layers`) when `fp8_mode == true`: `[total_pages * 64]` `f32`.
+    pub ik_scales: Vec<DeviceBuf>,
     pub vram_bytes: usize,
 }
 
 impl<B: ComputeBackend> NemoChonkIkPool<B> {
     #[inline]
-    pub fn bytes_per_page_for(num_dsa_layers: usize, dsa_head_dim: usize) -> usize {
-        num_dsa_layers * FP8_KV_PAGE_POS * dsa_head_dim * 2
+    pub fn bytes_per_page_for(num_dsa_layers: usize, dsa_head_dim: usize, fp8_mode: bool) -> usize {
+        let per_layer = if fp8_mode {
+            FP8_KV_PAGE_POS * (dsa_head_dim + 4)
+        } else {
+            FP8_KV_PAGE_POS * dsa_head_dim * 2
+        };
+        num_dsa_layers * per_layer
+    }
+
+    #[inline]
+    pub fn layer_ik_page_bytes(&self) -> usize {
+        FP8_KV_PAGE_POS * self.dsa_head_dim * if self.fp8_mode { 1 } else { 2 }
+    }
+
+    #[inline]
+    pub fn layer_scale_page_bytes(&self) -> usize {
+        if self.fp8_mode {
+            FP8_KV_PAGE_POS * 4
+        } else {
+            0
+        }
     }
 
     #[inline]
     pub fn layer_page_bytes(&self) -> usize {
-        FP8_KV_PAGE_POS * self.dsa_head_dim * 2
+        self.layer_ik_page_bytes() + self.layer_scale_page_bytes()
     }
 
     #[inline]
@@ -47,21 +78,30 @@ impl<B: ComputeBackend> NemoChonkIkPool<B> {
         num_dsa_layers: usize,
         dsa_head_dim: usize,
         total_pages: usize,
+        fp8_mode: bool,
     ) -> Result<Self> {
         let total_pages = total_pages.max(16);
-        let buf_bytes = total_pages * FP8_KV_PAGE_POS * dsa_head_dim * 2;
+        let ik_bytes = total_pages * FP8_KV_PAGE_POS * dsa_head_dim * if fp8_mode { 1 } else { 2 };
+        let sc_bytes = total_pages * FP8_KV_PAGE_POS * 4;
         let mut ik_cache = Vec::with_capacity(num_dsa_layers);
+        let mut ik_scales = Vec::with_capacity(if fp8_mode { num_dsa_layers } else { 0 });
         let mut vram_bytes = 0usize;
         for _ in 0..num_dsa_layers {
-            ik_cache.push(backend.alloc_device(buf_bytes)?);
-            vram_bytes += buf_bytes;
+            ik_cache.push(backend.alloc_device(ik_bytes)?);
+            vram_bytes += ik_bytes;
+            if fp8_mode {
+                ik_scales.push(backend.alloc_device(sc_bytes)?);
+                vram_bytes += sc_bytes;
+            }
         }
         Ok(Self {
             backend,
             num_dsa_layers,
             dsa_head_dim,
             total_pages,
+            fp8_mode,
             ik_cache,
+            ik_scales,
             vram_bytes,
         })
     }
@@ -79,41 +119,65 @@ impl<B: ComputeBackend> NemoChonkIkPool<B> {
             return Ok(());
         }
         let copy_pages = live_pages_bound.min(self.total_pages).min(new_total_pages);
-        let page_bytes = self.layer_page_bytes();
-        let copy_bytes = copy_pages * page_bytes;
+        let ik_page_bytes = self.layer_ik_page_bytes();
+        let sc_page_bytes = self.layer_scale_page_bytes();
+        let copy_ik_bytes = copy_pages * ik_page_bytes;
+        let copy_sc_bytes = copy_pages * sc_page_bytes;
 
-        let mut saved: Vec<Vec<u8>> = Vec::with_capacity(self.num_dsa_layers);
+        let mut saved_ik: Vec<Vec<u8>> = Vec::with_capacity(self.num_dsa_layers);
+        let mut saved_sc: Vec<Vec<u8>> = Vec::with_capacity(if self.fp8_mode { self.num_dsa_layers } else { 0 });
         if copy_pages > 0 {
             self.backend.sync_stream(stream)?;
             for l in 0..self.num_dsa_layers {
-                let mut buf = vec![0u8; copy_bytes];
+                let mut buf = vec![0u8; copy_ik_bytes];
                 self.backend.memcpy_d2h_sync(
                     &mut buf,
-                    self.ik_cache[l].slice(0, copy_bytes),
+                    self.ik_cache[l].slice(0, copy_ik_bytes),
                     0,
                     stream,
                 )?;
-                saved.push(buf);
+                saved_ik.push(buf);
+                if self.fp8_mode {
+                    let mut sbuf = vec![0u8; copy_sc_bytes];
+                    self.backend.memcpy_d2h_sync(
+                        &mut sbuf,
+                        self.ik_scales[l].slice(0, copy_sc_bytes),
+                        0,
+                        stream,
+                    )?;
+                    saved_sc.push(sbuf);
+                }
             }
         }
 
         for b in self.ik_cache.drain(..) {
             self.backend.free_device(b)?;
         }
+        for b in self.ik_scales.drain(..) {
+            self.backend.free_device(b)?;
+        }
 
-        let new_bytes = new_total_pages * page_bytes;
+        let new_ik_bytes = new_total_pages * ik_page_bytes;
+        let new_sc_bytes = new_total_pages * sc_page_bytes;
         let mut vram_bytes = 0usize;
         for _ in 0..self.num_dsa_layers {
-            self.ik_cache.push(self.backend.alloc_device(new_bytes)?);
-            vram_bytes += new_bytes;
+            self.ik_cache.push(self.backend.alloc_device(new_ik_bytes)?);
+            vram_bytes += new_ik_bytes;
+            if self.fp8_mode {
+                self.ik_scales.push(self.backend.alloc_device(new_sc_bytes)?);
+                vram_bytes += new_sc_bytes;
+            }
         }
 
         if copy_pages > 0 {
-            let chunk_bytes = copy_bytes.min(16usize << 20).max(4096);
+            let chunk_bytes = copy_ik_bytes.max(copy_sc_bytes).min(16usize << 20).max(4096);
             let stage = self.backend.alloc_pinned(chunk_bytes)?;
             let copy_res: Result<()> = (|| {
                 for l in 0..self.num_dsa_layers {
-                    h2d_via_pinned(&*self.backend, self.ik_cache[l], 0, &saved[l], stage, stream)?;
+                    h2d_via_pinned(&*self.backend, self.ik_cache[l], 0, &saved_ik[l], stage, stream)?;
+                    if self.fp8_mode {
+                        h2d_via_pinned(&*self.backend, self.ik_scales[l], 0, &saved_sc[l], stage, stream)?;
+                    }
                 }
                 Ok(())
             })();
@@ -126,16 +190,17 @@ impl<B: ComputeBackend> NemoChonkIkPool<B> {
         Ok(())
     }
 
-    pub fn capture_pages_snapshot(
+    fn capture_bufs_pages(
         &self,
+        bufs: &[DeviceBuf],
         pages: &[u32],
+        page_bytes: usize,
         pinned: PinnedBuf,
         stream: Stream,
     ) -> Result<Vec<u8>> {
-        let page_bytes = self.layer_page_bytes();
         let total_bytes = self.num_dsa_layers * pages.len() * page_bytes;
         let mut data = vec![0u8; total_bytes];
-        if pages.is_empty() {
+        if pages.is_empty() || page_bytes == 0 {
             return Ok(data);
         }
         let max_batch = (pinned.size_bytes / page_bytes).max(1);
@@ -149,7 +214,7 @@ impl<B: ComputeBackend> NemoChonkIkPool<B> {
                     self.backend.memcpy_d2h_async(
                         pinned,
                         j * page_bytes,
-                        self.ik_cache[l],
+                        bufs[l],
                         phys * page_bytes,
                         page_bytes,
                         stream,
@@ -168,17 +233,18 @@ impl<B: ComputeBackend> NemoChonkIkPool<B> {
         Ok(data)
     }
 
-    pub fn restore_pages_snapshot(
+    fn restore_bufs_pages(
         &self,
+        bufs: &[DeviceBuf],
         pages: &[u32],
         data: &[u8],
+        page_bytes: usize,
         pinned: PinnedBuf,
         stream: Stream,
     ) -> Result<()> {
-        if pages.is_empty() {
+        if pages.is_empty() || page_bytes == 0 {
             return Ok(());
         }
-        let page_bytes = self.layer_page_bytes();
         let max_batch = (pinned.size_bytes / page_bytes).max(1);
         let mut cursor = 0usize;
         for l in 0..self.num_dsa_layers {
@@ -193,7 +259,7 @@ impl<B: ComputeBackend> NemoChonkIkPool<B> {
                 for j in 0..take {
                     let phys = pages[p_off + j] as usize;
                     self.backend.memcpy_h2d_async(
-                        self.ik_cache[l],
+                        bufs[l],
                         phys * page_bytes,
                         pinned,
                         j * page_bytes,
@@ -208,11 +274,72 @@ impl<B: ComputeBackend> NemoChonkIkPool<B> {
         }
         Ok(())
     }
+
+    pub fn capture_pages_snapshot(
+        &self,
+        pages: &[u32],
+        pinned: PinnedBuf,
+        stream: Stream,
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        let ik_data = self.capture_bufs_pages(
+            &self.ik_cache,
+            pages,
+            self.layer_ik_page_bytes(),
+            pinned,
+            stream,
+        )?;
+        let ik_scales_data = if self.fp8_mode {
+            Some(self.capture_bufs_pages(
+                &self.ik_scales,
+                pages,
+                self.layer_scale_page_bytes(),
+                pinned,
+                stream,
+            )?)
+        } else {
+            None
+        };
+        Ok((ik_data, ik_scales_data))
+    }
+
+    pub fn restore_pages_snapshot(
+        &self,
+        pages: &[u32],
+        ik_data: &[u8],
+        ik_scales_data: Option<&[u8]>,
+        pinned: PinnedBuf,
+        stream: Stream,
+    ) -> Result<()> {
+        self.restore_bufs_pages(
+            &self.ik_cache,
+            pages,
+            ik_data,
+            self.layer_ik_page_bytes(),
+            pinned,
+            stream,
+        )?;
+        if self.fp8_mode {
+            if let Some(sc_data) = ik_scales_data {
+                self.restore_bufs_pages(
+                    &self.ik_scales,
+                    pages,
+                    sc_data,
+                    self.layer_scale_page_bytes(),
+                    pinned,
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<B: ComputeBackend> Drop for NemoChonkIkPool<B> {
     fn drop(&mut self) {
         for b in &self.ik_cache {
+            let _ = self.backend.free_device(*b);
+        }
+        for b in &self.ik_scales {
             let _ = self.backend.free_device(*b);
         }
     }
@@ -225,54 +352,95 @@ pub struct NemoChonkGdpLayerState {
     pub conv: DeviceBuf,
 }
 
+/// Packs an 8-row 2-branch tree causal visibility mask into a `u64` (8 bits per query row).
+/// - Row `0` (anchor): sees `{0}`.
+/// - Row `r in 1..branch_split` (Branch A): sees `{0..=r}`.
+/// - Row `r in branch_split..m_rows` (Branch B): sees `{0} U {branch_split..=r}`.
+#[inline]
+pub fn build_two_branch_tree_mask(m_rows: usize, branch_split: usize) -> u64 {
+    debug_assert!(m_rows <= 8);
+    debug_assert!(branch_split >= 1 && branch_split <= m_rows);
+    let mut packed = 0u64;
+    for r in 0..m_rows.min(8) {
+        let mask_r: u64 = if r == 0 {
+            1u64
+        } else if r < branch_split {
+            (1u64 << (r + 1)) - 1
+        } else {
+            1u64 | (((1u64 << (r - branch_split + 1)) - 1) << branch_split)
+        };
+        packed |= (mask_r & 0xFF) << (r * 8);
+    }
+    packed
+}
+
 /// Shared speculative verification / rollback buffers (allocated ONCE on [`NemoChonkScratch`], shared across all lanes!).
 pub struct NemoChonkVerifyScratch<B: ComputeBackend> {
     backend: Arc<B>,
     /// Ping-pong GDP output state buffers (`32 x [24, 64, 128]` f32 = `24 MiB`) for zero-copy full-accept verify!
     pub gdp_recur_snap: Vec<DeviceBuf>,
-    /// Pre-verify causal conv history (`32 x [3 + 8, 16896]` f32).
+    /// Anchor GDP recurrent state snapshots (`32 x [24, 64, 128]` f32 = `24 MiB`) for 2-branch tree-MTP.
+    /// Allocated ONLY when `max_verify_rows >= 8` (single-lane `sc.verify`, NOT `batch_verify` where `max_verify_rows == 4`).
+    pub gdp_state_anchor: Vec<DeviceBuf>,
+    /// Pre-verify causal conv history (`32 x [3 + NC_VERIFY_MAX_ROWS, 16896]` f32).
     pub gdp_conv_hist: Vec<DeviceBuf>,
-    /// Saved post-conv+SiLU `qkv_conv` (`32 x [8, 16896]` f32) for 1-launch `nemochonk_gdp_recurrent_rollback_batch`!
+    /// Saved post-conv+SiLU `qkv_conv` (`32 x [NC_VERIFY_MAX_ROWS, 16896]` f32) for 1-launch `nemochonk_gdp_recurrent_rollback_batch`!
     pub gdp_verify_qkv: Vec<DeviceBuf>,
-    /// Saved `a_raw` (`32 x [8, 24]` f32) and `b_raw` (`32 x [8, 72]` f32).
+    /// Saved `a_raw` (`32 x [NC_VERIFY_MAX_ROWS, 24]` f32) and `b_raw` (`32 x [NC_VERIFY_MAX_ROWS, 72]` f32).
     pub gdp_verify_a: Vec<DeviceBuf>,
     pub gdp_verify_b: Vec<DeviceBuf>,
-    /// Saved trunk `final_h` (`[8, 3072]` f32) across the verify window so MTP `prefill_sync` consumes exact accepted hidden states!
+    /// Saved trunk `final_h` (`[NC_VERIFY_MAX_ROWS, 3072]` f32) across the verify window so MTP `prefill_sync` consumes exact accepted hidden states!
     pub verify_trunk_h: DeviceBuf,
     pub vram_bytes: usize,
 }
 
 impl<B: ComputeBackend> NemoChonkVerifyScratch<B> {
     pub fn allocate(backend: Arc<B>, cfg: &NemoChonkConfig) -> Result<Self> {
+        Self::allocate_with_rows(backend, cfg, NC_VERIFY_MAX_ROWS)
+    }
+
+    pub fn allocate_with_rows(
+        backend: Arc<B>,
+        cfg: &NemoChonkConfig,
+        max_verify_rows: usize,
+    ) -> Result<Self> {
+        let max_verify_rows = max_verify_rows.max(1);
         let n_gdp = cfg.num_gdp_blocks;
         let recur_bytes = cfg.gdp_heads * cfg.gdp_v_dim * cfg.gdp_qk_dim * 4;
         let conv_dim = cfg.gdp_conv_dim();
-        let ch_bytes = (cfg.gdp_conv_kernel - 1 + NC_VERIFY_MAX_ROWS) * conv_dim * 4;
-        let vq_bytes = NC_VERIFY_MAX_ROWS * conv_dim * 4;
-        let va_bytes = NC_VERIFY_MAX_ROWS * cfg.gdp_heads * 4;
-        let vb_bytes = NC_VERIFY_MAX_ROWS * cfg.gdp_beta_dim() * 4;
+        let ch_bytes = (cfg.gdp_conv_kernel - 1 + max_verify_rows) * conv_dim * 4;
+        let vq_bytes = max_verify_rows * conv_dim * 4;
+        let va_bytes = max_verify_rows * cfg.gdp_heads * 4;
+        let vb_bytes = max_verify_rows * cfg.gdp_beta_dim() * 4;
 
         let mut vram_bytes = 0usize;
         let mut gdp_recur_snap = Vec::with_capacity(n_gdp);
+        let alloc_tree_anchor = max_verify_rows >= 8;
+        let mut gdp_state_anchor = Vec::with_capacity(if alloc_tree_anchor { n_gdp } else { 0 });
         let mut gdp_conv_hist = Vec::with_capacity(n_gdp);
         let mut gdp_verify_qkv = Vec::with_capacity(n_gdp);
         let mut gdp_verify_a = Vec::with_capacity(n_gdp);
         let mut gdp_verify_b = Vec::with_capacity(n_gdp);
         for _ in 0..n_gdp {
             gdp_recur_snap.push(backend.alloc_device(recur_bytes)?);
+            if alloc_tree_anchor {
+                gdp_state_anchor.push(backend.alloc_device(recur_bytes)?);
+                vram_bytes += recur_bytes;
+            }
             gdp_conv_hist.push(backend.alloc_device(ch_bytes)?);
             gdp_verify_qkv.push(backend.alloc_device(vq_bytes)?);
             gdp_verify_a.push(backend.alloc_device(va_bytes)?);
             gdp_verify_b.push(backend.alloc_device(vb_bytes)?);
             vram_bytes += recur_bytes + ch_bytes + vq_bytes + va_bytes + vb_bytes;
         }
-        let th_bytes = NC_VERIFY_MAX_ROWS * cfg.hidden_size * 4;
+        let th_bytes = max_verify_rows * cfg.hidden_size * 4;
         let verify_trunk_h = backend.alloc_device(th_bytes)?;
         vram_bytes += th_bytes;
 
         Ok(Self {
             backend,
             gdp_recur_snap,
+            gdp_state_anchor,
             gdp_conv_hist,
             gdp_verify_qkv,
             gdp_verify_a,
@@ -288,6 +456,7 @@ impl<B: ComputeBackend> Drop for NemoChonkVerifyScratch<B> {
         for b in self
             .gdp_recur_snap
             .iter()
+            .chain(self.gdp_state_anchor.iter())
             .chain(self.gdp_conv_hist.iter())
             .chain(self.gdp_verify_qkv.iter())
             .chain(self.gdp_verify_a.iter())
@@ -326,16 +495,19 @@ impl NemoChonkPrefixCheckpoint {
     }
 }
 
-/// Host-RAM snapshot of a lane's active paged FP8 KV cache + FP16 DSA Indexer keys (`~6.82 KiB/tok`).
+/// Host-RAM snapshot of a lane's active paged FP8 KV cache + DSA Indexer keys (`~5.7..6.8 KiB/tok`).
 pub struct NemoChonkKvSnapshot {
     pub pos: usize,
     pub pages_snap: Fp8KvPagesSnapshot,
     pub ik_data: Vec<u8>,
+    pub ik_scales_data: Option<Vec<u8>>,
 }
 
 impl NemoChonkKvSnapshot {
     pub fn host_bytes(&self) -> usize {
-        self.pages_snap.host_bytes() + self.ik_data.len()
+        self.pages_snap.host_bytes()
+            + self.ik_data.len()
+            + self.ik_scales_data.as_ref().map_or(0, Vec::len)
     }
 }
 
@@ -358,6 +530,8 @@ pub struct NemoChonkSeqState<B: ComputeBackend> {
     /// Deferred accepted draft tokens awaiting fused MTP KV refresh (`mtp_pos + pending_mtp_tokens.len() + 1 == pos`).
     pub pending_mtp_tokens: Vec<u32>,
     pub vram_bytes: usize,
+    /// Per-lane CPU suffix n-gram index (`k = 3..=6`) for 0-ULP lossless greedy `C=1` big-jumps.
+    pub suffix: crate::suffix_spec::LaneSuffixIndex,
     /// Prefill-only image embeddings for this lane (Host RAM; cleared once the prompt is prefilled).
     pub images: Vec<NemoChonkImageSpan>,
 }
@@ -421,6 +595,7 @@ impl<B: ComputeBackend> NemoChonkSeqState<B> {
             pending_mtp_h,
             pending_mtp_tokens: Vec::with_capacity(NC_VERIFY_MAX_ROWS),
             vram_bytes,
+            suffix: crate::suffix_spec::LaneSuffixIndex::new(),
             images: Vec::new(),
         })
     }
@@ -465,6 +640,7 @@ impl<B: ComputeBackend> NemoChonkSeqState<B> {
         self.mtp_pos = 0;
         self.has_last_trunk_h = false;
         self.pending_mtp_tokens.clear();
+        self.suffix.clear();
         let recur_elems = cfg.gdp_heads * cfg.gdp_v_dim * cfg.gdp_qk_dim;
         let conv_elems = (cfg.gdp_conv_kernel - 1) * cfg.gdp_conv_dim();
         for g in &self.gdp {
@@ -637,6 +813,18 @@ impl<B: ComputeBackend> NemoChonkSeqState<B> {
             )?;
         }
         self.truncate_pages_to(cp.pos.max(cp.mtp_pos), kv_pool, stream)?;
+        if cp.tokens.len() == cp.pos {
+            if self.suffix.len() >= cp.pos && self.suffix.as_slice()[..cp.pos] == cp.tokens[..] {
+                self.suffix.truncate(cp.pos);
+            } else {
+                self.suffix.clear();
+                self.suffix.extend(&cp.tokens);
+            }
+        } else if self.suffix.len() >= cp.pos {
+            self.suffix.truncate(cp.pos);
+        } else {
+            self.suffix.clear();
+        }
         Ok(())
     }
 
@@ -648,11 +836,13 @@ impl<B: ComputeBackend> NemoChonkSeqState<B> {
         stream: Stream,
     ) -> Result<NemoChonkKvSnapshot> {
         let pages_snap = kv_pool.capture_pages_snapshot(&self.pages, pinned, stream)?;
-        let ik_data = ik_pool.capture_pages_snapshot(&self.pages, pinned, stream)?;
+        let (ik_data, ik_scales_data) =
+            ik_pool.capture_pages_snapshot(&self.pages, pinned, stream)?;
         Ok(NemoChonkKvSnapshot {
             pos: self.pos,
             pages_snap,
             ik_data,
+            ik_scales_data,
         })
     }
 
@@ -679,7 +869,13 @@ impl<B: ComputeBackend> NemoChonkSeqState<B> {
                 stream,
             )?;
             kv_pool.restore_pages_snapshot(&self.pages, &snap.pages_snap, pinned, stream)?;
-            ik_pool.restore_pages_snapshot(&self.pages, &snap.ik_data, pinned, stream)?;
+            ik_pool.restore_pages_snapshot(
+                &self.pages,
+                &snap.ik_data,
+                snap.ik_scales_data.as_deref(),
+                pinned,
+                stream,
+            )?;
         }
         Ok(())
     }
@@ -764,10 +960,10 @@ pub struct NemoChonkScratch<B: ComputeBackend> {
     pub spec_d2h_buf: DeviceBuf, // [32 KiB] unified single-D2H payload (draft_ids + draft_q + verify_out)
 
     // LM Head & sampling
-    pub logits: DeviceBuf,            // [8, vocab_size] f32
-    pub argmax_scratch: DeviceBuf,    // [8 * 64] f32
-    pub argmax_ids: DeviceBuf,        // [8] u32
-    pub logits_filter_buf: DeviceBuf, // ~18 KiB
+    pub logits: DeviceBuf,            // [16, vocab_size] f32
+    pub argmax_scratch: DeviceBuf,    // [16 * 64] f32
+    pub argmax_ids: DeviceBuf,        // [16] u32
+    pub logits_filter_buf: DeviceBuf, // ~36 KiB
 
     // Shared verify scratch
     pub verify: Option<NemoChonkVerifyScratch<B>>,
@@ -874,10 +1070,11 @@ impl<B: ComputeBackend> NemoChonkScratch<B> {
         let verify_emb0 = alloc(h * 4)?;
         let spec_d2h_buf = alloc(32 * 1024)?;
 
-        let logits = alloc(NC_VERIFY_MAX_ROWS * cfg.vocab_size * 4)?;
-        let argmax_scratch = alloc(NC_VERIFY_MAX_ROWS * 64 * 4)?;
-        let argmax_ids = alloc(NC_VERIFY_MAX_ROWS * 4)?;
-        let logits_filter_buf = alloc((NC_VERIFY_MAX_ROWS * (1 + 32 + 1 + 2 * 256)) * 4 + 256)?;
+        let logits = alloc(NC_BATCH_SPEC_MAX_ROWS * cfg.vocab_size * 4)?;
+        let argmax_scratch = alloc(NC_BATCH_SPEC_MAX_ROWS * 64 * 4)?;
+        let argmax_ids = alloc(NC_BATCH_SPEC_MAX_ROWS * 4)?;
+        let logits_filter_buf =
+            alloc((NC_BATCH_SPEC_MAX_ROWS * (1 + 32 + 1 + 2 * 256)) * 4 + 256)?;
 
         let verify = if enable_verify {
             let v = NemoChonkVerifyScratch::allocate(Arc::clone(&backend), cfg)?;

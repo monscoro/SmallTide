@@ -61,6 +61,18 @@ pub const CU_GRAPH_KERNEL_NODE_PORT_DEFAULT: u8 = 0;
 pub const CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC: u8 = 1;
 pub const CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER: u8 = 2;
 
+/// `CUtensorMap`: 128-byte, 64-byte aligned opaque TMA descriptor populated by `cuTensorMapEncodeTiled`.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct CuTensorMap(pub [u64; 16]);
+
+pub const CU_TENSOR_MAP_DATA_TYPE_UINT8: c_int = 0;
+pub const CU_TENSOR_MAP_DATA_TYPE_BFLOAT16: c_int = 9;
+pub const CU_TENSOR_MAP_INTERLEAVE_NONE: c_int = 0;
+pub const CU_TENSOR_MAP_SWIZZLE_64B: c_int = 2;
+pub const CU_TENSOR_MAP_L2_PROMOTION_L2_256B: c_int = 3;
+pub const CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE: c_int = 0;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CuGraphEdgeData {
@@ -228,6 +240,24 @@ pub struct CudaRuntime {
 
     // Optional GPU stream wait on mapped host flag
     pub cu_stream_wait_value32: Option<unsafe extern "C" fn(CuStream, CuDevicePtr, u32, c_uint) -> CuResult>,
+
+    // Optional TMA tensor map encoder (CUDA 12.0+, Blackwell sm_120/sm_121)
+    pub cu_tensor_map_encode_tiled: Option<
+        unsafe extern "C" fn(
+            *mut CuTensorMap,
+            c_int,
+            c_uint,
+            *mut c_void,
+            *const u64,
+            *const u64,
+            *const c_uint,
+            *const c_uint,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+        ) -> CuResult,
+    >,
 }
 
 unsafe impl Send for CudaRuntime {}
@@ -331,6 +361,7 @@ impl CudaRuntime {
             cu_graph_add_dependencies_v2: opt_sym!(b"cuGraphAddDependencies_v2\0"),
             cu_graph_exec_kernel_node_set_params: opt_sym!(b"cuGraphExecKernelNodeSetParams_v2\0"),
             cu_stream_wait_value32: opt_sym!(b"cuStreamWaitValue32_v2\0"),
+            cu_tensor_map_encode_tiled: opt_sym!(b"cuTensorMapEncodeTiled\0"),
         };
         check_cu(unsafe { (rt.cu_init)(0) }, "cuInit")?;
         Ok(rt)

@@ -133,6 +133,10 @@ pub trait ChatFormatter: Send + Sync + 'static {
     type Image: Clone + Send + 'static;
 
     fn model_id(&self) -> &str;
+    /// Optional BOS token ID prepended when `add_special_tokens: true` on raw text prompts.
+    fn bos_token_id(&self) -> Option<u32> {
+        None
+    }
     /// Short engine identifier for `/v1/expert-map` and log lines (e.g. `"qwen4"`, `"nemochonk"`).
     fn engine_tag(&self) -> &str;
     /// Short ID prefix for OpenAI chunk IDs (`"q4"` -> `"chatcmpl-q4"`, `"nc"` -> `"chatcmpl-nc"`).
@@ -285,6 +289,45 @@ pub trait HybridServingEngine {
         chunk: &[u32],
         return_logits: bool,
     ) -> smalltide_core::Result<Option<Vec<f32>>>;
+    /// Maximum combined rows (`sum(len)`) accepted by [`Self::prefill_short_batch`]
+    /// (`0` disables batched short-prompt prefill).
+    fn short_prefill_batch_max_rows(&self) -> usize {
+        0
+    }
+    /// Returns `true` if `lane` with remaining prompt chunk length `chunk_len` is eligible for
+    /// batched short-prompt prefill.
+    fn can_batch_short_prefill(&self, lane: usize, chunk_len: usize) -> bool {
+        let _ = (lane, chunk_len);
+        false
+    }
+    /// Prefills `B >= 2` simultaneous short prompts in one batched call, returning one final-token
+    /// logits vector per item in order. Default implementation falls back to serial
+    /// [`Self::prefill_chunk_lane`].
+    fn prefill_short_batch(
+        &mut self,
+        items: &[(usize, &[u32])],
+    ) -> smalltide_core::Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(items.len());
+        for &(lane, toks) in items {
+            let lg = self
+                .prefill_chunk_lane(lane, toks, true)?
+                .ok_or_else(|| {
+                    smalltide_core::SmallTideError::InvalidModel(
+                        "empty prompt passed to prefill_short_batch".into(),
+                    )
+                })?;
+            out.push(lg);
+        }
+        Ok(out)
+    }
+    fn prefill_prompt_logprobs_lane(
+        &mut self,
+        lane: usize,
+        tokens: &[u32],
+    ) -> smalltide_core::Result<Option<(Vec<Option<f32>>, Vec<f32>)>> {
+        let _ = (lane, tokens);
+        Ok(None)
+    }
     fn decode_step_lane(&mut self, lane: usize, token: u32) -> smalltide_core::Result<Vec<f32>>;
     fn decode_step_greedy_lane(&mut self, lane: usize, token: u32) -> smalltide_core::Result<u32>;
     fn speculative_step_greedy_lane(
@@ -308,6 +351,23 @@ pub trait HybridServingEngine {
         reqs: &mut [BatchDecodeReq<'_>],
         min_ps: &[f32],
     ) -> smalltide_core::Result<Vec<u32>>;
+    fn supports_batched_speculative(&self) -> bool {
+        false
+    }
+    fn batched_spec_depth(&self, batch_len: usize) -> usize {
+        let _ = batch_len;
+        0
+    }
+    fn speculative_step_batch(
+        &mut self,
+        reqs: &mut [BatchDecodeReq<'_>],
+        phases: &[PhaseTempConfig],
+        min_ps: &[f32],
+    ) -> smalltide_core::Result<Vec<Vec<u32>>> {
+        let _ = phases;
+        self.decode_step_batch(reqs, min_ps)
+            .map(|toks| toks.into_iter().map(|t| vec![t]).collect())
+    }
 
     // --- Telemetry, TideLM paging, OS VRAM pressure, Expert Map, Overlays ---
     fn spec_stats(&self) -> SpecStats;
@@ -1052,6 +1112,8 @@ enum TokEvent {
         cached_tokens: usize,
         prompt_ms: f64,
     },
+    PromptLogprobs(Vec<Option<f32>>),
+    GenLogprob(f32),
     Token(u32),
     /// Periodic liveness ping emitted during long prefills or every 64 decoded tokens so dropped
     /// TCP peers abort immediately instead of running until `max_tokens`.
@@ -1105,6 +1167,9 @@ struct ChatJob<Img> {
     min_p: f32,
     repetition_penalty: f32,
     cache_prompt: bool,
+    cache_salt: Option<String>,
+    ignore_eos: bool,
+    want_prompt_logprobs: bool,
     rng: u64,
     tx: mpsc::Sender<TokEvent>,
     submitted_at: Instant,
@@ -1158,10 +1223,222 @@ struct RequestSampling {
     min_p: f32,
     repetition_penalty: f32,
     cache_prompt: bool,
+    cache_salt: Option<String>,
+    ignore_eos: bool,
     stop_strings: Vec<String>,
     is_stream: bool,
     created: u64,
     rng: u64,
+}
+
+fn parse_bool_extra(json: &serde_json::Value, key: &str, default: bool) -> bool {
+    json.get(key)
+        .or_else(|| json.get("extra_body").and_then(|e| e.get(key)))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default)
+}
+
+fn parse_cache_salt(json: &serde_json::Value) -> Option<String> {
+    json.get("cache_salt")
+        .or_else(|| json.get("extra_body").and_then(|e| e.get("cache_salt")))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_logprobs_param(
+    json: &serde_json::Value,
+    key: &str,
+    allow_zero: bool,
+) -> Option<usize> {
+    match json.get(key) {
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .map(|v| v as usize)
+            .filter(|&v| allow_zero || v > 0),
+        Some(serde_json::Value::Bool(true)) => Some(if allow_zero { 0 } else { 1 }),
+        _ => None,
+    }
+}
+
+fn resolve_resp_model<'a>(json: &'a serde_json::Value, model_id: &'a str) -> &'a str {
+    json.get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(model_id)
+}
+
+fn encode_prompt_text<F: ChatFormatter>(
+    tok: &BpeTokenizer,
+    formatter: &F,
+    s: &str,
+    add_special_tokens: bool,
+) -> Vec<u32> {
+    if add_special_tokens {
+        let mut ids = tok.encode(s);
+        if let Some(bos) = formatter.bos_token_id() {
+            if ids.first() != Some(&bos) {
+                ids.insert(0, bos);
+            }
+        }
+        ids
+    } else {
+        tok.encode_ordinary(s)
+    }
+}
+
+/// Parses `prompt` for `POST /v1/completions`:
+/// - string -> encoded honoring `add_special_tokens` (and `formatter.bos_token_id()` when `true`)
+/// - integer array -> validated `< tok.vocab_size()` and used verbatim without prepending BOS
+/// - string array -> legacy first-string behavior
+fn parse_completion_prompt<F: ChatFormatter>(
+    json: &serde_json::Value,
+    tok: &BpeTokenizer,
+    formatter: &F,
+    add_special_tokens: bool,
+) -> Result<(Vec<u32>, Option<String>), String> {
+    match json.get("prompt") {
+        Some(serde_json::Value::String(s)) => {
+            let ids = encode_prompt_text(tok, formatter, s, add_special_tokens);
+            Ok((ids, Some(s.clone())))
+        }
+        Some(serde_json::Value::Array(arr)) => {
+            if arr.is_empty() {
+                return Ok((Vec::new(), Some(String::new())));
+            }
+            if arr[0].is_number() {
+                let vocab = tok.vocab_size() as u64;
+                let mut ids = Vec::with_capacity(arr.len());
+                for (i, v) in arr.iter().enumerate() {
+                    let Some(id) = v.as_u64() else {
+                        return Err(bad_param_json(
+                            &format!("invalid token ID at prompt[{i}]: expected non-negative integer"),
+                            "prompt",
+                        ));
+                    };
+                    if id >= vocab {
+                        return Err(bad_param_json(
+                            &format!("token ID {id} at prompt[{i}] exceeds vocab_size {vocab}"),
+                            "prompt",
+                        ));
+                    }
+                    ids.push(id as u32);
+                }
+                Ok((ids, None))
+            } else if arr[0].is_string() {
+                let s = arr[0].as_str().unwrap_or("").to_string();
+                let ids = encode_prompt_text(tok, formatter, &s, add_special_tokens);
+                Ok((ids, Some(s)))
+            } else {
+                Err(bad_param_json(
+                    "invalid `prompt` array: expected integers or strings",
+                    "prompt",
+                ))
+            }
+        }
+        _ => Ok((Vec::new(), None)),
+    }
+}
+
+fn log_softmax_f32(logits: &[f32], target_idx: usize) -> f32 {
+    let mut max_v = f64::NEG_INFINITY;
+    for &x in logits {
+        let xd = x as f64;
+        if xd > max_v {
+            max_v = xd;
+        }
+    }
+    let mut sum_exp = 0.0f64;
+    for &x in logits {
+        sum_exp += ((x as f64) - max_v).exp();
+    }
+    let lse = max_v + sum_exp.ln();
+    ((logits[target_idx] as f64) - lse) as f32
+}
+
+fn build_completion_logprobs_json(
+    tok: &BpeTokenizer,
+    prompt_ids: &[u32],
+    prompt_lps: Option<&[Option<f32>]>,
+    gen_tids: &[u32],
+    gen_lps: &[f32],
+    echo: bool,
+) -> serde_json::Value {
+    let mut tokens_out: Vec<serde_json::Value> = Vec::new();
+    let mut token_lps_out: Vec<serde_json::Value> = Vec::new();
+    let mut offsets_out: Vec<usize> = Vec::new();
+    let mut top_lps_out: Vec<serde_json::Value> = Vec::new();
+    let mut offset = 0usize;
+
+    let mut push_tok = |tid: u32, lp_opt: Option<f32>| {
+        let piece = String::from_utf8_lossy(tok.token_bytes(tid)).into_owned();
+        offsets_out.push(offset);
+        offset += piece.len();
+        tokens_out.push(serde_json::Value::String(piece.clone()));
+        match lp_opt {
+            Some(lp) => {
+                token_lps_out.push(serde_json::json!(lp));
+                let mut m = serde_json::Map::new();
+                m.insert(piece, serde_json::json!(lp));
+                top_lps_out.push(serde_json::Value::Object(m));
+            }
+            None => {
+                token_lps_out.push(serde_json::Value::Null);
+                top_lps_out.push(serde_json::Value::Null);
+            }
+        }
+    };
+
+    if echo {
+        for (i, &tid) in prompt_ids.iter().enumerate() {
+            let lp_opt = prompt_lps.and_then(|s| s.get(i).copied().flatten());
+            push_tok(tid, lp_opt);
+        }
+    }
+    for (i, &tid) in gen_tids.iter().enumerate() {
+        let lp_opt = gen_lps.get(i).copied();
+        push_tok(tid, lp_opt);
+    }
+
+    serde_json::json!({
+        "tokens": tokens_out,
+        "token_logprobs": token_lps_out,
+        "text_offset": offsets_out,
+        "top_logprobs": top_lps_out,
+    })
+}
+
+/// Builds `choices[0].prompt_logprobs` matching SparkModelBench/vLLM: element 0 is `null` and
+/// every element `i >= 1` is a SINGLE-ENTRY object `{"<token_id>": {"logprob": lp, "rank": 1, "decoded_token": s}}`.
+fn build_prompt_logprobs_json(
+    tok: &BpeTokenizer,
+    prompt_ids: &[u32],
+    prompt_lps: &[Option<f32>],
+) -> serde_json::Value {
+    let mut out = Vec::with_capacity(prompt_ids.len());
+    for (i, &tid) in prompt_ids.iter().enumerate() {
+        if i == 0 {
+            out.push(serde_json::Value::Null);
+            continue;
+        }
+        match prompt_lps.get(i).copied().flatten() {
+            Some(lp) => {
+                let mut obj = serde_json::Map::new();
+                let decoded_tok = String::from_utf8_lossy(tok.token_bytes(tid)).into_owned();
+                obj.insert(
+                    tid.to_string(),
+                    serde_json::json!({
+                        "logprob": lp,
+                        "rank": 1,
+                        "decoded_token": decoded_tok,
+                    }),
+                );
+                out.push(serde_json::Value::Object(obj));
+            }
+            None => out.push(serde_json::Value::Null),
+        }
+    }
+    serde_json::Value::Array(out)
 }
 
 fn bad_param_json(msg: &str, param: &str) -> String {
@@ -1176,13 +1453,12 @@ fn parse_request_sampling(
     defaults: DefaultSampling,
     use_default_think_temp: bool,
 ) -> Result<RequestSampling, String> {
-    let client_max_tokens = json
+    let raw_max_tokens = json
         .get("max_completion_tokens")
         .or_else(|| json.get("max_tokens"))
         .and_then(|v| v.as_u64())
-        .map(|v| v as usize)
-        .filter(|&v| v > 0);
-    let max_tokens = client_max_tokens.unwrap_or(defaults.max_tokens).max(1);
+        .map(|v| v as usize);
+    let max_tokens = raw_max_tokens.unwrap_or_else(|| defaults.max_tokens.max(1));
     let client_temp =
         parse_optional_temperature(json, "temperature").map_err(|m| bad_param_json(&m, "temperature"))?;
     let client_think_temp = parse_optional_temperature(json, "thinking_temperature")
@@ -1211,7 +1487,7 @@ fn parse_request_sampling(
         ^ 0x9E37_79B9_7F4A_7C15;
     Ok(RequestSampling {
         max_tokens,
-        max_tokens_from_client: client_max_tokens.is_some(),
+        max_tokens_from_client: raw_max_tokens.is_some(),
         temperature,
         thinking_temperature,
         reasoning_budget: parse_reasoning_budget(json),
@@ -1232,6 +1508,8 @@ fn parse_request_sampling(
             .get("cache_prompt")
             .and_then(|v| v.as_bool())
             .unwrap_or(true),
+        cache_salt: parse_cache_salt(json),
+        ignore_eos: parse_bool_extra(json, "ignore_eos", false),
         stop_strings: parse_stop_strings(json),
         is_stream: json.get("stream").and_then(|v| v.as_bool()).unwrap_or(false),
         created,
@@ -1548,22 +1826,100 @@ fn handle_http_client<F: ChatFormatter>(
         return;
     }
 
+    // ---- POST /tokenize ----
+    if method == "POST" && path == "/tokenize" {
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            write_http_json(&mut stream, "400 Bad Request", r#"{"error":"invalid json"}"#);
+            return;
+        };
+        let add_special_tokens = json
+            .get("add_special_tokens")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let ids = if let Some(s) = json.get("prompt").and_then(|v| v.as_str()) {
+            encode_prompt_text(&tok, formatter.as_ref(), s, add_special_tokens)
+        } else if json.get("messages").is_some_and(|v| v.is_array()) {
+            let (messages, raw_images) = match parse_messages_and_images(
+                &json,
+                formatter.as_ref(),
+                vision_enabled,
+                vision_max_tokens,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    let payload = serde_json::json!({"error": e}).to_string();
+                    write_http_json(&mut stream, "400 Bad Request", &payload);
+                    return;
+                }
+            };
+            let (enable_thinking, reasoning_effort, preserve_thinking) =
+                parse_thinking_controls(&json);
+            let (tools, forced_tool, require_tool, _) = parse_tools_and_choice(&json);
+            let opts = ChatEncodeOptions {
+                enable_thinking,
+                reasoning_effort: reasoning_effort.as_deref(),
+                preserve_thinking,
+                tools: &tools,
+                forced_tool: forced_tool.as_deref(),
+                require_tool,
+                response_format: json.get("response_format"),
+                raw_body: Some(&body),
+            };
+            let enc = match formatter.encode_chat(&tok, &messages, &opts) {
+                Ok(v) => v,
+                Err(e) => {
+                    let payload = serde_json::json!({"error": e}).to_string();
+                    write_http_json(&mut stream, "400 Bad Request", &payload);
+                    return;
+                }
+            };
+            match formatter.expand_images(enc.token_ids, raw_images) {
+                Ok((ids, _)) => ids,
+                Err(e) => {
+                    let payload = serde_json::json!({"error": e}).to_string();
+                    write_http_json(&mut stream, "400 Bad Request", &payload);
+                    return;
+                }
+            }
+        } else {
+            let payload = bad_param_json("expected `prompt` string or `messages` array", "prompt");
+            write_http_json(&mut stream, "400 Bad Request", &payload);
+            return;
+        };
+        let payload = serde_json::json!({
+            "tokens": ids,
+            "count": ids.len(),
+            "max_model_len": max_seq,
+        })
+        .to_string();
+        write_http_json(&mut stream, "200 OK", &payload);
+        return;
+    }
+
     // ---- POST /v1/completions ----
     if method == "POST" && path == "/v1/completions" {
         let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) else {
             write_http_json(&mut stream, "400 Bad Request", r#"{"error":"invalid json"}"#);
             return;
         };
-        let prompt_str = match json.get("prompt") {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(serde_json::Value::Array(arr)) => arr
-                .first()
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            _ => String::new(),
-        };
-        let prompt_ids = tok.encode(&prompt_str);
+        let resp_model = resolve_resp_model(&json, model_id);
+        let add_special_tokens = json
+            .get("add_special_tokens")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let echo = json.get("echo").and_then(|v| v.as_bool()).unwrap_or(false);
+        let req_logprobs = parse_logprobs_param(&json, "logprobs", false);
+        let req_prompt_logprobs = parse_logprobs_param(&json, "prompt_logprobs", true);
+        let want_prompt_logprobs = (echo && req_logprobs.is_some()) || req_prompt_logprobs.is_some();
+
+        let (prompt_ids, orig_prompt_str) =
+            match parse_completion_prompt(&json, &tok, formatter.as_ref(), add_special_tokens) {
+                Ok(v) => v,
+                Err(payload) => {
+                    write_http_json(&mut stream, "400 Bad Request", &payload);
+                    return;
+                }
+            };
         let samp = match parse_request_sampling(&json, defaults, false) {
             Ok(s) => s,
             Err(payload) => {
@@ -1583,6 +1939,11 @@ fn handle_http_client<F: ChatFormatter>(
         }
         let created = samp.created;
         let is_stream = samp.is_stream;
+        let prompt_ids_for_resp = if echo || req_prompt_logprobs.is_some() {
+            prompt_ids.clone()
+        } else {
+            Vec::new()
+        };
 
         let (ev_tx, ev_rx) = mpsc::channel::<TokEvent>();
         let job = ChatJob {
@@ -1599,7 +1960,10 @@ fn handle_http_client<F: ChatFormatter>(
             top_k: samp.top_k,
             min_p: samp.min_p,
             repetition_penalty: samp.repetition_penalty,
-            cache_prompt: samp.cache_prompt,
+            cache_prompt: samp.cache_prompt && !want_prompt_logprobs,
+            cache_salt: samp.cache_salt,
+            ignore_eos: samp.ignore_eos,
+            want_prompt_logprobs,
             rng: samp.rng,
             tx: ev_tx,
             submitted_at: Instant::now(),
@@ -1638,6 +2002,7 @@ fn handle_http_client<F: ChatFormatter>(
                         cached_tokens = ct;
                         prompt_ms = pm;
                     }
+                    TokEvent::PromptLogprobs(_) | TokEvent::GenLogprob(_) => {}
                     TokEvent::Heartbeat => {
                         if write!(stream, ": keepalive\n\n").is_err() || stream.flush().is_err() {
                             return;
@@ -1656,7 +2021,7 @@ fn handle_http_client<F: ChatFormatter>(
                                     "id": cmpl_id,
                                     "object": "text_completion",
                                     "created": created,
-                                    "model": model_id,
+                                    "model": resp_model,
                                     "choices": [{"index": 0, "text": out, "finish_reason": null}]
                                 });
                                 if write!(stream, "data: {}\n\n", chunk).is_err()
@@ -1703,7 +2068,7 @@ fn handle_http_client<F: ChatFormatter>(
                                 "id": cmpl_id,
                                 "object": "text_completion",
                                 "created": created,
-                                "model": model_id,
+                                "model": resp_model,
                                 "choices": [{"index": 0, "text": rem, "finish_reason": null}]
                             });
                             let _ = write!(stream, "data: {}\n\n", chunk);
@@ -1731,7 +2096,7 @@ fn handle_http_client<F: ChatFormatter>(
                 "id": cmpl_id,
                 "object": "text_completion",
                 "created": created,
-                "model": model_id,
+                "model": resp_model,
                 "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
                 "usage": {
                     "prompt_tokens": prompt_tokens,
@@ -1755,6 +2120,9 @@ fn handle_http_client<F: ChatFormatter>(
             let mut draft_n_accepted = 0u64;
             let mut t_first_tok: Option<Instant> = None;
             let mut finish_reason = "stop";
+            let mut prompt_lps_opt: Option<Vec<Option<f32>>> = None;
+            let mut gen_tids: Vec<u32> = Vec::new();
+            let mut gen_lps: Vec<f32> = Vec::new();
             while let Ok(ev) = ev_rx.recv() {
                 match ev {
                     TokEvent::PrefillDone {
@@ -1766,6 +2134,12 @@ fn handle_http_client<F: ChatFormatter>(
                         cached_tokens = ct;
                         prompt_ms = pm;
                     }
+                    TokEvent::PromptLogprobs(plps) => {
+                        prompt_lps_opt = Some(plps);
+                    }
+                    TokEvent::GenLogprob(lp) => {
+                        gen_lps.push(lp);
+                    }
                     TokEvent::Heartbeat => {
                         if peer_disconnected(&stream) {
                             return;
@@ -1776,6 +2150,9 @@ fn handle_http_client<F: ChatFormatter>(
                             t_first_tok = Some(Instant::now());
                         }
                         completion_tokens += 1;
+                        if req_logprobs.is_some() {
+                            gen_tids.push(tid);
+                        }
                         let piece = utf8.push(tok.token_bytes(tid));
                         if !piece.is_empty() {
                             let (out, stopped) = stopper.push(&piece);
@@ -1822,6 +2199,32 @@ fn handle_http_client<F: ChatFormatter>(
                     }
                 }
             }
+            if echo {
+                let prompt_echo = orig_prompt_str
+                    .unwrap_or_else(|| tok.decode(&prompt_ids_for_resp));
+                text = format!("{prompt_echo}{text}");
+            }
+            let mut choice = serde_json::json!({
+                "index": 0,
+                "text": text,
+                "finish_reason": finish_reason,
+            });
+            if req_logprobs.is_some() && (!echo || prompt_lps_opt.is_some()) {
+                choice["logprobs"] = build_completion_logprobs_json(
+                    &tok,
+                    &prompt_ids_for_resp,
+                    prompt_lps_opt.as_deref(),
+                    &gen_tids,
+                    &gen_lps,
+                    echo,
+                );
+            }
+            if req_prompt_logprobs.is_some() {
+                if let Some(ref plps) = prompt_lps_opt {
+                    choice["prompt_logprobs"] =
+                        build_prompt_logprobs_json(&tok, &prompt_ids_for_resp, plps);
+                }
+            }
             let timings = crate::server::build_timings_json(
                 prompt_tokens,
                 cached_tokens,
@@ -1837,8 +2240,8 @@ fn handle_http_client<F: ChatFormatter>(
                 "id": cmpl_id,
                 "object": "text_completion",
                 "created": created,
-                "model": model_id,
-                "choices": [{"index": 0, "text": text, "finish_reason": finish_reason}],
+                "model": resp_model,
+                "choices": [choice],
                 "usage": {
                     "prompt_tokens": prompt_tokens,
                     "prompt_tokens_details": {"cached_tokens": cached_tokens},
@@ -1862,6 +2265,7 @@ fn handle_http_client<F: ChatFormatter>(
         write_http_json(&mut stream, "400 Bad Request", r#"{"error":"invalid json"}"#);
         return;
     };
+    let resp_model = resolve_resp_model(&json, model_id);
     let (messages, raw_images) =
         match parse_messages_and_images(&json, formatter.as_ref(), vision_enabled, vision_max_tokens)
         {
@@ -1985,6 +2389,9 @@ fn handle_http_client<F: ChatFormatter>(
         min_p: samp.min_p,
         repetition_penalty: samp.repetition_penalty,
         cache_prompt: samp.cache_prompt,
+        cache_salt: samp.cache_salt,
+        ignore_eos: samp.ignore_eos,
+        want_prompt_logprobs: false,
         rng: samp.rng,
         tx: ev_tx,
         submitted_at: Instant::now(),
@@ -2019,7 +2426,7 @@ fn handle_http_client<F: ChatFormatter>(
                             "id": chat_id,
                             "object": "chat.completion.chunk",
                             "created": created,
-                            "model": model_id,
+                            "model": resp_model,
                             "choices": [{"index": 0, "delta": {"reasoning_content": r}, "finish_reason": null}]
                         });
                         if write!(stream, "data: {}\n\n", chunk).is_err() {
@@ -2033,7 +2440,7 @@ fn handle_http_client<F: ChatFormatter>(
                                 "id": chat_id,
                                 "object": "chat.completion.chunk",
                                 "created": created,
-                                "model": model_id,
+                                "model": resp_model,
                                 "choices": [{"index": 0, "delta": {"content": safe}, "finish_reason": null}]
                             });
                             if write!(stream, "data: {}\n\n", chunk).is_err() {
@@ -2057,7 +2464,7 @@ fn handle_http_client<F: ChatFormatter>(
                                 "id": chat_id,
                                 "object": "chat.completion.chunk",
                                 "created": created,
-                                "model": model_id,
+                                "model": resp_model,
                                 "choices": [{"index": 0, "delta": {"content": rem}, "finish_reason": null}]
                             });
                             if write!(stream, "data: {}\n\n", chunk).is_err() {
@@ -2068,7 +2475,7 @@ fn handle_http_client<F: ChatFormatter>(
                             "id": chat_id,
                             "object": "chat.completion.chunk",
                             "created": created,
-                            "model": model_id,
+                            "model": resp_model,
                             "choices": [{
                                 "index": 0,
                                 "delta": {
@@ -2123,6 +2530,7 @@ fn handle_http_client<F: ChatFormatter>(
                     cached_tokens = ct;
                     prompt_ms = pm;
                 }
+                TokEvent::PromptLogprobs(_) | TokEvent::GenLogprob(_) => {}
                 TokEvent::Heartbeat => {
                     if write!(stream, ": keepalive\n\n").is_err() || stream.flush().is_err() {
                         eprintln!(
@@ -2260,7 +2668,7 @@ fn handle_http_client<F: ChatFormatter>(
                             "id": chat_id,
                             "object": "chat.completion.chunk",
                             "created": created,
-                            "model": model_id,
+                            "model": resp_model,
                             "choices": [{"index": 0, "delta": {"content": rem}, "finish_reason": null}]
                         });
                         let _ = write!(stream, "data: {}\n\n", chunk);
@@ -2293,7 +2701,7 @@ fn handle_http_client<F: ChatFormatter>(
             "id": chat_id,
             "object": "chat.completion.chunk",
             "created": created,
-            "model": model_id,
+            "model": resp_model,
             "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
             "usage": {
                 "prompt_tokens": prompt_tokens,
@@ -2366,6 +2774,7 @@ fn handle_http_client<F: ChatFormatter>(
                     cached_tokens = ct;
                     prompt_ms = pm;
                 }
+                TokEvent::PromptLogprobs(_) | TokEvent::GenLogprob(_) => {}
                 TokEvent::Heartbeat => {
                     if peer_disconnected(&stream) {
                         eprintln!(
@@ -2457,7 +2866,7 @@ fn handle_http_client<F: ChatFormatter>(
             "id": chat_id,
             "object": "chat.completion",
             "created": created,
-            "model": model_id,
+            "model": resp_model,
             "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
             "usage": {
                 "prompt_tokens": prompt_tokens,
@@ -2537,6 +2946,8 @@ fn format_tide_stats<E: HybridServingEngine>(
         },
         "last_req": {
             "spec_steps": st.steps,
+            "drafted": st.drafted,
+            "accepted": st.accepted,
             "tokens_per_step": st.avg_accept_len(),
             "draft_ms": st.draft_ms / steps,
             "verify_ms": st.verify_ms / steps,
@@ -2577,6 +2988,7 @@ fn park_lane_if_eligible<E: HybridServingEngine>(
             kv,
             prompt_end: lm.live_prompt_end,
             resumes: lm.live_resumes,
+            cache_salt: lm.cache_salt.clone(),
             tick: 0,
             bytes,
         };
@@ -2613,6 +3025,126 @@ pub fn kv_admission_fits(
         <= kv_pool_max_pages
 }
 
+/// Returns `true` when cold idle lanes should be reclaimed (parked to Host RAM and reset)
+/// to satisfy `needed_additional` pages from the current KV+IK pool BEFORE allowing elastic
+/// pool growth (`nemochonk-kv-elastic`).
+const SHORT_PREFILL_MAX_LANE_ROWS: usize = 512;
+const SHORT_PREFILL_COALESCE_MAX_LANES: usize = 8;
+#[cfg(target_os = "linux")]
+const SHORT_PREFILL_COALESCE_DEFAULT_IDLE_MS: u64 = 4;
+#[cfg(not(target_os = "linux"))]
+const SHORT_PREFILL_COALESCE_DEFAULT_IDLE_MS: u64 = 0;
+const SHORT_PREFILL_COALESCE_DEFAULT_MAX_MS: u64 = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShortPrefillCoalesceCfg {
+    idle_ms: u64,
+    gap_ms: u64,
+    max_ms: u64,
+}
+
+impl ShortPrefillCoalesceCfg {
+    fn from_env() -> Self {
+        let idle_ms = match std::env::var("SMALLTIDE_SHORT_PREFILL_COALESCE_MS") {
+            Ok(v) => {
+                let s = v.trim().to_ascii_lowercase();
+                if matches!(s.as_str(), "0" | "false" | "off" | "no") {
+                    0
+                } else {
+                    s.parse::<u64>()
+                        .unwrap_or(SHORT_PREFILL_COALESCE_DEFAULT_IDLE_MS)
+                }
+            }
+            Err(_) => SHORT_PREFILL_COALESCE_DEFAULT_IDLE_MS,
+        };
+        if idle_ms == 0 {
+            return Self {
+                idle_ms: 0,
+                gap_ms: 0,
+                max_ms: 0,
+            };
+        }
+        let gap_ms = std::env::var("SMALLTIDE_SHORT_PREFILL_COALESCE_GAP_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(idle_ms);
+        let max_ms = std::env::var("SMALLTIDE_SHORT_PREFILL_COALESCE_MAX_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(SHORT_PREFILL_COALESCE_DEFAULT_MAX_MS.max(idle_ms))
+            .max(idle_ms);
+        Self {
+            idle_ms,
+            gap_ms,
+            max_ms,
+        }
+    }
+}
+
+/// Returns `true` when the server should briefly wait for additional short prompts to coalesce
+/// into one batched short-prefill wave before admitting from idle.
+fn short_prefill_coalesce_should_wait(
+    pending_lens: &[(usize, bool, bool)],
+    max_lanes: usize,
+    max_total_rows: usize,
+) -> bool {
+    if max_total_rows == 0 || max_lanes < 2 || pending_lens.is_empty() {
+        return false;
+    }
+    let target_lanes = max_lanes.min(SHORT_PREFILL_COALESCE_MAX_LANES);
+    if pending_lens.len() >= target_lanes {
+        return false;
+    }
+    let mut total_rows = 0usize;
+    for &(len, has_images, want_prompt_logprobs) in pending_lens {
+        if len == 0 || len > SHORT_PREFILL_MAX_LANE_ROWS || has_images || want_prompt_logprobs {
+            return false;
+        }
+        total_rows = total_rows.saturating_add(len);
+        if total_rows >= max_total_rows {
+            return false;
+        }
+    }
+    true
+}
+
+/// Greedily packs eligible `(lane, rem_prompt)` short-prefill candidates (already in SRPF order)
+/// into one batch of at most `max_lanes` lanes and at most `max_total_rows` combined tokens.
+/// Returns an empty vector when fewer than 2 lanes can be batched together.
+fn select_short_prefill_batch(
+    candidates: &[(usize, usize)],
+    max_lanes: usize,
+    max_total_rows: usize,
+) -> Vec<usize> {
+    if candidates.len() < 2 || max_lanes < 2 || max_total_rows < 2 {
+        return Vec::new();
+    }
+    let mut picked = Vec::with_capacity(candidates.len().min(max_lanes));
+    let mut total_rows = 0usize;
+    for &(lane, rem) in candidates {
+        if picked.len() >= max_lanes {
+            break;
+        }
+        if rem == 0 || rem > SHORT_PREFILL_MAX_LANE_ROWS {
+            continue;
+        }
+        if total_rows + rem <= max_total_rows {
+            picked.push(lane);
+            total_rows += rem;
+        }
+    }
+    if picked.len() >= 2 {
+        picked
+    } else {
+        Vec::new()
+    }
+}
+
+#[inline]
+fn should_reclaim_idle_before_grow(needed_additional: usize, free_pages: usize) -> bool {
+    needed_additional > free_pages
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reclaim_idle_kv_pages<E: HybridServingEngine>(
     engine: &mut E,
@@ -2625,7 +3157,9 @@ fn reclaim_idle_kv_pages<E: HybridServingEngine>(
     needed_additional: usize,
     tag: &str,
 ) {
-    if needed_additional <= engine.kv_pool_free_pages() + engine.elastic_kv_growable_pages() {
+    // Evict cold (unreferenced/idle) cached lanes LRU into Host RAM BEFORE triggering
+    // elastic KV+IK pool growth, so stale parked prefixes never cause mid-benchmark stalls.
+    if !should_reclaim_idle_before_grow(needed_additional, engine.kv_pool_free_pages()) {
         return;
     }
     let n_lanes = engine.num_lanes();
@@ -2636,7 +3170,7 @@ fn reclaim_idle_kv_pages<E: HybridServingEngine>(
         .collect();
     idle_others.sort_by_key(|&l| lane_meta[l].last_used_tick);
     for other in idle_others {
-        if needed_additional <= engine.kv_pool_free_pages() + engine.elastic_kv_growable_pages() {
+        if !should_reclaim_idle_before_grow(needed_additional, engine.kv_pool_free_pages()) {
             break;
         }
         let freed_tok = engine.lane_pos(other);
@@ -2910,11 +3444,11 @@ pub fn run_hybrid_serve<E, F>(
 
         // 1. Drain newly arrived HTTP requests & admin queries (blocking when idle).
         let any_active = active.iter().any(|a| a.is_some());
-        if !any_active
+        let woke_from_idle = !any_active
             && pending.is_empty()
             && pending_reload.is_none()
-            && pending_host_job.borrow().is_none()
-        {
+            && pending_host_job.borrow().is_none();
+        if woke_from_idle {
             if !rebalanced_since_work && !engine.tide_metrics().all_resident {
                 if let Ok(rep) = engine.adaptive_rebalance(256) {
                     if rep.promoted > 0 {
@@ -3081,6 +3615,112 @@ pub fn run_hybrid_serve<E, F>(
             );
         }
 
+        // 1.25. Wave 20E: Adaptive arrival coalescing when waking from idle on a short prompt so
+        // concurrent C=2 / C=4 / C=8 bursts enter one batched short-prefill wave instead of
+        // splitting into 1+1 / 1+3 / 1+7 waves.
+        if woke_from_idle
+            && pending_reload.is_none()
+            && pending_host_job.borrow().is_none()
+            && !pending.is_empty()
+        {
+            let coalesce_cfg = ShortPrefillCoalesceCfg::from_env();
+            let short_batch_max_rows = engine.short_prefill_batch_max_rows();
+            if coalesce_cfg.idle_ms > 0 && short_batch_max_rows > 0 && n_lanes >= 2 {
+                let start = Instant::now();
+                let mut last_arrival = start;
+                let idle_dur = Duration::from_millis(coalesce_cfg.idle_ms);
+                let gap_dur = Duration::from_millis(coalesce_cfg.gap_ms);
+                let max_dur = Duration::from_millis(coalesce_cfg.max_ms);
+                let mut disconnected = false;
+                loop {
+                    if pending_reload.is_some() || pending_host_job.borrow().is_some() {
+                        break;
+                    }
+                    let summary: Vec<(usize, bool, bool)> = pending
+                        .iter()
+                        .map(|j| {
+                            (
+                                j.prompt_ids.len(),
+                                !j.images.is_empty(),
+                                j.want_prompt_logprobs,
+                            )
+                        })
+                        .collect();
+                    if !short_prefill_coalesce_should_wait(&summary, n_lanes, short_batch_max_rows)
+                    {
+                        break;
+                    }
+                    let elapsed_total = start.elapsed();
+                    if elapsed_total >= max_dur {
+                        break;
+                    }
+                    let win = if pending.len() == 1 {
+                        idle_dur
+                    } else {
+                        gap_dur
+                    };
+                    let elapsed_gap = last_arrival.elapsed();
+                    if elapsed_gap >= win {
+                        break;
+                    }
+                    let wait = (win - elapsed_gap).min(max_dur - elapsed_total);
+                    match msg_rx.recv_timeout(wait) {
+                        Ok(m) => {
+                            let before = pending.len();
+                            handle_admin(
+                                m,
+                                &mut engine,
+                                &mut pending,
+                                &active,
+                                &mut use_drafter,
+                                &mut prefix_cache_enabled,
+                                &mut last_map_poll,
+                                last_prefill_info,
+                                decoded_tokens_total,
+                                &mut pending_reload,
+                            );
+                            if pending.len() > before {
+                                last_arrival = Instant::now();
+                            }
+                            while let Ok(m2) = msg_rx.try_recv() {
+                                let b2 = pending.len();
+                                handle_admin(
+                                    m2,
+                                    &mut engine,
+                                    &mut pending,
+                                    &active,
+                                    &mut use_drafter,
+                                    &mut prefix_cache_enabled,
+                                    &mut last_map_poll,
+                                    last_prefill_info,
+                                    decoded_tokens_total,
+                                    &mut pending_reload,
+                                );
+                                if pending.len() > b2 {
+                                    last_arrival = Instant::now();
+                                }
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if pending.len() >= 2 {
+                    eprintln!(
+                        "[{tag}-server] short-prefill-coalesce n={} wait_ms={:.1}",
+                        pending.len(),
+                        start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                if disconnected {
+                    break;
+                }
+            }
+        }
+
         // 1.5. Atomic hot overlay reload between batches once all lanes drain.
         if pending_reload.is_some() && active.iter().all(|a| a.is_none()) {
             let (overlay_spec, reply) = pending_reload.take().unwrap();
@@ -3201,17 +3841,21 @@ pub fn run_hybrid_serve<E, F>(
             }
             tick += 1;
             rebalanced_since_work = false;
-            let use_pc = prefix_cache_enabled && job.cache_prompt;
+            let use_pc = prefix_cache_enabled && job.cache_prompt && !job.want_prompt_logprobs;
 
-            let Some((lane, live_reuse)) =
-                select_idle_lane(&lane_meta, &lane_busy, &job.prompt_ids, use_pc)
-            else {
+            let Some((lane, live_reuse)) = select_idle_lane(
+                &lane_meta,
+                &lane_busy,
+                &job.prompt_ids,
+                use_pc,
+                job.cache_salt.as_deref(),
+            ) else {
                 pending.push_front(job);
                 break;
             };
 
             let park_hit = if use_pc {
-                parked.find_best(&job.prompt_ids, live_reuse)
+                parked.find_best(&job.prompt_ids, live_reuse, job.cache_salt.as_deref())
             } else {
                 None
             };
@@ -3266,6 +3910,7 @@ pub fn run_hybrid_serve<E, F>(
                         lane_meta[lane].live_prompt_end = conv.prompt_end.min(cp_pos);
                         lane_meta[lane].live_resumes = conv.resumes + 1;
                         lane_meta[lane].cacheable = true;
+                        lane_meta[lane].cache_salt = conv.cache_salt;
                         start_off = cp_pos;
                         cached_tokens = cp_pos;
                         pstats.park_hits += 1;
@@ -3282,7 +3927,7 @@ pub fn run_hybrid_serve<E, F>(
                 } else {
                     pstats.misses += 1;
                 }
-            } else if live_reuse > 0 {
+            } else if live_reuse > 0 && lane_meta[lane].cache_salt == job.cache_salt {
                 let lm = &mut lane_meta[lane];
                 let lcp = common_prefix_len(&job.prompt_ids, &lm.cached_tokens);
                 if lcp == lm.cached_tokens.len()
@@ -3346,6 +3991,7 @@ pub fn run_hybrid_serve<E, F>(
 
             lane_meta[lane].last_used_tick = tick;
             lane_meta[lane].cacheable = use_pc;
+            lane_meta[lane].cache_salt = job.cache_salt.clone();
             {
                 let target_len = (job.prompt_ids.len() + 2048).min(max_seq);
                 let need_add = target_len
@@ -3407,9 +4053,328 @@ pub fn run_hybrid_serve<E, F>(
             });
         }
 
-        // 3a. Step one chunk of Prefill on each prefilling lane.
+        // 3a. Step one chunk of Prefill on prefilling lanes using SRPF (Shortest Remaining Prefill First)
+        // order, breaking ties FIFO by `submitted_at` then lane index.
+        // When any lane is already decoding, cap long-prompt prefill to `SMALLTIDE_INTERLEAVE_PREFILL_CHUNK`
+        // (default 4096) and step at most ONE long prefill chunk per tick so active decode streams
+        // never hit multi-second visible gaps (e.g. staggered 4x16K C4), while short prompts (<= 512 tok)
+        // still admit together cleanly for batched C=2..8 decode and pure cold prefill keeps full `pf_chunk_sz`.
         let pf_chunk_sz = engine.prefill_chunk().max(1);
-        for lane in 0..n_lanes {
+        let interleave_chunk_cap = std::env::var("SMALLTIDE_INTERLEAVE_PREFILL_CHUNK")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(4096);
+        let mut has_decoding_lane = active
+            .iter()
+            .any(|a| matches!(a, Some(ActiveJob { phase: LanePhase::Decode { .. }, .. })));
+        let mut did_long_prefill_this_tick = false;
+        let mut prefill_order: Vec<(usize, Instant, usize)> = (0..n_lanes)
+            .filter_map(|lane| {
+                if let Some(ActiveJob {
+                    ref job,
+                    phase: LanePhase::Prefill { off, .. },
+                }) = active[lane]
+                {
+                    let rem_prompt = job.prompt_ids.len().saturating_sub(off);
+                    Some((rem_prompt, job.submitted_at, lane))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        prefill_order.sort_unstable();
+        let finish_prefill =
+            |lane: usize,
+             n: usize,
+             cached_tokens: usize,
+             use_pc: bool,
+             logits: &[f32],
+             job: &mut ChatJob<E::Image>,
+             engine: &E,
+             lm: &mut LanePrefixState<E::Checkpoint>,
+             last_pf: &mut Option<(usize, f64, f64)>|
+             -> Option<LanePhase> {
+                let pf_ms = job.submitted_at.elapsed().as_secs_f64() * 1000.0;
+                let computed = n.saturating_sub(cached_tokens);
+                if computed > 0 && pf_ms > 0.0 {
+                    let tps = computed as f64 / (pf_ms / 1000.0);
+                    *last_pf = Some((computed, tps, tps));
+                }
+                lm.live_prompt_end = n;
+                if use_pc && n >= 64 {
+                    if let Ok(cp) = engine.capture_checkpoint_lane(
+                        lane,
+                        lm.cached_tokens.clone(),
+                        Some(logits.to_vec()),
+                    ) {
+                        lm.store_checkpoint(cp, max_checkpoints);
+                    }
+                }
+                let first_temp = if job.started_in_think {
+                    job.thinking_temperature
+                } else {
+                    job.temperature
+                };
+                let _ = job.tx.send(TokEvent::PrefillDone {
+                    prompt_tokens: n,
+                    cached_tokens,
+                    prompt_ms: pf_ms,
+                });
+                if job.max_tokens == 0 {
+                    let pf_eval = n.saturating_sub(cached_tokens);
+                    let pf_tps = if pf_eval > 0 && pf_ms > 0.0 {
+                        pf_eval as f64 * 1000.0 / pf_ms
+                    } else {
+                        0.0
+                    };
+                    let _ = job.tx.send(TokEvent::Done {
+                        prompt_tokens: n,
+                        cached_tokens,
+                        completion_tokens: 0,
+                        prompt_ms: pf_ms,
+                        predicted_ms: 0.0,
+                        draft_n: 0,
+                        draft_n_accepted: 0,
+                        finish_reason: "length",
+                    });
+                    eprintln!(
+                        "[{tag}-server] lane={lane} prompt={n} (cached={cached_tokens}, {pf_ms:.0} ms, {pf_tps:.1} tok/s) gen=0 (max_tokens=0)"
+                    );
+                    return None;
+                }
+                let first_tok = if job.started_in_think && job.reasoning_budget == Some(0) {
+                    think_ids.end
+                } else {
+                    sample_from_logits_full(
+                        logits,
+                        first_temp,
+                        job.top_p,
+                        job.top_k,
+                        job.min_p,
+                        job.repetition_penalty,
+                        &[],
+                        &mut job.rng,
+                    )
+                };
+                let is_stop = !job.ignore_eos && engine.is_stop_token(first_tok);
+                if !is_stop {
+                    if job.want_prompt_logprobs {
+                        let lp = log_softmax_f32(logits, first_tok as usize);
+                        if job.tx.send(TokEvent::GenLogprob(lp)).is_err() {
+                            return None;
+                        }
+                    }
+                    if job.tx.send(TokEvent::Token(first_tok)).is_err() {
+                        return None;
+                    }
+                }
+                if is_stop || job.max_tokens <= 1 {
+                    let pf_eval = n.saturating_sub(cached_tokens);
+                    let pf_tps = if pf_eval > 0 && pf_ms > 0.0 {
+                        pf_eval as f64 * 1000.0 / pf_ms
+                    } else {
+                        0.0
+                    };
+                    let _ = job.tx.send(TokEvent::Done {
+                        prompt_tokens: n,
+                        cached_tokens,
+                        completion_tokens: usize::from(!is_stop),
+                        prompt_ms: pf_ms,
+                        predicted_ms: 0.0,
+                        draft_n: 0,
+                        draft_n_accepted: 0,
+                        finish_reason: if is_stop { "stop" } else { "length" },
+                    });
+                    eprintln!(
+                        "[{tag}-server] lane={lane} prompt={n} (cached={cached_tokens}, {pf_ms:.0} ms, {pf_tps:.1} tok/s) gen={}",
+                        usize::from(!is_stop)
+                    );
+                    return None;
+                }
+                let mut in_think = job.started_in_think;
+                if first_tok == think_ids.start {
+                    in_think = true;
+                } else if first_tok == think_ids.end
+                    || think_ids.early_close == Some(first_tok)
+                {
+                    in_think = false;
+                }
+                let think_tokens = usize::from(in_think && first_tok != think_ids.start);
+                let mut thermal = ThermalKickState::default();
+                if in_think && first_tok != think_ids.start {
+                    thermal.think_window.push(first_tok);
+                }
+                let st0 = engine.spec_stats();
+                Some(LanePhase::Decode {
+                    cur: first_tok,
+                    generated: 1,
+                    cached_tokens,
+                    pf_ms,
+                    t_dec: Instant::now(),
+                    spec_drafted0: st0.drafted,
+                    spec_accepted0: st0.accepted,
+                    recent_tokens: vec![first_tok],
+                    in_think,
+                    think_tokens,
+                    thermal,
+                })
+            };
+
+        // Wave 15A: Batch simultaneous short prompts (`<= 512` tok, `2..=8` lanes, no images,
+        // no logprobs, no intermediate checkpoint cuts) in one forward pass per group so C=4 / C=8
+        // bursts avoid serial `8 x 180 ms` prefill stalls!
+        let short_batch_max_rows = engine.short_prefill_batch_max_rows();
+        let mut batched_done = vec![false; n_lanes];
+        if short_batch_max_rows > 0 && prefill_order.len() >= 2 {
+            loop {
+                let mut candidates: Vec<(usize, usize)> = Vec::new();
+                for &(_, _, lane) in &prefill_order {
+                    if batched_done[lane] {
+                        continue;
+                    }
+                    if let Some(ActiveJob {
+                        ref job,
+                        phase:
+                            LanePhase::Prefill {
+                                off,
+                                exact_logits: None,
+                                ..
+                            },
+                    }) = active[lane]
+                    {
+                        let n = job.prompt_ids.len();
+                        let rem = n.saturating_sub(off);
+                        let use_pc =
+                            prefix_cache_enabled && job.cache_prompt && !job.want_prompt_logprobs;
+                        let has_mid_cut = use_pc
+                            && job.checkpoint_cuts.iter().any(|&c| c > off && c < n);
+                        if rem >= 1
+                            && rem <= SHORT_PREFILL_MAX_LANE_ROWS
+                            && job.images.is_empty()
+                            && !job.want_prompt_logprobs
+                            && !has_mid_cut
+                            && engine.can_batch_short_prefill(lane, rem)
+                        {
+                            candidates.push((lane, rem));
+                        }
+                    }
+                }
+                let batch_lanes =
+                    select_short_prefill_batch(&candidates, 8, short_batch_max_rows);
+                if batch_lanes.len() < 2 {
+                    break;
+                }
+                for &lane in &batch_lanes {
+                    batched_done[lane] = true;
+                }
+                let mut acts: Vec<(usize, ActiveJob<E::Image>, usize, usize)> =
+                    Vec::with_capacity(batch_lanes.len());
+                for &lane in &batch_lanes {
+                    let Some(act) = active[lane].take() else {
+                        continue;
+                    };
+                    let (off, cached_tokens) = match act.phase {
+                        LanePhase::Prefill {
+                            off, cached_tokens, ..
+                        } => (off, cached_tokens),
+                        _ => unreachable!(),
+                    };
+                    let rem = act.job.prompt_ids.len() - off;
+                    let target_len = (engine.lane_pos(lane) + rem + page_tok).min(max_seq);
+                    let need_add = target_len
+                        .div_ceil(page_tok)
+                        .saturating_sub(engine.lane_allocated_pages(lane));
+                    reclaim_idle_kv_pages(
+                        &mut engine,
+                        &active,
+                        &mut lane_meta,
+                        &mut parked,
+                        prefix_cache_enabled,
+                        max_checkpoints,
+                        Some(lane),
+                        need_add,
+                        &tag,
+                    );
+                    acts.push((lane, act, off, cached_tokens));
+                }
+                let t_short_batch = Instant::now();
+                let batch_rows: usize = acts
+                    .iter()
+                    .map(|(_, act, off, _)| act.job.prompt_ids.len() - *off)
+                    .sum();
+                let batch_lanes_n = acts.len();
+                let batch_res = {
+                    let items: Vec<(usize, &[u32])> = acts
+                        .iter()
+                        .map(|(lane, act, off, _)| (*lane, &act.job.prompt_ids[*off..]))
+                        .collect();
+                    engine.prefill_short_batch(&items)
+                };
+                match batch_res {
+                    Ok(logits_list) => {
+                        eprintln!(
+                            "[{tag}-server] short-prefill-batch lanes={batch_lanes_n} rows={batch_rows} ({:.1} ms)",
+                            t_short_batch.elapsed().as_secs_f64() * 1000.0
+                        );
+                        for ((lane, mut act, off, cached_tokens), lg) in
+                            acts.into_iter().zip(logits_list.into_iter())
+                        {
+                            let n = act.job.prompt_ids.len();
+                            let use_pc = prefix_cache_enabled
+                                && act.job.cache_prompt
+                                && !act.job.want_prompt_logprobs;
+                            lane_meta[lane]
+                                .cached_tokens
+                                .extend_from_slice(&act.job.prompt_ids[off..]);
+                            engine.clear_lane_images(lane);
+                            match finish_prefill(
+                                lane,
+                                n,
+                                cached_tokens,
+                                use_pc,
+                                &lg,
+                                &mut act.job,
+                                &engine,
+                                &mut lane_meta[lane],
+                                &mut last_prefill_info,
+                            ) {
+                                Some(next_phase) => {
+                                    if matches!(next_phase, LanePhase::Decode { .. }) {
+                                        has_decoding_lane = true;
+                                    }
+                                    act.phase = next_phase;
+                                    active[lane] = Some(act);
+                                }
+                                None => {
+                                    lane_meta[lane].last_used_tick = tick;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("{e}");
+                        eprintln!("[{tag}-server] batched short prefill error: {msg}");
+                        for (lane, act, _, _) in acts {
+                            let _ = act.job.tx.send(TokEvent::Error(msg.clone()));
+                            engine.clear_lane_images(lane);
+                            let _ = engine.reset_lane(lane);
+                            lane_meta[lane].clear();
+                            lane_meta[lane].last_used_tick = tick;
+                        }
+                        exit_if_gpu_context_lost(&msg);
+                    }
+                }
+            }
+        }
+
+        for (_, _, lane) in prefill_order {
+            if batched_done[lane] {
+                continue;
+            }
+            if has_decoding_lane && did_long_prefill_this_tick {
+                break;
+            }
             let Some(mut act) = active[lane].take() else {
                 continue;
             };
@@ -3422,114 +4387,21 @@ pub fn run_hybrid_serve<E, F>(
             } = act.phase
             {
                 let n = act.job.prompt_ids.len();
-                let use_pc = prefix_cache_enabled && act.job.cache_prompt;
-
-                let finish_prefill =
-                    |logits: &[f32],
-                     job: &mut ChatJob<E::Image>,
-                     engine: &E,
-                     lm: &mut LanePrefixState<E::Checkpoint>,
-                     last_pf: &mut Option<(usize, f64, f64)>|
-                     -> Option<LanePhase> {
-                        let pf_ms = job.submitted_at.elapsed().as_secs_f64() * 1000.0;
-                        let computed = n.saturating_sub(cached_tokens);
-                        if computed > 0 && pf_ms > 0.0 {
-                            let tps = computed as f64 / (pf_ms / 1000.0);
-                            *last_pf = Some((computed, tps, tps));
-                        }
-                        lm.live_prompt_end = n;
-                        if use_pc && n >= 64 {
-                            if let Ok(cp) = engine.capture_checkpoint_lane(
-                                lane,
-                                lm.cached_tokens.clone(),
-                                Some(logits.to_vec()),
-                            ) {
-                                lm.store_checkpoint(cp, max_checkpoints);
-                            }
-                        }
-                        let first_temp = if job.started_in_think {
-                            job.thinking_temperature
-                        } else {
-                            job.temperature
-                        };
-                        let _ = job.tx.send(TokEvent::PrefillDone {
-                            prompt_tokens: n,
-                            cached_tokens,
-                            prompt_ms: pf_ms,
-                        });
-                        let first_tok = if job.started_in_think && job.reasoning_budget == Some(0) {
-                            think_ids.end
-                        } else {
-                            sample_from_logits_full(
-                                logits,
-                                first_temp,
-                                job.top_p,
-                                job.top_k,
-                                job.min_p,
-                                job.repetition_penalty,
-                                &[],
-                                &mut job.rng,
-                            )
-                        };
-                        let is_stop = engine.is_stop_token(first_tok);
-                        if !is_stop && job.tx.send(TokEvent::Token(first_tok)).is_err() {
-                            return None;
-                        }
-                        if is_stop || job.max_tokens <= 1 {
-                            let pf_eval = n.saturating_sub(cached_tokens);
-                            let pf_tps = if pf_eval > 0 && pf_ms > 0.0 {
-                                pf_eval as f64 * 1000.0 / pf_ms
-                            } else {
-                                0.0
-                            };
-                            let _ = job.tx.send(TokEvent::Done {
-                                prompt_tokens: n,
-                                cached_tokens,
-                                completion_tokens: usize::from(!is_stop),
-                                prompt_ms: pf_ms,
-                                predicted_ms: 0.0,
-                                draft_n: 0,
-                                draft_n_accepted: 0,
-                                finish_reason: if is_stop { "stop" } else { "length" },
-                            });
-                            eprintln!(
-                                "[{tag}-server] lane={lane} prompt={n} (cached={cached_tokens}, {pf_ms:.0} ms, {pf_tps:.1} tok/s) gen={}",
-                                usize::from(!is_stop)
-                            );
-                            return None;
-                        }
-                        let mut in_think = job.started_in_think;
-                        if first_tok == think_ids.start {
-                            in_think = true;
-                        } else if first_tok == think_ids.end
-                            || think_ids.early_close == Some(first_tok)
-                        {
-                            in_think = false;
-                        }
-                        let think_tokens = usize::from(in_think && first_tok != think_ids.start);
-                        let mut thermal = ThermalKickState::default();
-                        if in_think && first_tok != think_ids.start {
-                            thermal.think_window.push(first_tok);
-                        }
-                        let st0 = engine.spec_stats();
-                        Some(LanePhase::Decode {
-                            cur: first_tok,
-                            generated: 1,
-                            cached_tokens,
-                            pf_ms,
-                            t_dec: Instant::now(),
-                            spec_drafted0: st0.drafted,
-                            spec_accepted0: st0.accepted,
-                            recent_tokens: vec![first_tok],
-                            in_think,
-                            think_tokens,
-                            thermal,
-                        })
-                    };
+                let rem_prompt = n.saturating_sub(off);
+                if has_decoding_lane && did_long_prefill_this_tick && rem_prompt > 512 {
+                    active[lane] = Some(act);
+                    break;
+                }
+                let use_pc =
+                    prefix_cache_enabled && act.job.cache_prompt && !act.job.want_prompt_logprobs;
 
                 if let Some(lg) = exact_logits.take() {
                     engine.clear_lane_images(lane);
                     match finish_prefill(
+                        lane,
+                        n,
+                        cached_tokens,
+                        use_pc,
                         &lg,
                         &mut act.job,
                         &engine,
@@ -3541,29 +4413,17 @@ pub fn run_hybrid_serve<E, F>(
                     }
                 } else {
                     *chunk_count += 1;
-                    if *chunk_count > 1 && *chunk_count % 4 == 0 && act.job.tx.send(TokEvent::Heartbeat).is_err() {
+                    let next_chunk_count = *chunk_count;
+                    if next_chunk_count > 1 && next_chunk_count % 4 == 0 && act.job.tx.send(TokEvent::Heartbeat).is_err() {
                         engine.clear_lane_images(lane);
                         let _ = engine.reset_lane(lane);
                         lane_meta[lane].clear();
                         lane_meta[lane].last_used_tick = tick;
                         continue;
                     }
-                    let mut take = (n - off).min(pf_chunk_sz);
-                    let mut hit_cut = false;
-                    if use_pc {
-                        if let Some(&next_cut) =
-                            act.job.checkpoint_cuts.iter().find(|&&c| c > off && c < n)
-                        {
-                            if off + take >= next_cut {
-                                take = next_cut - off;
-                                hit_cut = true;
-                            }
-                        }
-                    }
-                    let is_last = off + take == n;
-                    let chunk = &act.job.prompt_ids[off..off + take];
-                    {
-                        let target_len = (engine.lane_pos(lane) + chunk.len() + page_tok).min(max_seq);
+                    let mut handled_prompt_lps = false;
+                    if act.job.want_prompt_logprobs && off == 0 {
+                        let target_len = (engine.lane_pos(lane) + n + page_tok).min(max_seq);
                         let need_add = target_len
                             .div_ceil(page_tok)
                             .saturating_sub(engine.lane_allocated_pages(lane));
@@ -3578,24 +4438,19 @@ pub fn run_hybrid_serve<E, F>(
                             need_add,
                             &tag,
                         );
-                    }
-                    match engine.prefill_chunk_lane(lane, chunk, is_last) {
-                        Ok(opt_logits) => {
-                            lane_meta[lane].cached_tokens.extend_from_slice(chunk);
-                            if hit_cut && !is_last {
-                                if let Ok(cp) = engine.capture_checkpoint_lane(
-                                    lane,
-                                    lane_meta[lane].cached_tokens.clone(),
-                                    None,
-                                ) {
-                                    lane_meta[lane].store_checkpoint(cp, max_checkpoints);
-                                }
-                            }
-                            if is_last {
+                        match engine.prefill_prompt_logprobs_lane(lane, &act.job.prompt_ids) {
+                            Ok(Some((prompt_lps, last_logits))) => {
+                                lane_meta[lane]
+                                    .cached_tokens
+                                    .extend_from_slice(&act.job.prompt_ids);
+                                let _ = act.job.tx.send(TokEvent::PromptLogprobs(prompt_lps));
                                 engine.clear_lane_images(lane);
-                                let lg = opt_logits.unwrap();
                                 match finish_prefill(
-                                    &lg,
+                                    lane,
+                                    n,
+                                    cached_tokens,
+                                    use_pc,
+                                    &last_logits,
                                     &mut act.job,
                                     &engine,
                                     &mut lane_meta[lane],
@@ -3604,24 +4459,122 @@ pub fn run_hybrid_serve<E, F>(
                                     Some(next_phase) => act.phase = next_phase,
                                     None => keep_active = false,
                                 }
-                            } else {
-                                act.phase = LanePhase::Prefill {
-                                    off: off + take,
-                                    cached_tokens,
-                                    exact_logits: None,
-                                    chunk_count: *chunk_count,
-                                };
+                                handled_prompt_lps = true;
+                            }
+                            Ok(None) => {
+                                // Engine does not implement prompt logprobs; fall through to normal prefill.
+                            }
+                            Err(e) => {
+                                let msg = format!("{e}");
+                                eprintln!(
+                                    "[{tag}-server] lane={lane} prompt-logprobs prefill error: {msg}"
+                                );
+                                let _ = act.job.tx.send(TokEvent::Error(msg.clone()));
+                                exit_if_gpu_context_lost(&msg);
+                                engine.clear_lane_images(lane);
+                                let _ = engine.reset_lane(lane);
+                                lane_meta[lane].clear();
+                                keep_active = false;
+                                handled_prompt_lps = true;
                             }
                         }
-                        Err(e) => {
-                            let msg = format!("{e}");
-                            eprintln!("[{tag}-server] lane={lane} prefill error: {msg}");
-                            let _ = act.job.tx.send(TokEvent::Error(msg.clone()));
-                            exit_if_gpu_context_lost(&msg);
-                            engine.clear_lane_images(lane);
-                            let _ = engine.reset_lane(lane);
-                            lane_meta[lane].clear();
-                            keep_active = false;
+                    }
+                    if handled_prompt_lps {
+                        // Already finished or errored above.
+                    } else {
+                        let chunk_limit = if has_decoding_lane && rem_prompt > 512 {
+                            pf_chunk_sz.min(interleave_chunk_cap)
+                        } else {
+                            pf_chunk_sz
+                        };
+                        let mut take = rem_prompt.min(chunk_limit);
+                        if take > 512 {
+                            did_long_prefill_this_tick = true;
+                        }
+                        let mut hit_cut = false;
+                        if use_pc {
+                            if let Some(&next_cut) =
+                                act.job.checkpoint_cuts.iter().find(|&&c| c > off && c < n)
+                            {
+                                if off + take >= next_cut {
+                                    take = next_cut - off;
+                                    hit_cut = true;
+                                }
+                            }
+                        }
+                        let is_last = off + take == n;
+                        let chunk = &act.job.prompt_ids[off..off + take];
+                        {
+                            let target_len =
+                                (engine.lane_pos(lane) + chunk.len() + page_tok).min(max_seq);
+                            let need_add = target_len
+                                .div_ceil(page_tok)
+                                .saturating_sub(engine.lane_allocated_pages(lane));
+                            reclaim_idle_kv_pages(
+                                &mut engine,
+                                &active,
+                                &mut lane_meta,
+                                &mut parked,
+                                prefix_cache_enabled,
+                                max_checkpoints,
+                                Some(lane),
+                                need_add,
+                                &tag,
+                            );
+                        }
+                        match engine.prefill_chunk_lane(lane, chunk, is_last) {
+                            Ok(opt_logits) => {
+                                lane_meta[lane].cached_tokens.extend_from_slice(chunk);
+                                if hit_cut && !is_last {
+                                    if let Ok(cp) = engine.capture_checkpoint_lane(
+                                        lane,
+                                        lane_meta[lane].cached_tokens.clone(),
+                                        None,
+                                    ) {
+                                        lane_meta[lane].store_checkpoint(cp, max_checkpoints);
+                                    }
+                                }
+                                if is_last {
+                                    engine.clear_lane_images(lane);
+                                    let lg = opt_logits.unwrap();
+                                    match finish_prefill(
+                                        lane,
+                                        n,
+                                        cached_tokens,
+                                        use_pc,
+                                        &lg,
+                                        &mut act.job,
+                                        &engine,
+                                        &mut lane_meta[lane],
+                                        &mut last_prefill_info,
+                                    ) {
+                                        Some(next_phase) => {
+                                            if matches!(next_phase, LanePhase::Decode { .. }) {
+                                                has_decoding_lane = true;
+                                            }
+                                            act.phase = next_phase;
+                                        }
+                                        None => keep_active = false,
+                                    }
+                                } else {
+                                    act.phase = LanePhase::Prefill {
+                                        off: off + take,
+                                        cached_tokens,
+                                        exact_logits: None,
+                                        chunk_count: next_chunk_count,
+                                    };
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("{e}");
+                                eprintln!("[{tag}-server] lane={lane} prefill error: {msg}");
+                                let _ = act.job.tx.send(TokEvent::Error(msg.clone()));
+                                exit_if_gpu_context_lost(&msg);
+                                engine.clear_lane_images(lane);
+                                let _ = engine.reset_lane(lane);
+                                lane_meta[lane].clear();
+                                keep_active = false;
+                            }
                         }
                     }
                 }
@@ -3641,6 +4594,7 @@ pub fn run_hybrid_serve<E, F>(
         let mut finalize_emitted_lane = |lane: usize,
                                          mut act: ActiveJob<E::Image>,
                                          emitted: &[u32],
+                                         emitted_lps: Option<&[f32]>,
                                          engine: &E,
                                          lm: &mut LanePrefixState<E::Checkpoint>|
          -> Option<ActiveJob<E::Image>> {
@@ -3675,7 +4629,7 @@ pub fn run_hybrid_serve<E, F>(
             let mut finish_detail = "max_tokens";
             let mut disconnected = false;
 
-            for &tid in emitted {
+            for (emit_idx, &tid) in emitted.iter().enumerate() {
                 if generated >= act.job.max_tokens {
                     finished = true;
                     finish_reason = "length";
@@ -3705,7 +4659,7 @@ pub fn run_hybrid_serve<E, F>(
                         );
                     }
                 }
-                if engine.is_stop_token(tid) {
+                if !act.job.ignore_eos && engine.is_stop_token(tid) {
                     finished = true;
                     finish_reason = "stop";
                     finish_detail = "eos_token";
@@ -3716,6 +4670,12 @@ pub fn run_hybrid_serve<E, F>(
                     recent_tokens.remove(0);
                 }
                 recent_tokens.push(tid);
+                if let Some(lp) = emitted_lps.and_then(|s| s.get(emit_idx).copied()) {
+                    if act.job.tx.send(TokEvent::GenLogprob(lp)).is_err() {
+                        disconnected = true;
+                        break;
+                    }
+                }
                 if act.job.tx.send(TokEvent::Token(tid)).is_err()
                     || (generated % 64 == 0 && act.job.tx.send(TokEvent::Heartbeat).is_err())
                 {
@@ -3877,7 +4837,23 @@ pub fn run_hybrid_serve<E, F>(
                     if force_close_think {
                         engine
                             .decode_step_greedy_lane(lane, cur)
-                            .map(|_| vec![think_ids.end])
+                            .map(|_| (vec![think_ids.end], None))
+                    } else if act.job.want_prompt_logprobs {
+                        let recent = recent_tokens.clone();
+                        engine.decode_step_lane(lane, cur).map(|lg| {
+                            let tid = sample_from_logits_full(
+                                &lg,
+                                step_temp,
+                                act.job.top_p,
+                                act.job.top_k,
+                                act.job.min_p,
+                                act.job.repetition_penalty,
+                                &recent,
+                                &mut act.job.rng,
+                            );
+                            let lp = log_softmax_f32(&lg, tid as usize);
+                            (vec![tid], Some(vec![lp]))
+                        })
                     } else if use_drafter && !has_rep && !near_budget {
                         let phase = PhaseTempConfig {
                             in_think,
@@ -3887,40 +4863,52 @@ pub fn run_hybrid_serve<E, F>(
                             think_end_id: think_ids.end,
                             early_close_id: think_ids.early_close,
                         };
-                        engine.speculative_step_phase_lane(
-                            lane,
-                            cur,
-                            phase,
-                            act.job.top_p,
-                            act.job.top_k,
-                            act.job.min_p,
-                            &mut act.job.rng,
-                        )
-                    } else if step_temp <= 1e-4 && !has_rep {
-                        engine.decode_step_greedy_lane(lane, cur).map(|t| vec![t])
-                    } else {
-                        let recent = recent_tokens.clone();
-                        engine.decode_step_lane(lane, cur).map(|lg| {
-                            vec![sample_from_logits_full(
-                                &lg,
-                                step_temp,
+                        engine
+                            .speculative_step_phase_lane(
+                                lane,
+                                cur,
+                                phase,
                                 act.job.top_p,
                                 act.job.top_k,
                                 act.job.min_p,
-                                act.job.repetition_penalty,
-                                &recent,
                                 &mut act.job.rng,
-                            )]
+                            )
+                            .map(|v| (v, None))
+                    } else if step_temp <= 1e-4 && !has_rep {
+                        engine
+                            .decode_step_greedy_lane(lane, cur)
+                            .map(|t| (vec![t], None))
+                    } else {
+                        let recent = recent_tokens.clone();
+                        engine.decode_step_lane(lane, cur).map(|lg| {
+                            (
+                                vec![sample_from_logits_full(
+                                    &lg,
+                                    step_temp,
+                                    act.job.top_p,
+                                    act.job.top_k,
+                                    act.job.min_p,
+                                    act.job.repetition_penalty,
+                                    &recent,
+                                    &mut act.job.rng,
+                                )],
+                                None,
+                            )
                         })
                     }
                 } else {
-                    Ok(Vec::new())
+                    Ok((Vec::new(), None))
                 };
                 match step_res {
-                    Ok(emitted) => {
-                        if let Some(next_act) =
-                            finalize_emitted_lane(lane, act, &emitted, &engine, &mut lane_meta[lane])
-                        {
+                    Ok((emitted, emitted_lps)) => {
+                        if let Some(next_act) = finalize_emitted_lane(
+                            lane,
+                            act,
+                            &emitted,
+                            emitted_lps.as_deref(),
+                            &engine,
+                            &mut lane_meta[lane],
+                        ) {
                             active[lane] = Some(next_act);
                         } else {
                             lane_meta[lane].last_used_tick = tick;
@@ -3949,6 +4937,162 @@ pub fn run_hybrid_serve<E, F>(
                 if taken.is_empty() {
                     continue;
                 }
+                let spec_d = if use_drafter && engine.supports_batched_speculative() {
+                    engine.batched_spec_depth(taken.len())
+                } else {
+                    0
+                };
+                let all_spec_eligible = spec_d > 0
+                    && taken.iter().all(|(lane, act)| {
+                        let LanePhase::Decode {
+                            generated,
+                            in_think,
+                            think_tokens,
+                            ..
+                        } = act.phase
+                        else {
+                            return false;
+                        };
+                        let near_budget = in_think
+                            && act
+                                .job
+                                .reasoning_budget
+                                .is_some_and(|b| think_tokens + spec_d + 1 >= b);
+                        !act.job.want_prompt_logprobs
+                            && (act.job.repetition_penalty - 1.0).abs() <= 1e-4
+                            && !near_budget
+                            && generated + spec_d + 1 <= act.job.max_tokens
+                            && engine.lane_pos(*lane) + spec_d + 2 <= max_seq
+                    });
+
+                let mut use_batch_spec = false;
+                if all_spec_eligible {
+                    let spec_need_pages: usize = taken
+                        .iter()
+                        .map(|(l, _)| {
+                            (engine.lane_pos(*l) + spec_d + 2)
+                                .min(max_seq)
+                                .div_ceil(page_tok)
+                                .saturating_sub(engine.lane_allocated_pages(*l))
+                        })
+                        .sum();
+                    reclaim_idle_kv_pages(
+                        &mut engine,
+                        &active,
+                        &mut lane_meta,
+                        &mut parked,
+                        prefix_cache_enabled,
+                        max_checkpoints,
+                        None,
+                        spec_need_pages,
+                        &tag,
+                    );
+                    if spec_need_pages
+                        <= engine.kv_pool_free_pages() + engine.elastic_kv_growable_pages()
+                    {
+                        use_batch_spec = true;
+                    }
+                }
+
+                if use_batch_spec {
+                    let min_ps: Vec<f32> = taken.iter().map(|(_, act)| act.job.min_p).collect();
+                    let phases: Vec<PhaseTempConfig> = taken
+                        .iter()
+                        .map(|(_, act)| {
+                            let LanePhase::Decode {
+                                in_think,
+                                ref thermal,
+                                ..
+                            } = act.phase
+                            else {
+                                unreachable!()
+                            };
+                            let active_think_temp = thermal.effective_temp(
+                                true,
+                                act.job.thinking_temperature,
+                                act.job.temperature,
+                            );
+                            PhaseTempConfig {
+                                in_think,
+                                think_temp: active_think_temp,
+                                answer_temp: act.job.temperature,
+                                think_start_id: think_ids.start,
+                                think_end_id: think_ids.end,
+                                early_close_id: think_ids.early_close,
+                            }
+                        })
+                        .collect();
+                    let mut reqs: Vec<BatchDecodeReq<'_>> = taken
+                        .iter()
+                        .map(|(lane, act)| {
+                            let LanePhase::Decode {
+                                cur,
+                                ref recent_tokens,
+                                in_think,
+                                ref thermal,
+                                ..
+                            } = act.phase
+                            else {
+                                unreachable!()
+                            };
+                            let step_temp = thermal.effective_temp(
+                                in_think,
+                                act.job.thinking_temperature,
+                                act.job.temperature,
+                            );
+                            BatchDecodeReq {
+                                lane: *lane,
+                                token: cur,
+                                temperature: step_temp,
+                                top_p: act.job.top_p,
+                                top_k: act.job.top_k,
+                                repetition_penalty: act.job.repetition_penalty,
+                                recent_tokens: recent_tokens.as_slice(),
+                                rng_state: act.job.rng,
+                            }
+                        })
+                        .collect();
+                    let batch_res = engine.speculative_step_batch(&mut reqs, &phases, &min_ps);
+                    let updated_rngs: Vec<u64> = reqs.iter().map(|r| r.rng_state).collect();
+                    drop(reqs);
+
+                    match batch_res {
+                        Ok(emitted_all) => {
+                            for ((lane, mut act), (emitted, new_rng)) in
+                                taken.into_iter().zip(emitted_all.into_iter().zip(updated_rngs))
+                            {
+                                act.job.rng = new_rng;
+                                if let Some(next_act) = finalize_emitted_lane(
+                                    lane,
+                                    act,
+                                    &emitted,
+                                    None,
+                                    &engine,
+                                    &mut lane_meta[lane],
+                                ) {
+                                    active[lane] = Some(next_act);
+                                } else {
+                                    lane_meta[lane].last_used_tick = tick;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("{e}");
+                            eprintln!("[{tag}-server] batched speculative decode error: {msg}");
+                            for (lane, act) in taken {
+                                let _ = act.job.tx.send(TokEvent::Error(msg.clone()));
+                                if !is_gpu_context_lost(&msg) {
+                                    let _ = engine.reset_lane(lane);
+                                }
+                                lane_meta[lane].clear();
+                                lane_meta[lane].last_used_tick = tick;
+                            }
+                            exit_if_gpu_context_lost(&msg);
+                        }
+                    }
+                    continue;
+                }
+
                 let total_need_pages: usize = taken
                     .iter()
                     .map(|(l, _)| {
@@ -4089,6 +5233,7 @@ pub fn run_hybrid_serve<E, F>(
                                 lane,
                                 act,
                                 &[out_tok],
+                                None,
                                 &engine,
                                 &mut lane_meta[lane],
                             ) {
@@ -4580,5 +5725,352 @@ mod tests {
             let pick = sample_from_logits_full(&logits, 1.0, 1.0, 0, 0.5, 1.0, &[], &mut rng);
             assert!(pick == 0 || pick == 1, "min_p=0.5 let low-prob token {pick} through");
         }
+    }
+
+    struct DummyFormatter;
+    impl ChatFormatter for DummyFormatter {
+        type Image = ();
+        fn model_id(&self) -> &str {
+            "default-model"
+        }
+        fn bos_token_id(&self) -> Option<u32> {
+            Some(1)
+        }
+        fn engine_tag(&self) -> &str {
+            "dummy"
+        }
+        fn id_prefix(&self) -> &str {
+            "dm"
+        }
+        fn think_tokens(&self) -> ThinkTokenIds {
+            ThinkTokenIds {
+                start: 34,
+                end: 35,
+                early_close: None,
+                warn_eos: None,
+            }
+        }
+        fn default_sampling(&self) -> DefaultSampling {
+            DefaultSampling {
+                max_tokens: 128,
+                temperature: 0.0,
+                thinking_temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                min_p: 0.0,
+                repetition_penalty: 1.0,
+            }
+        }
+        fn detect_prompt_in_think(&self, _: &[u32]) -> bool {
+            false
+        }
+        fn prepare_image(&self, _: &[u8], _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn encode_chat(
+            &self,
+            _: &BpeTokenizer,
+            _: &[ChatMessage],
+            _: &ChatEncodeOptions<'_>,
+        ) -> Result<EncodedPrompt, String> {
+            Ok(EncodedPrompt {
+                token_ids: vec![1, 2],
+                started_in_think: false,
+                prefilled_tool_prefix: None,
+            })
+        }
+        fn expand_images(
+            &self,
+            ids: Vec<u32>,
+            _: Vec<()>,
+        ) -> Result<(Vec<u32>, Vec<(usize, ())>), String> {
+            Ok((ids, Vec::new()))
+        }
+        fn checkpoint_cuts(&self, _: &[u32]) -> Vec<usize> {
+            Vec::new()
+        }
+        fn new_response_parser(
+            &self,
+            _: bool,
+            _: Vec<serde_json::Value>,
+            _: Option<String>,
+        ) -> Box<dyn ChatResponseParser> {
+            struct Noop;
+            impl ChatResponseParser for Noop {
+                fn feed(&mut self, _: u32, _: &[u8]) -> Vec<ChatParseEvent> {
+                    Vec::new()
+                }
+                fn finish(&mut self) -> Vec<ChatParseEvent> {
+                    Vec::new()
+                }
+                fn emitted_tool_calls(&self) -> usize {
+                    0
+                }
+            }
+            Box::new(Noop)
+        }
+    }
+
+    fn make_test_tokenizer() -> BpeTokenizer {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "smalltide_serving_core_test_tok_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("tokenizer.json");
+        let mut vocab = serde_json::Map::new();
+        for b in 0u8..=255 {
+            let ch = match b {
+                b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF => char::from(b),
+                _ => {
+                    let mut idx = 0u32;
+                    for prev in 0..b {
+                        let visible =
+                            matches!(prev, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF);
+                        if !visible {
+                            idx += 1;
+                        }
+                    }
+                    char::from_u32(256 + idx).unwrap()
+                }
+            };
+            vocab.insert(ch.to_string(), serde_json::json!(b as u32 + 2));
+        }
+        vocab.insert("<s>".into(), serde_json::json!(1));
+        vocab.insert("</s>".into(), serde_json::json!(0));
+        let json = serde_json::json!({
+            "added_tokens": [
+                {"id": 0, "content": "</s>", "special": true},
+                {"id": 1, "content": "<s>", "special": true}
+            ],
+            "model": {
+                "vocab": vocab,
+                "merges": []
+            }
+        });
+        std::fs::write(&path, json.to_string()).unwrap();
+        let tok = BpeTokenizer::from_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        tok
+    }
+
+    #[test]
+    fn parses_max_tokens_zero_ignore_eos_cache_salt_and_resp_model() {
+        let defaults = DummyFormatter.default_sampling();
+        let j = serde_json::json!({
+            "model": "custom-bench-model",
+            "max_tokens": 0,
+            "extra_body": {
+                "ignore_eos": true,
+                "cache_salt": "run-42"
+            }
+        });
+        let samp = parse_request_sampling(&j, defaults, false).unwrap();
+        assert_eq!(samp.max_tokens, 0);
+        assert!(samp.max_tokens_from_client);
+        assert!(samp.ignore_eos);
+        assert_eq!(samp.cache_salt.as_deref(), Some("run-42"));
+        assert_eq!(resolve_resp_model(&j, "default-model"), "custom-bench-model");
+        assert_eq!(
+            resolve_resp_model(&serde_json::json!({"model": ""}), "default-model"),
+            "default-model"
+        );
+
+        // Top-level overrides / works without extra_body; omitted defaults cleanly.
+        let j2 = serde_json::json!({"ignore_eos": true, "cache_salt": "top"});
+        let s2 = parse_request_sampling(&j2, defaults, false).unwrap();
+        assert_eq!(s2.max_tokens, 128);
+        assert!(!s2.max_tokens_from_client);
+        assert!(s2.ignore_eos);
+        assert_eq!(s2.cache_salt.as_deref(), Some("top"));
+
+        let s3 = parse_request_sampling(&serde_json::json!({}), defaults, false).unwrap();
+        assert!(!s3.ignore_eos);
+        assert_eq!(s3.cache_salt, None);
+
+        // logprobs / prompt_logprobs parsing.
+        assert_eq!(parse_logprobs_param(&serde_json::json!({"logprobs": 1}), "logprobs", false), Some(1));
+        assert_eq!(parse_logprobs_param(&serde_json::json!({"logprobs": 0}), "logprobs", false), None);
+        assert_eq!(parse_logprobs_param(&serde_json::json!({"logprobs": true}), "logprobs", false), Some(1));
+        assert_eq!(parse_logprobs_param(&serde_json::json!({"logprobs": false}), "logprobs", false), None);
+        assert_eq!(parse_logprobs_param(&serde_json::json!({"prompt_logprobs": 0}), "prompt_logprobs", true), Some(0));
+        assert_eq!(parse_logprobs_param(&serde_json::json!({"prompt_logprobs": true}), "prompt_logprobs", true), Some(0));
+        assert_eq!(parse_logprobs_param(&serde_json::json!({"prompt_logprobs": false}), "prompt_logprobs", true), None);
+    }
+
+    #[test]
+    fn parses_completion_prompt_ids_and_add_special_tokens() {
+        let tok = make_test_tokenizer();
+        let fmt = DummyFormatter;
+
+        // String prompt with add_special_tokens=true prepends BOS (1).
+        let (ids_bos, txt) = parse_completion_prompt(
+            &serde_json::json!({"prompt": "hi"}),
+            &tok,
+            &fmt,
+            true,
+        )
+        .unwrap();
+        assert_eq!(ids_bos.first(), Some(&1));
+        assert_eq!(txt.as_deref(), Some("hi"));
+
+        // String prompt with add_special_tokens=false does NOT prepend BOS and keeps raw specials ordinary.
+        let (ids_no_bos, _) = parse_completion_prompt(
+            &serde_json::json!({"prompt": "<s>hi"}),
+            &tok,
+            &fmt,
+            false,
+        )
+        .unwrap();
+        assert_ne!(ids_no_bos.first(), Some(&1));
+
+        // Token-ID array is used verbatim without prepending BOS even when add_special_tokens=true.
+        let (ids_arr, txt_arr) = parse_completion_prompt(
+            &serde_json::json!({"prompt": [10, 20, 30]}),
+            &tok,
+            &fmt,
+            true,
+        )
+        .unwrap();
+        assert_eq!(ids_arr, vec![10, 20, 30]);
+        assert!(txt_arr.is_none());
+
+        // Out-of-range and negative token IDs fail with 400 error JSON.
+        let oob = tok.vocab_size() as u64;
+        assert!(parse_completion_prompt(
+            &serde_json::json!({"prompt": [10, oob]}),
+            &tok,
+            &fmt,
+            true,
+        )
+        .is_err());
+        assert!(parse_completion_prompt(
+            &serde_json::json!({"prompt": [-1, 2]}),
+            &tok,
+            &fmt,
+            true,
+        )
+        .is_err());
+        assert!(parse_completion_prompt(
+            &serde_json::json!({"prompt": [1.5, 2]}),
+            &tok,
+            &fmt,
+            true,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn prompt_logprobs_json_uses_single_entry_dicts_and_log_softmax_is_finite() {
+        let tok = make_test_tokenizer();
+        let prompt_ids = vec![1u32, b'a' as u32 + 2, b'b' as u32 + 2];
+        let prompt_lps = vec![None, Some(-0.5f32), Some(-1.25f32)];
+
+        let pl = build_prompt_logprobs_json(&tok, &prompt_ids, &prompt_lps);
+        let arr = pl.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert!(arr[0].is_null());
+        for i in 1..arr.len() {
+            let obj = arr[i].as_object().expect("entry >= 1 must be object");
+            assert_eq!(obj.len(), 1, "SparkModelBench requires single-entry dicts");
+            let key = prompt_ids[i].to_string();
+            let entry = obj.get(&key).expect("key must be stringified token id");
+            assert_eq!(entry["rank"], 1);
+            assert!(entry["logprob"].as_f64().unwrap().is_finite());
+            assert!(entry["decoded_token"].is_string());
+        }
+
+        let lp = build_completion_logprobs_json(
+            &tok,
+            &prompt_ids,
+            Some(&prompt_lps),
+            &[b'c' as u32 + 2],
+            &[-0.25f32],
+            true,
+        );
+        let tlps = lp["token_logprobs"].as_array().unwrap();
+        assert_eq!(tlps.len(), 4);
+        assert!(tlps[0].is_null());
+        assert!(tlps[1].as_f64().unwrap().is_finite());
+        assert!(tlps[2].as_f64().unwrap().is_finite());
+        assert!((tlps[3].as_f64().unwrap() + 0.25).abs() < 1e-6);
+
+        let logits = [500.0f32, 501.0, 499.0];
+        let v = log_softmax_f32(&logits, 1);
+        assert!(v.is_finite() && v <= 0.0);
+    }
+
+    #[test]
+    fn reclaim_idle_triggers_before_elastic_grow() {
+        // Enough free pages in current pool -> keep idle cached lanes intact.
+        assert!(!should_reclaim_idle_before_grow(0, 0));
+        assert!(!should_reclaim_idle_before_grow(1024, 1024));
+        assert!(!should_reclaim_idle_before_grow(1024, 4096));
+
+        // 262K prompt needing 4096 pages when only 2000 are free in the current pool ->
+        // MUST reclaim idle cached lanes FIRST (even if elastic grow headroom exists!).
+        assert!(should_reclaim_idle_before_grow(4096, 2000));
+        assert!(should_reclaim_idle_before_grow(1, 0));
+    }
+
+    #[test]
+    fn select_short_prefill_batch_packs_and_caps_correctly() {
+        // 8 simultaneous 130-token prompts with 2048-row budget -> single batch of all 8 (1040 rows).
+        let c8: Vec<(usize, usize)> = (0..8).map(|l| (l, 130)).collect();
+        assert_eq!(select_short_prefill_batch(&c8, 8, 2048), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // With 512-row budget -> packs 3 lanes (390 rows <= 512; 4th would be 520).
+        assert_eq!(select_short_prefill_batch(&c8, 8, 512), vec![0, 1, 2]);
+
+        // Single candidate or oversized (> 512) candidate -> empty (serial path).
+        assert!(select_short_prefill_batch(&[(0, 130)], 8, 2048).is_empty());
+        assert!(select_short_prefill_batch(&[(0, 513), (1, 130)], 8, 2048).is_empty());
+
+        // Mixed lengths: skips one that would overflow total budget if a later shorter one fits.
+        assert_eq!(
+            select_short_prefill_batch(&[(0, 200), (1, 250), (2, 100)], 8, 512),
+            vec![0, 1]
+        );
+        assert_eq!(
+            select_short_prefill_batch(&[(0, 300), (1, 300), (2, 150)], 8, 512),
+            vec![0, 2]
+        );
+
+        // Respects max_lanes cap.
+        assert_eq!(select_short_prefill_batch(&c8, 4, 2048), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn short_prefill_coalesce_eligibility_and_exit() {
+        // Single short prompt -> wait.
+        assert!(short_prefill_coalesce_should_wait(&[(130, false, false)], 8, 2048));
+        // Partial short burst (4 of 8) -> keep waiting.
+        let c4: Vec<(usize, bool, bool)> = vec![(130, false, false); 4];
+        assert!(short_prefill_coalesce_should_wait(&c4, 8, 2048));
+        // Full 8-lane burst -> exit immediately.
+        let c8: Vec<(usize, bool, bool)> = vec![(130, false, false); 8];
+        assert!(!short_prefill_coalesce_should_wait(&c8, 8, 2048));
+        // Respects smaller n_lanes (e.g. 4).
+        assert!(!short_prefill_coalesce_should_wait(&c4, 4, 2048));
+        // Stops if a long prompt, image prompt, or prompt-logprobs request is present.
+        assert!(!short_prefill_coalesce_should_wait(
+            &[(130, false, false), (513, false, false)],
+            8,
+            2048
+        ));
+        assert!(!short_prefill_coalesce_should_wait(&[(130, true, false)], 8, 2048));
+        assert!(!short_prefill_coalesce_should_wait(&[(130, false, true)], 8, 2048));
+        // Stops when total rows reach or exceed max_total_rows, or when disabled.
+        assert!(!short_prefill_coalesce_should_wait(
+            &[(300, false, false), (250, false, false)],
+            8,
+            512
+        ));
+        assert!(!short_prefill_coalesce_should_wait(&[(130, false, false)], 8, 0));
+        assert!(!short_prefill_coalesce_should_wait(&[(130, false, false)], 1, 2048));
+        assert!(!short_prefill_coalesce_should_wait(&[], 8, 2048));
     }
 }

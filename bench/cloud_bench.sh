@@ -479,7 +479,10 @@ run_engine_bench() {
             --label "${eng}_${w}" \
             --no-save-oneshot \
             --out "$out_json" \
-            "${extra[@]}" || log "WARNING: [$eng] workload=$w failed"
+            "${extra[@]}" || {
+                log "WARNING: [$eng] workload=$w failed — recent server log ($log_file):"
+                tail -n 30 "$log_file" || true
+            }
     done
 
     # Log any doorbell / runtime lines printed during inference

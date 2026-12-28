@@ -50,6 +50,13 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
         echo "[docker-cuda-mistral] $a cubin: ${sz} bytes ($f)"; \
         [ "$sz" -gt 1024 ] || { echo "ERROR: missing/empty cubin for $a" >&2; exit 1; }; \
     done \
+ && f120=$(find /src/target/release/build -name "smalltide_sm_120.cubin" -print -quit) \
+ && if [ -n "$f120" ] && command -v cuobjdump >/dev/null 2>&1; then \
+        echo "[docker-cuda-mistral] sm_120 key decode kernel resource usage:"; \
+        cuobjdump --dump-resource-usage "$f120" \
+            | grep -A 2 -E "smalltide_nemochonk_(router_topk10_group_512_f32|moe_group_512|moe_w[12]_mxfp4_grouped_bm|plan_rescue|doorbell_|embed_from_dev_id|sample_filtered_topp)" \
+            | head -n 60 || true; \
+    fi \
  && mkdir -p /out/scripts /out/profiles /out/bench \
  && install -m 755 /src/target/release/smalltide-cli /out/smalltide-cli \
  && install -m 755 /src/smalltide.sh /out/smalltide.sh \

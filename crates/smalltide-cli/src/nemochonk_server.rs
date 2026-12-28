@@ -140,7 +140,12 @@ impl HybridServingEngine for NemoChonkServingAdapter {
     }
 
     fn drafter_block_len(&self) -> usize {
-        self.engine.mtp_depth + 1
+        let base = self.engine.mtp_depth + 1;
+        if self.has_drafter() && smalltide_model_nemochonk::engine::suffix_spec_enabled() {
+            base.max(smalltide_model_nemochonk::engine::suffix_max_draft() + 1)
+        } else {
+            base
+        }
     }
 
     fn supports_vision(&self) -> bool {
@@ -296,6 +301,29 @@ impl HybridServingEngine for NemoChonkServingAdapter {
         self.engine.prefill_chunk_lane(lane, chunk, return_logits)
     }
 
+    fn short_prefill_batch_max_rows(&self) -> usize {
+        self.engine.short_prefill_batch_max_rows()
+    }
+
+    fn can_batch_short_prefill(&self, lane: usize, chunk_len: usize) -> bool {
+        self.engine.can_batch_short_prefill(lane, chunk_len)
+    }
+
+    fn prefill_short_batch(
+        &mut self,
+        items: &[(usize, &[u32])],
+    ) -> smalltide_core::Result<Vec<Vec<f32>>> {
+        self.engine.prefill_short_batch(items)
+    }
+
+    fn prefill_prompt_logprobs_lane(
+        &mut self,
+        lane: usize,
+        tokens: &[u32],
+    ) -> smalltide_core::Result<Option<(Vec<Option<f32>>, Vec<f32>)>> {
+        self.engine.prefill_prompt_logprobs_lane(lane, tokens).map(Some)
+    }
+
     fn decode_step_lane(&mut self, lane: usize, token: u32) -> smalltide_core::Result<Vec<f32>> {
         self.engine.decode_step_lane(lane, token)
     }
@@ -332,6 +360,23 @@ impl HybridServingEngine for NemoChonkServingAdapter {
         min_ps: &[f32],
     ) -> smalltide_core::Result<Vec<u32>> {
         self.engine.decode_step_batch(reqs, min_ps)
+    }
+
+    fn supports_batched_speculative(&self) -> bool {
+        self.engine.supports_batched_speculative()
+    }
+
+    fn batched_spec_depth(&self, batch_len: usize) -> usize {
+        self.engine.batched_spec_depth(batch_len)
+    }
+
+    fn speculative_step_batch(
+        &mut self,
+        reqs: &mut [BatchDecodeReq<'_>],
+        phases: &[PhaseTempConfig],
+        min_ps: &[f32],
+    ) -> smalltide_core::Result<Vec<Vec<u32>>> {
+        self.engine.decode_speculative_batch(reqs, phases, min_ps)
     }
 
     fn spec_stats(&self) -> SpecStats {
@@ -752,6 +797,22 @@ fn parse_nemochonk_cli(args: &[String]) -> ParsedNemoChonkCli {
     }
 }
 
+fn build_numeric_token_map(
+    tok: &smalltide_io::tokenizer::BpeTokenizer,
+) -> smalltide_model_nemochonk::suffix_spec::NumericTokenMap {
+    let vocab_size = tok.vocab_size() as u32;
+    smalltide_model_nemochonk::suffix_spec::NumericTokenMap::from_vocab_pieces(
+        (0..vocab_size).filter_map(|id| {
+            if tok.is_special(id) {
+                return None;
+            }
+            std::str::from_utf8(tok.token_bytes(id))
+                .ok()
+                .map(|s| (id, s))
+        }),
+    )
+}
+
 pub fn run_nemochonk_generate(args: &[String]) {
     let cli = parse_nemochonk_cli(args);
     let model_path = Path::new(&cli.model_dir);
@@ -766,10 +827,13 @@ pub fn run_nemochonk_generate(args: &[String]) {
         eprintln!("error: failed to initialize GPU backend (CUDA/HIP): {e}");
         std::process::exit(1);
     }));
-    let engine = NemoChonkEngine::load(Arc::clone(&backend), model_path, cli.ecfg).unwrap_or_else(|e| {
+    let mut engine = NemoChonkEngine::load(Arc::clone(&backend), model_path, cli.ecfg).unwrap_or_else(|e| {
         eprintln!("error: failed to load NemoChonkEngine from '{}': {e}", model_path.display());
         std::process::exit(1);
     });
+    let nmap = build_numeric_token_map(&tok);
+    eprintln!("[nemochonk-suffix] NumericTokenMap ready: {} numeric tokens", nmap.len());
+    engine.set_numeric_token_map(nmap);
     let mut adapter = NemoChonkServingAdapter::text_only(engine);
     let formatter = NemoChonkFormatter {
         model_id: std::env::var("SMALLTIDE_MODEL_ID")
@@ -1045,6 +1109,9 @@ pub fn run_nemochonk_serve(args: &[String]) {
         eprintln!("error: failed to load NemoChonkEngine from '{}': {e}", model_path.display());
         std::process::exit(1);
     });
+    let nmap = build_numeric_token_map(&tok);
+    eprintln!("[nemochonk-suffix] NumericTokenMap ready: {} numeric tokens", nmap.len());
+    engine.set_numeric_token_map(nmap);
     // `serve` learns routing priors by default (saved to `tide_priors.json` next to the experts file,
     // loaded ahead of the bundled seed on the next start), like qwen4. With every expert in VRAM the
     // placement never changes and recording would read the routes back after every layer, so it stays
@@ -1221,4 +1288,242 @@ fn run_nemochonk_full_bench_suite(
     std::fs::write(out_path, serde_json::to_string_pretty(&report).unwrap())
         .expect("write --full-bench-json");
     println!("[nemochonk-full-bench] wrote {out_path}");
+}
+
+/// Zero-file, low-DRAM synthetic Mistral 5 Nano benchmark (`smalltide-cli bench-nemochonk-synth`).
+///
+/// Designed for performance tuning on 16 GB VRAM + 16 GB DRAM PCs (e.g. AMD RX 9070 XT):
+/// - Requires ZERO model checkpoint files on disk
+/// - Uses `< 256 MiB` host DRAM and `~8–10 GiB` VRAM (configurable via `--vram-mb`)
+/// - Runs full 40-block Mistral 5 Nano prefill + decode (with optional `--mtp-depth 0..3`)
+///   against aliased neuron-major MXFP4 slabs with 100% VRAM hit and realistic ~15% ReLU^2 sparsity.
+pub fn run_nemochonk_bench_synth(args: &[String]) {
+    let mut prefill_len = 2048usize;
+    let mut decode_steps = 64usize;
+    let mut prefill_chunk = 512usize;
+    let mut mtp_depth = 0usize;
+    let mut vram_mb = 4096usize;
+    let mut ktiming = false;
+    let mut segtime = false;
+    let mut suite = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prefill" if i + 1 < args.len() => {
+                prefill_len = args[i + 1].parse().expect("invalid --prefill");
+                i += 2;
+            }
+            "--decode" if i + 1 < args.len() => {
+                decode_steps = args[i + 1].parse().expect("invalid --decode");
+                i += 2;
+            }
+            "--chunk" if i + 1 < args.len() => {
+                prefill_chunk = args[i + 1].parse().expect("invalid --chunk");
+                i += 2;
+            }
+            "--mtp-depth" if i + 1 < args.len() => {
+                mtp_depth = args[i + 1].parse().expect("invalid --mtp-depth");
+                i += 2;
+            }
+            "--vram-mb" if i + 1 < args.len() => {
+                vram_mb = args[i + 1].parse().expect("invalid --vram-mb");
+                i += 2;
+            }
+            "--ktiming" => {
+                ktiming = true;
+                i += 1;
+            }
+            "--segtime" => {
+                segtime = true;
+                i += 1;
+            }
+            "--suite" => {
+                suite = true;
+                ktiming = true;
+                i += 1;
+            }
+            "--help" | "-h" => {
+                println!("Usage: smalltide-cli bench-nemochonk-synth [options]");
+                println!("  --prefill <N>     Prompt length to prefill (default: 2048; 0 skips prefill)");
+                println!("  --decode <N>      Number of decode steps to measure (default: 64)");
+                println!("  --chunk <N>       Prefill chunk size (default: 512)");
+                println!("  --mtp-depth <0-3> MTP speculative depth (default: 0 = spec off)");
+                println!("  --vram-mb <N>     Synthetic MXFP4 expert pool VRAM in MiB (default: 4096)");
+                println!("  --ktiming         Print per-kernel GPU timing breakdown for prefill & decode");
+                println!("  --segtime         Print per-segment GPU timing breakdown for decode");
+                println!("  --suite           Run 512 + 2048 prefill + 64-step decode + ktiming in one pass");
+                return;
+            }
+            other => {
+                eprintln!("Unknown option '{other}' (pass --help for usage)");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let backend = Arc::new(GpuBackend::new_auto().expect("GPU backend required"));
+    if let Ok(info) = smalltide_core::ComputeBackend::device_info(&*backend) {
+        println!(
+            "=== SmallTide Synthetic NemoChonk-Nano Benchmark ===\nGPU: {} ({}) | VRAM: {:.1} GiB total, {:.1} GiB free",
+            info.device_name,
+            info.backend_name,
+            info.total_vram_bytes as f64 / (1u64 << 30) as f64,
+            info.free_vram_bytes as f64 / (1u64 << 30) as f64,
+        );
+    }
+
+    let max_seq = (prefill_len + decode_steps * (mtp_depth + 1) + 256).max(2048);
+    let ecfg = NemoChonkEngineConfig {
+        max_seq,
+        kv_pool_tokens: max_seq,
+        kv_elastic: false,
+        prefill_chunk: prefill_chunk.min(backend.max_prefill_chunk()).max(16),
+        num_lanes: 1,
+        dense_precision: DensePrecision::Fp8,
+        mtp_depth,
+        pager: TidePagerConfig {
+            vram_budget_mb: vram_mb,
+            ram_budget_mb: 0,
+            rescue_ring_slots: 0,
+            rescue_mode: TideRescueMode::Disabled,
+            ..TidePagerConfig::default()
+        },
+    };
+    let mut engine = NemoChonkEngine::load_synthetic(Arc::clone(&backend), ecfg)
+        .expect("NemoChonkEngine::load_synthetic");
+
+    // 1. Prefill benchmark (warmup 1 short call + optional suite 512 + measured prefill_len)
+    let mut cur_tok: u32;
+    if prefill_len > 0 {
+        let warm_ids: Vec<u32> = (0..64u32).map(|i| 10 + (i % 1000)).collect();
+        let _ = engine.prefill(&warm_ids).expect("warmup prefill");
+        engine.reset_lane(0).expect("reset lane");
+
+        if suite && prefill_len != 512 {
+            let p512: Vec<u32> = (0..512u32).map(|i| 10 + ((i * 17) % 4000)).collect();
+            let t512 = Instant::now();
+            let _ = engine.prefill(&p512).expect("suite prefill 512");
+            let s512 = t512.elapsed().as_secs_f64();
+            println!(
+                "[synth-prefill] 512 tok (chunk={}) in {:.2} ms -> {:.1} tok/s",
+                engine.prefill_chunk,
+                s512 * 1e3,
+                512.0 / s512.max(1e-6),
+            );
+            engine.reset_lane(0).expect("reset lane");
+        }
+
+        let prompt: Vec<u32> = (0..prefill_len as u32).map(|i| 10 + ((i * 17) % 4000)).collect();
+        if ktiming {
+            let _ = backend.set_kernel_timing(true);
+            let _ = backend.take_kernel_times();
+        }
+        let t0 = Instant::now();
+        let logits = engine.prefill(&prompt).expect("measured prefill");
+        let pf_s = t0.elapsed().as_secs_f64();
+        cur_tok = argmax_logits(&logits);
+        println!(
+            "[synth-prefill] {} tok (chunk={}) in {:.2} ms -> {:.1} tok/s",
+            prefill_len,
+            engine.prefill_chunk,
+            pf_s * 1e3,
+            prefill_len as f64 / pf_s.max(1e-6),
+        );
+        if ktiming {
+            let mut kt = backend.take_kernel_times();
+            let _ = backend.set_kernel_timing(false);
+            kt.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let tot: f64 = kt.iter().map(|x| x.2).sum();
+            println!("  [prefill ktiming] total GPU kernel time = {tot:.2} ms (top 15):");
+            for (nm, cnt, ms) in kt.iter().take(15) {
+                println!("    {nm:40} {cnt:5}x  {ms:7.2} ms ({:5.1}%)", 100.0 * ms / tot.max(1e-9));
+            }
+        }
+    } else {
+        let _ = engine.prefill(&[1u32, 42, 77, 128]).expect("seed prefill");
+        cur_tok = 42;
+    }
+
+    // 2. Decode warmup (4 steps so AutoGraph captures & compiles steady-state graph)
+    for _ in 0..4 {
+        if mtp_depth == 0 {
+            cur_tok = engine.decode_step_greedy_lane(0, cur_tok).expect("warmup decode");
+        } else {
+            let out = engine.speculative_step_greedy_lane(0, cur_tok).expect("warmup spec");
+            if let Some(&last) = out.last() {
+                cur_tok = last;
+            }
+        }
+    }
+
+    // 3. Measured decode steps
+    if ktiming {
+        let _ = backend.set_kernel_timing(true);
+        let _ = backend.take_kernel_times();
+    }
+    if segtime {
+        let _ = backend.set_segment_timing(true);
+        let _ = backend.take_segment_times();
+    }
+    let ag_before = backend.auto_graph_stats();
+    let t_dec = Instant::now();
+    let mut emitted = 0usize;
+    for _ in 0..decode_steps {
+        if mtp_depth == 0 {
+            cur_tok = engine.decode_step_greedy_lane(0, cur_tok).expect("decode step");
+            emitted += 1;
+        } else {
+            let out = engine.speculative_step_greedy_lane(0, cur_tok).expect("spec step");
+            emitted += out.len();
+            if let Some(&last) = out.last() {
+                cur_tok = last;
+            }
+        }
+    }
+    let dec_s = t_dec.elapsed().as_secs_f64();
+    let ag_after = backend.auto_graph_stats();
+    println!(
+        "[synth-decode]  {} steps ({} tok, mtp_depth={}) in {:.2} ms -> {:.2} tok/s ({:.2} ms/step)",
+        decode_steps,
+        emitted,
+        mtp_depth,
+        dec_s * 1e3,
+        emitted as f64 / dec_s.max(1e-6),
+        dec_s * 1e3 / decode_steps.max(1) as f64,
+    );
+    if let (Some(b), Some(a)) = (ag_before, ag_after) {
+        println!(
+            "  [autograph] replays={} kernels_replayed={} arg_updates={} eager={} graphs_built={}",
+            a.0 - b.0,
+            a.1 - b.1,
+            a.2 - b.2,
+            a.3 - b.3,
+            a.4 - b.4,
+        );
+    }
+    if segtime {
+        let mut st = backend.take_segment_times();
+        let _ = backend.set_segment_timing(false);
+        st.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let tot: f64 = st.iter().map(|x| x.2).sum();
+        println!("  [decode segtime] total = {tot:.2} ms ({:.2} ms/step):", tot / decode_steps.max(1) as f64);
+        for (nm, cnt, ms) in &st {
+            println!("    {nm:36} {cnt:5}x  {:6.3} ms/step ({:5.1}%)", ms / decode_steps.max(1) as f64, 100.0 * ms / tot.max(1e-9));
+        }
+    }
+    if ktiming {
+        let mut kt = backend.take_kernel_times();
+        let _ = backend.set_kernel_timing(false);
+        kt.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let tot: f64 = kt.iter().map(|x| x.2).sum();
+        println!("  [decode ktiming] total GPU kernel time = {tot:.2} ms ({:.2} ms/step, top 20):", tot / decode_steps.max(1) as f64);
+        for (nm, cnt, ms) in kt.iter().take(20) {
+            println!(
+                "    {nm:40} {cnt:5}x  {:6.3} ms/step ({:5.1}%)",
+                ms / decode_steps.max(1) as f64,
+                100.0 * ms / tot.max(1e-9)
+            );
+        }
+    }
 }

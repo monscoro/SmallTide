@@ -88,27 +88,35 @@ pub fn d2h_via_pinned<B: ComputeBackend>(
     Ok(())
 }
 
-/// Total VRAM bytes per physical 64-token page across all `num_attn_layers`.
+/// Total VRAM bytes per physical 64-token page across all `num_attn_layers` (FP8 E4M3 + f32 scale).
 pub fn fp8_kv_bytes_per_page(num_attn_layers: usize, n_kv_heads: usize, head_dim: usize) -> usize {
     let kv_page = FP8_KV_PAGE_POS * n_kv_heads * head_dim;
     let sc_page = FP8_KV_PAGE_POS * n_kv_heads * 4;
     num_attn_layers * 2 * (kv_page + sc_page)
 }
 
-/// Physical FP8 KV pool shared across all sequences/lanes for `num_attn_layers`.
+/// Total VRAM bytes per physical 64-token page across all `num_attn_layers` (native BF16, zero scales).
+pub fn bf16_kv_bytes_per_page(num_attn_layers: usize, n_kv_heads: usize, head_dim: usize) -> usize {
+    let kv_page = FP8_KV_PAGE_POS * n_kv_heads * head_dim * 2;
+    num_attn_layers * 2 * kv_page
+}
+
+/// Physical FP8 or native BF16 KV pool shared across all sequences/lanes for `num_attn_layers`.
 pub struct Fp8KvPool<B: ComputeBackend> {
     backend: Arc<B>,
     pub num_attn_layers: usize,
     pub n_kv_heads: usize,
     pub head_dim: usize,
     pub total_pages: usize,
-    /// Per attention layer: `k_cache [total_pages * 64, n_kv_heads, head_dim]` u8 FP8
+    /// When `true`, stores native BF16 (`2 B/elem`, zero scale buffers); when `false`, stores FP8 E4M3 + `f32` scales.
+    pub bf16_mode: bool,
+    /// Per attention layer: `k_cache [total_pages * 64, n_kv_heads, head_dim]` (`u8` FP8 or `u16` BF16)
     pub k_cache: Vec<DeviceBuf>,
-    /// Per attention layer: `k_scales [total_pages * 64, n_kv_heads]` f32
+    /// Per attention layer: `k_scales [total_pages * 64, n_kv_heads]` `f32` (empty when `bf16_mode == true`)
     pub k_scales: Vec<DeviceBuf>,
-    /// Per attention layer: `v_cache [total_pages * 64, n_kv_heads, head_dim]` u8 FP8
+    /// Per attention layer: `v_cache [total_pages * 64, n_kv_heads, head_dim]` (`u8` FP8 or `u16` BF16)
     pub v_cache: Vec<DeviceBuf>,
-    /// Per attention layer: `v_scales [total_pages * 64, n_kv_heads]` f32
+    /// Per attention layer: `v_scales [total_pages * 64, n_kv_heads]` `f32` (empty when `bf16_mode == true`)
     pub v_scales: Vec<DeviceBuf>,
     /// Min-heap of free physical page indices so allocations always pack into the lowest IDs.
     free_pages: BinaryHeap<Reverse<u32>>,
@@ -118,13 +126,32 @@ pub struct Fp8KvPool<B: ComputeBackend> {
 }
 
 impl<B: ComputeBackend> Fp8KvPool<B> {
-    /// Total VRAM bytes per physical page across all `num_attn_layers`.
+    /// Total VRAM bytes per physical page across all `num_attn_layers` (FP8 mode).
     pub fn bytes_per_page_for(num_attn_layers: usize, n_kv_heads: usize, head_dim: usize) -> usize {
         fp8_kv_bytes_per_page(num_attn_layers, n_kv_heads, head_dim)
     }
 
+    /// Total VRAM bytes per physical page across all `num_attn_layers` for the specified mode.
+    pub fn bytes_per_page_for_mode(
+        num_attn_layers: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        bf16_mode: bool,
+    ) -> usize {
+        if bf16_mode {
+            bf16_kv_bytes_per_page(num_attn_layers, n_kv_heads, head_dim)
+        } else {
+            fp8_kv_bytes_per_page(num_attn_layers, n_kv_heads, head_dim)
+        }
+    }
+
     pub fn bytes_per_page(&self) -> usize {
-        Self::bytes_per_page_for(self.num_attn_layers, self.n_kv_heads, self.head_dim)
+        Self::bytes_per_page_for_mode(
+            self.num_attn_layers,
+            self.n_kv_heads,
+            self.head_dim,
+            self.bf16_mode,
+        )
     }
 
     pub fn allocate(
@@ -134,22 +161,47 @@ impl<B: ComputeBackend> Fp8KvPool<B> {
         head_dim: usize,
         max_total_tokens: usize,
     ) -> Result<Self> {
+        Self::allocate_with_mode(
+            backend,
+            num_attn_layers,
+            n_kv_heads,
+            head_dim,
+            max_total_tokens,
+            false,
+        )
+    }
+
+    pub fn allocate_with_mode(
+        backend: Arc<B>,
+        num_attn_layers: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_total_tokens: usize,
+        bf16_mode: bool,
+    ) -> Result<Self> {
         let total_pages = max_total_tokens.div_ceil(FP8_KV_PAGE_POS).max(16);
         let total_slots = total_pages * FP8_KV_PAGE_POS;
-        let kv_bytes = total_slots * n_kv_heads * head_dim; // 1 B per FP8 elem
-        let sc_bytes = total_slots * n_kv_heads * 4; // 4 B per f32 scale
+        let elem_bytes = if bf16_mode { 2 } else { 1 };
+        let kv_bytes = total_slots * n_kv_heads * head_dim * elem_bytes;
+        let sc_bytes = if bf16_mode {
+            0
+        } else {
+            total_slots * n_kv_heads * 4
+        };
 
         let mut k_cache = Vec::with_capacity(num_attn_layers);
-        let mut k_scales = Vec::with_capacity(num_attn_layers);
+        let mut k_scales = Vec::with_capacity(if bf16_mode { 0 } else { num_attn_layers });
         let mut v_cache = Vec::with_capacity(num_attn_layers);
-        let mut v_scales = Vec::with_capacity(num_attn_layers);
+        let mut v_scales = Vec::with_capacity(if bf16_mode { 0 } else { num_attn_layers });
         let mut vram_bytes = 0usize;
 
         for _ in 0..num_attn_layers {
             k_cache.push(backend.alloc_device(kv_bytes)?);
-            k_scales.push(backend.alloc_device(sc_bytes)?);
             v_cache.push(backend.alloc_device(kv_bytes)?);
-            v_scales.push(backend.alloc_device(sc_bytes)?);
+            if !bf16_mode {
+                k_scales.push(backend.alloc_device(sc_bytes)?);
+                v_scales.push(backend.alloc_device(sc_bytes)?);
+            }
             vram_bytes += 2 * (kv_bytes + sc_bytes);
         }
 
@@ -161,6 +213,7 @@ impl<B: ComputeBackend> Fp8KvPool<B> {
             n_kv_heads,
             head_dim,
             total_pages,
+            bf16_mode,
             k_cache,
             k_scales,
             v_cache,
@@ -215,30 +268,37 @@ impl<B: ComputeBackend> Fp8KvPool<B> {
             return Ok(());
         }
         let copy_pages = live_pages_bound.min(old_pages).min(new_total_pages);
-        let page_kv_bytes = FP8_KV_PAGE_POS * self.n_kv_heads * self.head_dim;
-        let page_sc_bytes = FP8_KV_PAGE_POS * self.n_kv_heads * 4;
+        let elem_bytes = if self.bf16_mode { 2 } else { 1 };
+        let page_kv_bytes = FP8_KV_PAGE_POS * self.n_kv_heads * self.head_dim * elem_bytes;
+        let page_sc_bytes = if self.bf16_mode {
+            0
+        } else {
+            FP8_KV_PAGE_POS * self.n_kv_heads * 4
+        };
         let copy_kv_bytes = copy_pages * page_kv_bytes;
         let copy_sc_bytes = copy_pages * page_sc_bytes;
 
         let mut saved_k: Vec<Vec<u8>> = Vec::with_capacity(self.num_attn_layers);
-        let mut saved_ks: Vec<Vec<u8>> = Vec::with_capacity(self.num_attn_layers);
+        let mut saved_ks: Vec<Vec<u8>> = Vec::with_capacity(if self.bf16_mode { 0 } else { self.num_attn_layers });
         let mut saved_v: Vec<Vec<u8>> = Vec::with_capacity(self.num_attn_layers);
-        let mut saved_vs: Vec<Vec<u8>> = Vec::with_capacity(self.num_attn_layers);
+        let mut saved_vs: Vec<Vec<u8>> = Vec::with_capacity(if self.bf16_mode { 0 } else { self.num_attn_layers });
         if copy_pages > 0 {
             self.backend.sync_stream(stream)?;
             for l in 0..self.num_attn_layers {
                 let mut bk = vec![0u8; copy_kv_bytes];
-                let mut bks = vec![0u8; copy_sc_bytes];
                 let mut bv = vec![0u8; copy_kv_bytes];
-                let mut bvs = vec![0u8; copy_sc_bytes];
                 self.backend.memcpy_d2h_sync(&mut bk, self.k_cache[l].slice(0, copy_kv_bytes), 0, stream)?;
-                self.backend.memcpy_d2h_sync(&mut bks, self.k_scales[l].slice(0, copy_sc_bytes), 0, stream)?;
                 self.backend.memcpy_d2h_sync(&mut bv, self.v_cache[l].slice(0, copy_kv_bytes), 0, stream)?;
-                self.backend.memcpy_d2h_sync(&mut bvs, self.v_scales[l].slice(0, copy_sc_bytes), 0, stream)?;
                 saved_k.push(bk);
-                saved_ks.push(bks);
                 saved_v.push(bv);
-                saved_vs.push(bvs);
+                if !self.bf16_mode {
+                    let mut bks = vec![0u8; copy_sc_bytes];
+                    let mut bvs = vec![0u8; copy_sc_bytes];
+                    self.backend.memcpy_d2h_sync(&mut bks, self.k_scales[l].slice(0, copy_sc_bytes), 0, stream)?;
+                    self.backend.memcpy_d2h_sync(&mut bvs, self.v_scales[l].slice(0, copy_sc_bytes), 0, stream)?;
+                    saved_ks.push(bks);
+                    saved_vs.push(bvs);
+                }
             }
         }
 
@@ -261,9 +321,11 @@ impl<B: ComputeBackend> Fp8KvPool<B> {
         let mut vram_bytes = 0usize;
         for _ in 0..self.num_attn_layers {
             self.k_cache.push(self.backend.alloc_device(new_kv_bytes)?);
-            self.k_scales.push(self.backend.alloc_device(new_sc_bytes)?);
             self.v_cache.push(self.backend.alloc_device(new_kv_bytes)?);
-            self.v_scales.push(self.backend.alloc_device(new_sc_bytes)?);
+            if !self.bf16_mode {
+                self.k_scales.push(self.backend.alloc_device(new_sc_bytes)?);
+                self.v_scales.push(self.backend.alloc_device(new_sc_bytes)?);
+            }
             vram_bytes += 2 * (new_kv_bytes + new_sc_bytes);
         }
 
@@ -273,9 +335,11 @@ impl<B: ComputeBackend> Fp8KvPool<B> {
             let copy_res: Result<()> = (|| {
                 for l in 0..self.num_attn_layers {
                     h2d_via_pinned(&*self.backend, self.k_cache[l], 0, &saved_k[l], stage, stream)?;
-                    h2d_via_pinned(&*self.backend, self.k_scales[l], 0, &saved_ks[l], stage, stream)?;
                     h2d_via_pinned(&*self.backend, self.v_cache[l], 0, &saved_v[l], stage, stream)?;
-                    h2d_via_pinned(&*self.backend, self.v_scales[l], 0, &saved_vs[l], stage, stream)?;
+                    if !self.bf16_mode {
+                        h2d_via_pinned(&*self.backend, self.k_scales[l], 0, &saved_ks[l], stage, stream)?;
+                        h2d_via_pinned(&*self.backend, self.v_scales[l], 0, &saved_vs[l], stage, stream)?;
+                    }
                 }
                 Ok(())
             })();
@@ -335,8 +399,13 @@ impl<B: ComputeBackend> Fp8KvPool<B> {
         pinned: PinnedBuf,
         stream: Stream,
     ) -> Result<Fp8KvPagesSnapshot> {
-        let page_kv_bytes = FP8_KV_PAGE_POS * self.n_kv_heads * self.head_dim;
-        let page_sc_bytes = FP8_KV_PAGE_POS * self.n_kv_heads * 4;
+        let elem_bytes = if self.bf16_mode { 2 } else { 1 };
+        let page_kv_bytes = FP8_KV_PAGE_POS * self.n_kv_heads * self.head_dim * elem_bytes;
+        let page_sc_bytes = if self.bf16_mode {
+            0
+        } else {
+            FP8_KV_PAGE_POS * self.n_kv_heads * 4
+        };
         let per_page_bytes = 2 * (page_kv_bytes + page_sc_bytes);
         let total_bytes = self.num_attn_layers * pages.len() * per_page_bytes;
         let mut data = vec![0u8; total_bytes];
@@ -366,14 +435,16 @@ impl<B: ComputeBackend> Fp8KvPool<B> {
                         page_kv_bytes,
                         stream,
                     )?;
-                    self.backend.memcpy_d2h_async(
-                        pinned,
-                        base + page_kv_bytes,
-                        self.k_scales[l],
-                        phys * page_sc_bytes,
-                        page_sc_bytes,
-                        stream,
-                    )?;
+                    if page_sc_bytes > 0 {
+                        self.backend.memcpy_d2h_async(
+                            pinned,
+                            base + page_kv_bytes,
+                            self.k_scales[l],
+                            phys * page_sc_bytes,
+                            page_sc_bytes,
+                            stream,
+                        )?;
+                    }
                     self.backend.memcpy_d2h_async(
                         pinned,
                         base + page_kv_bytes + page_sc_bytes,
@@ -382,14 +453,16 @@ impl<B: ComputeBackend> Fp8KvPool<B> {
                         page_kv_bytes,
                         stream,
                     )?;
-                    self.backend.memcpy_d2h_async(
-                        pinned,
-                        base + 2 * page_kv_bytes + page_sc_bytes,
-                        self.v_scales[l],
-                        phys * page_sc_bytes,
-                        page_sc_bytes,
-                        stream,
-                    )?;
+                    if page_sc_bytes > 0 {
+                        self.backend.memcpy_d2h_async(
+                            pinned,
+                            base + 2 * page_kv_bytes + page_sc_bytes,
+                            self.v_scales[l],
+                            phys * page_sc_bytes,
+                            page_sc_bytes,
+                            stream,
+                        )?;
+                    }
                 }
                 self.backend.sync_stream(stream)?;
                 let nbytes = take * per_page_bytes;
@@ -432,6 +505,17 @@ impl<B: ComputeBackend> Fp8KvPool<B> {
         }
         let page_kv_bytes = snap.page_kv_bytes;
         let page_sc_bytes = snap.page_sc_bytes;
+        let expected_sc = if self.bf16_mode {
+            0
+        } else {
+            FP8_KV_PAGE_POS * self.n_kv_heads * 4
+        };
+        if page_sc_bytes != expected_sc {
+            return Err(SmallTideError::InvalidModel(format!(
+                "KV snapshot mode mismatch: page_sc_bytes {} != expected {}",
+                page_sc_bytes, expected_sc
+            )));
+        }
         let per_page_bytes = 2 * (page_kv_bytes + page_sc_bytes);
         let max_pages_per_batch = (pinned.size_bytes / per_page_bytes).max(1);
         let mut cursor = 0usize;
@@ -455,14 +539,16 @@ impl<B: ComputeBackend> Fp8KvPool<B> {
                         page_kv_bytes,
                         stream,
                     )?;
-                    self.backend.memcpy_h2d_async(
-                        self.k_scales[l],
-                        phys * page_sc_bytes,
-                        pinned,
-                        base + page_kv_bytes,
-                        page_sc_bytes,
-                        stream,
-                    )?;
+                    if page_sc_bytes > 0 {
+                        self.backend.memcpy_h2d_async(
+                            self.k_scales[l],
+                            phys * page_sc_bytes,
+                            pinned,
+                            base + page_kv_bytes,
+                            page_sc_bytes,
+                            stream,
+                        )?;
+                    }
                     self.backend.memcpy_h2d_async(
                         self.v_cache[l],
                         phys * page_kv_bytes,
@@ -471,14 +557,16 @@ impl<B: ComputeBackend> Fp8KvPool<B> {
                         page_kv_bytes,
                         stream,
                     )?;
-                    self.backend.memcpy_h2d_async(
-                        self.v_scales[l],
-                        phys * page_sc_bytes,
-                        pinned,
-                        base + 2 * page_kv_bytes + page_sc_bytes,
-                        page_sc_bytes,
-                        stream,
-                    )?;
+                    if page_sc_bytes > 0 {
+                        self.backend.memcpy_h2d_async(
+                            self.v_scales[l],
+                            phys * page_sc_bytes,
+                            pinned,
+                            base + 2 * page_kv_bytes + page_sc_bytes,
+                            page_sc_bytes,
+                            stream,
+                        )?;
+                    }
                 }
                 self.backend.sync_stream(stream)?;
                 cursor += nbytes;
@@ -525,6 +613,11 @@ mod tests {
         let nano_bpp = fp8_kv_bytes_per_page(8, 1, 256);
         assert_eq!(nano_bpp, 266_240);
         assert_eq!(16_384 * nano_bpp, 4_362_076_160);
+
+        // NemoChonk DSA Strict BF16: 8 layers, 1 KV head, 256 head_dim, 2 B/elem, zero scales -> 524,288 B/page (1,024 B/tok/layer)
+        let nano_bf16_bpp = bf16_kv_bytes_per_page(8, 1, 256);
+        assert_eq!(nano_bf16_bpp, 524_288);
+        assert_eq!(nano_bf16_bpp / 64 / 8, 1_024);
     }
 
     #[test]

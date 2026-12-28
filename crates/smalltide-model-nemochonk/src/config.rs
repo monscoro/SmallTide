@@ -234,6 +234,67 @@ pub struct NemoChonkConfig {
 }
 
 impl NemoChonkConfig {
+    /// Built-in exact architecture config for Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)
+    /// used by zero-file synthetic benchmarking on low-DRAM machines.
+    pub fn nemochonk_nano_default() -> Self {
+        const NANO_PARAMS_JSON: &str = r#"{
+            "dim": 3072,
+            "n_layers": 72,
+            "head_dim": 256,
+            "hidden_dim": 12288,
+            "n_heads": 16,
+            "n_kv_heads": 1,
+            "norm_eps": 1e-05,
+            "vocab_size": 262144,
+            "max_position_embeddings": 1048576,
+            "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "dsa": {
+                "topk": 2048,
+                "n_heads": 4,
+                "head_dim": 128,
+                "norm_eps": 1e-06,
+                "sharing": "off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off"
+            },
+            "moe": {
+                "num_experts": 512,
+                "num_experts_per_tok": 10,
+                "routed_scale": 3.16,
+                "expert_hidden_dim": 4096,
+                "expert_latent_dim": 768,
+                "shortcut_moe_pos1": true,
+                "router_bias_space": "score"
+            },
+            "gdp": {
+                "n_qk_heads": 24,
+                "n_v_heads": 24,
+                "qk_head_dim": 128,
+                "v_head_dim": 64,
+                "conv_kernel_size": 4,
+                "num_householder": 3
+            },
+            "residual": {
+                "wide_residual": {
+                    "num_residuals": 3,
+                    "retention": { "max_forget": 0.1 }
+                }
+            },
+            "mtp": {
+                "n_layers": 1,
+                "depth": 3,
+                "is_moe": true,
+                "shortcut_moe": true,
+                "dsa": {
+                    "topk": 2048,
+                    "n_heads": 4,
+                    "head_dim": 128,
+                    "norm_eps": 1e-06
+                }
+            }
+        }"#;
+        Self::from_params_json_str(NANO_PARAMS_JSON).expect("built-in NemoChonk-Nano params.json valid")
+    }
+
     pub fn from_model_dir(dir: &Path) -> Result<Self> {
         let params_path = dir.join("params.json");
         if !params_path.exists() {

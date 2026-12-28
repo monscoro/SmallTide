@@ -2383,9 +2383,9 @@ extern "C" __global__ void smalltide_gemm_fp8_rows_wmma_small(
     store_mma_tile_scaled(y, row_scale, m_rows, n_rows, 0u, n0, g, tid, c0);
 }
 
-// High-occupancy N=8 FP8 WMMA kernel for small decode/verify batches (`m_rows <= 8`, `k_cols % 64 == 0`).
+// High-occupancy N=8 FP8 WMMA kernel for small decode/verify batches (`m_rows <= 16`, `k_cols % 64 == 0`).
 // Doubles grid parallelism on 188-SM Blackwell (eliminating wave quantization on N=3072/4096) with
-// 2-ahead __ldg weight prefetch, half the register pressure, and 2 KB shared reduction.
+// 2-ahead __ldg weight prefetch, half the register pressure, and 4 KB shared reduction.
 extern "C" __global__ __launch_bounds__(256, 4) void smalltide_gemm_fp8_rows_wmma_n8(
     float* __restrict__ y, const float* __restrict__ x, const uint8_t* __restrict__ w_fp8,
     const float* __restrict__ row_scale, uint32_t m_rows, uint32_t n_rows, uint32_t k_cols
@@ -2396,7 +2396,9 @@ extern "C" __global__ __launch_bounds__(256, 4) void smalltide_gemm_fp8_rows_wmm
     uint32_t n0 = blockIdx.x * 8u;
     if (n0 >= n_rows) return;
     bool oka = g < m_rows;
+    bool okb = (g + 8u) < m_rows;
     const float* xr0 = x + static_cast<size_t>(oka ? g : 0u) * k_cols;
+    const float* xr1 = x + static_cast<size_t>(okb ? (g + 8u) : 0u) * k_cols;
     uint32_t n0l = n0 + g;
     bool b0l = n0l < n_rows;
     const uint8_t* w0l = w_fp8 + static_cast<size_t>(b0l ? n0l : 0u) * k_cols;
@@ -2409,47 +2411,86 @@ extern "C" __global__ __launch_bounds__(256, 4) void smalltide_gemm_fp8_rows_wmm
         uint4 w0 = b0l ? __ldg(reinterpret_cast<const uint4*>(w0l + k0 + tid * 16u)) : zero4;
         uint32_t k1 = k0 + k_step;
         uint4 w1 = (b0l && k1 < k_cols) ? __ldg(reinterpret_cast<const uint4*>(w0l + k1 + tid * 16u)) : zero4;
-        for (uint32_t k = k0; k < k_cols; k += k_step) {
-            uint32_t k2 = k + 2u * k_step;
-            uint4 w2 = (b0l && k2 < k_cols) ? __ldg(reinterpret_cast<const uint4*>(w0l + k2 + tid * 16u)) : zero4;
-            const float4* xp = reinterpret_cast<const float4*>(xr0 + k + tid * 16u);
-            float4 x0 = oka ? __ldg(xp + 0) : make_float4(0, 0, 0, 0);
-            float4 x1 = oka ? __ldg(xp + 1) : make_float4(0, 0, 0, 0);
-            float4 x2 = oka ? __ldg(xp + 2) : make_float4(0, 0, 0, 0);
-            float4 x3 = oka ? __ldg(xp + 3) : make_float4(0, 0, 0, 0);
-            st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x0.x, x0.y), 0u, pack_f16x2_rn(x0.z, x0.w), 0u,
-                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.x & 0xFFFFu)),
-                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.x >> 16)), d0, d1, d2, d3);
-            st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x1.x, x1.y), 0u, pack_f16x2_rn(x1.z, x1.w), 0u,
-                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.y & 0xFFFFu)),
-                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.y >> 16)), d0, d1, d2, d3);
-            st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x2.x, x2.y), 0u, pack_f16x2_rn(x2.z, x2.w), 0u,
-                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.z & 0xFFFFu)),
-                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.z >> 16)), d0, d1, d2, d3);
-            st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x3.x, x3.y), 0u, pack_f16x2_rn(x3.z, x3.w), 0u,
-                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.w & 0xFFFFu)),
-                decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.w >> 16)), d0, d1, d2, d3);
-            w0 = w1;
-            w1 = w2;
+        if (m_rows <= 8u) {
+            for (uint32_t k = k0; k < k_cols; k += k_step) {
+                uint32_t k2 = k + 2u * k_step;
+                uint4 w2 = (b0l && k2 < k_cols) ? __ldg(reinterpret_cast<const uint4*>(w0l + k2 + tid * 16u)) : zero4;
+                const float4* xp = reinterpret_cast<const float4*>(xr0 + k + tid * 16u);
+                float4 x0 = oka ? __ldg(xp + 0) : make_float4(0, 0, 0, 0);
+                float4 x1 = oka ? __ldg(xp + 1) : make_float4(0, 0, 0, 0);
+                float4 x2 = oka ? __ldg(xp + 2) : make_float4(0, 0, 0, 0);
+                float4 x3 = oka ? __ldg(xp + 3) : make_float4(0, 0, 0, 0);
+                st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x0.x, x0.y), 0u, pack_f16x2_rn(x0.z, x0.w), 0u,
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.x & 0xFFFFu)),
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.x >> 16)), d0, d1, d2, d3);
+                st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x1.x, x1.y), 0u, pack_f16x2_rn(x1.z, x1.w), 0u,
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.y & 0xFFFFu)),
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.y >> 16)), d0, d1, d2, d3);
+                st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x2.x, x2.y), 0u, pack_f16x2_rn(x2.z, x2.w), 0u,
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.z & 0xFFFFu)),
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.z >> 16)), d0, d1, d2, d3);
+                st_mma_m16n8k16_f16(d0, d1, d2, d3, pack_f16x2_rn(x3.x, x3.y), 0u, pack_f16x2_rn(x3.z, x3.w), 0u,
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.w & 0xFFFFu)),
+                    decode_fp8x2_half2_bits(static_cast<uint16_t>(w0.w >> 16)), d0, d1, d2, d3);
+                w0 = w1;
+                w1 = w2;
+            }
+        } else {
+            for (uint32_t k = k0; k < k_cols; k += k_step) {
+                uint32_t k2 = k + 2u * k_step;
+                uint4 w2 = (b0l && k2 < k_cols) ? __ldg(reinterpret_cast<const uint4*>(w0l + k2 + tid * 16u)) : zero4;
+                const float4* xp0 = reinterpret_cast<const float4*>(xr0 + k + tid * 16u);
+                const float4* xp1 = reinterpret_cast<const float4*>(xr1 + k + tid * 16u);
+                uint32_t ww[4] = {w0.x, w0.y, w0.z, w0.w};
+                #pragma unroll
+                for (uint32_t s = 0u; s < 4u; ++s) {
+                    float4 xa = oka ? __ldg(xp0 + s) : make_float4(0, 0, 0, 0);
+                    float4 xb = okb ? __ldg(xp1 + s) : make_float4(0, 0, 0, 0);
+                    st_mma_m16n8k16_f16(d0, d1, d2, d3,
+                        pack_f16x2_rn(xa.x, xa.y), pack_f16x2_rn(xb.x, xb.y),
+                        pack_f16x2_rn(xa.z, xa.w), pack_f16x2_rn(xb.z, xb.w),
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(ww[s] & 0xFFFFu)),
+                        decode_fp8x2_half2_bits(static_cast<uint16_t>(ww[s] >> 16)), d0, d1, d2, d3);
+                }
+                w0 = w1;
+                w1 = w2;
+            }
         }
     }
     if (kw > 1u) {
-        __shared__ float2 s_red[8][32];
-        if (warp > 0u) s_red[warp][l] = make_float2(d0, d1);
-        __syncthreads();
-        if (warp != 0u) return;
-        for (uint32_t w = 1u; w < kw; ++w) {
-            float2 r = s_red[w][l];
-            d0 += r.x;
-            d1 += r.y;
+        __shared__ float4 s_red[8][32];
+        if (m_rows <= 8u) {
+            if (warp > 0u) s_red[warp][l] = make_float4(d0, d1, 0.0f, 0.0f);
+            __syncthreads();
+            if (warp != 0u) return;
+            for (uint32_t w = 1u; w < kw; ++w) {
+                float4 r = s_red[w][l];
+                d0 += r.x;
+                d1 += r.y;
+            }
+        } else {
+            if (warp > 0u) s_red[warp][l] = make_float4(d0, d1, d2, d3);
+            __syncthreads();
+            if (warp != 0u) return;
+            for (uint32_t w = 1u; w < kw; ++w) {
+                float4 r = s_red[w][l];
+                d0 += r.x; d1 += r.y; d2 += r.z; d3 += r.w;
+            }
         }
     }
-    if (g < m_rows) {
-        uint32_t c0 = n0 + tid * 2u;
-        uint32_t c1 = c0 + 1u;
+    uint32_t c0 = n0 + tid * 2u;
+    uint32_t c1 = c0 + 1u;
+    float sc0 = (c0 < n_rows && row_scale) ? __ldg(row_scale + c0) : 1.0f;
+    float sc1 = (c1 < n_rows && row_scale) ? __ldg(row_scale + c1) : 1.0f;
+    if (oka) {
         float* yr = y + static_cast<size_t>(g) * n_rows;
-        if (c0 < n_rows) yr[c0] = d0 * (row_scale ? __ldg(row_scale + c0) : 1.0f);
-        if (c1 < n_rows) yr[c1] = d1 * (row_scale ? __ldg(row_scale + c1) : 1.0f);
+        if (c0 < n_rows) yr[c0] = d0 * sc0;
+        if (c1 < n_rows) yr[c1] = d1 * sc1;
+    }
+    if (okb) {
+        float* yr = y + static_cast<size_t>(g + 8u) * n_rows;
+        if (c0 < n_rows) yr[c0] = d2 * sc0;
+        if (c1 < n_rows) yr[c1] = d3 * sc1;
     }
 }
 

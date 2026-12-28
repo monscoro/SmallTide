@@ -23,6 +23,7 @@ const KERNEL_FILES: &[&str] = &[
     "kernels/stream_ops.cuh",
     "kernels/attn_staged_ops.cuh",
     "kernels/gemm_staged_ops.cuh",
+    "kernels/gemm_tma_ops.cuh",
     "kernels/drafter_ops.cuh",
     "kernels/vision_ops.cuh",
     "kernels/exl3_ops.cuh",

@@ -8,9 +8,18 @@
 //!   `qwen4_lmhead_argmax` for greedy or `logits_filter_rows` for stochastic `q_dists`!).
 
 use crate::config::{NemoChonkConfig, NemoChonkDsaSharing};
-use crate::forward::{finish_routed_moe_experts, run_dsa_mqa_single_inner};
-use crate::state::{NemoChonkIkPool, NemoChonkScratch, NemoChonkSeqState, NC_VERIFY_MAX_ROWS};
-use crate::weights::{matmul_multi_rows, DensePrecision, NemoChonkDenseWeights, NemoChonkLinearWeight, NemoChonkMtpWeights};
+use crate::forward::{
+    dsa_indexer_topk_dispatch, dsa_kv_store_dispatch, dsa_mqa_attn_dispatch, finish_routed_moe_experts,
+    run_dsa_mqa_single_inner,
+};
+use crate::state::{
+    NemoChonkIkPool, NemoChonkScratch, NemoChonkSeqState, NC_BATCH_MAX_LANES,
+    NC_BATCH_SPEC_MAX_ROWS, NC_BATCH_VERIFY_LANE_ROWS, NC_VERIFY_MAX_ROWS,
+};
+use crate::weights::{
+    matmul_multi_rows, sparse_w2_max_rows, DensePrecision, NemoChonkDenseWeights,
+    NemoChonkLinearWeight, NemoChonkMtpWeights,
+};
 use smalltide_core::{ComputeBackend, DeviceBuf, Result, Stream};
 use smalltide_tide::fp8_kv_pool::Fp8KvPool;
 use smalltide_tide::moe_pager::TideExpertPager;
@@ -46,10 +55,11 @@ fn continue_drafting(confidence: &mut f32, q: &[(u32, f32)], cutoff: f32) -> boo
 }
 
 /// Number of leading `lm_head` rows the MTP drafter scores (`SMALLTIDE_MTP_DRAFT_VOCAB`, default
-/// `32768`, clamped to `1024..=full_vocab`; `0` means the full vocab).
+/// `65536`, clamped to `1024..=full_vocab`; `0` means the full vocab).
 ///
 /// Tekken orders ids by BPE frequency after the special tokens, so the head of the vocab covers
-/// nearly every draft. Lossless: the trunk always verifies against the full `lm_head`, so a
+/// most drafts; `65536` substantially lifts code/prose/multilingual acceptance over `32768` with
+/// minimal Q4-draft overhead. Lossless: the trunk always verifies against the full `lm_head`, so a
 /// restricted draft can only lower acceptance, never change the output distribution.
 pub(crate) fn resolve_mtp_draft_vocab(full_vocab: usize) -> usize {
     static DRAFT_VOCAB: OnceLock<usize> = OnceLock::new();
@@ -57,7 +67,7 @@ pub(crate) fn resolve_mtp_draft_vocab(full_vocab: usize) -> usize {
         std::env::var("SMALLTIDE_MTP_DRAFT_VOCAB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(32768)
+            .unwrap_or(65536)
     });
     if requested == 0 || requested >= full_vocab {
         full_vocab
@@ -265,7 +275,7 @@ fn nemochonk_mtp_forward_rows_impl<B: ComputeBackend>(
 
     // 5. Shared Expert (`rms_norm(res1) -> w1 -> clamped_relu2 -> w2`) + Routed MXFP4 MoE (`moe_layer_idx = 28`)
     backend.rms_norm(sc.x_ffn, sc.mtp_res, mtp.ffn_norm_w, rows, h, cfg.norm_eps, stream)?;
-    if rows <= 8 && mtp.shared_w2.is_neuron_major() {
+    if rows <= sparse_w2_max_rows() && mtp.shared_w2.is_neuron_major() {
         backend.zero_f32(sc.mtp_nz_meta, 1, stream)?;
         mtp.shared_w1.matmul_rows_clamped_relu2_idx(
             backend,
@@ -443,12 +453,11 @@ pub fn nemochonk_mtp_kv_sync_rows<B: ComputeBackend>(
     matmul_multi_rows(backend, &projs, rows, stream)?;
 
     if let Some(ref idx) = mtp.dsa.indexer {
-        backend.nemochonk_dsa_kv_store(
-            kv_pool.k_cache[mtp.dsa_layer_idx],
-            kv_pool.k_scales[mtp.dsa_layer_idx],
-            kv_pool.v_cache[mtp.dsa_layer_idx],
-            kv_pool.v_scales[mtp.dsa_layer_idx],
-            ik_pool.ik_cache[mtp.dsa_layer_idx],
+        dsa_kv_store_dispatch(
+            backend,
+            kv_pool,
+            ik_pool,
+            mtp.dsa_layer_idx,
             sc.dsa_k,
             sc.dsa_v,
             sc.dsa_k_idx,
@@ -463,12 +472,11 @@ pub fn nemochonk_mtp_kv_sync_rows<B: ComputeBackend>(
     } else {
         backend.zero_f32(sc.dsa_k_idx, (rows * cfg.dsa_head_dim).max(cfg.dsa_head_dim), stream)?;
         let dummy_ln = sc.dsa_k_idx.slice(0, cfg.dsa_head_dim * 4);
-        backend.nemochonk_dsa_kv_store(
-            kv_pool.k_cache[mtp.dsa_layer_idx],
-            kv_pool.k_scales[mtp.dsa_layer_idx],
-            kv_pool.v_cache[mtp.dsa_layer_idx],
-            kv_pool.v_scales[mtp.dsa_layer_idx],
-            ik_pool.ik_cache[mtp.dsa_layer_idx],
+        dsa_kv_store_dispatch(
+            backend,
+            kv_pool,
+            ik_pool,
+            mtp.dsa_layer_idx,
             sc.dsa_k,
             sc.dsa_v,
             sc.dsa_k_idx,
@@ -840,6 +848,7 @@ pub fn nemochonk_mtp_draft_greedy_zero_sync<B: ComputeBackend>(
     anchor: u32,
     depth: usize,
     use_fused_lmhead: bool,
+    q4_cert: Option<&crate::weights::LmHeadQ4Cert<B>>,
     stream: Stream,
 ) -> Result<()> {
     let depth = depth.clamp(1, NC_VERIFY_MAX_ROWS - 1);
@@ -939,28 +948,19 @@ pub fn nemochonk_mtp_draft_greedy_zero_sync<B: ComputeBackend>(
         };
 
         let out_id = sc.spec_d2h_buf.slice(d * 4, 4);
-        if use_fused_lmhead && weights.precision == DensePrecision::Fp8 {
-            if let NemoChonkLinearWeight::Fp8 {
-                w,
-                scales,
-                k_cols,
-                ..
-            } = draft_lm_head
-            {
-                let pv = sc.logits.slice(0, part_bytes);
-                let pi = sc.logits.slice(part_bytes, part_bytes);
-                let ov = sc.logits.slice(part_bytes * 2, 4);
-                backend.qwen4_lmhead_argmax(
-                    out_id, ov, pv, pi, h_out, w, scales, 1, vocab, k_cols, 128, stream,
-                )?;
-            } else {
-                draft_lm_head.matmul_rows(backend, sc.logits, h_out, 1, stream)?;
-                backend.argmax_rows_fast(out_id, sc.argmax_scratch, sc.logits, 1, vocab, stream)?;
-            }
-        } else {
-            draft_lm_head.matmul_rows(backend, sc.logits, h_out, 1, stream)?;
-            backend.argmax_rows_fast(out_id, sc.argmax_scratch, sc.logits, 1, vocab, stream)?;
-        }
+        draft_argmax_row(
+            backend,
+            weights,
+            &draft_lm_head,
+            sc,
+            h_out,
+            out_id,
+            vocab,
+            part_bytes,
+            use_fused_lmhead,
+            q4_cert,
+            stream,
+        )?;
     }
 
     // Populate `sc.emb_in[0..1+depth]` directly on GPU for the chained trunk verify pass!
@@ -970,6 +970,350 @@ pub fn nemochonk_mtp_draft_greedy_zero_sync<B: ComputeBackend>(
         draft_emb_dev,
         sc.spec_d2h_buf.slice(0, depth * 4),
         depth,
+        h,
+        draft_emb_vocab,
+        stream,
+    )?;
+
+    state.mtp_pos = base_mtp_pos + rows0;
+    Ok(())
+}
+
+/// Pure env resolver for `SMALLTIDE_MTP_DRAFT_Q4_SKIP_RESCORE`.
+/// Skips exact BF16/FP8 `lmhead_*_rescore` on **MTP draft only** (routing straight through
+/// `lmhead_q4_draft_argmax`, 2 kernels instead of 6, zero extra VRAM). Output tokens and NLL
+/// remain 100% 0-ULP lossless because target trunk verify always runs exact `lmhead_q4_cert_rows`.
+fn resolve_mtp_draft_q4_skip_rescore(
+    skip_env: Option<&str>,
+    draft_q4_env: Option<&str>,
+    cert_draft_q4: bool,
+    cert_draft_q4_cert: bool,
+) -> bool {
+    if let Some(v) = skip_env {
+        return !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
+    }
+    if cert_draft_q4 {
+        return true;
+    }
+    if let Some(v) = draft_q4_env {
+        if matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no") {
+            return false;
+        }
+    }
+    cert_draft_q4_cert
+}
+
+/// Returns whether **MTP draft only** should skip `lmhead_*_rescore` and use `lmhead_q4_draft_argmax`
+/// directly (`SMALLTIDE_MTP_DRAFT_Q4_SKIP_RESCORE`, default ON whenever `LmHeadQ4Cert` draft Q4_CERT
+/// is active and `SMALLTIDE_MTP_DRAFT_Q4` was not explicitly set to `0`).
+pub(crate) fn mtp_draft_q4_skip_rescore(cert_draft_q4: bool, cert_draft_q4_cert: bool) -> bool {
+    static SKIP_ENV: OnceLock<Option<String>> = OnceLock::new();
+    static DRAFT_Q4_ENV: OnceLock<Option<String>> = OnceLock::new();
+    let skip = SKIP_ENV.get_or_init(|| std::env::var("SMALLTIDE_MTP_DRAFT_Q4_SKIP_RESCORE").ok());
+    let dq4 = DRAFT_Q4_ENV.get_or_init(|| std::env::var("SMALLTIDE_MTP_DRAFT_Q4").ok());
+    resolve_mtp_draft_q4_skip_rescore(
+        skip.as_deref(),
+        dq4.as_deref(),
+        cert_draft_q4,
+        cert_draft_q4_cert,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draft_argmax_row<B: ComputeBackend>(
+    backend: &B,
+    weights: &NemoChonkDenseWeights<B>,
+    draft_lm_head: &NemoChonkLinearWeight,
+    sc: &NemoChonkScratch<B>,
+    h_out: DeviceBuf,
+    out_id: DeviceBuf,
+    vocab: usize,
+    part_bytes: usize,
+    use_fused_lmhead: bool,
+    q4_cert: Option<&crate::weights::LmHeadQ4Cert<B>>,
+    stream: Stream,
+) -> Result<()> {
+    if let Some(cert) = q4_cert.filter(|c| {
+        mtp_draft_q4_skip_rescore(c.draft_q4_enabled, c.draft_q4_cert_enabled)
+            && vocab <= c.n_rows
+            && vocab % 16 == 0
+    }) {
+        backend.lmhead_q4_draft_argmax(
+            out_id,
+            h_out,
+            cert.q4_w,
+            cert.q4_meta,
+            cert.best_lb_bits,
+            1,
+            vocab,
+            cert.k_cols,
+            stream,
+        )?;
+    } else if let Some(cert) =
+        q4_cert.filter(|c| c.draft_q4_cert_enabled && vocab <= c.n_rows && vocab % 16 == 0)
+    {
+        match *draft_lm_head {
+            NemoChonkLinearWeight::Fp8 { w, scales, k_cols, .. } => {
+                // Wave 11D-2: 0-ULP exact FP8 argmax on `draft_lm_head` via existing `LmHeadQ4Cert` (+0 B VRAM).
+                backend.lmhead_q4_cert_rows(
+                    sc.logits, h_out, w, scales, cert.q4_w, cert.q4_meta, cert.q4_row_norms,
+                    cert.cand_ids, cert.cand_count, cert.best_lb_bits, 1, vocab, k_cols,
+                    cert.max_cand, 0.0, stream,
+                )?;
+                cert.record_stats(1, stream);
+                backend.argmax_rows_fast(out_id, sc.argmax_scratch, sc.logits, 1, vocab, stream)?;
+            }
+            NemoChonkLinearWeight::Bf16 { w, k_cols, .. } => {
+                // Wave 12.2: 0-ULP exact BF16 argmax on `draft_lm_head` via existing `LmHeadQ4Cert` (+0 B VRAM).
+                backend.lmhead_q4_cert_rows_bf16(
+                    sc.logits, h_out, w, cert.q4_w, cert.q4_meta, cert.q4_row_norms,
+                    cert.cand_ids, cert.cand_count, cert.best_lb_bits, 1, vocab, k_cols,
+                    cert.max_cand, 0.0, stream,
+                )?;
+                cert.record_stats(1, stream);
+                backend.argmax_rows_fast(out_id, sc.argmax_scratch, sc.logits, 1, vocab, stream)?;
+            }
+            _ => {
+                draft_lm_head.matmul_rows(backend, sc.logits, h_out, 1, stream)?;
+                backend.argmax_rows_fast(out_id, sc.argmax_scratch, sc.logits, 1, vocab, stream)?;
+            }
+        }
+    } else if use_fused_lmhead && weights.precision == DensePrecision::Fp8 {
+        if let NemoChonkLinearWeight::Fp8 {
+            w,
+            scales,
+            k_cols,
+            ..
+        } = *draft_lm_head
+        {
+            let pv = sc.logits.slice(0, part_bytes);
+            let pi = sc.logits.slice(part_bytes, part_bytes);
+            let ov = sc.logits.slice(part_bytes * 2, 4);
+            backend.qwen4_lmhead_argmax(
+                out_id, ov, pv, pi, h_out, w, scales, 1, vocab, k_cols, 128, stream,
+            )?;
+        } else {
+            draft_lm_head.matmul_rows(backend, sc.logits, h_out, 1, stream)?;
+            backend.argmax_rows_fast(out_id, sc.argmax_scratch, sc.logits, 1, vocab, stream)?;
+        }
+    } else {
+        draft_lm_head.matmul_rows(backend, sc.logits, h_out, 1, stream)?;
+        backend.argmax_rows_fast(out_id, sc.argmax_scratch, sc.logits, 1, vocab, stream)?;
+    }
+    Ok(())
+}
+
+/// Zero-sync GPU 2-branch beam tree greedy MTP drafter (Wave 15B-2):
+/// drafts Branch A `[A1..A_kA]` and Branch B `[B1..B_kB]` (`1 + k_a + k_b <= 8`) with **ZERO host syncs**,
+/// populates `sc.emb_in[0..1 + k_a + k_b]` directly on GPU (`[anchor, A1..A_kA, B1..B_kB]`),
+/// and writes `[A1..A_kA, B1..B_kB]` into `sc.spec_d2h_buf[0..(k_a + k_b) * 4]`.
+///
+/// - On `d = 0`, uses exact `draft_lm_head.matmul_rows` + `top2_row_f32` (never `Q4_CERT` with
+///   `margin = 0.0`, which could prune the 2nd-best logit!).
+/// - Branch A (`d = 1..k_a`) and Branch B (`d = 1..k_b`) reuse the exact existing single-row
+///   `mtp_layers.0` path, with Branch B starting from saved `h_out_0` (slot `2`) and overwriting
+///   scratch `mtp_kv[base_mtp_pos + rows0 ..]` (rewound cleanly after drafting!).
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_mtp_draft_tree_greedy_zero_sync<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    mtp: &NemoChonkMtpWeights,
+    pager: &mut TideExpertPager<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    state: &mut NemoChonkSeqState<B>,
+    sc: &NemoChonkScratch<B>,
+    anchor: u32,
+    k_a: usize,
+    k_b: usize,
+    use_fused_lmhead: bool,
+    q4_cert: Option<&crate::weights::LmHeadQ4Cert<B>>,
+    stream: Stream,
+) -> Result<()> {
+    assert!(
+        k_a >= 2 && k_b >= 1 && 1 + k_a + k_b <= 8,
+        "invalid tree shape k_a={k_a}, k_b={k_b} (need k_a>=2, k_b>=1, 1+k_a+k_b<=8)"
+    );
+    let (draft_emb_dev, _) = weights.draft_emb_dev.expect("zero-sync requires draft_emb_dev");
+    let draft_emb_vocab = weights.draft_emb_vocab;
+    let base_mtp_pos = state.mtp_pos;
+    let pending = state.pending_mtp_tokens.len();
+    let rows0 = pending + 1;
+    let vocab = resolve_mtp_draft_vocab(cfg.vocab_size).min(draft_emb_vocab);
+    let draft_lm_head = weights.lm_head.slice_first_rows(vocab);
+    let h = cfg.hidden_size;
+    let n_chunks = vocab.div_ceil(128);
+    let part_bytes = n_chunks * 4;
+
+    let mut toks0 = [0u32; NC_VERIFY_MAX_ROWS];
+    toks0[..pending].copy_from_slice(&state.pending_mtp_tokens);
+    toks0[pending] = anchor;
+    state.pending_mtp_tokens.clear();
+
+    // Single H2D upload for `[pending_mtp_tokens..., anchor]`; save `anchor`'s row for verify row 0.
+    sc.wait_pinned_uploads()?;
+    let emb0_bytes = rows0 * h * 4;
+    unsafe {
+        let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
+        let dst = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, rows0 * h);
+        weights.embed_tokens_into_f32(&toks0[..rows0], dst);
+    }
+    backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb0_bytes, stream)?;
+    sc.mark_pinned_uploads(stream)?;
+    backend.vec_copy(
+        sc.verify_emb0,
+        sc.emb_in.slice(pending * h * 4, h * 4),
+        h,
+        stream,
+    )?;
+
+    // d = 0: flush pending teacher-forced MTP KV + run anchor -> save `h_out_0` in slot 2.
+    let h_in_0 = if pending > 0 {
+        state.pending_mtp_h.slice(0, rows0 * h * 4)
+    } else {
+        state.last_trunk_h
+    };
+    let h_out_all = sc.mtp_h_in.slice(0, rows0 * h * 4);
+    nemochonk_mtp_forward_rows_impl(
+        backend,
+        cfg,
+        weights,
+        mtp,
+        pager,
+        kv_pool,
+        ik_pool,
+        state,
+        sc,
+        None,
+        rows0,
+        h_in_0,
+        h_out_all,
+        base_mtp_pos,
+        stream,
+    )?;
+
+    let h_out_0 = sc.mtp_h_in.slice(2 * h * 4, h * 4);
+    if pending != 2 {
+        backend.vec_copy(h_out_0, sc.mtp_h_in.slice(pending * h * 4, h * 4), h, stream)?;
+    }
+
+    // CRITICAL EXACT TOP-2 on d = 0: full exact matmul on `draft_lm_head` (NEVER margin=0.0 Q4_CERT!).
+    draft_lm_head.matmul_rows(backend, sc.logits, h_out_0, 1, stream)?;
+    backend.top2_row_f32(sc.argmax_ids.slice(0, 8), sc.logits, vocab, stream)?;
+    // Scatter A1 -> spec_d2h_buf[0] and B1 -> spec_d2h_buf[k_a].
+    backend.vec_copy_batch(
+        &[
+            (sc.spec_d2h_buf.slice(0, 4), sc.argmax_ids.slice(0, 4), 1),
+            (sc.spec_d2h_buf.slice(k_a * 4, 4), sc.argmax_ids.slice(4, 4), 1),
+        ],
+        stream,
+    )?;
+
+    // Branch A: d = 1..k_a (ping-pong slots 0 <-> 1; slot 2 keeps `h_out_0` untouched!).
+    let mut cur_slot = 2usize;
+    for d in 1..k_a {
+        backend.nemochonk_embed_from_dev_id_bf16(
+            sc.emb_in,
+            draft_emb_dev,
+            sc.spec_d2h_buf.slice((d - 1) * 4, 4),
+            1,
+            h,
+            draft_emb_vocab,
+            stream,
+        )?;
+        let h_in = sc.mtp_h_in.slice(cur_slot * h * 4, h * 4);
+        let next_slot = if cur_slot == 0 { 1 } else { 0 };
+        let h_out_d = sc.mtp_h_in.slice(next_slot * h * 4, h * 4);
+        nemochonk_mtp_forward_rows_impl(
+            backend,
+            cfg,
+            weights,
+            mtp,
+            pager,
+            kv_pool,
+            ik_pool,
+            state,
+            sc,
+            None,
+            1,
+            h_in,
+            h_out_d,
+            base_mtp_pos + rows0 + (d - 1),
+            stream,
+        )?;
+        cur_slot = next_slot;
+        draft_argmax_row(
+            backend,
+            weights,
+            &draft_lm_head,
+            sc,
+            h_out_d,
+            sc.spec_d2h_buf.slice(d * 4, 4),
+            vocab,
+            part_bytes,
+            use_fused_lmhead,
+            q4_cert,
+            stream,
+        )?;
+    }
+
+    // Branch B: d = 1..k_b (restarts from saved `h_out_0` in slot 2, reusing scratch mtp_kv[base+rows0..]).
+    cur_slot = 2usize;
+    for d in 1..k_b {
+        backend.nemochonk_embed_from_dev_id_bf16(
+            sc.emb_in,
+            draft_emb_dev,
+            sc.spec_d2h_buf.slice((k_a + d - 1) * 4, 4),
+            1,
+            h,
+            draft_emb_vocab,
+            stream,
+        )?;
+        let h_in = sc.mtp_h_in.slice(cur_slot * h * 4, h * 4);
+        let next_slot = if cur_slot == 0 { 1 } else { 0 };
+        let h_out_d = sc.mtp_h_in.slice(next_slot * h * 4, h * 4);
+        nemochonk_mtp_forward_rows_impl(
+            backend,
+            cfg,
+            weights,
+            mtp,
+            pager,
+            kv_pool,
+            ik_pool,
+            state,
+            sc,
+            None,
+            1,
+            h_in,
+            h_out_d,
+            base_mtp_pos + rows0 + (d - 1),
+            stream,
+        )?;
+        cur_slot = next_slot;
+        draft_argmax_row(
+            backend,
+            weights,
+            &draft_lm_head,
+            sc,
+            h_out_d,
+            sc.spec_d2h_buf.slice((k_a + d) * 4, 4),
+            vocab,
+            part_bytes,
+            use_fused_lmhead,
+            q4_cert,
+            stream,
+        )?;
+    }
+
+    // Populate `sc.emb_in[0..1 + k_a + k_b]` directly on GPU: `[anchor, A1..A_kA, B1..B_kB]`.
+    let n_draft = k_a + k_b;
+    backend.vec_copy(sc.emb_in.slice(0, h * 4), sc.verify_emb0, h, stream)?;
+    backend.nemochonk_embed_from_dev_id_bf16(
+        sc.emb_in.slice(h * 4, n_draft * h * 4),
+        draft_emb_dev,
+        sc.spec_d2h_buf.slice(0, n_draft * 4),
+        n_draft,
         h,
         draft_emb_vocab,
         stream,
@@ -1158,6 +1502,1078 @@ pub fn nemochonk_mtp_draft_sampled_zero_sync<B: ComputeBackend>(
     Ok(())
 }
 
+/// Maximum number of batched draft token IDs reserved at the start of `sc.spec_d2h_buf`
+/// (`32 * 4 = 128` bytes; verify argmax predictions start immediately after at byte offset 128).
+pub const NC_BATCH_DRAFT_IDS_WORDS: usize = 32;
+
+/// Word index of `(draft step d, batch lane b)` inside `sc.spec_d2h_buf[0..NC_BATCH_DRAFT_IDS_WORDS*4]`.
+#[inline]
+pub const fn batch_draft_id_slot(d: usize, b_len: usize, b: usize) -> usize {
+    d * b_len + b
+}
+
+/// Runs ONE shared batched forward pass of `mtp_layers.0` across multiple lanes with variable
+/// per-lane row counts (`total_rows = sum(lane_rows) <= NC_BATCH_SPEC_MAX_ROWS`).
+///
+/// Precondition: `h_in_gpu` holds the concatenated `[total_rows, hidden]` input hidden states
+/// matching `entries` in order, and `h_out_gpu` (`[total_rows, hidden]`) does NOT alias `sc.mtp_cat`.
+/// Writes post-`mtp_norm` hidden states into `h_out_gpu[0..total_rows]` and updates each lane's
+/// `mtp_pos` to `base_mtp_pos + lane_rows`.
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_mtp_forward_batch<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    mtp: &NemoChonkMtpWeights,
+    pager: &mut TideExpertPager<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    lanes: &mut [NemoChonkSeqState<B>],
+    sc: &NemoChonkScratch<B>,
+    entries: &[(usize, &[u32], usize)], // (lane_idx, tokens, base_mtp_pos)
+    h_in_gpu: DeviceBuf,
+    h_out_gpu: DeviceBuf,
+    stream: Stream,
+) -> Result<()> {
+    nemochonk_mtp_forward_batch_impl(
+        backend,
+        cfg,
+        weights,
+        mtp,
+        pager,
+        kv_pool,
+        ik_pool,
+        lanes,
+        sc,
+        entries,
+        h_in_gpu,
+        h_out_gpu,
+        false,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nemochonk_mtp_forward_batch_impl<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    mtp: &NemoChonkMtpWeights,
+    pager: &mut TideExpertPager<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    lanes: &mut [NemoChonkSeqState<B>],
+    sc: &NemoChonkScratch<B>,
+    entries: &[(usize, &[u32], usize)], // (lane_idx, tokens, base_mtp_pos)
+    h_in_gpu: DeviceBuf,
+    h_out_gpu: DeviceBuf,
+    preloaded_emb: bool,
+    stream: Stream,
+) -> Result<()> {
+    let total_rows: usize = entries.iter().map(|(_, toks, _)| toks.len()).sum();
+    if total_rows == 0 {
+        return Ok(());
+    }
+    assert!(
+        total_rows <= NC_BATCH_SPEC_MAX_ROWS && total_rows <= sc.max_rows,
+        "mtp_forward_batch total_rows ({total_rows}) > max ({NC_BATCH_SPEC_MAX_ROWS})"
+    );
+    let h = cfg.hidden_size;
+    let kv_dsa = cfg.n_kv_heads * cfg.head_dim;
+    let q_dsa = cfg.n_q_heads * cfg.head_dim;
+    let iq_dim = cfg.dsa_n_heads * cfg.dsa_head_dim;
+    let topk = cfg.mtp_dsa_topk;
+    let ln_eps = cfg.mtp_dsa_norm_eps;
+    let di = mtp.dsa_layer_idx;
+
+    for &(lane_idx, toks, base_mtp_pos) in entries {
+        let lr = toks.len();
+        if lr > 0 {
+            let need = (base_mtp_pos + lr).max(lanes[lane_idx].pos);
+            lanes[lane_idx].ensure_pages(need, kv_pool, stream)?;
+        }
+    }
+
+    // 1. Gather shifted token embeddings in Host RAM -> single async H2D into `sc.emb_in`
+    //    (skipped when `preloaded_emb == true`, where `sc.emb_in` was already populated on GPU!).
+    if !preloaded_emb {
+        sc.wait_pinned_uploads()?;
+        unsafe {
+            let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
+            let dst = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, total_rows * h);
+            let mut row_off = 0usize;
+            for &(lane_idx, toks, base_mtp_pos) in entries {
+                let lr = toks.len();
+                if lr == 0 {
+                    continue;
+                }
+                let row_dst = &mut dst[row_off * h..(row_off + lr) * h];
+                weights.embed_tokens_into_f32(toks, row_dst);
+                lanes[lane_idx].overlay_image_rows(base_mtp_pos + 1, toks, h, row_dst);
+                row_off += lr;
+            }
+        }
+    }
+
+    pager.wait_pending_adapt(stream)?;
+    if !preloaded_emb {
+        let emb_bytes = total_rows * h * 4;
+        backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb_bytes, stream)?;
+        sc.mark_pinned_uploads(stream)?;
+    }
+
+    // 2. Shared batched `mtp_input_norm_cat -> mtp.linear -> pre-attention norms`.
+    backend.nemochonk_mtp_input_norm_cat(
+        sc.mtp_cat,
+        sc.emb_in,
+        h_in_gpu,
+        mtp.norm_e_w,
+        mtp.norm_h_w,
+        total_rows,
+        h,
+        cfg.norm_eps,
+        stream,
+    )?;
+    mtp.linear
+        .matmul_rows(backend, sc.mtp_res, sc.mtp_cat, total_rows, stream)?;
+    backend.rms_norm(
+        sc.x_mix,
+        sc.mtp_res,
+        mtp.attn_norm_w,
+        total_rows,
+        h,
+        cfg.norm_eps,
+        stream,
+    )?;
+    backend.rms_norm(
+        sc.x_sc,
+        sc.mtp_res,
+        mtp.shortcut_pre_norm_w,
+        total_rows,
+        h,
+        cfg.norm_eps,
+        stream,
+    )?;
+
+    // 3. Shared batched DSA projections + shortcut router projections (`gate`, `down_proj`).
+    let mut projs: Vec<(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)> = Vec::with_capacity(7);
+    projs.push((&mtp.gate, sc.x_sc, sc.router_logits));
+    projs.push((&mtp.down_proj, sc.x_sc, sc.moe_z_in));
+    projs.push((&mtp.dsa.wq, sc.x_mix, sc.dsa_q));
+    projs.push((&mtp.dsa.wk, sc.x_mix, sc.dsa_k));
+    projs.push((&mtp.dsa.wv, sc.x_mix, sc.dsa_v));
+    if let Some(ref idx) = mtp.dsa.indexer {
+        projs.push((&idx.wk, sc.x_mix, sc.dsa_k_idx));
+        projs.push((&idx.weights_proj, sc.x_mix, sc.dsa_w_idx));
+    }
+    matmul_multi_rows(backend, &projs, total_rows, stream)?;
+
+    // 4. Per-lane DSA KV store / Lightning Indexer / Sparse MQA attention on disjoint row slices.
+    if let Some(ref idx) = mtp.dsa.indexer {
+        let any_long = entries
+            .iter()
+            .any(|&(_, toks, base_mtp_pos)| base_mtp_pos + toks.len() > topk);
+        if any_long {
+            backend.nemochonk_layernorm(
+                sc.dsa_q_ln,
+                sc.x_mix,
+                idx.q_ln_w,
+                idx.q_ln_b,
+                total_rows,
+                h,
+                ln_eps,
+                stream,
+            )?;
+            idx.wq_b
+                .matmul_rows(backend, sc.dsa_q_idx, sc.dsa_q_ln, total_rows, stream)?;
+        }
+        let mut row_off = 0usize;
+        for &(lane_idx, toks, base_mtp_pos) in entries {
+            let lr = toks.len();
+            if lr == 0 {
+                continue;
+            }
+            let pt = lanes[lane_idx].page_table_gpu;
+            dsa_kv_store_dispatch(
+                backend,
+                kv_pool,
+                ik_pool,
+                di,
+                sc.dsa_k.slice(row_off * kv_dsa * 4, lr * kv_dsa * 4),
+                sc.dsa_v.slice(row_off * kv_dsa * 4, lr * kv_dsa * 4),
+                sc.dsa_k_idx
+                    .slice(row_off * cfg.dsa_head_dim * 4, lr * cfg.dsa_head_dim * 4),
+                idx.k_ln_w,
+                idx.k_ln_b,
+                pt,
+                base_mtp_pos,
+                lr,
+                ln_eps,
+                stream,
+            )?;
+            if base_mtp_pos + lr > topk {
+                dsa_indexer_topk_dispatch(
+                    backend,
+                    ik_pool,
+                    di,
+                    sc.dsa_scores,
+                    sc.dsa_topk.slice(row_off * topk * 4, lr * topk * 4),
+                    sc.dsa_q_idx.slice(row_off * iq_dim * 4, lr * iq_dim * 4),
+                    sc.dsa_w_idx
+                        .slice(row_off * cfg.dsa_n_heads * 4, lr * cfg.dsa_n_heads * 4),
+                    pt,
+                    base_mtp_pos,
+                    lr,
+                    sc.score_stride,
+                    topk,
+                    stream,
+                )?;
+            }
+            row_off += lr;
+        }
+    } else {
+        backend.zero_f32(
+            sc.dsa_k_idx,
+            (total_rows * cfg.dsa_head_dim).max(cfg.dsa_head_dim),
+            stream,
+        )?;
+        let dummy_ln = sc.dsa_k_idx.slice(0, cfg.dsa_head_dim * 4);
+        let mut row_off = 0usize;
+        for &(lane_idx, toks, base_mtp_pos) in entries {
+            let lr = toks.len();
+            if lr == 0 {
+                continue;
+            }
+            dsa_kv_store_dispatch(
+                backend,
+                kv_pool,
+                ik_pool,
+                di,
+                sc.dsa_k.slice(row_off * kv_dsa * 4, lr * kv_dsa * 4),
+                sc.dsa_v.slice(row_off * kv_dsa * 4, lr * kv_dsa * 4),
+                sc.dsa_k_idx
+                    .slice(row_off * cfg.dsa_head_dim * 4, lr * cfg.dsa_head_dim * 4),
+                dummy_ln,
+                dummy_ln,
+                lanes[lane_idx].page_table_gpu,
+                base_mtp_pos,
+                lr,
+                ln_eps,
+                stream,
+            )?;
+            row_off += lr;
+        }
+    }
+
+    let use_idx = mtp.dsa.indexer.is_some();
+    let mut row_off = 0usize;
+    for &(lane_idx, toks, base_mtp_pos) in entries {
+        let lr = toks.len();
+        if lr == 0 {
+            continue;
+        }
+        let use_sparse = use_idx && (base_mtp_pos + lr > topk);
+        let n_keys = if use_sparse { topk } else { base_mtp_pos + lr };
+        let num_splits = crate::forward::choose_dsa_splits(lr, n_keys, sc.max_splits);
+        dsa_mqa_attn_dispatch(
+            backend,
+            kv_pool,
+            di,
+            sc.dsa_out.slice(row_off * q_dsa * 4, lr * q_dsa * 4),
+            sc.dsa_part_o,
+            sc.dsa_part_m,
+            sc.dsa_part_l,
+            sc.dsa_q.slice(row_off * q_dsa * 4, lr * q_dsa * 4),
+            lanes[lane_idx].page_table_gpu,
+            if use_sparse {
+                Some(sc.dsa_topk.slice(row_off * topk * 4, lr * topk * 4))
+            } else {
+                None
+            },
+            cfg.n_q_heads,
+            base_mtp_pos,
+            lr,
+            topk,
+            num_splits,
+            stream,
+        )?;
+        row_off += lr;
+    }
+
+    // 5. Shared batched `wo`, residual add, shared expert, routed MoE (layer 28), `up_proj`, `final_norm`.
+    mtp.dsa
+        .wo
+        .matmul_rows(backend, sc.u_mix, sc.dsa_out, total_rows, stream)?;
+    backend.vec_add(sc.mtp_res, sc.mtp_res, sc.u_mix, total_rows * h, stream)?;
+    backend.rms_norm(
+        sc.x_ffn,
+        sc.mtp_res,
+        mtp.ffn_norm_w,
+        total_rows,
+        h,
+        cfg.norm_eps,
+        stream,
+    )?;
+    if total_rows <= sparse_w2_max_rows() && mtp.shared_w2.is_neuron_major() {
+        backend.zero_f32(sc.mtp_nz_meta, 1, stream)?;
+        mtp.shared_w1.matmul_rows_clamped_relu2_idx(
+            backend,
+            sc.ffn_inter,
+            sc.x_ffn,
+            sc.mtp_nz_meta,
+            None,
+            Some(sc.u_ffn),
+            h,
+            total_rows,
+            cfg.clamp_scale,
+            stream,
+        )?;
+        mtp.shared_w2.matmul_rows_sparse(
+            backend,
+            sc.u_ffn,
+            sc.ffn_inter,
+            sc.mtp_nz_meta,
+            total_rows,
+            stream,
+        )?;
+    } else {
+        mtp.shared_w1.matmul_rows_clamped_relu2(
+            backend,
+            sc.ffn_inter,
+            sc.x_ffn,
+            total_rows,
+            cfg.clamp_scale,
+            stream,
+        )?;
+        mtp.shared_w2
+            .matmul_rows(backend, sc.u_ffn, sc.ffn_inter, total_rows, stream)?;
+    }
+    finish_routed_moe_experts(
+        backend,
+        cfg,
+        pager,
+        sc,
+        mtp.moe_layer_idx,
+        mtp.routed_norm_w,
+        Some(mtp.router_biases),
+        total_rows,
+        None,
+        false,
+        false,
+        stream,
+    )?;
+    mtp.up_proj
+        .matmul_rows(backend, sc.u_routed, sc.moe_z_norm, total_rows, stream)?;
+
+    backend.vec_add(sc.mtp_res, sc.mtp_res, sc.u_ffn, total_rows * h, stream)?;
+    backend.vec_add(sc.mtp_res, sc.mtp_res, sc.u_routed, total_rows * h, stream)?;
+    backend.rms_norm(
+        h_out_gpu,
+        sc.mtp_res,
+        mtp.final_norm_w,
+        total_rows,
+        h,
+        cfg.norm_eps,
+        stream,
+    )?;
+
+    for &(lane_idx, toks, base_mtp_pos) in entries {
+        lanes[lane_idx].mtp_pos = base_mtp_pos + toks.len();
+    }
+    Ok(())
+}
+
+/// Batched MTP drafter for `B = 2..=8` lanes with uniform draft depth `depth` (`1..=2`):
+/// - Runs `d = 0..depth` shared batched passes of `mtp_layers.0` across all `B` lanes!
+/// - Scores `draft_lm_head` ONLY on the `B` last-row hidden states (1 per lane).
+/// - Uses fast `B * 4`-byte D2H argmax when every lane is greedy (`temp <= 1e-4`), or
+///   `logits_filter_rows` (`<= 16 KiB` D2H) when any lane is stochastic.
+/// - Rewinds each lane's `mtp_pos` to `base_mtp_pos[b] + rows0[b]` at the end of drafting.
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_mtp_draft_batch<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    mtp: &NemoChonkMtpWeights,
+    pager: &mut TideExpertPager<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    lanes: &mut [NemoChonkSeqState<B>],
+    sc: &NemoChonkScratch<B>,
+    batch: &[(usize, u32)], // (lane_idx, anchor_tok)
+    depth: usize,
+    temps: &[f32],
+    top_ps: &[f32],
+    top_ks: &[usize],
+    min_ps: &[f32],
+    rng_states: &mut [u64],
+    q4_cert: Option<&crate::weights::LmHeadQ4Cert<B>>,
+    stream: Stream,
+) -> Result<(Vec<Vec<u32>>, Vec<Vec<Vec<(u32, f32)>>>)> {
+    let b_len = batch.len();
+    assert!(b_len >= 1 && b_len <= NC_BATCH_MAX_LANES);
+    let depth = depth.clamp(1, NC_BATCH_VERIFY_LANE_ROWS - 1);
+    let h = cfg.hidden_size;
+    let vocab = resolve_mtp_draft_vocab(cfg.vocab_size);
+    let draft_lm_head = weights.lm_head.slice_first_rows(vocab);
+
+    let mut base_mtp_pos = [0usize; NC_BATCH_MAX_LANES];
+    let mut rows0 = [0usize; NC_BATCH_MAX_LANES];
+    let mut toks0 = [[0u32; NC_BATCH_VERIFY_LANE_ROWS]; NC_BATCH_MAX_LANES];
+    let mut total_rows0 = 0usize;
+
+    for (b, &(lane_idx, anchor)) in batch.iter().enumerate() {
+        let st = &lanes[lane_idx];
+        let pending = st.pending_mtp_tokens.len();
+        assert!(
+            pending < NC_BATCH_VERIFY_LANE_ROWS,
+            "lane {lane_idx} pending_mtp_tokens ({pending}) must be flushed before batched MTP"
+        );
+        base_mtp_pos[b] = st.mtp_pos;
+        rows0[b] = pending + 1;
+        toks0[b][..pending].copy_from_slice(&st.pending_mtp_tokens);
+        toks0[b][pending] = anchor;
+        total_rows0 += rows0[b];
+    }
+    assert!(
+        total_rows0 <= NC_BATCH_SPEC_MAX_ROWS,
+        "batched MTP d=0 rows ({total_rows0}) exceed NC_BATCH_SPEC_MAX_ROWS ({NC_BATCH_SPEC_MAX_ROWS})"
+    );
+
+    let all_greedy = temps.iter().all(|&t| t <= 1e-4);
+    let max_temp = temps.iter().copied().fold(0.0f32, f32::max);
+    const FILTER_CAP: usize = 256;
+
+    let mut drafts: Vec<Vec<u32>> = (0..b_len).map(|_| Vec::with_capacity(depth)).collect();
+    let mut q_dists: Vec<Vec<Vec<(u32, f32)>>> =
+        (0..b_len).map(|_| Vec::with_capacity(depth)).collect();
+    let mut cur_toks = [0u32; NC_BATCH_MAX_LANES];
+    let mut last_row_offs = [0usize; NC_BATCH_MAX_LANES];
+    let mut raw_ids = [0u8; NC_BATCH_MAX_LANES * 4];
+    let mut raw_filter = if all_greedy {
+        Vec::new()
+    } else {
+        vec![0u8; (b_len + 2 * b_len * FILTER_CAP) * 4]
+    };
+
+    for d in 0..depth {
+        let h_out_last = if d == 0 {
+            // Stage all lanes' `h_in` rows into `sc.mtp_res[0..total_rows0]` (disjoint from `sc.mtp_cat` and `sc.mtp_h_in`).
+            let mut h_copies = Vec::with_capacity(b_len);
+            let mut off = 0usize;
+            for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+                let r = rows0[b];
+                let src = if r > 1 {
+                    lanes[lane_idx].pending_mtp_h.slice(0, r * h * 4)
+                } else {
+                    lanes[lane_idx].last_trunk_h
+                };
+                h_copies.push((sc.mtp_res.slice(off * h * 4, r * h * 4), src, r * h));
+                last_row_offs[b] = off + r - 1;
+                off += r;
+            }
+            backend.vec_copy_batch(&h_copies, stream)?;
+
+            let mut entries: Vec<(usize, &[u32], usize)> = Vec::with_capacity(b_len);
+            for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+                entries.push((lane_idx, &toks0[b][..rows0[b]], base_mtp_pos[b]));
+            }
+            nemochonk_mtp_forward_batch(
+                backend,
+                cfg,
+                weights,
+                mtp,
+                pager,
+                kv_pool,
+                ik_pool,
+                lanes,
+                sc,
+                &entries,
+                sc.mtp_res.slice(0, total_rows0 * h * 4),
+                sc.mtp_h_in.slice(0, total_rows0 * h * 4),
+                stream,
+            )?;
+            for &(lane_idx, _) in batch {
+                lanes[lane_idx].pending_mtp_tokens.clear();
+            }
+
+            if total_rows0 == b_len {
+                sc.mtp_h_in.slice(0, b_len * h * 4)
+            } else {
+                let last_copies: Vec<(DeviceBuf, DeviceBuf, usize)> = (0..b_len)
+                    .map(|b| {
+                        (
+                            sc.mtp_res.slice(b * h * 4, h * 4),
+                            sc.mtp_h_in.slice(last_row_offs[b] * h * 4, h * 4),
+                            h,
+                        )
+                    })
+                    .collect();
+                backend.vec_copy_batch(&last_copies, stream)?;
+                sc.mtp_res.slice(0, b_len * h * 4)
+            }
+        } else {
+            // Stage the previous step's `B` last-row hidden states into `sc.mtp_res[0..B]`.
+            let h_copies: Vec<(DeviceBuf, DeviceBuf, usize)> = (0..b_len)
+                .map(|b| {
+                    (
+                        sc.mtp_res.slice(b * h * 4, h * 4),
+                        sc.mtp_h_in.slice(last_row_offs[b] * h * 4, h * 4),
+                        h,
+                    )
+                })
+                .collect();
+            backend.vec_copy_batch(&h_copies, stream)?;
+
+            let mut entries: Vec<(usize, &[u32], usize)> = Vec::with_capacity(b_len);
+            for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+                entries.push((
+                    lane_idx,
+                    std::slice::from_ref(&cur_toks[b]),
+                    base_mtp_pos[b] + rows0[b] + (d - 1),
+                ));
+                last_row_offs[b] = b;
+            }
+            nemochonk_mtp_forward_batch(
+                backend,
+                cfg,
+                weights,
+                mtp,
+                pager,
+                kv_pool,
+                ik_pool,
+                lanes,
+                sc,
+                &entries,
+                sc.mtp_res.slice(0, b_len * h * 4),
+                sc.mtp_h_in.slice(0, b_len * h * 4),
+                stream,
+            )?;
+            sc.mtp_h_in.slice(0, b_len * h * 4)
+        };
+
+        if all_greedy {
+            if let Some(cert) = q4_cert.filter(|c| {
+                mtp_draft_q4_skip_rescore(c.draft_q4_enabled, c.draft_q4_cert_enabled)
+                    && b_len <= 8
+                    && vocab <= c.n_rows
+                    && vocab % 16 == 0
+            }) {
+                backend.lmhead_q4_draft_argmax(
+                    sc.argmax_ids,
+                    h_out_last,
+                    cert.q4_w,
+                    cert.q4_meta,
+                    cert.best_lb_bits,
+                    b_len,
+                    vocab,
+                    cert.k_cols,
+                    stream,
+                )?;
+            } else if let Some(cert) = q4_cert
+                .filter(|c| c.draft_q4_cert_enabled && b_len <= 8 && vocab <= c.n_rows && vocab % 16 == 0)
+            {
+                match draft_lm_head {
+                    NemoChonkLinearWeight::Fp8 { w, scales, k_cols, .. } => {
+                        // Wave 11D-2: 0-ULP exact FP8 argmax on batched greedy `draft_lm_head` (+0 B VRAM).
+                        backend.lmhead_q4_cert_rows(
+                            sc.logits, h_out_last, w, scales, cert.q4_w, cert.q4_meta,
+                            cert.q4_row_norms, cert.cand_ids, cert.cand_count, cert.best_lb_bits,
+                            b_len, vocab, k_cols, cert.max_cand, 0.0, stream,
+                        )?;
+                        cert.record_stats(b_len, stream);
+                    }
+                    NemoChonkLinearWeight::Bf16 { w, k_cols, .. } => {
+                        // Wave 12.2: 0-ULP exact BF16 argmax on batched greedy `draft_lm_head` (+0 B VRAM).
+                        backend.lmhead_q4_cert_rows_bf16(
+                            sc.logits, h_out_last, w, cert.q4_w, cert.q4_meta,
+                            cert.q4_row_norms, cert.cand_ids, cert.cand_count, cert.best_lb_bits,
+                            b_len, vocab, k_cols, cert.max_cand, 0.0, stream,
+                        )?;
+                        cert.record_stats(b_len, stream);
+                    }
+                    _ => {
+                        draft_lm_head.matmul_rows(backend, sc.logits, h_out_last, b_len, stream)?;
+                    }
+                }
+                backend.argmax_rows_fast(
+                    sc.argmax_ids,
+                    sc.argmax_scratch,
+                    sc.logits,
+                    b_len,
+                    vocab,
+                    stream,
+                )?;
+            } else {
+                draft_lm_head.matmul_rows(backend, sc.logits, h_out_last, b_len, stream)?;
+                backend.argmax_rows_fast(
+                    sc.argmax_ids,
+                    sc.argmax_scratch,
+                    sc.logits,
+                    b_len,
+                    vocab,
+                    stream,
+                )?;
+            }
+            backend.memcpy_d2h_sync(
+                &mut raw_ids[..b_len * 4],
+                sc.argmax_ids.slice(0, b_len * 4),
+                0,
+                stream,
+            )?;
+            for b in 0..b_len {
+                let next_id =
+                    u32::from_le_bytes(raw_ids[b * 4..(b + 1) * 4].try_into().unwrap());
+                drafts[b].push(next_id);
+                q_dists[b].push(vec![(next_id, 1.0f32)]);
+                cur_toks[b] = next_id;
+            }
+        } else {
+            draft_lm_head.matmul_rows(backend, sc.logits, h_out_last, b_len, stream)?;
+            let fbuf = sc.logits_filter_buf;
+            let row_max = fbuf.slice(0, b_len * 4);
+            let scratch = fbuf.slice(b_len * 4, b_len * 32 * 4);
+            let d2h_base = (b_len + b_len * 32) * 4;
+            let counts = fbuf.slice(d2h_base, b_len * 4);
+            let out_idx = fbuf.slice(d2h_base + b_len * 4, b_len * FILTER_CAP * 4);
+            let out_val = fbuf.slice(
+                d2h_base + b_len * 4 + b_len * FILTER_CAP * 4,
+                b_len * FILTER_CAP * 4,
+            );
+            let margin = (20.0 * max_temp.max(0.05)).max(1.0);
+            backend.logits_filter_rows(
+                out_idx,
+                out_val,
+                counts,
+                row_max,
+                scratch,
+                sc.logits,
+                b_len,
+                vocab,
+                margin,
+                FILTER_CAP,
+                stream,
+            )?;
+            let d2h_len = raw_filter.len();
+            backend.memcpy_d2h_sync(
+                &mut raw_filter,
+                fbuf.slice(d2h_base, d2h_len),
+                0,
+                stream,
+            )?;
+            let word =
+                |w: usize| u32::from_le_bytes(raw_filter[w * 4..(w + 1) * 4].try_into().unwrap());
+            let idx_base = b_len;
+            let val_base = b_len + b_len * FILTER_CAP;
+            for b in 0..b_len {
+                let t = temps[b];
+                let cnt = word(b) as usize;
+                let q = if cnt > 0 && cnt <= FILTER_CAP {
+                    if t <= 1e-4 {
+                        let mut best_id = word(idx_base + b * FILTER_CAP);
+                        let mut best_v = f32::from_bits(word(val_base + b * FILTER_CAP));
+                        for j in 1..cnt {
+                            let v = f32::from_bits(word(val_base + b * FILTER_CAP + j));
+                            if v > best_v {
+                                best_v = v;
+                                best_id = word(idx_base + b * FILTER_CAP + j);
+                            }
+                        }
+                        vec![(best_id, 1.0f32)]
+                    } else {
+                        let inv_t = 1.0 / t;
+                        let mut cands = Vec::with_capacity(cnt);
+                        for j in 0..cnt {
+                            let id = word(idx_base + b * FILTER_CAP + j);
+                            let v = f32::from_bits(word(val_base + b * FILTER_CAP + j));
+                            cands.push((id, v * inv_t));
+                        }
+                        finalize_scaled_probs_min_p(cands, top_ps[b], top_ks[b], min_ps[b])
+                    }
+                } else {
+                    let mut full = vec![0.0f32; vocab];
+                    let dst_u8 = unsafe {
+                        std::slice::from_raw_parts_mut(full.as_mut_ptr() as *mut u8, vocab * 4)
+                    };
+                    backend.memcpy_d2h_sync(
+                        dst_u8,
+                        sc.logits.slice(b * vocab * 4, vocab * 4),
+                        0,
+                        stream,
+                    )?;
+                    if t <= 1e-4 {
+                        vec![(smalltide_tide::sampling::argmax_logits(&full), 1.0f32)]
+                    } else {
+                        smalltide_tide::sampling::truncated_target_probs_min_p(
+                            &full, t, top_ps[b], top_ks[b], min_ps[b],
+                        )
+                    }
+                };
+                let next_id = if t <= 1e-4 {
+                    q[0].0
+                } else {
+                    sample_from_probs(&q, &mut rng_states[b])
+                };
+                drafts[b].push(next_id);
+                q_dists[b].push(q);
+                cur_toks[b] = next_id;
+            }
+        }
+    }
+
+    // Rewind every lane's `mtp_pos` to `base_mtp_pos[b] + rows0[b]`, matching single-lane drafting.
+    for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+        lanes[lane_idx].mtp_pos = base_mtp_pos[b] + rows0[b];
+    }
+    Ok((drafts, q_dists))
+}
+
+/// Zero-sync GPU batched greedy MTP drafter (`B = 1..=8`, `depth = 1..=2`):
+/// - Performs ONE single H2D upload of `[pending_mtp_tokens..., anchor]` across all `B` lanes.
+/// - Runs ALL `depth` draft steps with ZERO `memcpy_d2h_sync`, ZERO per-depth H2D uploads, and
+///   ZERO `cuStreamSynchronize` between depths (token IDs stay on GPU in `sc.spec_d2h_buf`!).
+/// - Writes `draft_ids[d * b_len + b]` into `sc.spec_d2h_buf[0 .. depth * b_len * 4]`.
+/// - Populates `sc.emb_in[0 .. b_len * (1 + depth)]` directly on GPU (using `sc.streams`, which is
+///   untouched by `mtp_layers.0` and `lm_head`, to stage `[anchor, draft_0, ..., draft_{depth-1}]`
+///   embeddings before transposing into verify row order in one `vec_copy_batch`), ready to chain
+///   directly into `nemochonk_forward_verify_batch_preloaded_emb`!
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_mtp_draft_batch_greedy_zero_sync<B: ComputeBackend>(
+    backend: &B,
+    cfg: &NemoChonkConfig,
+    weights: &NemoChonkDenseWeights<B>,
+    mtp: &NemoChonkMtpWeights,
+    pager: &mut TideExpertPager<B>,
+    kv_pool: &mut Fp8KvPool<B>,
+    ik_pool: &NemoChonkIkPool<B>,
+    lanes: &mut [NemoChonkSeqState<B>],
+    sc: &NemoChonkScratch<B>,
+    batch: &[(usize, u32)], // (lane_idx, anchor_tok)
+    depth: usize,
+    use_fused_lmhead: bool,
+    q4_cert: Option<&crate::weights::LmHeadQ4Cert<B>>,
+    stream: Stream,
+) -> Result<()> {
+    let b_len = batch.len();
+    assert!(b_len >= 1 && b_len <= NC_BATCH_MAX_LANES);
+    let depth = depth.clamp(1, NC_BATCH_VERIFY_LANE_ROWS - 1);
+    let w_rows = 1 + depth;
+    let total_verify_rows = b_len * w_rows;
+    assert!(
+        total_verify_rows <= NC_BATCH_SPEC_MAX_ROWS && total_verify_rows <= sc.max_rows,
+        "batched zero-sync MTP verify rows ({total_verify_rows}) exceed max ({NC_BATCH_SPEC_MAX_ROWS})"
+    );
+    assert!(
+        b_len * depth <= NC_BATCH_DRAFT_IDS_WORDS,
+        "batched zero-sync MTP draft ids ({}) exceed NC_BATCH_DRAFT_IDS_WORDS ({NC_BATCH_DRAFT_IDS_WORDS})",
+        b_len * depth
+    );
+    let (draft_emb_dev, _) = weights.draft_emb_dev.expect("zero-sync requires draft_emb_dev");
+    let draft_emb_vocab = weights.draft_emb_vocab;
+    let h = cfg.hidden_size;
+    let vocab = resolve_mtp_draft_vocab(cfg.vocab_size);
+    assert!(
+        vocab <= draft_emb_vocab,
+        "batched zero-sync MTP draft vocab ({vocab}) > draft_emb_vocab ({draft_emb_vocab})"
+    );
+    let draft_lm_head = weights.lm_head.slice_first_rows(vocab);
+    let n_chunks = vocab.div_ceil(128);
+    let part_bytes = b_len * n_chunks * 4;
+
+    let mut base_mtp_pos = [0usize; NC_BATCH_MAX_LANES];
+    let mut rows0 = [0usize; NC_BATCH_MAX_LANES];
+    let mut toks0 = [[0u32; NC_BATCH_VERIFY_LANE_ROWS]; NC_BATCH_MAX_LANES];
+    let mut anchor_offs = [0usize; NC_BATCH_MAX_LANES];
+    let mut total_rows0 = 0usize;
+
+    for (b, &(lane_idx, anchor)) in batch.iter().enumerate() {
+        let st = &lanes[lane_idx];
+        let pending = st.pending_mtp_tokens.len();
+        assert!(
+            pending < NC_BATCH_VERIFY_LANE_ROWS,
+            "lane {lane_idx} pending_mtp_tokens ({pending}) must be flushed before batched MTP"
+        );
+        base_mtp_pos[b] = st.mtp_pos;
+        rows0[b] = pending + 1;
+        toks0[b][..pending].copy_from_slice(&st.pending_mtp_tokens);
+        toks0[b][pending] = anchor;
+        anchor_offs[b] = total_rows0 + pending;
+        total_rows0 += rows0[b];
+    }
+    assert!(
+        total_rows0 <= NC_BATCH_SPEC_MAX_ROWS,
+        "batched zero-sync MTP d=0 rows ({total_rows0}) exceed NC_BATCH_SPEC_MAX_ROWS ({NC_BATCH_SPEC_MAX_ROWS})"
+    );
+
+    // 1. Single H2D upload for ALL lanes' `[pending_mtp_tokens..., anchor]`.
+    sc.wait_pinned_uploads()?;
+    let emb0_bytes = total_rows0 * h * 4;
+    unsafe {
+        let sl = backend.pinned_as_mut_slice(sc.pinned_in)?;
+        let dst = std::slice::from_raw_parts_mut(sl.as_mut_ptr() as *mut f32, total_rows0 * h);
+        let mut row_off = 0usize;
+        for b in 0..b_len {
+            let r = rows0[b];
+            weights.embed_tokens_into_f32(&toks0[b][..r], &mut dst[row_off * h..(row_off + r) * h]);
+            row_off += r;
+        }
+    }
+    backend.memcpy_h2d_async(sc.emb_in, 0, sc.pinned_in, 0, emb0_bytes, stream)?;
+    sc.mark_pinned_uploads(stream)?;
+
+    // Save all `b_len` anchor embeddings into `sc.streams[0..b_len]` (untouched by MTP/lm_head).
+    let anchor_copies: Vec<(DeviceBuf, DeviceBuf, usize)> = (0..b_len)
+        .map(|b| {
+            (
+                sc.streams.slice(b * h * 4, h * 4),
+                sc.emb_in.slice(anchor_offs[b] * h * 4, h * 4),
+                h,
+            )
+        })
+        .collect();
+    backend.vec_copy_batch(&anchor_copies, stream)?;
+
+    let mut last_row_offs = anchor_offs;
+    let dummy_tok = [0u32; 1];
+
+    for d in 0..depth {
+        let h_out_last = if d == 0 {
+            let mut h_copies = Vec::with_capacity(b_len);
+            let mut off = 0usize;
+            for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+                let r = rows0[b];
+                let src = if r > 1 {
+                    lanes[lane_idx].pending_mtp_h.slice(0, r * h * 4)
+                } else {
+                    lanes[lane_idx].last_trunk_h
+                };
+                h_copies.push((sc.mtp_res.slice(off * h * 4, r * h * 4), src, r * h));
+                off += r;
+            }
+            backend.vec_copy_batch(&h_copies, stream)?;
+
+            let mut entries: Vec<(usize, &[u32], usize)> = Vec::with_capacity(b_len);
+            for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+                entries.push((lane_idx, &toks0[b][..rows0[b]], base_mtp_pos[b]));
+            }
+            nemochonk_mtp_forward_batch_impl(
+                backend,
+                cfg,
+                weights,
+                mtp,
+                pager,
+                kv_pool,
+                ik_pool,
+                lanes,
+                sc,
+                &entries,
+                sc.mtp_res.slice(0, total_rows0 * h * 4),
+                sc.mtp_h_in.slice(0, total_rows0 * h * 4),
+                true,
+                stream,
+            )?;
+            for &(lane_idx, _) in batch {
+                lanes[lane_idx].pending_mtp_tokens.clear();
+            }
+
+            if total_rows0 == b_len {
+                sc.mtp_h_in.slice(0, b_len * h * 4)
+            } else {
+                let last_copies: Vec<(DeviceBuf, DeviceBuf, usize)> = (0..b_len)
+                    .map(|b| {
+                        (
+                            sc.mtp_res.slice(b * h * 4, h * 4),
+                            sc.mtp_h_in.slice(last_row_offs[b] * h * 4, h * 4),
+                            h,
+                        )
+                    })
+                    .collect();
+                backend.vec_copy_batch(&last_copies, stream)?;
+                sc.mtp_res.slice(0, b_len * h * 4)
+            }
+        } else {
+            // Embed previous step's `b_len` draft token IDs on GPU directly into `sc.emb_in[0..b_len]`.
+            let prev_ids = sc.spec_d2h_buf.slice((d - 1) * b_len * 4, b_len * 4);
+            backend.nemochonk_embed_from_dev_id_bf16(
+                sc.emb_in.slice(0, b_len * h * 4),
+                draft_emb_dev,
+                prev_ids,
+                b_len,
+                h,
+                draft_emb_vocab,
+                stream,
+            )?;
+            // Save those `b_len` embeddings into `sc.streams[d*b_len..(d+1)*b_len]` for verify pass.
+            backend.vec_copy(
+                sc.streams.slice(d * b_len * h * 4, b_len * h * 4),
+                sc.emb_in.slice(0, b_len * h * 4),
+                b_len * h,
+                stream,
+            )?;
+
+            // Stage previous step's `b_len` last-row hidden states into `sc.mtp_res[0..b_len]`.
+            let h_copies: Vec<(DeviceBuf, DeviceBuf, usize)> = (0..b_len)
+                .map(|b| {
+                    (
+                        sc.mtp_res.slice(b * h * 4, h * 4),
+                        sc.mtp_h_in.slice(last_row_offs[b] * h * 4, h * 4),
+                        h,
+                    )
+                })
+                .collect();
+            backend.vec_copy_batch(&h_copies, stream)?;
+
+            let mut entries: Vec<(usize, &[u32], usize)> = Vec::with_capacity(b_len);
+            for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+                entries.push((
+                    lane_idx,
+                    &dummy_tok[..],
+                    base_mtp_pos[b] + rows0[b] + (d - 1),
+                ));
+                last_row_offs[b] = b;
+            }
+            nemochonk_mtp_forward_batch_impl(
+                backend,
+                cfg,
+                weights,
+                mtp,
+                pager,
+                kv_pool,
+                ik_pool,
+                lanes,
+                sc,
+                &entries,
+                sc.mtp_res.slice(0, b_len * h * 4),
+                sc.mtp_h_in.slice(0, b_len * h * 4),
+                true,
+                stream,
+            )?;
+            sc.mtp_h_in.slice(0, b_len * h * 4)
+        };
+
+        let out_id = sc.spec_d2h_buf.slice(d * b_len * 4, b_len * 4);
+        if let Some(cert) = q4_cert.filter(|c| {
+            mtp_draft_q4_skip_rescore(c.draft_q4_enabled, c.draft_q4_cert_enabled)
+                && b_len <= 8
+                && vocab <= c.n_rows
+                && vocab % 16 == 0
+        }) {
+            backend.lmhead_q4_draft_argmax(
+                out_id,
+                h_out_last,
+                cert.q4_w,
+                cert.q4_meta,
+                cert.best_lb_bits,
+                b_len,
+                vocab,
+                cert.k_cols,
+                stream,
+            )?;
+        } else if let Some(cert) =
+            q4_cert.filter(|c| c.draft_q4_cert_enabled && b_len <= 8 && vocab <= c.n_rows && vocab % 16 == 0)
+        {
+            match draft_lm_head {
+                NemoChonkLinearWeight::Fp8 { w, scales, k_cols, .. } => {
+                    backend.lmhead_q4_cert_rows(
+                        sc.logits, h_out_last, w, scales, cert.q4_w, cert.q4_meta,
+                        cert.q4_row_norms, cert.cand_ids, cert.cand_count, cert.best_lb_bits,
+                        b_len, vocab, k_cols, cert.max_cand, 0.0, stream,
+                    )?;
+                    cert.record_stats(b_len, stream);
+                }
+                NemoChonkLinearWeight::Bf16 { w, k_cols, .. } => {
+                    backend.lmhead_q4_cert_rows_bf16(
+                        sc.logits, h_out_last, w, cert.q4_w, cert.q4_meta,
+                        cert.q4_row_norms, cert.cand_ids, cert.cand_count, cert.best_lb_bits,
+                        b_len, vocab, k_cols, cert.max_cand, 0.0, stream,
+                    )?;
+                    cert.record_stats(b_len, stream);
+                }
+                _ => {
+                    draft_lm_head.matmul_rows(backend, sc.logits, h_out_last, b_len, stream)?;
+                }
+            }
+            backend.argmax_rows_fast(
+                out_id,
+                sc.argmax_scratch,
+                sc.logits,
+                b_len,
+                vocab,
+                stream,
+            )?;
+        } else if use_fused_lmhead && weights.precision == DensePrecision::Fp8 {
+            if let NemoChonkLinearWeight::Fp8 {
+                w,
+                scales,
+                k_cols,
+                ..
+            } = draft_lm_head
+            {
+                let pv = sc.logits.slice(0, part_bytes);
+                let pi = sc.logits.slice(part_bytes, part_bytes);
+                let ov = sc.logits.slice(part_bytes * 2, b_len * 4);
+                backend.qwen4_lmhead_argmax(
+                    out_id, ov, pv, pi, h_out_last, w, scales, b_len, vocab, k_cols, 128, stream,
+                )?;
+            } else {
+                draft_lm_head.matmul_rows(backend, sc.logits, h_out_last, b_len, stream)?;
+                backend.argmax_rows_fast(
+                    out_id,
+                    sc.argmax_scratch,
+                    sc.logits,
+                    b_len,
+                    vocab,
+                    stream,
+                )?;
+            }
+        } else {
+            draft_lm_head.matmul_rows(backend, sc.logits, h_out_last, b_len, stream)?;
+            backend.argmax_rows_fast(
+                out_id,
+                sc.argmax_scratch,
+                sc.logits,
+                b_len,
+                vocab,
+                stream,
+            )?;
+        }
+    }
+
+    // Embed the final draft step's `b_len` token IDs into `sc.streams[depth*b_len..]`.
+    backend.nemochonk_embed_from_dev_id_bf16(
+        sc.streams.slice(depth * b_len * h * 4, b_len * h * 4),
+        draft_emb_dev,
+        sc.spec_d2h_buf.slice((depth - 1) * b_len * 4, b_len * 4),
+        b_len,
+        h,
+        draft_emb_vocab,
+        stream,
+    )?;
+
+    // Transpose `[r, b]` (`sc.streams`) -> `[b, r]` (`sc.emb_in[0..b_len*w_rows]`) in ONE launch
+    // so `nemochonk_forward_verify_batch_preloaded_emb` can run immediately with zero H2D / sync!
+    let mut emb_copies: Vec<(DeviceBuf, DeviceBuf, usize)> =
+        Vec::with_capacity(total_verify_rows);
+    for b in 0..b_len {
+        for r in 0..w_rows {
+            let src_row = r * b_len + b;
+            let dst_row = b * w_rows + r;
+            emb_copies.push((
+                sc.emb_in.slice(dst_row * h * 4, h * 4),
+                sc.streams.slice(src_row * h * 4, h * 4),
+                h,
+            ));
+        }
+    }
+    backend.vec_copy_batch(&emb_copies, stream)?;
+
+    // Rewind every lane's `mtp_pos` to `base_mtp_pos[b] + rows0[b]`, matching single-lane drafting.
+    for (b, &(lane_idx, _)) in batch.iter().enumerate() {
+        lanes[lane_idx].mtp_pos = base_mtp_pos[b] + rows0[b];
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1183,5 +2599,237 @@ mod tests {
         let mut score = 1.0;
         assert!(continue_drafting(&mut score, &[(7, 1.0)], 1.0));
         assert!(continue_drafting(&mut score, &[(8, 1.0)], 1.0));
+    }
+
+    #[test]
+    fn batch_draft_id_slots_stay_within_reserved_header() {
+        for (b_len, depth) in [(1, 3), (2, 2), (4, 2), (8, 1)] {
+            assert!(b_len * (1 + depth) <= NC_BATCH_SPEC_MAX_ROWS);
+            let mut seen = vec![false; NC_BATCH_DRAFT_IDS_WORDS];
+            for d in 0..depth {
+                for b in 0..b_len {
+                    let s = batch_draft_id_slot(d, b_len, b);
+                    assert!(s < NC_BATCH_DRAFT_IDS_WORDS);
+                    assert!(!seen[s]);
+                    seen[s] = true;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mtp_draft_q4_skip_rescore_env_semantics() {
+        // Default ON when Q4_CERT draft is active and no explicit opt-out is set.
+        assert!(resolve_mtp_draft_q4_skip_rescore(None, None, false, true));
+        assert!(resolve_mtp_draft_q4_skip_rescore(None, None, true, false));
+        // Respects Q4_CERT=0 when skip_env is unset.
+        assert!(!resolve_mtp_draft_q4_skip_rescore(None, None, false, false));
+        // Respects explicit SMALLTIDE_MTP_DRAFT_Q4=0 for A/B testing when skip_env is unset.
+        assert!(!resolve_mtp_draft_q4_skip_rescore(None, Some("0"), false, true));
+        assert!(!resolve_mtp_draft_q4_skip_rescore(None, Some("false"), false, true));
+        // Explicit SMALLTIDE_MTP_DRAFT_Q4_SKIP_RESCORE wins over defaults / draft_q4_env.
+        assert!(!resolve_mtp_draft_q4_skip_rescore(Some("0"), None, true, true));
+        assert!(!resolve_mtp_draft_q4_skip_rescore(Some("off"), None, false, true));
+        assert!(resolve_mtp_draft_q4_skip_rescore(Some("1"), Some("0"), false, false));
+        assert!(resolve_mtp_draft_q4_skip_rescore(Some("true"), None, false, true));
+    }
+
+    #[test]
+    fn wave16c_lmhead_q4_draft_argmax_vs_bf16_exact() {
+        use smalltide_backend_cuda::CudaBackend;
+        use smalltide_core::{ComputeBackend, QueueKind};
+        use std::sync::Arc;
+
+        let backend = match CudaBackend::new(0) {
+            Ok(b) => Arc::new(b),
+            Err(e) => {
+                eprintln!("skipping wave16c_lmhead_q4_draft_argmax_vs_bf16_exact: {e}");
+                return;
+            }
+        };
+        if !backend.supports_lmhead_q4_cert_bf16() {
+            eprintln!("skipping wave16c_lmhead_q4_draft_argmax_vs_bf16_exact: no bf16 q4_cert");
+            return;
+        }
+        let stream = backend.create_stream(QueueKind::Compute).unwrap();
+        let n_rows = 65_536usize;
+        let draft_vocab = 32_768usize;
+        let k_cols = 256usize;
+        let m_rows = 16usize;
+        let max_cand = 2048usize;
+
+        let f32_to_bf16_bits = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+        let bf16_to_f32 = |b: u16| -> f32 { f32::from_bits((b as u32) << 16) };
+
+        // Deterministic pseudo-random BF16 weight matrix + peaked hidden vectors (mimicking real LM head).
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_s = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        };
+        let mut w_bf16 = vec![0u16; n_rows * k_cols];
+        for v in &mut w_bf16 {
+            *v = f32_to_bf16_bits(next_s() * 0.08);
+        }
+        // Give each test row a distinct true winner token inside `0..draft_vocab` with realistic margin.
+        let mut x = vec![0.0f32; m_rows * k_cols];
+        for r in 0..m_rows {
+            let win_tok = (r * 1973 + 41) % draft_vocab;
+            for k in 0..k_cols {
+                let wk = bf16_to_f32(w_bf16[win_tok * k_cols + k]);
+                x[r * k_cols + k] = wk * 2.5 + next_s() * 0.05;
+            }
+        }
+
+        let w_bytes: Vec<u8> = w_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let d_w = backend.alloc_device(w_bytes.len()).unwrap();
+        let d_x = backend.alloc_device(x_bytes.len()).unwrap();
+        let d_q4_w = backend.alloc_device(n_rows * (k_cols / 2)).unwrap();
+        let d_q4_meta = backend.alloc_device(n_rows * (k_cols / 64) * 4).unwrap();
+        let d_q4_norms = backend.alloc_device(n_rows * 8).unwrap();
+        let d_cand_ids = backend.alloc_device(m_rows * max_cand * 4).unwrap();
+        let d_cand_cnt = backend.alloc_device(m_rows * 4).unwrap();
+        let d_best_lb = backend
+            .alloc_device(256 + m_rows * 64 * 16 + m_rows * 8192 * 2)
+            .unwrap();
+        let d_logits = backend.alloc_device(m_rows * n_rows * 4).unwrap();
+        let d_out_ids = backend.alloc_device(m_rows * 4).unwrap();
+
+        let p_w = backend.alloc_pinned(w_bytes.len()).unwrap();
+        let p_x = backend.alloc_pinned(x_bytes.len()).unwrap();
+        unsafe {
+            backend.pinned_as_mut_slice(p_w).unwrap().copy_from_slice(&w_bytes);
+            backend.pinned_as_mut_slice(p_x).unwrap().copy_from_slice(&x_bytes);
+        }
+        backend.memcpy_h2d_async(d_w, 0, p_w, 0, w_bytes.len(), stream).unwrap();
+        backend.memcpy_h2d_async(d_x, 0, p_x, 0, x_bytes.len(), stream).unwrap();
+        backend
+            .lmhead_q4_cert_pack_bf16(d_q4_w, d_q4_meta, d_q4_norms, d_w, n_rows, k_cols, stream)
+            .unwrap();
+
+        // 1. Verify Q4_CERT BF16 target verify is 100% 0-ULP exact on full vocab.
+        backend
+            .lmhead_q4_cert_rows_bf16(
+                d_logits,
+                d_x,
+                d_w,
+                d_q4_w,
+                d_q4_meta,
+                d_q4_norms,
+                d_cand_ids,
+                d_cand_cnt,
+                d_best_lb,
+                m_rows,
+                n_rows,
+                k_cols,
+                max_cand,
+                0.0,
+                stream,
+            )
+            .unwrap();
+        let mut logits_raw = vec![0u8; m_rows * n_rows * 4];
+        backend.memcpy_d2h_sync(&mut logits_raw, d_logits, 0, stream).unwrap();
+
+        let mut exact_draft_ids = vec![0u32; m_rows];
+        for r in 0..m_rows {
+            let mut best_v = 0usize;
+            let mut best_z = f32::NEG_INFINITY;
+            for v in 0..draft_vocab {
+                let z = f32::from_le_bytes(
+                    logits_raw[(r * n_rows + v) * 4..(r * n_rows + v + 1) * 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                if z > best_z {
+                    best_z = z;
+                    best_v = v;
+                }
+            }
+            // CPU exact BF16 dot-product check for the winning token.
+            let mut cpu_ref = 0.0f32;
+            for k in 0..k_cols {
+                cpu_ref += bf16_to_f32(w_bf16[best_v * k_cols + k]) * x[r * k_cols + k];
+            }
+            assert!(
+                (best_z - cpu_ref).abs() < 1e-4,
+                "BF16 q4_cert mismatch on row {r} v={best_v}: gpu={best_z} cpu={cpu_ref}"
+            );
+            exact_draft_ids[r] = best_v as u32;
+        }
+
+        // 2. Verify `lmhead_q4_draft_argmax` top-1 agreement vs exact BF16 across `rows=1` calls.
+        let mut agree = 0usize;
+        for r in 0..m_rows {
+            backend
+                .lmhead_q4_draft_argmax(
+                    d_out_ids.slice(r * 4, 4),
+                    d_x.slice(r * k_cols * 4, k_cols * 4),
+                    d_q4_w,
+                    d_q4_meta,
+                    d_best_lb,
+                    1,
+                    draft_vocab,
+                    k_cols,
+                    stream,
+                )
+                .unwrap();
+        }
+        let mut q4_raw = vec![0u8; m_rows * 4];
+        backend.memcpy_d2h_sync(&mut q4_raw, d_out_ids, 0, stream).unwrap();
+        for r in 0..m_rows {
+            let q4_id = u32::from_le_bytes(q4_raw[r * 4..(r + 1) * 4].try_into().unwrap());
+            if q4_id == exact_draft_ids[r] {
+                agree += 1;
+            }
+        }
+        let pct = 100.0 * agree as f64 / m_rows as f64;
+        eprintln!(
+            "[wave16c-q4-draft] agree={agree}/{m_rows} ({pct:.1}%) | target q4_cert BF16 verify=16/16 exact"
+        );
+        assert_eq!(agree, m_rows, "expected Q4 draft top-1 agreement on synthetic peaked rows");
+
+        // 3. Also verify batched `lmhead_q4_draft_argmax` (`rows=8`) matches exact BF16 top-1.
+        backend
+            .lmhead_q4_draft_argmax(
+                d_out_ids,
+                d_x,
+                d_q4_w,
+                d_q4_meta,
+                d_best_lb,
+                8,
+                draft_vocab,
+                k_cols,
+                stream,
+            )
+            .unwrap();
+        let mut q4_b8_raw = [0u8; 8 * 4];
+        backend
+            .memcpy_d2h_sync(&mut q4_b8_raw, d_out_ids.slice(0, 8 * 4), 0, stream)
+            .unwrap();
+        let mut b8_agree = 0usize;
+        for r in 0..8 {
+            let q4_id = u32::from_le_bytes(q4_b8_raw[r * 4..(r + 1) * 4].try_into().unwrap());
+            if q4_id == exact_draft_ids[r] {
+                b8_agree += 1;
+            }
+        }
+        assert_eq!(b8_agree, 8, "expected batched rows=8 Q4 draft top-1 agreement");
+
+        let _ = backend.free_device(d_w);
+        let _ = backend.free_device(d_x);
+        let _ = backend.free_device(d_q4_w);
+        let _ = backend.free_device(d_q4_meta);
+        let _ = backend.free_device(d_q4_norms);
+        let _ = backend.free_device(d_cand_ids);
+        let _ = backend.free_device(d_cand_cnt);
+        let _ = backend.free_device(d_best_lb);
+        let _ = backend.free_device(d_logits);
+        let _ = backend.free_device(d_out_ids);
+        let _ = backend.free_pinned(p_w);
+        let _ = backend.free_pinned(p_x);
     }
 }

@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 smalltide-core = { path = "../smalltide-core" }
 libloading.workspace = true
+
+[dev-dependencies]
+smalltide-io = { path = "../smalltide-io" }

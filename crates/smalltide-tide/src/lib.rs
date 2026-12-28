@@ -22,8 +22,8 @@ pub use batch::{BatchTokenItem, ContinuousBatchScheduler, SeqStatus, SequenceReq
 pub use cache::{ExpertClass, ExpertResidency, TideCache, TransferOp};
 pub use cpu_moe::{CpuExpertJob, CpuMoePool, CpuSimdTier, DoorbellCoordinator, DoorbellGeometry, Q8Row16};
 pub use fp8_kv_pool::{
-    d2h_via_pinned, fp8_kv_bytes_per_page, h2d_via_pinned, Fp8KvPagesSnapshot, Fp8KvPool,
-    FP8_KV_PAGE_POS,
+    bf16_kv_bytes_per_page, d2h_via_pinned, fp8_kv_bytes_per_page, h2d_via_pinned,
+    Fp8KvPagesSnapshot, Fp8KvPool, FP8_KV_PAGE_POS,
 };
 pub use io_worker::{CompletedDiskRead, Stage2IoWorker};
 pub use moe_pager::{

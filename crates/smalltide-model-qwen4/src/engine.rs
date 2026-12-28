@@ -1100,6 +1100,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
             self.compute_stream,
         )?;
         self.pager.commit_watched_route(lane, pos0, token);
+        self.backend.seg_mark("engine_lmhead", self.compute_stream);
         // Run fused LM-head BEFORE `mtp.on_target_chunk`, because `mtp` reuses `sc.x_mixed`!
         let mut ring_token_seq: Option<u64> = None;
         if fused_lm {
@@ -1148,6 +1149,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 self.compute_stream,
             )?;
         }
+        self.backend.seg_mark("engine_tail", self.compute_stream);
         if let Some(seq) = ring_token_seq {
             if let Some((ids, _)) = self.pager.ring_poll_tokens(1, seq) {
                 if let Some(&id) = ids.first() {

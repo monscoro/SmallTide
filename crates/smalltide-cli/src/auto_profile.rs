@@ -1130,10 +1130,10 @@ pub struct NemoChonkProfile {
 /// RAM-tier slack so Tier-1 never spills a few hundred experts to Tier-2 NVMe (which would disable
 /// the graph-captured mapped doorbell).
 const NEMOCHONK_ALL_EXPERTS_PLUS_SLACK_MB: usize = 49_152;
-/// Explicit non-expert VRAM reserve for 32 GB cards (4.16 GiB dense + 0.22 GiB 32K KV + 0.35 GiB
-/// scratch + ~1.9 GiB CUDA context/driver + ~1.5-2.0 GiB WDDM/WSL2 headroom so 32 GB cards don't
-/// crash at 97%+ VRAM during 8K prefill).
-const NEMOCHONK_32GB_RESERVE_MB: usize = 7_168;
+/// Explicit non-expert VRAM reserve for 32 GB cards (4.16 GiB dense + 0.22 GiB 32K KV + 0.59 GiB
+/// 1024-chunk scratch + ~2.2 GiB CUDA context/driver + ~2.0+ GiB WDDM/WSL2 headroom so 32 GB cards
+/// stay safely below ~30 GiB and never hit 97%+ VRAM crashes during 8K super-chunk prefill).
+const NEMOCHONK_32GB_RESERVE_MB: usize = 8_192;
 /// Explicit non-expert VRAM reserve for 24 GB cards (4.16 GiB dense + 0.11 GiB 16K KV + 0.35 GiB
 /// scratch + ~1.9 GiB CUDA context/driver + safe WDDM/WSL2 headroom).
 const NEMOCHONK_24GB_RESERVE_MB: usize = 6_656;
@@ -1167,13 +1167,13 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
             backend: hw.backend,
             model_dir,
             mtp_depth: 3,
-            mtp_draft_vocab: 32_768,
+            mtp_draft_vocab: 65_536,
             dense_prec: "fp8",
             max_seq: 262_144,
             kv_initial_tokens: 65_536,
             kv_elastic: true,
             lanes: 4,
-            prefill_chunk: 1024,
+            prefill_chunk: 8192,
             expert_vram_mb: 0,
             expert_ram_mb: 0,
             prefix_cache_mib: 4096,
@@ -1194,7 +1194,7 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
             backend: hw.backend,
             model_dir,
             mtp_depth: 3,
-            mtp_draft_vocab: 32_768,
+            mtp_draft_vocab: 65_536,
             dense_prec: "fp8",
             max_seq,
             kv_initial_tokens: 65_536,
@@ -1214,7 +1214,7 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
         // so 2-lane 8K workloads don't trigger elastic VMM resizes mid-run.
         let expert_vram_mb = usable_vram_mb
             .saturating_sub(NEMOCHONK_32GB_RESERVE_MB)
-            .clamp(18_432, 24_064);
+            .clamp(18_432, 22_784);
         let (expert_ram_mb, full_ram) = plan_ram(expert_vram_mb);
         NemoChonkProfile {
             tier_label: if full_ram {
@@ -2110,7 +2110,7 @@ mod tests {
         assert_eq!((p96.expert_vram_mb, p96.expert_ram_mb), (0, 0));
         let env96 = render_nemochonk_dotenv(&hw96, &p96);
         assert!(env96.contains("SMALLTIDE_MAX_SEQ=1048576\n"));
-        assert!(env96.contains("SMALLTIDE_MTP_DRAFT_VOCAB=32768\n"));
+        assert!(env96.contains("SMALLTIDE_MTP_DRAFT_VOCAB=65536\n"));
         assert!(!env96.contains("SMALLTIDE_VRAM_PRESSURE"));
         assert!(!env96.contains("SMALLTIDE_RESCUE_MODE"));
 
@@ -2121,14 +2121,15 @@ mod tests {
         assert_eq!(spark.max_seq, 262_144);
         assert_eq!(spark.lanes, 4);
         assert_eq!(spark.mtp_depth, 3);
+        assert_eq!(spark.prefill_chunk, 8192);
         assert_eq!((spark.expert_vram_mb, spark.expert_ram_mb), (0, 0));
         assert!(render_nemochonk_dotenv(&hw_spark, &spark).contains("SMALLTIDE_VRAM_PRESSURE=0\n"));
 
-        // 32 GB RTX 5090 headless + 64 GB RAM: safe VRAM cap (~2 GiB headroom), 32K initial KV, full RAM tier.
+        // 32 GB RTX 5090 headless + 64 GB RAM: safe VRAM cap (~2.5 GiB headroom), 32K initial KV, full RAM tier.
         let p32 = plan_nemochonk_profile(&nemo_hw("NVIDIA GeForce RTX 5090", 32.0, 30.5, 64.0, 48.0), model.clone());
         assert!(p32.tier_label.starts_with("32 GB"), "{}", p32.tier_label);
-        assert_eq!(p32.expert_vram_mb, 31_232 - 7_168);
-        assert_eq!(p32.expert_ram_mb, 49_152 - (31_232 - 7_168));
+        assert_eq!(p32.expert_vram_mb, (31_232 - NEMOCHONK_32GB_RESERVE_MB).min(22_784));
+        assert_eq!(p32.expert_ram_mb, 49_152 - p32.expert_vram_mb);
         assert_eq!(p32.max_seq, 131_072);
         assert_eq!(p32.kv_initial_tokens, 32_768);
         assert_eq!(p32.lanes, 2);

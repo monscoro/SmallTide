@@ -198,6 +198,9 @@ fn main() {
         Some("serve-nemochonk") => {
             nemochonk_server::run_nemochonk_serve(&args[2..]);
         }
+        Some("bench-nemochonk-synth") => {
+            nemochonk_server::run_nemochonk_bench_synth(&args[2..]);
+        }
         Some("calibrate-glm5") => {
             let (model_override, rest) = if args.get(2).is_some_and(|a| !a.starts_with('-')) {
                 (Some(Path::new(args[2].as_str())), &args[3..])
@@ -272,6 +275,7 @@ fn main() {
             println!("  smoke-kernels                 Check the vision kernels on the GPU against CPU references");
             println!("  auto-profile [--out .env]     Detect GPU, free VRAM & RAM and generate an optimal .env");
             println!("  bench-gpu                     Verify GPU kernels vs CPU + benchmark BW / hipGraph / overlap");
+            println!("  bench-nemochonk-synth         Zero-file low-DRAM synthetic Mistral 5 Nano perf benchmark");
             println!("  bench-nvme                    Run Stage 2 Win32 NO_BUFFERING random expert read benchmark");
             println!("  pack <in.safetensors> <out.stide>  Pack 3,072 experts into 4KB-aligned .stide store");
             println!("  load-test [model-dir]         Verify real tokenizer + FP8 dense load + Mode 1 Tide pre-prefill on GPU");
@@ -1882,7 +1886,7 @@ fn run_generate(args: &[String]) {
     if dec_toks > 0 {
         let n = dec_toks as f64;
         if let Some((runs, nodes, upd, eager, built)) = backend.auto_graph_stats() {
-        println!("[CUDA graphs] {runs} replays of {nodes} kernels ({upd} argument updates), {eager} kernels launched eagerly, {built} graphs built");
+        println!("[auto graphs] {runs} replays of {nodes} kernels ({upd} argument updates), {eager} kernels launched eagerly, {built} graphs built");
     }
     println!(
             "[Host/tok] {:.2} ms total | {:.0} launches ({:.2} ms CPU in hipModuleLaunchKernel) | {:.1} syncs ({:.2} ms blocked) | {:.2} ms other CPU (post-decode Tide {:.2} ms)",
