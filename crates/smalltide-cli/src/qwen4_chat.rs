@@ -127,7 +127,7 @@ pub fn resolve_reasoning_effort(
     reasoning_effort: Option<&str>,
 ) -> &'static str {
     let norm_eff = reasoning_effort.and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
-        "xhigh" | "extra_high" => Some("xhigh"),
+        "xhigh" | "x-high" | "extra_high" | "max" => Some("xhigh"),
         "high" | "medium" => Some("high"),
         "low" => Some("low"),
         "off" | "none" | "disabled" => Some("off"),

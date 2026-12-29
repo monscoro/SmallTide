@@ -236,7 +236,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
       <label for="sys">system</label>
       <textarea id="sys" placeholder="(none)" title="Sent as the system message with every request"></textarea>
       <label for="temp">temperature</label>
-      <input id="temp" type="number" min="0" max="2" step="0.05" value="0.6" title="Sampling randomness: lower is more deterministic (first-run default: Qwen4 0.8, others 0.6)">
+      <input id="temp" type="number" min="0" max="2" step="0.05" value="0.6" title="Sampling randomness: lower is more deterministic (first-run default: Qwen4 0.8, Mistral 5 Nano 1.0, others 0.6)">
       <label for="topp">top p</label>
       <input id="topp" type="number" min="0.01" max="1" step="0.01" value="0.95" title="Nucleus sampling mass (0.95 is the recommended value for Qwen thinking mode)">
       <label for="maxtok">max tokens</label>
@@ -248,6 +248,8 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
         <option value="low">low</option>
         <option value="medium">medium</option>
         <option value="high">high</option>
+        <option value="xhigh">xhigh</option>
+        <option value="max">max</option>
       </select>
       <label for="thinking">thinking display</label>
       <select id="thinking" title="How the thinking block is shown: auto (open while thinking, then collapse), expanded, collapsed, compact (small and scrollable), or hidden (not shown at all)">
@@ -276,7 +278,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
     <summary title="What every control on this page does">guide — what the controls do</summary>
     <dl class="guide">
       <div><dt>attach · drag &amp; drop · paste</dt><dd>Text files (up to 1 MB) are embedded into your message between “--- attached file ---” markers. Images are downscaled and sent as vision parts — with vision models only (Qwen4, Inkling-2).</dd></div>
-      <div><dt>reasoning effort</dt><dd>“server default” sends nothing: Qwen4 then thinks at high effort, Inkling-2 at 0.9. “none” disables thinking; low/medium/high force a level. GLM-5 ignores this setting.</dd></div>
+      <div><dt>reasoning effort</dt><dd>“server default” sends nothing: Qwen4 then thinks at high effort, Inkling-2 at 0.9. “none” disables thinking; low/medium/high/xhigh/max force a level (Qwen4 maps max→xhigh, Mistral 5 maps xhigh→max). GLM-5 ignores this setting.</dd></div>
       <div><dt>thinking display</dt><dd>How the thinking block appears: auto (open while thinking, then collapse), expanded (always open), collapsed (summary only until you open it), compact (small, scrollable) or hidden (not shown — the reasoning is still recorded in the conversation and included in exports). Your manual toggle always wins over auto.</dd></div>
       <div><dt>temperature · top p</dt><dd>Sampling. First-run defaults are model-aware (Qwen4: 0.8 / 0.95; others: 0.6 / 0.95) and are stored in this browser only.</dd></div>
       <div><dt>presets</dt><dd>Named bundles of exactly the fields above. “default” resolves per served model; your own presets are saved in this browser. Editing any field switches back to “(custom settings)”.</dd></div>
@@ -715,6 +717,9 @@ function modelDefaults(m) {
   // Qwen4 temperature 0.8 sits in Alibaba's recommended thinking-mode corridor
   // (0.6 precise coding .. 1.0 general, top_p 0.95 throughout).
   if (m === "qwen4-35b-a3b") return { system: "", temp: "0.8", topp: "0.95", maxtok: "", effort: "", thinking: "auto" };
+  // Mistral 5 Nano follows Mistral's official sampling contract (temperature 1.0, top_p 1.0;
+  // the server adds min_p 0.005 by default). top_p 0.95 would increase generation loops.
+  if (m === "mistral-nano") return { system: "", temp: "1.0", topp: "1.0", maxtok: "", effort: "", thinking: "auto" };
   return { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto" };
 }
 function outlineLabel(m) {  // shortened prompt text for the outline list

@@ -19,6 +19,9 @@ version = "0.4.4"
 edition = "2021"
 license = "MIT"
 
+[profile.release]
+incremental = true
+
 [workspace.dependencies]
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }

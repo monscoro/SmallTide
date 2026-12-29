@@ -213,8 +213,9 @@ t("perfText and contextText formatting", () => {
   assert.strictEqual(fmtTok(1000), "1k");
 });
 
-t("modelDefaults: Qwen4 temp 0.8, others 0.6; effort empty = server default (thinking on)", () => {
+t("modelDefaults: Qwen4 temp 0.8, Mistral 5 Nano temp/top_p 1.0, others 0.6; effort empty = server default (thinking on)", () => {
   eqJson(modelDefaults("qwen4-35b-a3b"), { system: "", temp: "0.8", topp: "0.95", maxtok: "", effort: "", thinking: "auto" });
+  eqJson(modelDefaults("mistral-nano"), { system: "", temp: "1.0", topp: "1.0", maxtok: "", effort: "", thinking: "auto" });
   eqJson(modelDefaults("inkling-2-mini"), { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto" });
   eqJson(modelDefaults(null), { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto" });
 });
