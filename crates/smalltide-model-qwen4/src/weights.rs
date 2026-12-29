@@ -353,6 +353,9 @@ pub struct Qwen4DenseWeights<B: ComputeBackend> {
     pub vram_bytes: usize,
     /// Resolved path of the Tsuki overlay currently merged into the dense weights (`None` = clean base).
     pub overlay_path: Option<String>,
+    /// The merged overlay carries experimental Tsuki gate / query deltas (`in_proj_z`, `q_proj`), so the
+    /// next hot reload must restore those matrices too.
+    pub overlay_has_pre: bool,
 }
 
 /// Report returned by [`Qwen4DenseWeights::reload_overlay`] for hot-reloading Tsuki overlays
@@ -375,6 +378,13 @@ struct Qwen4OverlayDeltas {
 }
 
 impl Qwen4OverlayDeltas {
+    /// Any experimental Tsuki gate / query delta (`--attn-gate-targets` / `--attn-query-targets`)?
+    fn has_pre(&self) -> bool {
+        self.deltas
+            .keys()
+            .any(|k| k.ends_with(".linear_attn.in_proj_z.weight") || k.ends_with(".self_attn.q_proj.weight"))
+    }
+
     fn from_env() -> Result<Option<Self>> {
         let raw_env = std::env::var("SMALLTIDE_OVERLAY").ok();
         Self::from_spec(raw_env.as_deref())
@@ -1064,6 +1074,7 @@ impl<B: ComputeBackend> Qwen4DenseWeights<B> {
             );
         }
         let overlay_path = up.overlay.as_ref().map(|ov| ov.path.display().to_string());
+        let overlay_has_pre = up.overlay.as_ref().is_some_and(|ov| ov.has_pre());
         drop(up);
 
         eprintln!(
@@ -1085,6 +1096,7 @@ impl<B: ComputeBackend> Qwen4DenseWeights<B> {
             lm_head,
             vram_bytes,
             overlay_path,
+            overlay_has_pre,
         })
     }
 
@@ -1109,6 +1121,9 @@ impl<B: ComputeBackend> Qwen4DenseWeights<B> {
             vram_bytes: 0,
             overlay,
         };
+        // Gate / query matrices are only re-read when the old or the new overlay touches them.
+        let new_has_pre = up.overlay.as_ref().is_some_and(|ov| ov.has_pre());
+        let reload_pre = new_has_pre || self.overlay_has_pre;
         let mut reloaded_targets = 0usize;
         for l in 0..self.layers.len().min(cfg.num_hidden_layers) {
             let lp = format!("model.language_model.layers.{l}");
@@ -1116,6 +1131,10 @@ impl<B: ComputeBackend> Qwen4DenseWeights<B> {
                 Qwen4AttnWeights::Gdn(g) => {
                     let key = format!("{lp}.linear_attn.out_proj.weight");
                     up.overwrite_linear_in_place(&mut st, &key, &g.out_proj)?;
+                    if reload_pre {
+                        let z_key = format!("{lp}.linear_attn.in_proj_z.weight");
+                        up.overwrite_linear_in_place(&mut st, &z_key, &g.in_proj_z)?;
+                    }
                 }
                 Qwen4AttnWeights::Qsa(q) => {
                     let key = format!("{lp}.self_attn.o_proj.weight");
@@ -1123,6 +1142,10 @@ impl<B: ComputeBackend> Qwen4DenseWeights<B> {
                     // Experimental Tsuki `v_proj` targets: always restore/apply so a reload to base clears them.
                     let v_key = format!("{lp}.self_attn.v_proj.weight");
                     up.overwrite_linear_in_place(&mut st, &v_key, &q.v_proj)?;
+                    if reload_pre {
+                        let q_key = format!("{lp}.self_attn.q_proj.weight");
+                        up.overwrite_linear_in_place(&mut st, &q_key, &q.q_proj)?;
+                    }
                 }
             }
             reloaded_targets += 1;
@@ -1141,6 +1164,7 @@ impl<B: ComputeBackend> Qwen4DenseWeights<B> {
         };
         drop(up);
         self.overlay_path = overlay_path.clone();
+        self.overlay_has_pre = new_has_pre;
         if let Some(ref p) = overlay_path {
             eprintln!(
                 "[qwen4-overlay] Hot-reloaded {applied}/{total_keys} LoRA deltas ({reloaded_targets} dense targets) from {p} in {elapsed_ms:.0} ms"

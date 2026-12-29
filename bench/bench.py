@@ -393,6 +393,20 @@ def compute_tide_delta(before, after, completion_tokens):
     }
     if after.get("last_req"):
         out["last_req"] = after["last_req"]
+        # The server's "last_req" speculation counters span requests. Subtract
+        # the previous snapshot so warmups don't skew depth or step latency.
+        prev, cur = before.get("last_req") or {}, after["last_req"]
+        steps = cur.get("spec_steps", 0) - prev.get("spec_steps", 0)
+        if steps > 0 and "drafted" in prev and "drafted" in cur:
+            out["spec_delta"] = {
+                "spec_steps": steps,
+                "drafts_per_step": (cur["drafted"] - prev["drafted"]) / steps,
+                "tokens_per_step": 1 + (cur["accepted"] - prev["accepted"]) / steps,
+                **{
+                    k: (cur[k] * cur["spec_steps"] - prev[k] * prev["spec_steps"]) / steps
+                    for k in ("draft_ms", "verify_ms")
+                },
+            }
     if after.get("residency_probe"):
         out["residency_probe"] = after["residency_probe"]
     return out
@@ -604,11 +618,12 @@ def main():
             f"skip_w={st.get('skipped_weight_pct')}%  rescues/tok={st.get('rescues_per_tok')}  "
             f"dma={st.get('rescue_gb')} GB  disk_wait={st.get('disk_wait', 0)} disk_bg={st.get('disk_bg', st.get('disk_reads'))}"
         )
-        lr = st.get("last_req") or {}
+        lr = st.get("spec_delta") or st.get("last_req") or {}
+        depth = f"depth {lr['drafts_per_step']:.2f}, " if "drafts_per_step" in lr else ""
         rp = st.get("residency_probe") or {}
         if lr:
             print(
-                f"          probe: {lr.get('spec_steps', 0)} steps x {lr.get('tokens_per_step', 0.0):.2f} tok/step "
+                f"          probe: {depth}{lr.get('spec_steps', 0)} steps x {lr.get('tokens_per_step', 0.0):.2f} tok/step "
                 f"(draft {lr.get('draft_ms', 0.0):.1f}ms + verify {lr.get('verify_ms', 0.0):.1f}ms) | "
                 f"rescues {lr.get('rescue_batches', 0)}x ({lr.get('rescue_staging_ms', 0.0):.2f}ms stage + {lr.get('rescue_wait_ms', 0.0):.2f}ms wait, {lr.get('rescue_pct', 0.0):.0f}%) | "
                 f"pool={rp.get('pool_bw_gbs', 0.0):.0f} GB/s disk_only={rp.get('disk_only_experts', '?')} ram_dup={rp.get('ram_duplicate_experts', '?')}"

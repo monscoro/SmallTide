@@ -1425,7 +1425,73 @@ impl TideScheduler {
             }
         }
 
-        if let RescuePolicy::Threshold(_) = self.tide_cfg.rescue_policy {
+        if let RescuePolicy::Exact = self.tide_cfg.rescue_policy {
+            let zone = self.zone_of(layer);
+            if !self.rescue_tracker.step_is_prefill {
+                self.rescue_tracker.step_active = true;
+                self.rescue_tracker.cur.verify_rows = m.max(1);
+            }
+            let mut miss_stats: Vec<(ExpertId, f32, f32)> = Vec::new();
+            for (r_ids, r_ws) in rows_ids.iter().zip(rows_ws.iter()) {
+                let tot: f32 = r_ws.iter().sum();
+                let inv = if tot > 1e-8 { 1.0 / tot } else { 1.0 };
+                for (&e, &w) in r_ids.iter().zip(r_ws.iter()) {
+                    let id = ExpertId { layer, expert: e };
+                    if !self.cache.entry(id).vram_slot.is_missing() {
+                        continue;
+                    }
+                    let nw = w * inv;
+                    if let Some(st) = miss_stats.iter_mut().find(|s| s.0 == id) {
+                        st.1 = st.1.max(nw);
+                        st.2 += nw;
+                    } else {
+                        miss_stats.push((id, nw, nw));
+                    }
+                }
+            }
+            miss_stats.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let pin = !self.cache.has_priors() && self.model_cfg.is_loop_core_layer(layer.0 as usize);
+            for (id, max_share, _sum_share) in miss_stats {
+                self.event_share = max_share;
+                let mut rescued_ok = false;
+                let prefer_promote = self.cache.should_promote_instead_of_scratch(id);
+                let op_opt = if prefer_promote {
+                    self.cache
+                        .promote_to_vram(id, pin, true)
+                        .or_else(|| self.cache.stage_scratch_rescue(id))
+                } else {
+                    self.cache
+                        .stage_scratch_rescue(id)
+                        .or_else(|| self.cache.promote_to_vram(id, pin, true))
+                };
+                if let Some(op) = op_opt {
+                    let used_scratch = self.cache.entry(id).is_scratch_slot;
+                    self.record_transfer_telemetry(&op, true);
+                    sync_transfers.push(op);
+                    rescued.push(id);
+                    rescued_ok = true;
+                    if used_scratch {
+                        if self.cache.entry(id).ram_slot.is_missing() {
+                            *self.pending_async_ram.entry(id).or_insert(0.0) += max_share;
+                        }
+                        *self.pending_async_vram.entry(id).or_insert(0.0) += max_share;
+                    }
+                }
+                if rescued_ok {
+                    self.rescues_this_token += 1;
+                    self.rescues_by_zone[zone] += 1;
+                    self.step_rescued.push(id);
+                }
+                if rescued_ok && !self.rescue_tracker.step_is_prefill {
+                    let rz = &mut self.rescue_tracker.cur.zones[zone];
+                    rz.rescued = rz.rescued.saturating_add(1);
+                    rz.rescued_share_sum += max_share;
+                    if max_share < rz.rescued_share_min {
+                        rz.rescued_share_min = max_share;
+                    }
+                }
+            }
+        } else if let RescuePolicy::Threshold(_) = self.tide_cfg.rescue_policy {
             let zone = self.zone_of(layer);
             let zone_cap = self.effective_zone_budgets(m)[zone];
             let tau = self.effective_zone_gate(zone);
@@ -2564,5 +2630,126 @@ mod tests {
         assert!(sched.cache.is_ram_ready(oldest), "evicted victim must remain RAM-backed (0 D2H)");
         assert_eq!(sched.cache.entry(missing).vram_slot, old_slot);
         assert!(sched.cache.is_vram_hit(missing));
+    }
+
+    #[test]
+    fn verify_exact_rescues_all_misses_including_ring_overflow() {
+        let model_cfg = Inkling2Config::default();
+        let mut tide_cfg = TideConfig::default();
+        tide_cfg.rescue_policy = RescuePolicy::Exact;
+        let mut sched = TideScheduler::new(model_cfg, tide_cfg, 16 * GIB, 16 * GIB);
+        // 32 resident MXFP8 slots, tiny 2-slot scratch ring so >2 misses must overflow cleanly into resident slots.
+        sched.cache.configure_scratch_rings(256, 32, 2, 2);
+        let _ = sched.plan_pre_prefill(None);
+        sched.cache.publish_all_pending();
+
+        let layer = PhysicalLayerId(20); // Coda MXFP8 layer
+        let missing: Vec<u16> = (0..128u16)
+            .filter(|&e| sched.cache.entry(ExpertId { layer, expert: e }).vram_slot.is_missing())
+            .take(12)
+            .collect();
+        assert_eq!(missing.len(), 12);
+
+        // Two verify rows referencing 12 unique missing experts (> 2-slot scratch ring).
+        let rows_ids = [
+            [missing[0], missing[1], missing[2], missing[3], missing[4], missing[5], missing[6], missing[7]],
+            [missing[4], missing[5], missing[6], missing[7], missing[8], missing[9], missing[10], missing[11]],
+        ];
+        let rows_ws = [[0.125f32; 8]; 2];
+        sched.begin_verify_step(2);
+        let (ops, _wait, rescued) = sched.plan_verify_layer_dispatch(layer, &rows_ids, &rows_ws);
+        sched.cache.publish_all_pending();
+
+        assert_eq!(rescued.len(), 12, "Exact verify must rescue all 12 unique missing experts");
+        assert_eq!(ops.len(), 12, "Exact verify must emit 12 transfer ops");
+        for &e in &missing {
+            let id = ExpertId { layer, expert: e };
+            assert!(
+                !sched.cache.entry(id).vram_slot.is_missing(),
+                "expert {e} must be resident/staged in VRAM after exact verify rescue"
+            );
+        }
+    }
+
+    #[test]
+    fn in_place_nvfp4_shrink_and_grow_preserve_hot_slots_and_per_layer_floor() {
+        let model_cfg = Inkling2Config::default();
+        let tide_cfg = TideConfig::default();
+        let mut sched = TideScheduler::new(model_cfg.clone(), tide_cfg, 16 * GIB, 16 * GIB);
+        // Install priors so pre-prefill guarantees >= 8 slots per NVFP4 layer (matching real startup).
+        let mut priors = crate::priors::TidePriors::new(
+            "inkling2",
+            model_cfg.num_physical_layers,
+            model_cfg.n_routed_experts,
+        );
+        let demand = vec![0.1f32; model_cfg.num_physical_layers * model_cfg.n_routed_experts];
+        priors.merge_demand(&demand, 1.0);
+        sched.install_priors(PriorsStore {
+            priors,
+            path: None,
+            newest_share: 0.25,
+            prior_weight: 1.0,
+            update: false,
+        });
+        // 400 NVFP4 resident slots + 64 MXFP8 resident slots, 8 scratch ring.
+        sched.cache.configure_scratch_rings(400, 64, 8, 8);
+        let _ = sched.plan_pre_prefill(None);
+        sched.cache.publish_all_pending();
+
+        let count_classes = |sched: &TideScheduler| -> (usize, usize) {
+            let mut nvfp4 = 0usize;
+            let mut mxfp8 = 0usize;
+            for l in 0..model_cfg.num_physical_layers {
+                for e in 0..model_cfg.n_routed_experts {
+                    let id = ExpertId {
+                        layer: PhysicalLayerId(l as u16),
+                        expert: e as u16,
+                    };
+                    let ent = sched.cache.entry(id);
+                    if !ent.vram_slot.is_missing() && !ent.is_scratch_slot {
+                        if model_cfg.is_mxfp8_layer(l) {
+                            mxfp8 += 1;
+                        } else {
+                            nvfp4 += 1;
+                        }
+                    }
+                }
+            }
+            (nvfp4, mxfp8)
+        };
+
+        let (nv0, mx0) = count_classes(&sched);
+        assert_eq!(nv0, 400, "all 400 NVFP4 slots populated");
+        assert_eq!(mx0, 64, "all 64 MXFP8 slots populated");
+
+        // Shrink NVFP4 in-place from 400 -> 240 slots (keeping >=8 per NVFP4 layer = 160 min across 20 NVFP4 layers).
+        let s4 = 4_800_000usize;
+        let s8 = 9_600_000usize;
+        let plan = sched.cache.apply_in_place_nvfp4_shrink(240, 8, 240 * s4 + 64 * s8);
+        let (nv1, mx1) = count_classes(&sched);
+        assert_eq!(nv1, 240, "exactly 240 NVFP4 experts kept");
+        assert_eq!(mx1, 64, "MXFP8 experts untouched");
+        assert_eq!(plan.low_evict.len() + plan.tail_evict.len(), 160, "160 NVFP4 experts evicted");
+        assert_eq!(plan.low_evict.len(), plan.d2d_moves.len(), "every tail keep compacted into a vacated low slot");
+        // Verify every surviving NVFP4 expert sits strictly inside [0..240) and every NVFP4 layer has >= 8 residents.
+        for l in 0..model_cfg.mxfp8_start_layer {
+            let mut layer_res = 0usize;
+            for e in 0..model_cfg.n_routed_experts {
+                let id = ExpertId { layer: PhysicalLayerId(l as u16), expert: e as u16 };
+                let ent = sched.cache.entry(id);
+                if !ent.vram_slot.is_missing() {
+                    assert!(ent.vram_slot.0 < 240, "slot {} out of shrunk range 240", ent.vram_slot.0);
+                    layer_res += 1;
+                }
+            }
+            assert!(layer_res >= 8, "NVFP4 layer {l} dropped below 8 resident slots ({layer_res})");
+        }
+
+        // Grow back to 400 slots in-place: all 240 existing slots stay untouched, candidates returned for refill.
+        let cands = sched.cache.prepare_in_place_nvfp4_grow(400, 8, 400 * s4 + 64 * s8);
+        assert!(cands.len() >= 160);
+        let (nv2, mx2) = count_classes(&sched);
+        assert_eq!(nv2, 240, "existing 240 residents untouched by prepare_in_place_nvfp4_grow");
+        assert_eq!(mx2, 64);
     }
 }

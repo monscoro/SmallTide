@@ -623,6 +623,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             }
             if self.dream_tap.is_some() {
                 self.dream_relay_run()?;
+                if self.dream_holds_kv() {
+                    let win = self.cfg.local_window_size;
+                    self.kv_evict_local(self.active_lane(), None, (pos0 + m).saturating_sub(win), pos0 + m);
+                }
             }
         }
         if let (Some(dh), Some(dr)) = (dump_hidden, dump_routes) {
@@ -962,6 +966,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             self.mm_rows(pf.v_raw, nv, &layer.wv, m, s)?;
             self.mm_rows(pf.r, nq, &layer.wr, m, s)?;
         }
+        if self.dream_lora.is_some() {
+            self.dream_lora_apply_query(il, ip, nq, pf.q, m, h, q_dim)?;
+        }
         // During prefill, local sliding-window layers allocate pages layer-by-layer and evict
         // expired pages immediately after attention, keeping peak temporary overhead to ~4 pages.
         let prefill_local_li = if matches!(mode, RowsMode::Prefill { .. }) && is_local {
@@ -1261,7 +1268,8 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                         rel_table, Some(pf.sinks), attn_params, s,
                     )?;
                 }
-                if let Some(li) = prefill_local_li {
+                // Query targets read this layer's K/V again in the chunk-end relay, which evicts after.
+                if let Some(li) = prefill_local_li.filter(|_| !self.dream_holds_kv()) {
                     let win = self.cfg.local_window_size;
                     self.kv_evict_local(self.active_lane(), Some(li), (pos0 + m).saturating_sub(win), pos0 + m);
                 }
@@ -2039,6 +2047,141 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         Some((ptr, lo, hi - lo, tap.chunk_pos0 + lo - tap.cfg.pos_start))
     }
 
+    /// True while this chunk's K/V pages must outlive their layer (query targets, see `needs_kv`).
+    fn dream_holds_kv(&self) -> bool {
+        self.dream_relay_rows().is_some_and(|(ptr, ..)| unsafe { &*ptr }.needs_kv())
+    }
+
+    /// Recomputes the raw query, relative bias and sinks of `n` rows (first position `pos0`) from the
+    /// normed attention input `nq` into `pf.q / pf.rel_table / pf.sinks` (all free once the layer's
+    /// attention has run).
+    pub(crate) fn dream_query_prep(&self, ip: usize, nq: DeviceBuf, n: usize, pos0: usize) -> Result<()> {
+        let (b, s, cfg) = (&*self.backend, self.tide.compute_stream, &self.cfg);
+        let pf = self.pf.as_ref().unwrap();
+        let layer = &self.dense.layers[ip];
+        let nqh = cfg.num_attention_heads;
+        let tau = (!self.dense.layers[ip].is_local).then_some((pos0, cfg.log_scaling_alpha, cfg.log_scaling_n_floor as f32));
+        self.mm_rows(pf.q, nq, &layer.wq, n, s)?;
+        self.mm_rows(pf.r, nq, &layer.wr, n, s)?;
+        b.head_l2_clip_rows(pf.r, Some(layer.rel_l2_clip_scale), n * nqh, cfg.d_rel, nqh, cfg.rel_l2_clip_threshold, tau, s)?;
+        b.rel_table(pf.rel_table, pf.r, layer.rel_logits_proj, n * nqh, cfg.rel_extent, s)?;
+        b.gemm_f32_rows(pf.sinks, nq, layer.attn_sink, n, nqh, cfg.hidden_size, s)
+    }
+
+    fn dream_query_params(&self, il: usize, n: usize, pos0: usize) -> PrefillAttnParams {
+        let (cfg, st) = (&self.cfg, &self.layer_states[il]);
+        let ip = self.physical_layer(il).expect("logical layer");
+        PrefillAttnParams {
+            page_table: st.page_table,
+            n_q_heads: cfg.num_attention_heads,
+            n_kv_heads: cfg.num_key_value_heads,
+            max_seq: st.max_seq,
+            window: if self.dense.layers[ip].is_local { st.window } else { 0 },
+            pos0,
+            rows: n,
+            rel_extent: cfg.rel_extent,
+            inv_sqrt_d: 1.0 / (cfg.head_dim as f32).sqrt(),
+            v_q4: st.v_q4,
+            v_tiles: None,
+            decode_rows: false,
+            rel_factors: None,
+            d_rel: cfg.d_rel,
+            gate_out: None,
+        }
+    }
+
+    /// `dq` = cotangent of the raw `wq` output for the cotangent `u` of the attention output before
+    /// the gate, after `dream_query_prep` of the same rows.
+    pub(crate) fn dream_query_vjp(&self, il: usize, ip: usize, dq: DeviceBuf, u: DeviceBuf, n: usize, pos0: usize) -> Result<()> {
+        let cfg = &self.cfg;
+        let pf = self.pf.as_ref().unwrap();
+        let st = &self.layer_states[il];
+        let tau = (!self.dense.layers[ip].is_local).then_some((cfg.log_scaling_alpha, cfg.log_scaling_n_floor as f32));
+        self.backend.inkling2_query_vjp(
+            dq, u, pf.q, self.dense.layers[ip].q_l2_clip_scale, st.k_cache, st.k_scales, st.v_cache, st.v_scales,
+            Some(pf.rel_table), Some(pf.sinks), self.dream_query_params(il, n, pos0), cfg.qk_l2_clip_threshold, tau,
+            self.tide.compute_stream,
+        )
+    }
+
+    /// `--attn-query-check`: compares the query VJP with central finite differences of the real
+    /// attention kernel (same K/V, relative bias, sinks), along the gradient and a random direction.
+    pub(crate) fn dream_query_check(&self, il: usize, ip: usize, nq: DeviceBuf, attn_out: DeviceBuf, n: usize, pos0: usize, when: &str) -> Result<()> {
+        let (b, s, cfg) = (&*self.backend, self.tide.compute_stream, &self.cfg);
+        let (nqh, hd) = (cfg.num_attention_heads, cfg.head_dim);
+        let n_el = n * nqh * hd;
+        let layer = &self.dense.layers[ip];
+        let st = &self.layer_states[il];
+        let tau = (!layer.is_local).then_some((pos0, cfg.log_scaling_alpha, cfg.log_scaling_n_floor as f32));
+        self.dream_query_prep(ip, nq, n, pos0)?;
+        let pf = self.pf.as_ref().unwrap();
+        let (qp, out, du, dq) = (b.alloc_device(n_el * 4)?, b.alloc_device(n_el * 4)?, b.alloc_device(n_el * 4)?, b.alloc_device(n_el * 4)?);
+        let put = |dst: DeviceBuf, v: &[f32]| -> Result<()> {
+            let p = b.alloc_pinned(v.len() * 4)?;
+            let bytes: &[u8] = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+            unsafe { b.pinned_as_mut_slice(p)?[..bytes.len()].copy_from_slice(bytes) };
+            b.memcpy_h2d_async(dst, 0, p, 0, bytes.len(), s)?;
+            b.sync_stream(s)?;
+            b.free_pinned(p)
+        };
+        let get = |src: DeviceBuf| -> Result<Vec<f32>> {
+            let mut raw = vec![0u8; n_el * 4];
+            b.memcpy_d2h_sync(&mut raw, src.slice(0, n_el * 4), 0, s)?;
+            Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        let dot = |a: &[f32], c: &[f32]| -> f64 { a.iter().zip(c).map(|(&x, &y)| x as f64 * y as f64).sum() };
+        let forward = |q: &[f32]| -> Result<Vec<f32>> {
+            put(qp, q)?;
+            b.head_l2_clip_rows(qp, Some(layer.q_l2_clip_scale), n * nqh, hd, nqh, cfg.qk_l2_clip_threshold, tau, s)?;
+            b.attn_prefill_fp8(out, qp, st.k_cache, st.k_scales, st.v_cache, st.v_scales, Some(pf.rel_table), Some(pf.sinks), self.dream_query_params(il, n, pos0), s)?;
+            get(out)
+        };
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ (il as u64 + 1);
+        let mut noise = || -> Vec<f32> {
+            (0..n_el)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+                })
+                .collect()
+        };
+        let q0 = get(pf.q)?;
+        let o0 = forward(&q0)?;
+        let live = get(attn_out)?;
+        let diff = o0.iter().zip(&live).map(|(&x, &y)| ((x - y) as f64).powi(2)).sum::<f64>().sqrt() / dot(&live, &live).sqrt().max(1e-30);
+        let u = noise();
+        put(du, &u)?;
+        self.dream_query_vjp(il, ip, dq, du, n, pos0)?;
+        let g = get(dq)?;
+        let (gn, qn) = (dot(&g, &g).sqrt(), dot(&q0, &q0).sqrt());
+        // A random direction is almost orthogonal to the gradient, so the second one is half of each.
+        let r = noise();
+        let rn = dot(&r, &r).sqrt();
+        let mix: Vec<f32> = g.iter().zip(&r).map(|(&a, &c)| (a as f64 / gn.max(1e-30) + c as f64 / rn) as f32).collect();
+        let mut line = String::new();
+        for (name, dir) in [("along gradient", &g), ("gradient + random", &mix)] {
+            let dn = dot(dir, dir).sqrt().max(1e-30);
+            let pred = dot(&g, dir) / dn;
+            line.push_str(&format!(" | {name}:"));
+            for rho in [0.02f64, 0.005, 0.00125] {
+                let e = rho * qn;
+                let step = |sg: f64| -> Vec<f32> { q0.iter().zip(dir.iter()).map(|(&q, &d)| (q as f64 + sg * e * d as f64 / dn) as f32).collect() };
+                let fd = (dot(&u, &forward(&step(1.0))?) - dot(&u, &forward(&step(-1.0))?)) / (2.0 * e);
+                line.push_str(&format!(" {:.4}", fd / pred));
+            }
+        }
+        eprintln!(
+            "[query-check {when}] logical {il:02} (L{ip:02}, {}) rows {n} from {pos0}: recomputed forward differs {:.1e}{line}  (1.0 = exact; step 2%, 0.5%, 0.125% of |q|)",
+            if layer.is_local { "local" } else { "global" }, diff
+        );
+        for d in [qp, out, du, dq] {
+            b.free_device(d)?;
+        }
+        Ok(())
+    }
+
     /// Finite-difference probe: `sconv_tmp[tapped rows] += eps * delta` at logical layer `il`.
     pub(crate) fn dream_inject_hook(&self, il: usize) -> Result<()> {
         let Some(inj) = self.dream_inject else { return Ok(()) };
@@ -2276,7 +2419,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
 
             let z_valid = {
                 let tap = self.dream_tap.as_ref().unwrap();
-                tap.relay_z.get(il).copied().unwrap_or([false; 3])
+                tap.relay_z.get(il).copied().unwrap_or([false; crate::dream_tap::RELAY_Z])
             };
             let targets = &ctx.phys_targets[ip];
             let do_acc = accumulate && !(rl.coda_raw && ip >= end);
@@ -2373,8 +2516,25 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                         b.tsuki_gemm_ab(ctx.d_y_buf, ctx.d_dh_att, ctx.d_wo_f32, n, h, q_dim, 0.0, s)?;
                         b.tsuki_elem_prep(ctx.d_x_buf, ctx.d_y_buf, Some(rl.cg(il, n)), None, None, n, q_dim, 1.0, 7, s)?;
                         b.tsuki_gemm_atb_add(ts.d_r.unwrap(), rl.z(il, 1, n, ts.rank), ctx.d_x_buf, n, ts.rank, q_dim, s)?;
+                    } else if ts.role == 6 && z_valid[3] {
+                        // d(attention output after the gate) = g_mid * lag-0 tap @ W_o, then the gate, then the attention.
+                        let nq = rl.nq(il, n);
+                        let gate = self.pf.as_ref().unwrap().gate_out;
+                        self.mm_rows(gate, nq, &self.dense.layers[ip].gate_attn, n, s)?;
+                        b.tsuki_elem_prep(ctx.d_dh_att, rl.g_mid, Some(ctx.d_sconv_a[ip]), None, None, n, h, ctx.writer_scale, 3, s)?;
+                        b.tsuki_bf16_to_f32(ctx.d_wo_f32, self.dense.layers[ip].wo.data, h * q_dim, s)?;
+                        b.tsuki_gemm_ab(ctx.d_y_buf, ctx.d_dh_att, ctx.d_wo_f32, n, h, q_dim, 0.0, s)?;
+                        b.tsuki_elem_prep(ctx.d_x_buf, ctx.d_y_buf, Some(gate), None, Some(sw_sl), n, q_dim, 1.0, 0, s)?;
+                        let pos0 = self.dream_tap.as_ref().unwrap().chunk_pos0 + lo;
+                        self.dream_query_prep(ip, nq, n, pos0)?;
+                        self.dream_query_vjp(il, ip, ctx.d_y_buf, ctx.d_x_buf, n, pos0)?;
+                        b.tsuki_gemm_atb_add(ts.d_r.unwrap(), rl.z(il, 3, n, ts.rank), ctx.d_y_buf, n, ts.rank, q_dim, s)?;
                     }
                 }
+            }
+            if ctx.op == GpuStreamOp::RelayOnly && ctx.query_check.contains(&il) {
+                let pos0 = self.dream_tap.as_ref().unwrap().chunk_pos0 + lo;
+                self.dream_query_check(il, ip, rl.nq(il, n), rl.cg(il, n), n, pos0, "relay")?;
             }
             if rl.capture_layers.contains(&il) {
                 let mut bytes = vec![0u8; hb];

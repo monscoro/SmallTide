@@ -19,6 +19,9 @@ pub const QWEN4_ROLE_ATTN_OUT: u8 = 0;
 pub const QWEN4_ROLE_SHARED_DOWN: u8 = 1;
 /// Experimental (`tsuki dream --attn-value-targets`): `self_attn.v_proj.weight` `[512, 2048]` of the 10 QSA layers.
 pub const QWEN4_ROLE_ATTN_VALUE: u8 = 2;
+/// Experimental: the projection in front of the attention output gate, fed by the attention input.
+/// GDN layers: `linear_attn.in_proj_z` (gate logits). QSA layers: `self_attn.q_proj` (query + gate halves).
+pub const QWEN4_ROLE_ATTN_PRE: u8 = 3;
 
 pub fn upload_f32_pinned<B: ComputeBackend>(
     b: &B,
@@ -138,6 +141,9 @@ pub struct Qwen4DreamLora {
     /// Optional `self_attn.v_proj` side-branches (QSA layers only) with their own per-layer scales.
     pub attn_value: Vec<Option<Qwen4LoraMat>>,  // [n_layers]
     pub value_scales: Vec<f32>,                 // [n_layers]
+    /// Optional gate / query side-branches (`QWEN4_ROLE_ATTN_PRE`) with their own per-layer scales.
+    pub attn_pre: Vec<Option<Qwen4LoraMat>>,    // [n_layers]
+    pub pre_scales: Vec<f32>,                   // [n_layers]
     pub d_tmp: DeviceBuf,                       // [max_rows * max_rank]
     pub d_b_t: DeviceBuf,                       // [max_out * max_rank] (scratch for B^T if needed)
     pub max_rank: usize,
@@ -268,6 +274,35 @@ pub struct Qwen4ValueCtx {
     pub cap_block_out: Vec<f32>,
 }
 
+/// Host stash of one layer's `QWEN4_ROLE_ATTN_PRE` target for the current chunk (`nr` response rows).
+#[derive(Clone, Default)]
+pub struct Qwen4PreStash {
+    pub x: Vec<f32>,     // [nr * h] attention input
+    pub gate: Vec<f32>,  // [nr * n_heads * head_dim] gate logits (pre-sigmoid)
+    pub qg: Vec<f32>,    // [nr * n_q * 2 * hd] raw `q_proj` output (QSA + query targets only)
+    pub q_rot: Vec<f32>, // [nr * n_q * hd] normed + rotated query (QSA + query targets only)
+    pub topk: Vec<u32>,  // [nr * budget_groups] sparse groups (empty = dense attention)
+    pub pos_first: usize, // absolute position of the first response row
+}
+
+/// State of the experimental gate / query targets (`--attn-gate-targets`, `--attn-query-targets`).
+/// Both are token-local: the gate multiplies the attention output element-wise, and the query only
+/// affects its own token once the cached K / V are held fixed.
+pub struct Qwen4PreCtx {
+    pub gate: bool,
+    pub query: bool,
+    pub d_dout: DeviceBuf,  // [max_chunk * 4096] cotangent of the attention output
+    pub d_q_rot: DeviceBuf, // [max_chunk * 4096]
+    pub d_dq: DeviceBuf,    // [max_chunk * 4096]
+    pub d_topk: DeviceBuf,  // [max_chunk * budget_groups] u32
+    pub stash: Vec<Qwen4PreStash>,       // [n_layers]
+    /// Finite-difference check only: captured gradient per layer, `[seq_rows * out_f]`.
+    pub probe_dy: Vec<Vec<f32>>,         // [n_layers]
+    /// Finite-difference check only: capture `block_out` of this layer for the response rows.
+    pub capture_block_out: Option<usize>,
+    pub cap_block_out: Vec<f32>,
+}
+
 /// Per-layer stashed host/GPU tensors for a single Stage 2B chunk (`nr <= chunk_cap` active response rows).
 pub struct Qwen4LayerStash {
     pub x_attn: Vec<f32>,      // [nr * 4096]
@@ -338,6 +373,8 @@ pub struct Qwen4GpuStreamCtx {
     pub probe_dy_sh_down: Vec<Vec<f32>>, // [n_layers][seq_rows * 2048]
     /// Experimental `self_attn.v_proj` targets (`None` = unchanged behaviour).
     pub value: Option<Qwen4ValueCtx>,
+    /// Experimental gate / query targets (`None` = unchanged behaviour).
+    pub pre: Option<Qwen4PreCtx>,
 }
 
 /// Finite-difference probe: adds `eps * delta[resp_row]` to `block_out` (AttnOut) or `shared_out` (SharedDown).
@@ -345,7 +382,7 @@ pub struct Qwen4GpuStreamCtx {
 pub struct Qwen4DreamInject {
     pub layer_idx: usize,
     pub role: u8,
-    pub d_delta: DeviceBuf, // [resp_rows * H]
+    pub d_delta: DeviceBuf, // [resp_rows * H] (`QWEN4_ROLE_ATTN_PRE`: [resp_rows * out_f])
     pub eps: f32,
 }
 
@@ -521,6 +558,227 @@ fn accumulate_woodbury_gpu<B: ComputeBackend>(
     // R [out_f, rank] += dy^T @ tmp_proj
     b.tsuki_gemm_atb_add(d_r, ctx.d_dy_buf, ctx.d_tmp_proj, nr, slot.out_f, slot.rank, stream)?;
     Ok(())
+}
+
+/// Forward-side hook of the gate / query targets, run right after the attention input projections:
+/// adds the LoRA side-branch (and the finite-difference probe) to `y [rows, out_f]` in place.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pre_target_apply<B: ComputeBackend>(
+    b: &B,
+    dh: &Qwen4DreamHooks<'_>,
+    layer_idx: usize,
+    x_mixed: DeviceBuf,
+    y: DeviceBuf,
+    out_f: usize,
+    rows: usize,
+    stream: Stream,
+) -> Result<()> {
+    if let Some(lora) = dh.lora {
+        if let Some(Some(mat)) = lora.attn_pre.get(layer_idx) {
+            let sc = lora.pre_scales.get(layer_idx).copied().unwrap_or(0.0);
+            apply_lora_branch(b, lora, mat, sc, x_mixed, y, rows, stream)?;
+        }
+    }
+    if let Some(inj) = dh.inject {
+        let (local_r0, resp_r0, nr) = dh.cur_slice;
+        if nr > 0 && inj.layer_idx == layer_idx && inj.role == QWEN4_ROLE_ATTN_PRE {
+            b.tsuki_axpy(
+                y.slice(local_r0 * out_f * 4, nr * out_f * 4),
+                inj.d_delta.slice(resp_r0 * out_f * 4, nr * out_f * 4),
+                inj.eps,
+                nr * out_f,
+                stream,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// QSA-only inputs of [`pre_target_stash`].
+pub(crate) struct Qwen4PreQsaBufs {
+    pub qg: DeviceBuf,
+    pub q_rot: DeviceBuf,
+    pub topk: Option<DeviceBuf>,
+    pub budget_groups: usize,
+}
+
+/// Forward-side hook of the gate / query targets, run right after the attention of `layer_idx`:
+/// sketches the attention input (Phase 0 / Stage 1) or stashes what the backward needs (Stage 2B).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pre_target_stash<B: ComputeBackend>(
+    b: &B,
+    ctx: &mut Qwen4GpuStreamCtx,
+    layer_idx: usize,
+    x_mixed: DeviceBuf, // [rows, h]
+    gate: DeviceBuf,    // [rows, zf]
+    h: usize,
+    zf: usize,
+    qsa: Option<Qwen4PreQsaBufs>,
+    pos0: usize,
+    cur_slice: (usize, usize, usize),
+    stream: Stream,
+) -> Result<()> {
+    let (local_r0, resp_r0, nr) = cur_slice;
+    if nr == 0 || ctx.pre.is_none() {
+        return Ok(());
+    }
+    let Some(si) = ctx.layer_targets[layer_idx].iter().position(|s| s.role == QWEN4_ROLE_ATTN_PRE) else {
+        return Ok(());
+    };
+    match ctx.op {
+        Qwen4StreamOp::Phase0U0Sketch | Qwen4StreamOp::Stage1QSketchFused => {
+            stream_target_sketch(b, ctx, &ctx.layer_targets[layer_idx][si], x_mixed, local_r0, resp_r0, nr, stream)
+        }
+        Qwen4StreamOp::Stage2BWoodbury => {
+            let pre = ctx.pre.as_mut().unwrap();
+            let query = pre.query;
+            let st = &mut pre.stash[layer_idx];
+            st.pos_first = pos0 + local_r0;
+            st.x = download_f32(b, x_mixed.slice(local_r0 * h * 4, nr * h * 4), nr * h, stream)?;
+            st.gate = download_f32(b, gate.slice(local_r0 * zf * 4, nr * zf * 4), nr * zf, stream)?;
+            st.topk.clear();
+            if let (Some(q), true) = (qsa, query) {
+                st.qg = download_f32(b, q.qg.slice(local_r0 * zf * 8, nr * zf * 8), nr * zf * 2, stream)?;
+                st.q_rot = download_f32(b, q.q_rot.slice(local_r0 * zf * 4, nr * zf * 4), nr * zf, stream)?;
+                if let Some(tk) = q.topk {
+                    let bg = q.budget_groups;
+                    st.topk = download_u32(b, tk.slice(local_r0 * bg * 4, nr * bg * 4), nr * bg, stream)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Pulls the cotangent of the normed + rotated query back to the raw `q_proj` output of one head:
+/// inverse 64-dim partial RoPE, then the `RMSNorm * (1 + w)` VJP. Mirrors `qwen4_qsa_prep`.
+fn query_prep_vjp(dq_rot: &mut [f32], q_raw: &[f32], norm_w: &[f32], pos: usize, log2_theta: f32, eps: f32) {
+    let hd = q_raw.len();
+    for i in 0..32 {
+        let inv_freq = (-log2_theta * (2.0 * i as f32) / 64.0).exp2();
+        let (sn, cs) = (pos as f32 * inv_freq).sin_cos();
+        let (d0, d1) = (dq_rot[i], dq_rot[i + 32]);
+        dq_rot[i] = d0 * cs + d1 * sn;
+        dq_rot[i + 32] = d1 * cs - d0 * sn;
+    }
+    let msq = q_raw.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / hd as f64;
+    let inv = 1.0 / (msq + eps as f64).sqrt();
+    let mut dot = 0.0f64;
+    for d in 0..hd {
+        dq_rot[d] *= 1.0 + norm_w[d];
+        dot += dq_rot[d] as f64 * q_raw[d] as f64;
+    }
+    let c = dot * inv * inv / hd as f64;
+    for d in 0..hd {
+        dq_rot[d] = ((dq_rot[d] as f64 - c * q_raw[d] as f64) * inv) as f32;
+    }
+}
+
+/// Stage 2B accumulation of the gate / query target of layer `l` for one chunk:
+///   `d_out = Wo^T dy`, gate: `dz = d_out * out * (1 - sigmoid(z))` (`out` already holds `* sigmoid(z)`),
+///   query: `dq = J_prep^T J_attn^T (d_out * sigmoid(z))` with the cached K / V fixed.
+#[allow(clippy::too_many_arguments)]
+fn pre_target_accumulate<B: ComputeBackend>(
+    engine: &Qwen4Engine<B>,
+    ctx: &mut Qwen4GpuStreamCtx,
+    l: usize,
+    dy_w: &[f32],    // [nr * h]
+    row_sqw: &[f32], // [nr]
+    nr: usize,
+) -> Result<()> {
+    let Some(si) = ctx.layer_targets[l].iter().position(|s| s.role == QWEN4_ROLE_ATTN_PRE) else {
+        return Ok(());
+    };
+    let Some(pre) = ctx.pre.as_ref() else { return Ok(()) };
+    let b = &*engine.backend;
+    let stream = engine.compute_stream;
+    let cfg = &engine.cfg;
+    let h = cfg.hidden_size;
+    let (want_gate, want_query) = (pre.gate, pre.query);
+    let lw = &engine.weights.layers[l];
+    let wo = match &lw.attn {
+        crate::weights::Qwen4AttnWeights::Gdn(g) => &g.out_proj,
+        crate::weights::Qwen4AttnWeights::Qsa(q) => &q.o_proj,
+    };
+    let zf = wo.k_cols();
+    let wo_f32 = ensure_linear_f32(b, wo, ctx.d_w_tmp, stream)?;
+    upload_f32_pinned(b, ctx.pinned_stage, ctx.d_dy_buf, dy_w, stream)?;
+    b.tsuki_gemm_ab(pre.d_dout, ctx.d_dy_buf, wo_f32, nr, h, zf, 0.0, stream)?;
+    let d_out = download_f32(b, pre.d_dout, nr * zf, stream)?;
+
+    let st = &pre.stash[l];
+    let out = &ctx.stashes[l].x_attn; // [nr * zf], post-gate
+    let d_gate = |idx: usize| d_out[idx] * out[idx] * (1.0 - sigmoid(st.gate[idx]));
+
+    let dz: Vec<f32> = match &lw.attn {
+        crate::weights::Qwen4AttnWeights::Gdn(_) => (0..nr * zf).map(d_gate).collect(),
+        crate::weights::Qwen4AttnWeights::Qsa(q) => {
+            let (n_q, n_kv, hd) = (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim);
+            // `q_proj` output layout: [row, head, (query hd | gate hd)]
+            let mut full = vec![0.0f32; nr * zf * 2];
+            if want_gate {
+                for rh in 0..nr * n_q {
+                    for d in 0..hd {
+                        full[rh * 2 * hd + hd + d] = d_gate(rh * hd + d);
+                    }
+                }
+            }
+            if want_query {
+                let qi = cfg.layer_kinds[..l].iter().filter(|k| matches!(k, Qwen4LayerKind::FullAttention)).count();
+                let u: Vec<f32> = (0..nr * zf).map(|i| d_out[i] * sigmoid(st.gate[i])).collect();
+                upload_f32_pinned(b, ctx.pinned_stage, pre.d_dout, &u, stream)?;
+                upload_f32_pinned(b, ctx.pinned_stage, pre.d_q_rot, &st.q_rot, stream)?;
+                let topk = if st.topk.is_empty() {
+                    None
+                } else {
+                    upload_u32_pinned(b, ctx.pinned_stage, pre.d_topk, &st.topk, stream)?;
+                    Some(pre.d_topk)
+                };
+                b.qwen4_qsa_query_vjp(
+                    pre.d_dq,
+                    pre.d_dout,
+                    pre.d_q_rot,
+                    engine.kv_pool.k_cache[qi],
+                    engine.kv_pool.k_scales[qi],
+                    engine.kv_pool.v_cache[qi],
+                    engine.kv_pool.v_scales[qi],
+                    engine.lanes[0].page_table_gpu,
+                    topk,
+                    n_q,
+                    n_kv,
+                    st.pos_first,
+                    nr,
+                    cfg.budget_groups(),
+                    stream,
+                )?;
+                let mut dq = download_f32(b, pre.d_dq, nr * zf, stream)?;
+                let norm_w = download_f32(b, q.q_norm, hd, stream)?;
+                let log2_theta = cfg.rope_theta.log2();
+                for r in 0..nr {
+                    for qh in 0..n_q {
+                        let rh = r * n_q + qh;
+                        let dst = &mut dq[rh * hd..(rh + 1) * hd];
+                        let q_raw = &st.qg[rh * 2 * hd..rh * 2 * hd + hd];
+                        query_prep_vjp(dst, q_raw, &norm_w, st.pos_first + r, log2_theta, cfg.rms_norm_eps);
+                        full[rh * 2 * hd..rh * 2 * hd + hd].copy_from_slice(dst);
+                    }
+                }
+            }
+            full
+        }
+    };
+    if ctx.capture_probe_dy {
+        ctx.pre.as_mut().unwrap().probe_dy[l].extend_from_slice(&dz);
+    }
+    let st = &ctx.pre.as_ref().unwrap().stash[l];
+    let mut x_w = st.x.clone();
+    for (row, &sqw) in x_w.chunks_exact_mut(h).zip(row_sqw) {
+        for v in row {
+            *v *= sqw;
+        }
+    }
+    accumulate_woodbury_gpu(b, ctx, &ctx.layer_targets[l][si], &x_w, &dz, nr, stream)
 }
 
 /// Forward-side hook of the `v_proj` targets, run right after the QSA attention of `layer_idx`:
@@ -1041,8 +1299,9 @@ pub(crate) fn run_qwen4_method_b_chunk<B: ComputeBackend>(
 
     // Seed `dH [nr, 4, 2048]` from precomputed top-level `final_hc_mixer` VJP!
     let mut dh = ctx.seq_dh_top[resp_r0 * hc_h..(resp_r0 + nr) * hc_h].to_vec();
-    let row_sw = &ctx.seq_row_weights[resp_r0..resp_r0 + nr];
-    let row_sqw = &ctx.seq_row_sqrt_w[resp_r0..resp_r0 + nr];
+    let row_sw_v = ctx.seq_row_weights[resp_r0..resp_r0 + nr].to_vec();
+    let row_sqw_v = ctx.seq_row_sqrt_w[resp_r0..resp_r0 + nr].to_vec();
+    let (row_sw, row_sqw) = (row_sw_v.as_slice(), row_sqw_v.as_slice());
     let mut dy_mlp = vec![0.0f32; nr * h];
     let mut dy_sh_down = vec![0.0f32; nr * h];
     let mut dy_sh_down_w = vec![0.0f32; nr * h];
@@ -1339,6 +1598,10 @@ pub(crate) fn run_qwen4_method_b_chunk<B: ComputeBackend>(
                 accumulate_woodbury_gpu(b, ctx, slot, &x_attn_w, &dy_attn_w, nr, stream)?;
             }
         }
+        // Experimental gate / query target (same weighted `dy_attn`, pulled back through `out_proj` / `o_proj`).
+        if ctx.pre.is_some() {
+            pre_target_accumulate(engine, ctx, l, &dy_attn_w, row_sqw, nr)?;
+        }
         // Experimental `v_proj` target of this QSA layer (same weighted `dy_attn`, pulled back through `o_proj`).
         if ctx.value.is_some() {
             if let crate::weights::Qwen4AttnWeights::Qsa(q) = &lw.attn {
@@ -1555,7 +1818,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
         })
     }
 
-    /// Patches one layer's BF16 `AttnOut` or `SharedDown` GPU tensor in-place (for Stage 4 BF16 serve-time audit).
+    /// Patches one layer's BF16 `AttnOut`, `SharedDown` or experimental attention-side GPU tensor in-place (for Stage 4 BF16 serve-time audit).
     pub fn patch_layer_bf16(&self, layer_idx: usize, role: u8, bf16_bytes: &[u8]) -> Result<()> {
         let lw = &self.weights.layers[layer_idx];
         let w = match role {
@@ -1569,6 +1832,10 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 crate::weights::Qwen4AttnWeights::Gdn(_) => {
                     return Err(SmallTideError::Unsupported("v_proj target exists only on QSA layers".into()))
                 }
+            },
+            QWEN4_ROLE_ATTN_PRE => match &lw.attn {
+                crate::weights::Qwen4AttnWeights::Gdn(g) => &g.in_proj_z,
+                crate::weights::Qwen4AttnWeights::Qsa(q) => &q.q_proj,
             },
             _ => return Err(SmallTideError::Unsupported("invalid Qwen4 role".into())),
         };
@@ -1611,6 +1878,14 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 }
             },
             QWEN4_ROLE_ATTN_VALUE => format!("model.language_model.layers.{layer_idx}.self_attn.v_proj.weight"),
+            QWEN4_ROLE_ATTN_PRE => match self.cfg.layer_kinds[layer_idx] {
+                Qwen4LayerKind::LinearAttention => {
+                    format!("model.language_model.layers.{layer_idx}.linear_attn.in_proj_z.weight")
+                }
+                Qwen4LayerKind::FullAttention => {
+                    format!("model.language_model.layers.{layer_idx}.self_attn.q_proj.weight")
+                }
+            },
             _ => format!("model.language_model.layers.{layer_idx}.mlp.shared_expert.down_proj.weight"),
         }
     }

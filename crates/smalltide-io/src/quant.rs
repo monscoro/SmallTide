@@ -16,6 +16,16 @@ pub fn f32_to_bf16(v: f32) -> u16 {
     (bits.wrapping_add(round) >> 16) as u16
 }
 
+/// Exact OCP UE8M0 power-of-two block scale decode (`2^(e - 127)`, `0` and `255` -> `0.0`).
+#[inline]
+pub fn decode_ue8m0(e: u8) -> f32 {
+    if e == 0 || e == 255 {
+        0.0
+    } else {
+        f32::from_bits((e as u32) << 23)
+    }
+}
+
 /// Exact OCP FP8 E4M3FN decode (matches `smalltide_backend_hip` & `smalltide_backend_cpu`).
 #[inline]
 pub fn decode_fp8_e4m3fn(b: u8) -> f32 {

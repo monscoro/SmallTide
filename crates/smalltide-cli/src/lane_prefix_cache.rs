@@ -39,6 +39,7 @@ pub struct LanePrefixState<CP: PrefixCheckpointLike> {
     pub live_prompt_end: usize,
     pub live_resumes: u32,
     pub cacheable: bool,
+    pub cache_salt: Option<String>,
     pub last_used_tick: u64,
 }
 
@@ -51,6 +52,7 @@ impl<CP: PrefixCheckpointLike> Default for LanePrefixState<CP> {
             live_prompt_end: 0,
             live_resumes: 0,
             cacheable: false,
+            cache_salt: None,
             last_used_tick: 0,
         }
     }
@@ -64,6 +66,7 @@ impl<CP: PrefixCheckpointLike> LanePrefixState<CP> {
         self.live_prompt_end = 0;
         self.live_resumes = 0;
         self.cacheable = false;
+        self.cache_salt = None;
     }
 
     /// Returns the index of the deepest checkpoint `<= lcp` matching `prompt`.
@@ -143,6 +146,7 @@ pub struct ParkedConv<CP: PrefixCheckpointLike, KV: KvSnapshotLike> {
     pub kv: KV,
     pub prompt_end: usize,
     pub resumes: u32,
+    pub cache_salt: Option<String>,
     pub tick: u64,
     pub bytes: usize,
 }
@@ -177,8 +181,9 @@ impl<CP: PrefixCheckpointLike, KV: KvSnapshotLike> ParkedConvPool<CP, KV> {
         if self.budget_bytes == 0 || conv.tokens.len() < self.min_tokens {
             return (false, 0);
         }
-        // Drop any strictly shorter parked prefix superseded by this conversation.
-        self.entries.retain(|p| !conv.tokens.starts_with(&p.tokens));
+        // Drop any strictly shorter parked prefix superseded by this conversation (same salt only).
+        self.entries
+            .retain(|p| p.cache_salt != conv.cache_salt || !conv.tokens.starts_with(&p.tokens));
         self.tick += 1;
         let my_tick = self.tick;
         conv.tick = my_tick;
@@ -196,11 +201,17 @@ impl<CP: PrefixCheckpointLike, KV: KvSnapshotLike> ParkedConvPool<CP, KV> {
         (kept, evicted)
     }
 
-    /// Finds the parked conversation with the highest reusable prefix `> more_than`.
-    pub fn find_best(&self, prompt: &[u32], more_than: usize) -> Option<(usize, usize)> {
+    /// Finds the parked conversation with the highest reusable prefix `> more_than` matching `cache_salt`.
+    pub fn find_best(
+        &self,
+        prompt: &[u32],
+        more_than: usize,
+        cache_salt: Option<&str>,
+    ) -> Option<(usize, usize)> {
         self.entries
             .iter()
             .enumerate()
+            .filter(|(_, p)| p.cache_salt.as_deref() == cache_salt)
             .map(|(i, p)| {
                 (
                     i,
@@ -217,7 +228,7 @@ impl<CP: PrefixCheckpointLike, KV: KvSnapshotLike> ParkedConvPool<CP, KV> {
 }
 
 /// Selects the best idle lane for an incoming `prompt`:
-/// 1. Idle lane with highest live prefix overlap (`> 0`).
+/// 1. Idle lane with highest live prefix overlap (`> 0`) and matching `cache_salt`.
 /// 2. Otherwise an empty idle lane (`cached_tokens.is_empty()`).
 /// 3. Otherwise the least-recently-used idle lane (preferring unresumed lanes first).
 pub fn select_idle_lane<CP: PrefixCheckpointLike>(
@@ -225,11 +236,12 @@ pub fn select_idle_lane<CP: PrefixCheckpointLike>(
     lane_busy: &[bool],
     prompt: &[u32],
     prefix_cache_enabled: bool,
+    cache_salt: Option<&str>,
 ) -> Option<(usize, usize)> {
     let mut best_hit: Option<(usize, usize)> = None;
     if prefix_cache_enabled {
         for (i, lm) in lanes.iter().enumerate() {
-            if lane_busy[i] {
+            if lane_busy[i] || lm.cache_salt.as_deref() != cache_salt {
                 continue;
             }
             let r = lm.reusable_tokens(prompt, true);
@@ -281,12 +293,21 @@ mod tests {
     }
 
     fn conv(tokens: Vec<u32>, bytes: usize) -> ParkedConv<Cp, Kv> {
+        conv_with_salt(tokens, bytes, None)
+    }
+
+    fn conv_with_salt(
+        tokens: Vec<u32>,
+        bytes: usize,
+        cache_salt: Option<&str>,
+    ) -> ParkedConv<Cp, Kv> {
         ParkedConv {
             checkpoints: vec![Cp(tokens.clone())],
             tokens,
             kv: Kv,
             prompt_end: 0,
             resumes: 0,
+            cache_salt: cache_salt.map(str::to_string),
             tick: 0,
             bytes,
         }
@@ -303,7 +324,7 @@ mod tests {
         // Wrong order: insert first empties the pool, so the index no longer exists.
         let mut pool = ParkedConvPool::new(500, 4, 1);
         pool.insert(conv(hit.clone(), 400));
-        let (idx, _) = pool.find_best(&prompt, 0).expect("parked hit");
+        let (idx, _) = pool.find_best(&prompt, 0, None).expect("parked hit");
         let (kept, evicted) = pool.insert(conv(lane_tokens.clone(), 900));
         assert!(!kept);
         assert_eq!(evicted, 2);
@@ -312,9 +333,51 @@ mod tests {
         // Right order: take the hit first, then park the lane.
         let mut pool = ParkedConvPool::new(500, 4, 1);
         pool.insert(conv(hit.clone(), 400));
-        let (idx, _) = pool.find_best(&prompt, 0).expect("parked hit");
+        let (idx, _) = pool.find_best(&prompt, 0, None).expect("parked hit");
         let taken = pool.take(idx);
         pool.insert(conv(lane_tokens, 900));
         assert_eq!(taken.tokens, hit);
+    }
+
+    #[test]
+    fn cache_salt_isolates_parked_and_live_lanes() {
+        let prefix: Vec<u32> = (1..=64).collect();
+        let longer: Vec<u32> = (1..=96).collect();
+        let query: Vec<u32> = (1..=100).collect();
+
+        let mut pool = ParkedConvPool::new(4096, 8, 1);
+        pool.insert(conv_with_salt(prefix.clone(), 100, Some("salt-a")));
+        // Inserting a longer conversation under salt-b must NOT evict salt-a's shorter prefix.
+        pool.insert(conv_with_salt(longer.clone(), 100, Some("salt-b")));
+        assert_eq!(pool.entries.len(), 2);
+
+        assert_eq!(pool.find_best(&query, 0, Some("salt-a")).map(|(_, r)| r), Some(64));
+        assert_eq!(pool.find_best(&query, 0, Some("salt-b")).map(|(_, r)| r), Some(96));
+        assert_eq!(pool.find_best(&query, 0, Some("salt-c")), None);
+        assert_eq!(pool.find_best(&query, 0, None), None);
+
+        // Live lanes also require matching cache_salt for reuse.
+        let mut lane_a = LanePrefixState::default();
+        lane_a.cached_tokens = prefix.clone();
+        lane_a.checkpoints.push(Cp(prefix.clone()));
+        lane_a.cache_salt = Some("salt-a".into());
+
+        let mut lane_b = LanePrefixState::default();
+        lane_b.cached_tokens = longer.clone();
+        lane_b.checkpoints.push(Cp(longer));
+        lane_b.cache_salt = Some("salt-b".into());
+
+        let lanes = vec![lane_a, lane_b];
+        let busy = vec![false, false];
+        assert_eq!(select_idle_lane(&lanes, &busy, &query, true, Some("salt-a")), Some((0, 64)));
+        assert_eq!(select_idle_lane(&lanes, &busy, &query, true, Some("salt-b")), Some((1, 96)));
+        assert_eq!(select_idle_lane(&lanes, &busy, &query, true, Some("salt-c")), Some((0, 0)));
+        assert_eq!(select_idle_lane(&lanes, &busy, &query, true, None), Some((0, 0)));
+
+        // clear() resets cache_salt back to None.
+        let mut cleared = LanePrefixState::<Cp>::default();
+        cleared.cache_salt = Some("salt-x".into());
+        cleared.clear();
+        assert_eq!(cleared.cache_salt, None);
     }
 }

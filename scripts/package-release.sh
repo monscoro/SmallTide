@@ -107,7 +107,7 @@ mkdir -p "$STAGE_DIR/scripts" "$STAGE_DIR/profiles" "$STAGE_DIR/bench"
 install -m 755 "$EXE_PATH" "$STAGE_DIR/smalltide-cli"
 
 # Launcher, config templates, docs & license
-for f in smalltide.sh .env.inkling2.cuda-16gb-headless.example .env.inkling2.cuda-16gb-monitor.example .env.inkling2.cuda-24gb.example .env.inkling2.rtx-5090.example .env.inkling2.rtx-pro-6000.example .env.inkling2.dgx-spark.example .env.inkling2.headless.example .env.inkling2.monitor.example .env.qwen4.cuda-16gb-headless.example .env.qwen4.cuda-16gb-monitor.example .env.qwen4.cuda-24gb.example .env.qwen4.rtx-5090.example .env.qwen4.rtx-pro-6000.example .env.qwen4.dgx-spark.example .env.qwen4.headless.example .env.qwen4.monitor.example README.md LICENSE LIMITATIONS.md CREDITS.md VERSION; do
+for f in smalltide.sh .env.inkling2.cuda-16gb-headless.example .env.inkling2.cuda-16gb-monitor.example .env.inkling2.cuda-24gb.example .env.inkling2.rtx-5090.example .env.inkling2.rtx-pro-6000.example .env.inkling2.dgx-spark.example .env.inkling2.headless.example .env.inkling2.monitor.example .env.qwen4.cuda-16gb-headless.example .env.qwen4.cuda-16gb-monitor.example .env.qwen4.cuda-24gb.example .env.qwen4.rtx-5090.example .env.qwen4.rtx-pro-6000.example .env.qwen4.dgx-spark.example .env.qwen4.headless.example .env.qwen4.monitor.example .env.nemochonk.16gb-headless.example .env.nemochonk.16gb-monitor.example .env.nemochonk.24gb.example .env.nemochonk.32gb.example .env.nemochonk.rtx-pro-6000.example .env.nemochonk.dgx-spark.example .env.nemochonk.full.example README.md LICENSE LIMITATIONS.md CREDITS.md VERSION; do
     [[ -f "$f" ]] || die "Missing required release file: $f"
     cp -p "$f" "$STAGE_DIR/$f"
 done
@@ -143,9 +143,11 @@ commit="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
 # Resumable model downloaders (curl only)
 install -m 755 scripts/download_inkling2.sh "$STAGE_DIR/scripts/download_inkling2.sh"
 install -m 755 scripts/download_qwen4.sh "$STAGE_DIR/scripts/download_qwen4.sh"
+install -m 755 scripts/download_nemochonk.sh "$STAGE_DIR/scripts/download_nemochonk.sh"
 
 # Fresh-start aggregate routing priors (floats only, no user data)
 cp profiles/inkling2-mini-priors.json "$STAGE_DIR/profiles/"
+cp profiles/nemochonk-nano-priors.json "$STAGE_DIR/profiles/"
 if [[ -f profiles/qwen4-35b-a3b-priors.json ]]; then
     cp profiles/qwen4-35b-a3b-priors.json "$STAGE_DIR/profiles/"
 fi

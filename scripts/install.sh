@@ -2,28 +2,32 @@
 # One-line Linux installer for SmallTide (Inkling-2-Mini).
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/raspy135/SmallTide/main/scripts/install.sh | bash
-# Options (via `bash -s -- ...` or env vars SMALLTIDE_DIR, SMALLTIDE_NO_SERVE=1, SMALLTIDE_BACKEND):
-#   --dir <path>   Install directory (default: ./SmallTide)
-#   --no-serve     Stop after setup without launching the server
-#   --force        Re-download release binaries and overwrite existing .env
-#   --stock        Use stock thinkingmachines/Inkling-2-Mini instead of Unbound-noloop
+# Options (via `bash -s -- ...` or env vars SMALLTIDE_DIR, SMALLTIDE_VRAM_HEADROOM_GB, SMALLTIDE_NO_SERVE=1, SMALLTIDE_BACKEND):
+#   --dir <path>             Install directory (default: ./SmallTide)
+#   --vram-headroom-gb <gb>  Reserve VRAM free for OS/apps/games (skip interactive prompt)
+#   --no-serve               Stop after setup without launching the server
+#   --force                  Re-download release binaries and overwrite existing .env
+#   --stock                  Use stock thinkingmachines/Inkling-2-Mini instead of Unbound-noloop
 
 set -euo pipefail
 
 REPO="raspy135/SmallTide"
 DIR="${SMALLTIDE_DIR:-$PWD/SmallTide}"
+VRAM_HEADROOM_GB="${SMALLTIDE_VRAM_HEADROOM_GB:-}"
 NO_SERVE="${SMALLTIDE_NO_SERVE:-0}"
 FORCE=0
 STOCK=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --dir)      shift; DIR="${1:?--dir requires a path}" ;;
-        --no-serve) NO_SERVE=1 ;;
-        --force)    FORCE=1 ;;
-        --stock)    STOCK=1 ;;
+        --dir)                shift; DIR="${1:?--dir requires a path}" ;;
+        --vram-headroom-gb)   shift; VRAM_HEADROOM_GB="${1:?--vram-headroom-gb requires a value in GiB}" ;;
+        --vram-headroom-gb=*) VRAM_HEADROOM_GB="${1#*=}" ;;
+        --no-serve)           NO_SERVE=1 ;;
+        --force)              FORCE=1 ;;
+        --stock)              STOCK=1 ;;
         -h|--help)
-            sed -n '2,10p' "$0"
+            sed -n '2,11p' "$0"
             exit 0
             ;;
         *) echo "[install] unknown option: $1" >&2; exit 2 ;;
@@ -117,6 +121,7 @@ SETUP_ARGS=(setup)
 [[ "$NO_SERVE" -eq 0 ]] && SETUP_ARGS+=(--serve)
 [[ "$FORCE" -eq 1 ]] && SETUP_ARGS+=(--force)
 [[ "$STOCK" -eq 1 ]] && SETUP_ARGS+=(--stock)
+[[ -n "$VRAM_HEADROOM_GB" ]] && SETUP_ARGS+=(--vram-headroom-gb "$VRAM_HEADROOM_GB")
 
 echo "[install] Running SmallTide auto-setup..."
 exec "$DIR/smalltide.sh" "${SETUP_ARGS[@]}"

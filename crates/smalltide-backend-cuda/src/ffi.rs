@@ -43,6 +43,7 @@ pub const CUDA_SUCCESS: CuResult = 0;
 pub const CUDA_ERROR_NOT_READY: CuResult = 600;
 
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
+pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
@@ -53,6 +54,33 @@ pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
 pub const CU_STREAM_NON_BLOCKING: c_uint = 0x01;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x02;
 pub const CU_STREAM_CAPTURE_MODE_GLOBAL: c_int = 0;
+
+pub const CU_GRAPH_DEPENDENCY_TYPE_DEFAULT: u8 = 0;
+pub const CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC: u8 = 1;
+pub const CU_GRAPH_KERNEL_NODE_PORT_DEFAULT: u8 = 0;
+pub const CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC: u8 = 1;
+pub const CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER: u8 = 2;
+
+/// `CUtensorMap`: 128-byte, 64-byte aligned opaque TMA descriptor populated by `cuTensorMapEncodeTiled`.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct CuTensorMap(pub [u64; 16]);
+
+pub const CU_TENSOR_MAP_DATA_TYPE_UINT8: c_int = 0;
+pub const CU_TENSOR_MAP_DATA_TYPE_BFLOAT16: c_int = 9;
+pub const CU_TENSOR_MAP_INTERLEAVE_NONE: c_int = 0;
+pub const CU_TENSOR_MAP_SWIZZLE_64B: c_int = 2;
+pub const CU_TENSOR_MAP_L2_PROMOTION_L2_256B: c_int = 3;
+pub const CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE: c_int = 0;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CuGraphEdgeData {
+    pub from_port: u8,
+    pub to_port: u8,
+    pub dep_type: u8,
+    pub reserved: [u8; 5],
+}
 
 // Embedded `.cubin` images compiled by `build.rs`, keyed by CUDA arch (`"sm_120"`, ...).
 include!(concat!(env!("OUT_DIR"), "/cubin_table.rs"));
@@ -102,6 +130,8 @@ pub struct CudaDeviceSummary {
     pub max_shared_optin: i32,
     pub total_vram_bytes: usize,
     pub supports_vmm: bool,
+    /// True on unified-memory / integrated GPUs (`CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`, e.g. GB10 / Jetson).
+    pub is_integrated: bool,
 }
 
 pub fn check_cu(code: CuResult, what: &str) -> Result<()> {
@@ -204,11 +234,30 @@ pub struct CudaRuntime {
     pub cu_graph_destroy: Option<unsafe extern "C" fn(CuGraph) -> CuResult>,
     pub cu_graph_create: Option<unsafe extern "C" fn(*mut CuGraph, c_uint) -> CuResult>,
     pub cu_graph_add_kernel_node: Option<unsafe extern "C" fn(*mut CuGraphNode, CuGraph, *const CuGraphNode, usize, *const CuKernelNodeParams) -> CuResult>,
+    pub cu_graph_add_dependencies_v2: Option<unsafe extern "C" fn(CuGraph, *const CuGraphNode, *const CuGraphNode, *const CuGraphEdgeData, usize) -> CuResult>,
     pub cu_graph_add_event_record_node: Option<unsafe extern "C" fn(*mut CuGraphNode, CuGraph, *const CuGraphNode, usize, CuEvent) -> CuResult>,
     pub cu_graph_exec_kernel_node_set_params: Option<unsafe extern "C" fn(CuGraphExec, CuGraphNode, *const CuKernelNodeParams) -> CuResult>,
 
     // Optional GPU stream wait on mapped host flag
     pub cu_stream_wait_value32: Option<unsafe extern "C" fn(CuStream, CuDevicePtr, u32, c_uint) -> CuResult>,
+
+    // Optional TMA tensor map encoder (CUDA 12.0+, Blackwell sm_120/sm_121)
+    pub cu_tensor_map_encode_tiled: Option<
+        unsafe extern "C" fn(
+            *mut CuTensorMap,
+            c_int,
+            c_uint,
+            *mut c_void,
+            *const u64,
+            *const u64,
+            *const c_uint,
+            *const c_uint,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+        ) -> CuResult,
+    >,
 }
 
 unsafe impl Send for CudaRuntime {}
@@ -309,8 +358,10 @@ impl CudaRuntime {
             cu_graph_destroy: opt_sym!(b"cuGraphDestroy\0"),
             cu_graph_create: opt_sym!(b"cuGraphCreate\0"),
             cu_graph_add_kernel_node: opt_sym!(b"cuGraphAddKernelNode_v2\0"),
+            cu_graph_add_dependencies_v2: opt_sym!(b"cuGraphAddDependencies_v2\0"),
             cu_graph_exec_kernel_node_set_params: opt_sym!(b"cuGraphExecKernelNodeSetParams_v2\0"),
             cu_stream_wait_value32: opt_sym!(b"cuStreamWaitValue32_v2\0"),
+            cu_tensor_map_encode_tiled: opt_sym!(b"cuTensorMapEncodeTiled\0"),
         };
         check_cu(unsafe { (rt.cu_init)(0) }, "cuInit")?;
         Ok(rt)
@@ -344,6 +395,7 @@ impl CudaRuntime {
             let mut cc_minor = 0;
             let mut sm_count = 0;
             let mut vmm = 0;
+            let mut integrated = 0;
             let mut max_shared_optin = 0;
             unsafe {
                 let _ = (self.cu_device_get_attribute)(&mut max_shared_optin, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, dev);
@@ -351,6 +403,7 @@ impl CudaRuntime {
                 let _ = (self.cu_device_get_attribute)(&mut cc_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev);
                 let _ = (self.cu_device_get_attribute)(&mut sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev);
                 let _ = (self.cu_device_get_attribute)(&mut vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, dev);
+                let _ = (self.cu_device_get_attribute)(&mut integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, dev);
             }
             let mut total_vram_bytes = 0usize;
             check_cu(unsafe { (self.cu_device_total_mem)(&mut total_vram_bytes, dev) }, "cuDeviceTotalMem")?;
@@ -364,6 +417,7 @@ impl CudaRuntime {
                 max_shared_optin,
                 total_vram_bytes,
                 supports_vmm: vmm != 0,
+                is_integrated: integrated != 0,
             });
         }
         Ok(out)

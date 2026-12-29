@@ -166,6 +166,13 @@ pub struct StagedSplitRescues {
     pub rescued_ids: Vec<ExpertId>,
 }
 
+/// Segmented VMM backing for `TideExecutor::vram_pool_nvfp4` (`64 MiB` physical chunks under
+/// one contiguous VA so OS VRAM-pressure shrink / regrow and Elastic KV only unmap/map tail chunks).
+struct VmmNvfp4Pool {
+    chunk_bytes: usize,
+    handles: Vec<u64>,
+}
+
 pub struct TideExecutor<B: ComputeBackend> {
     pub backend: Arc<B>,
     pub scheduler: TideScheduler,
@@ -174,6 +181,7 @@ pub struct TideExecutor<B: ComputeBackend> {
 
     /// Tier 0 VRAM pools: `[0..resident_slots]` resident + `[resident_slots..+scratch]` transient scratch ring.
     pub vram_pool_nvfp4: DeviceBuf,
+    vmm_nvfp4: Option<VmmNvfp4Pool>,
     pub vram_pool_mxfp8: DeviceBuf,
     /// GPU-side indirection table (`[num_physical_layers * n_routed_experts]` u32).
     pub gpu_slot_table: DeviceBuf,
@@ -346,6 +354,7 @@ impl<B: ComputeBackend> TideExecutor<B> {
             nvfp4_layout,
             mxfp8_layout,
             vram_pool_nvfp4,
+            vmm_nvfp4: None,
             vram_pool_mxfp8,
             gpu_slot_table,
             rescue_only_st_gpu,
@@ -404,6 +413,107 @@ impl<B: ComputeBackend> TideExecutor<B> {
         Ok(exec)
     }
 
+    /// Frees `vram_pool_nvfp4` cleanly (unmapping & releasing any VMM physical chunks first).
+    fn free_nvfp4_pool(&mut self) -> Result<()> {
+        if self.vram_pool_nvfp4.id != 0 {
+            if let Some(vmm) = self.vmm_nvfp4.take() {
+                for (idx, h) in vmm.handles.into_iter().enumerate().rev() {
+                    let _ = self.backend.vmm_unmap(
+                        self.vram_pool_nvfp4,
+                        idx * vmm.chunk_bytes,
+                        vmm.chunk_bytes,
+                    );
+                    let _ = self.backend.vmm_release(h);
+                }
+            }
+            self.backend.free_device(self.vram_pool_nvfp4)?;
+            self.vram_pool_nvfp4 = DeviceBuf { id: 0, offset_bytes: 0, size_bytes: 0 };
+        }
+        Ok(())
+    }
+
+    /// Allocates `vram_pool_nvfp4` for `slots_with_ring` NVFP4 slabs, preferring a 64 MiB segmented
+    /// VMM pool (single contiguous VA across up to all NVFP4 experts) when the backend supports
+    /// VMM create/map/unmap/release, falling back cleanly to `alloc_device` otherwise.
+    fn alloc_nvfp4_pool(&mut self, slots_with_ring: usize) -> Result<()> {
+        let s4 = self.nvfp4_layout.aligned_slab_bytes;
+        let (ring4, _) = rescue_ring_slots();
+        let bytes = slots_with_ring * s4;
+        // Windows AMD HIP (WDDM PAL/CLR) has known stale-mapping / `hipError_t=719` issues
+        // when unmapping, releasing, and later remapping VMM chunks onto the same VA range.
+        // Default VMM expert pools off on Windows HIP (explicit `SMALLTIDE_VMM_EXPERTS=1` still opts in).
+        let is_windows_hip = cfg!(windows)
+            && self
+                .backend
+                .device_info()
+                .map(|d| d.backend_name.eq_ignore_ascii_case("hip"))
+                .unwrap_or(false);
+        let vmm_wanted = std::env::var("SMALLTIDE_VMM_EXPERTS")
+            .ok()
+            .map(|v| {
+                let s = v.trim().to_ascii_lowercase();
+                !(s == "0" || s == "false" || s == "off" || s == "no")
+            })
+            .unwrap_or(!is_windows_hip);
+        if vmm_wanted {
+            if let Some(gran) = self.backend.vmm_granularity() {
+                let probe_ok = self
+                    .backend
+                    .vmm_create(gran)
+                    .ok()
+                    .is_some_and(|h| self.backend.vmm_release(h).is_ok());
+                if probe_ok {
+                    let chunk_bytes = (64 * 1024 * 1024usize).div_ceil(gran) * gran;
+                    let total_nvfp4_experts = (0..self.scheduler.model_cfg.num_physical_layers)
+                        .filter(|&l| !self.scheduler.model_cfg.is_mxfp8_layer(l))
+                        .count()
+                        * self.scheduler.model_cfg.n_routed_experts;
+                    let max_slots = total_nvfp4_experts.max(slots_with_ring) + ring4;
+                    let max_va_bytes = (max_slots * s4).div_ceil(chunk_bytes) * chunk_bytes;
+                    if let Ok(va) = self.backend.vmm_reserve(max_va_bytes) {
+                        let target_chunks = bytes.div_ceil(chunk_bytes);
+                        let mut handles = Vec::with_capacity(target_chunks);
+                        let mut ok = true;
+                        for i in 0..target_chunks {
+                            match self.backend.vmm_create(chunk_bytes) {
+                                Ok(h) => {
+                                    if self.backend.vmm_map(va, i * chunk_bytes, h).is_err() {
+                                        let _ = self.backend.vmm_release(h);
+                                        ok = false;
+                                        break;
+                                    }
+                                    handles.push(h);
+                                }
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            let mapped_bytes = handles.len() * chunk_bytes;
+                            self.vram_pool_nvfp4 = DeviceBuf {
+                                id: va.id,
+                                offset_bytes: 0,
+                                size_bytes: mapped_bytes,
+                            };
+                            self.vmm_nvfp4 = Some(VmmNvfp4Pool { chunk_bytes, handles });
+                            return Ok(());
+                        }
+                        for (j, old_h) in handles.into_iter().enumerate().rev() {
+                            let _ = self.backend.vmm_unmap(va, j * chunk_bytes, chunk_bytes);
+                            let _ = self.backend.vmm_release(old_h);
+                        }
+                        let _ = self.backend.free_device(va);
+                    }
+                }
+            }
+        }
+        self.vram_pool_nvfp4 = self.backend.alloc_device(bytes)?;
+        self.vmm_nvfp4 = None;
+        Ok(())
+    }
+
     /// Allocates the full NVFP4 / MXFP8 expert pools (idempotent). Call after every other
     /// long-lived device buffer exists and before the first transfer.
     pub fn allocate_pools(&mut self) -> Result<()> {
@@ -412,7 +522,7 @@ impl<B: ComputeBackend> TideExecutor<B> {
         }
         let (ring4, ring8) = rescue_ring_slots();
         self.backend.sync_stream(self.compute_stream)?;
-        self.backend.free_device(self.vram_pool_nvfp4)?;
+        self.free_nvfp4_pool()?;
         self.backend.free_device(self.vram_pool_mxfp8)?;
         // MXFP8 first: it is the smaller pool and (with priors) its experts carry the most
         // routing mass per byte. Windows places the first-allocated memory in VRAM; whatever
@@ -425,9 +535,7 @@ impl<B: ComputeBackend> TideExecutor<B> {
         } else {
             self.vram_pool_mxfp8 = self.backend.alloc_device(mx_bytes)?;
         }
-        self.vram_pool_nvfp4 = self
-            .backend
-            .alloc_device((self.pool_slots.0 + ring4) * self.nvfp4_layout.aligned_slab_bytes)?;
+        self.alloc_nvfp4_pool(self.pool_slots.0 + ring4)?;
         self.pools_allocated = true;
         Ok(())
     }
@@ -445,7 +553,7 @@ impl<B: ComputeBackend> TideExecutor<B> {
         let (ring4, ring8) = rescue_ring_slots();
         // Free the current pools first so the new ones can take their place.
         self.backend.sync_stream(self.compute_stream)?;
-        self.backend.free_device(self.vram_pool_nvfp4)?;
+        self.free_nvfp4_pool()?;
         self.backend.free_device(self.vram_pool_mxfp8)?;
         self.vram_pool_nvfp4 = self.backend.alloc_device((1 + ring4) * self.nvfp4_layout.aligned_slab_bytes)?;
         self.vram_pool_mxfp8 = self.backend.alloc_device((1 + ring8) * self.mxfp8_layout.aligned_slab_bytes)?;
@@ -528,19 +636,31 @@ impl<B: ComputeBackend> TideExecutor<B> {
             if m8_fit < m8 && !self.mxfp8_host_mapped {
                 let old_mx = self.vram_pool_mxfp8.size_bytes;
                 let old_nv = self.vram_pool_nvfp4.size_bytes;
-                self.backend.free_device(self.vram_pool_nvfp4)?;
+                self.free_nvfp4_pool()?;
                 self.backend.free_device(self.vram_pool_mxfp8)?;
                 let new_mx = (m8_fit + ring8) * s8;
-                let new_nv = (n4_fit + ring4) * s4;
                 self.vram_pool_mxfp8 = self.backend.alloc_device(new_mx)?;
-                self.vram_pool_nvfp4 = self.backend.alloc_device(new_nv)?;
-                freed_bytes = (old_mx + old_nv).saturating_sub(new_mx + new_nv);
+                self.alloc_nvfp4_pool(n4_fit + ring4)?;
+                freed_bytes = (old_mx + old_nv).saturating_sub(new_mx + self.vram_pool_nvfp4.size_bytes);
             } else if n4_fit < n4 {
                 let old_nv = self.vram_pool_nvfp4.size_bytes;
-                self.backend.free_device(self.vram_pool_nvfp4)?;
                 let new_nv = (n4_fit + ring4) * s4;
-                self.vram_pool_nvfp4 = self.backend.alloc_device(new_nv)?;
-                freed_bytes = old_nv.saturating_sub(new_nv);
+                if let Some(ref mut vmm) = self.vmm_nvfp4 {
+                    let keep_chunks = new_nv.div_ceil(vmm.chunk_bytes);
+                    while vmm.handles.len() > keep_chunks {
+                        if let Some(h) = vmm.handles.pop() {
+                            let idx = vmm.handles.len();
+                            self.backend.vmm_unmap(self.vram_pool_nvfp4, idx * vmm.chunk_bytes, vmm.chunk_bytes)?;
+                            self.backend.vmm_release(h)?;
+                        }
+                    }
+                    self.vram_pool_nvfp4.size_bytes = vmm.handles.len() * vmm.chunk_bytes;
+                    freed_bytes = old_nv.saturating_sub(self.vram_pool_nvfp4.size_bytes);
+                } else {
+                    self.free_nvfp4_pool()?;
+                    self.vram_pool_nvfp4 = self.backend.alloc_device(new_nv)?;
+                    freed_bytes = old_nv.saturating_sub(new_nv);
+                }
             }
             self.pool_slots = (n4_fit, m8_fit);
             self.scheduler.cache.set_unified_vram_budget(n4_fit * s4 + m8_fit * s8);
@@ -1684,11 +1804,258 @@ impl<B: ComputeBackend> TideExecutor<B> {
         self.backend.sync_stream(self.compute_stream)?;
         self.backend.sync_stream(self.copy_stream)?;
         let ranked = self.scheduler.cache.clear_nvfp4_vram_for_resize();
-        if self.vram_pool_nvfp4.id != 0 {
-            self.backend.free_device(self.vram_pool_nvfp4)?;
-            self.vram_pool_nvfp4 = DeviceBuf { id: 0, offset_bytes: 0, size_bytes: 0 };
-        }
+        self.free_nvfp4_pool()?;
         Ok(ranked)
+    }
+
+    /// True when `vram_pool_nvfp4` is backed by segmented VMM chunks and supports fast in-place
+    /// shrink/regrow (D2D compaction + optional D2H + tail unmap/map without reloading from NVMe).
+    pub fn supports_fast_vmm_nvfp4_resize(&self) -> bool {
+        self.vmm_nvfp4.is_some()
+    }
+
+    /// Resizes `vram_pool_nvfp4` to `new_n4` resident slots using fast in-place VMM shrink/regrow
+    /// when available, falling back cleanly to `release + restore` on non-VMM backends.
+    pub fn resize_nvfp4_pool_fast(&mut self, new_n4: usize) -> Result<()> {
+        let total_nvfp4_experts = (0..self.scheduler.model_cfg.num_physical_layers)
+            .filter(|&l| !self.scheduler.model_cfg.is_mxfp8_layer(l))
+            .count()
+            * self.scheduler.model_cfg.n_routed_experts;
+        let clamped = new_n4.clamp(1, total_nvfp4_experts);
+        if clamped == self.pool_slots.0 {
+            return Ok(());
+        }
+        if self.vmm_nvfp4.is_none() {
+            let ranked = self.release_nvfp4_pool_for_resize()?;
+            return self.restore_nvfp4_pool_after_resize(clamped, &ranked);
+        }
+        if clamped < self.pool_slots.0 {
+            self.shrink_nvfp4_pool_in_place(clamped)
+        } else {
+            self.grow_nvfp4_pool_in_place(clamped)
+        }
+    }
+
+    /// Helper: async-D2H-copies an evicted NVFP4 expert from `old_vslot` in VRAM into a free
+    /// pinned Tier-1 RAM slot (zero work when already RAM-backed, and skips slow pageable sync
+    /// D2H or off-card RAM thrashing when Tier-1 RAM is already full). Returns `true` if a D2H
+    /// copy was issued.
+    fn d2h_evict_nvfp4_slot(&mut self, id: ExpertId, old_vslot: usize) -> Result<bool> {
+        if self.scheduler.cache.is_ram_ready(id) || !self.scheduler.cache.ram_has_room_for(id) {
+            return Ok(false);
+        }
+        let s4 = self.nvfp4_layout.aligned_slab_bytes;
+        let Some(TransferOp::DiskToRam { ram_slot, .. }) =
+            self.scheduler.cache.promote_to_ram_with_flag(id, false)
+        else {
+            return Ok(false);
+        };
+        let si = ram_slot.0 as usize;
+        let loc = self.pinned_nvfp4.ensure_slot(
+            self.backend.as_ref(),
+            si,
+            &mut self.ram_pinned_bytes,
+            self.ram_pinned_budget,
+        );
+        if let Some((buf, off)) = loc {
+            self.ram_drop(ExpertClass::Nvfp4, ram_slot);
+            if self.pinned_nvfp4.upload_seq[si] > self.uploads_synced {
+                self.backend.sync_stream(self.copy_stream)?;
+                self.uploads_synced = self.uploads_issued;
+            }
+            self.backend.memcpy_d2h_async(
+                buf,
+                off,
+                self.vram_pool_nvfp4,
+                old_vslot * s4,
+                s4,
+                self.copy_stream,
+            )?;
+            self.pinned_nvfp4.owners[si] = Some(id);
+            self.pinned_nvfp4.lens[si] = s4;
+            return Ok(true);
+        }
+        // Pinned RAM pool is full: never stall an emergency VRAM shrink on slow synchronous
+        // pageable D2H copies — roll back the metadata slot cleanly (expert remains on NVMe).
+        self.scheduler.cache.drop_ram_slot(id);
+        Ok(false)
+    }
+
+    /// Fast in-place VMM shrink of `vram_pool_nvfp4` (`new_n4 < self.pool_slots.0`).
+    fn shrink_nvfp4_pool_in_place(&mut self, new_n4: usize) -> Result<()> {
+        let t_total = std::time::Instant::now();
+        self.wait_and_publish_all_pending()?;
+        self.backend.sync_stream(self.compute_stream)?;
+        self.backend.sync_stream(self.copy_stream)?;
+        self.uploads_synced = self.uploads_issued;
+
+        let cur_n4 = self.pool_slots.0;
+        let m8 = self.pool_slots.1;
+        let (ring4, _) = rescue_ring_slots();
+        let s4 = self.nvfp4_layout.aligned_slab_bytes;
+        let s8 = self.mxfp8_layout.aligned_slab_bytes;
+
+        let plan = self
+            .scheduler
+            .cache
+            .apply_in_place_nvfp4_shrink(new_n4, ring4, new_n4 * s4 + m8 * s8);
+
+        let t_dma = std::time::Instant::now();
+        let mut d2h_count = 0usize;
+        // 1. Save LOW evicted slots via D2H before D2D moves overwrite them (FIFO on copy_stream).
+        for &(id, old_vslot) in &plan.low_evict {
+            if self.d2h_evict_nvfp4_slot(id, old_vslot)? {
+                d2h_count += 1;
+            }
+        }
+        // 2. Compact surviving hot TAIL experts into vacated LOW slots via D2D.
+        let d2d_count = plan.d2d_moves.len();
+        for &(_id, src_vslot, dst_vslot) in &plan.d2d_moves {
+            self.backend.memcpy_d2d_async(
+                self.vram_pool_nvfp4,
+                dst_vslot * s4,
+                self.vram_pool_nvfp4,
+                src_vslot * s4,
+                s4,
+                self.copy_stream,
+            )?;
+        }
+        // 3. Save TAIL evicted slots via D2H before unmapping tail VMM chunks.
+        for &(id, old_vslot) in &plan.tail_evict {
+            if self.d2h_evict_nvfp4_slot(id, old_vslot)? {
+                d2h_count += 1;
+            }
+        }
+        self.backend.sync_stream(self.copy_stream)?;
+        let dma_ms = t_dma.elapsed().as_secs_f64() * 1000.0;
+
+        // 4. Unmap & release ONLY tail VMM chunks past `(new_n4 + ring4) * s4`.
+        let t_unmap = std::time::Instant::now();
+        let needed_bytes = (new_n4 + ring4) * s4;
+        if let Some(ref mut vmm) = self.vmm_nvfp4 {
+            let keep_chunks = needed_bytes.div_ceil(vmm.chunk_bytes);
+            while vmm.handles.len() > keep_chunks {
+                if let Some(h) = vmm.handles.pop() {
+                    let idx = vmm.handles.len();
+                    self.backend.vmm_unmap(
+                        self.vram_pool_nvfp4,
+                        idx * vmm.chunk_bytes,
+                        vmm.chunk_bytes,
+                    )?;
+                    self.backend.vmm_release(h)?;
+                }
+            }
+            self.vram_pool_nvfp4.size_bytes = vmm.handles.len() * vmm.chunk_bytes;
+        }
+        let unmap_ms = t_unmap.elapsed().as_secs_f64() * 1000.0;
+
+        self.pool_slots.0 = new_n4;
+        self.upload_table_on_compute()?;
+        self.backend.sync_stream(self.compute_stream)?;
+
+        eprintln!(
+            "[tide] Fast VMM NVFP4 shrink {} -> {} slots ({:.2} GiB): d2h={} + d2d={} ({:.0} ms), unmap={:.1} ms, total={:.0} ms",
+            cur_n4,
+            new_n4,
+            self.vram_pool_nvfp4.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            d2h_count,
+            d2d_count,
+            dma_ms,
+            unmap_ms,
+            t_total.elapsed().as_secs_f64() * 1000.0,
+        );
+        Ok(())
+    }
+
+    /// Fast in-place VMM regrow of `vram_pool_nvfp4` (`target_n4 > self.pool_slots.0`).
+    fn grow_nvfp4_pool_in_place(&mut self, target_n4: usize) -> Result<()> {
+        let t_total = std::time::Instant::now();
+        self.wait_and_publish_all_pending()?;
+        self.backend.sync_stream(self.compute_stream)?;
+        self.backend.sync_stream(self.copy_stream)?;
+        self.uploads_synced = self.uploads_issued;
+
+        let cur_n4 = self.pool_slots.0;
+        let m8 = self.pool_slots.1;
+        let (ring4, _) = rescue_ring_slots();
+        let s4 = self.nvfp4_layout.aligned_slab_bytes;
+        let s8 = self.mxfp8_layout.aligned_slab_bytes;
+
+        let t_map = std::time::Instant::now();
+        let actual_n4 = if let Some(ref mut vmm) = self.vmm_nvfp4 {
+            let needed_bytes = (target_n4 + ring4) * s4;
+            let target_chunks = needed_bytes.div_ceil(vmm.chunk_bytes);
+            while vmm.handles.len() < target_chunks {
+                let idx = vmm.handles.len();
+                match self.backend.vmm_create(vmm.chunk_bytes) {
+                    Ok(h) => {
+                        if let Err(e) =
+                            self.backend
+                                .vmm_map(self.vram_pool_nvfp4, idx * vmm.chunk_bytes, h)
+                        {
+                            let _ = self.backend.vmm_release(h);
+                            return Err(e);
+                        }
+                        vmm.handles.push(h);
+                    }
+                    Err(_) => break,
+                }
+            }
+            let mapped_bytes = vmm.handles.len() * vmm.chunk_bytes;
+            self.vram_pool_nvfp4.size_bytes = mapped_bytes;
+            (mapped_bytes / s4)
+                .saturating_sub(ring4)
+                .min(target_n4)
+                .max(cur_n4)
+        } else {
+            return Ok(());
+        };
+        let map_ms = t_map.elapsed().as_secs_f64() * 1000.0;
+        if actual_n4 <= cur_n4 {
+            return Ok(());
+        }
+
+        self.pool_slots.0 = actual_n4;
+        let cands = self
+            .scheduler
+            .cache
+            .prepare_in_place_nvfp4_grow(actual_n4, ring4, actual_n4 * s4 + m8 * s8);
+
+        let t_dma = std::time::Instant::now();
+        let prev_no_ram = self.scheduler.cache.no_ram_copy_on_direct;
+        self.scheduler.cache.no_ram_copy_on_direct = true;
+        let has_priors = self.scheduler.cache.has_priors();
+        let mut ops = Vec::with_capacity(actual_n4.saturating_sub(cur_n4));
+        for id in cands {
+            if !self.scheduler.cache.has_free_vram_room_for(id) {
+                break;
+            }
+            let pin = !has_priors && self.scheduler.model_cfg.is_loop_core_layer(id.layer.0 as usize);
+            if let Some(op) = self.scheduler.cache.promote_to_vram(id, pin, true) {
+                ops.push(op);
+            }
+        }
+        self.scheduler.cache.no_ram_copy_on_direct = prev_no_ram;
+        let promoted = ops.len();
+        if !ops.is_empty() {
+            self.execute_transfers(&ops, true, false)?;
+        } else {
+            self.upload_table_on_compute()?;
+            self.backend.sync_stream(self.compute_stream)?;
+        }
+        let dma_ms = t_dma.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "[tide] Fast VMM NVFP4 regrow {} -> {} slots ({:.2} GiB): map={:.1} ms, h2d={} ({:.0} ms), total={:.0} ms",
+            cur_n4,
+            actual_n4,
+            self.vram_pool_nvfp4.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            map_ms,
+            promoted,
+            dma_ms,
+            t_total.elapsed().as_secs_f64() * 1000.0,
+        );
+        Ok(())
     }
 
     /// Reallocates the NVFP4 VRAM pool to `new_n4` resident slots (+ rescue ring) and refills it
@@ -2296,8 +2663,6 @@ impl<B: ComputeBackend> Drop for TideExecutor<B> {
         if let Some(h) = self.mxfp8_host.take() {
             let _ = self.backend.free_pinned(h);
         }
-        if self.vram_pool_nvfp4.id != 0 {
-            let _ = self.backend.free_device(self.vram_pool_nvfp4);
-        }
+        let _ = self.free_nvfp4_pool();
     }
 }

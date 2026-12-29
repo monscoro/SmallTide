@@ -4,7 +4,8 @@
 //! internal to this crate behind opaque integer handles (`DeviceBuf`, `PinnedBuf`, `Stream`, `Event`, `Graph`).
 
 use crate::ffi::{
-    check_hip, CoreKernels, HipEvent, HipGraph, HipGraphExec, HipRuntime, HipStream,
+    check_hip, CoreKernels, HipEvent, HipGraph, HipGraphExec, HipGraphNode, HipKernelNodeParams,
+    HipRuntime, HipStream,
     HIP_ERROR_NOT_READY, HIP_EVENT_DISABLE_TIMING, HIP_HOST_MALLOC_DEFAULT,
     HIP_MEMCPY_DEVICE_TO_DEVICE, HIP_MEMCPY_DEVICE_TO_HOST,
     HIP_MEMCPY_HOST_TO_DEVICE, HIP_STREAM_CAPTURE_MODE_GLOBAL, HIP_STREAM_NON_BLOCKING,
@@ -18,13 +19,30 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+fn env_cached(name: &'static str) -> Option<&'static str> {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, Option<&'static str>>>> = OnceLock::new();
+    let mut g = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    *g.entry(name)
+        .or_insert_with(|| std::env::var(name).ok().map(|v| &*Box::leak(v.into_boxed_str())))
+}
+
+fn sparse_w2_eps() -> f32 {
+    match env_cached("SMALLTIDE_SPARSE_W2_EPS").map(|v| v.trim()) {
+        None | Some("") | Some("0") | Some("exact") => 0.0f32,
+        Some("near") | Some("1") => 0.05f32,
+        Some(s) => s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0f32),
+    }
+}
 
 struct DeviceAlloc {
     ptr: *mut c_void,
     size_bytes: usize,
     /// Device view of host-mapped pinned memory (owned by a PinnedBuf; never hipFree'd).
     borrowed: bool,
+    /// Virtual address range reserved via `hipMemAddressReserve` (freed via `hipMemAddressFree`).
+    vmm_reserved: bool,
 }
 unsafe impl Send for DeviceAlloc {}
 
@@ -54,6 +72,88 @@ unsafe impl Send for StreamEntry {}
 struct EventEntry(HipEvent);
 unsafe impl Send for EventEntry {}
 
+// Argument sizes by pointee address, as recorded by `p()` (see the CUDA backend's
+// identical registry): deferred (AutoGraph) launches copy argument *values*, so
+// they must know each argument's size. Stack slots are reused across calls, so
+// the most recent registration for an address wins (same assumption as CUDA).
+/// Number of live `HipBackend` instances with `SMALLTIDE_HIP_GRAPH` enabled; avoids TLS work in `p()` when off.
+static HIP_AUTO_GRAPH_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static ARG_SIZES: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One launch collected for a possible graph replay (arguments live in `PendingRun::blob`).
+struct DeferredLaunch {
+    func: crate::ffi::HipFunction,
+    grid: (u32, u32, u32),
+    block: u32,
+    arg0: u32,
+    n_args: u32,
+}
+
+#[derive(Default)]
+struct PendingRun {
+    items: Vec<DeferredLaunch>,
+    /// (offset in `blob` in 8-byte words, size in bytes) per argument.
+    arg_meta: Vec<(u32, u32)>,
+    blob: Vec<u64>,
+    hash: u64,
+}
+
+impl PendingRun {
+    fn clear(&mut self) {
+        self.items.clear();
+        self.arg_meta.clear();
+        self.blob.clear();
+        self.hash = 0xcbf2_9ce4_8422_2325;
+    }
+}
+
+struct AutoGraphEntry {
+    graph: HipGraph,
+    exec: HipGraphExec,
+    nodes: Vec<HipGraphNode>,
+    arg_meta: Vec<(u32, u32)>,
+    blob: Vec<u64>,
+    /// (grid x, y, z, block) per node at last issue.
+    dims: Vec<[u32; 4]>,
+    last_used: u64,
+    /// Stream this exec was last launched on (null if never launched). Used to
+    /// synchronize before SetParams updates / destruction so an in-flight
+    /// execution is never mutated or freed underneath (review finding).
+    last_stream: HipStream,
+    /// Event recorded right after each launch of this exec (null if creation
+    /// failed): synchronizing it waits only for this graph, not the whole
+    /// stream queue. Falls back to a stream sync when null.
+    done_event: HipEvent,
+    /// Additional distinct launch streams seen for this exec (the done event
+    /// only covers the most recent launch stream). Overflow past the array
+    /// sets `multi_overflow`, which syncs every backend stream instead.
+    alt_streams: [HipStream; 4],
+    n_alt_streams: usize,
+    multi_overflow: bool,
+}
+unsafe impl Send for AutoGraphEntry {}
+
+#[derive(Default)]
+struct AutoGraph {
+    pending: HashMap<u64, PendingRun>,
+    cache: HashMap<u64, AutoGraphEntry>,
+    /// Sightings of a run shape that has no graph (u32::MAX: building one failed).
+    seen: HashMap<u64, u32>,
+    tick: u64,
+    stat_graph_runs: u64,
+    stat_graph_nodes: u64,
+    stat_updates: u64,
+    stat_eager: u64,
+    stat_builds: u64,
+}
+
+/// Minimum collected launches before a run shape is worth graphing (CUDA parity).
+const AUTO_GRAPH_MIN_RUN: usize = 5;
+const AUTO_GRAPH_CACHE: usize = 64;
+
 pub struct HipBackend {
     rt: HipRuntime,
     kernels: CoreKernels,
@@ -78,6 +178,16 @@ pub struct HipBackend {
     stat_syncs: AtomicU64,
     kernel_timer: Mutex<Option<KernelTimer>>,
     seg_timer: Mutex<Option<SegTimer>>,
+    /// HIP AutoGraph (deferred launches replayed as one HIP graph; env
+    /// `SMALLTIDE_HIP_GRAPH=1`, see `docs/rdna4/`).
+    auto_graph_on: bool,
+    auto_graph: Mutex<AutoGraph>,
+    /// A kernel/segment timer is active: counting events per launch is then
+    /// required, so launches are never deferred.
+    has_timers: std::sync::atomic::AtomicBool,
+    /// >0 while an explicit `begin_graph_capture`..`end_graph_capture` span is
+    /// open on any stream (GLOBAL capture mode): launches go straight through.
+    capture_depth: std::sync::atomic::AtomicUsize,
     /// Zero (touch) every new device allocation so it is committed - and counted by the
     /// residency query - right away (load phase; see `set_touch_on_alloc`).
     touch_on_alloc: std::sync::atomic::AtomicBool,
@@ -274,7 +384,7 @@ impl HipBackend {
         unsafe { check_hip(map(&mut dptr, ext, &bd), "hipExternalMemoryGetMappedBuffer")? };
         let size_bytes = buf.size as usize;
         let did = self.next_handle();
-        self.dev_bufs.lock().unwrap().insert(did, DeviceAlloc { ptr: dptr, size_bytes, borrowed: true });
+        self.dev_bufs.lock().unwrap().insert(did, DeviceAlloc { ptr: dptr, size_bytes, borrowed: true, vmm_reserved: false });
         Ok(DeviceBuf { id: did, offset_bytes: 0, size_bytes })
     }
 
@@ -316,6 +426,18 @@ impl HipBackend {
             stat_syncs: AtomicU64::new(0),
             kernel_timer: Mutex::new(None),
             seg_timer: Mutex::new(None),
+            auto_graph_on: {
+                let on = std::env::var("SMALLTIDE_HIP_GRAPH")
+                    .map(|v| matches!(v.trim(), "1" | "true" | "on"))
+                    .unwrap_or(false);
+                if on {
+                    HIP_AUTO_GRAPH_ACTIVE.fetch_add(1, Ordering::Relaxed);
+                }
+                on
+            },
+            auto_graph: Mutex::new(AutoGraph::default()),
+            has_timers: std::sync::atomic::AtomicBool::new(false),
+            capture_depth: std::sync::atomic::AtomicUsize::new(0),
             touch_on_alloc: std::sync::atomic::AtomicBool::new(true),
             vmm_handles: Mutex::new(HashMap::new()),
             #[cfg(windows)]
@@ -368,17 +490,69 @@ impl HipBackend {
 
     /// Enables coarse segment timing (see `ComputeBackend::seg_mark`).
     pub fn set_segment_timing(&self, on: bool) -> Result<()> {
+        self.flush_all_streams()?;
         let mut g = self.seg_timer.lock().unwrap();
         if on && g.is_none() {
-            let mut events = Vec::with_capacity(4096);
-            for _ in 0..4096 {
+            // Sized for long profiling runs (Qwen4 emits ~320 marks/token); the
+            // flush-on-full path syncs the stream, which distorts the profile.
+            let n_events = 65536usize;
+            let mut events = Vec::with_capacity(n_events);
+            for _ in 0..n_events {
                 let mut e: HipEvent = ptr::null_mut();
                 unsafe { check_hip((self.rt.hip_event_create_with_flags)(&mut e, 0), "hipEventCreateWithFlags")? };
                 events.push(e);
             }
             *g = Some(SegTimer { events, marks: Vec::new(), totals: HashMap::new() });
+        } else if !on {
+            // Teardown (CUDA parity): without this, `set_segment_timing(false)`
+            // left the timer recording forever and `has_timers` stuck at true,
+            // permanently disabling AutoGraph deferral in this process.
+            if let Some(t) = g.take() {
+                for e in t.events {
+                    unsafe { let _ = (self.rt.hip_event_destroy)(e); }
+                }
+            }
         }
+        drop(g);
+        self.refresh_has_timers();
         Ok(())
+    }
+
+    /// Books only the already-completed prefix of segments (binary search over
+    /// event queries; events complete in stream order) without synchronizing
+    /// the stream. Used when the pool fills mid-run so profiling does not drain
+    /// the GPU queue every ~150 tokens; falls back to the syncing flush in
+    /// `seg_mark` if not even one segment is complete yet.
+    fn flush_segments_partial(&self, t: &mut SegTimer) {
+        let n = t.marks.len();
+        if n < 2 {
+            return;
+        }
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let code = unsafe { (self.rt.hip_event_query)(t.events[mid]) };
+            if code == 0 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let done = lo;
+        if done < 2 {
+            return;
+        }
+        for i in 0..done - 1 {
+            let mut ms = 0.0f32;
+            unsafe { let _ = (self.rt.hip_event_elapsed_time)(&mut ms, t.events[i], t.events[i + 1]); }
+            let e = t.totals.entry(t.marks[i]).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += ms as f64;
+        }
+        // Keep the last completed mark as the start of the next open segment without aliasing handles.
+        let rem_start = done - 1;
+        t.events.rotate_left(rem_start);
+        t.marks.drain(..rem_start);
     }
 
     fn flush_segments(&self, t: &mut SegTimer) {
@@ -418,11 +592,12 @@ impl HipBackend {
         macro_rules! names {
             ($($field:ident),*) => {{ $( if f == k.$field { return stringify!($field); } )* "unknown" }};
         }
-        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_rope_neox, vit_attn, vit_attn_hd72, qwen4_hc_up_mix_reduce_fp8_wmma, gemv_fp8_swiglu_wmma, qwen4_gdn_conv1d_silu_gate_f32, qwen4_hc_inject_moe_f32, qwen4_router_topk8_group_256, vec_copy_batch_f32, qwen4_gdn_recurrent_rollback_batch_f32, argmax_rows_reduce_max, logits_filter_rows, gemv_bf16_f32, gemv_bf16_rows, gemm_bf16_rows_wmma_small, gemm_bf16_rows_wmma_m32, gemm_bf16_rows_wmma_m64, gemv_multi_wmma_bf16, gemv_multi_wmma_bf16_m32, gemv_multi_wmma_bf16_m64, qwen4_rmsnorm_1plus_f32, qwen4_repeat_hc_f32, qwen4_scale_silu_f32, qwen4_hc_mix_reduce_f32, qwen4_hc_inject_f32, qwen4_ple_gate_f32, qwen4_ple_conv_add_f32, qwen4_gdn_conv1d_silu_f32, qwen4_gdn_gate_f32, qwen4_gdn_recurrent_f32, qwen4_rmsnorm_gated_f32, qwen4_qsa_prep_f32, qwen4_qsa_indexer_q_f32, qwen4_qsa_indexer_k_f32, qwen4_qsa_indexer_score_f32, qwen4_qsa_topk_groups_f32, qwen4_qsa_attn_split_f32, qwen4_qsa_attn_reduce_f32, qwen4_router_softmax_topk8_f32, qwen4_moe_group_rows_256, qwen4_shared_gate_add_f32, qwen4_moe_group_prefill_256, qwen4_hc_up_mix_reduce_fp8_f32, qwen4_gdn_conv1d_silu_prefill_f32, qwen4_hc_down_inj_fp8_f32, qwen4_lmhead_argmax_f32, qwen4_argmax_reduce_f32, qwen4_route_publish_f32, qwen4_token_publish_f32, qwen4_doorbell_publish_f32, qwen4_router_doorbell_group_256, qwen4_doorbell_wait_scatter_f32, inkling2_router_doorbell_group_128, inkling2_doorbell_wait_group_128)
+        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_rope_neox, vit_attn, vit_attn_hd72, vit_rms, vit_rope_il, vit_attn_hd128, qwen4_hc_up_mix_reduce_fp8_wmma, gemv_fp8_swiglu_wmma, qwen4_gdn_conv1d_silu_gate_f32, qwen4_hc_inject_moe_f32, qwen4_router_topk8_group_256, vec_copy_batch_f32, qwen4_gdn_recurrent_rollback_batch_f32, argmax_rows_reduce_max, logits_filter_rows, gemv_bf16_f32, gemv_bf16_rows, gemm_bf16_rows_wmma_small, gemm_bf16_rows_wmma_m32, gemm_bf16_rows_wmma_m64, gemv_multi_wmma_bf16, gemv_multi_wmma_bf16_m32, gemv_multi_wmma_bf16_m64, qwen4_rmsnorm_1plus_f32, qwen4_repeat_hc_f32, qwen4_scale_silu_f32, qwen4_hc_mix_reduce_f32, qwen4_hc_inject_f32, qwen4_ple_gate_f32, qwen4_ple_conv_add_f32, qwen4_gdn_conv1d_silu_f32, qwen4_gdn_gate_f32, qwen4_gdn_recurrent_f32, qwen4_rmsnorm_gated_f32, qwen4_qsa_prep_f32, qwen4_qsa_indexer_q_f32, qwen4_qsa_indexer_k_f32, qwen4_qsa_indexer_score_f32, qwen4_qsa_topk_groups_f32, qwen4_qsa_attn_split_f32, qwen4_qsa_attn_reduce_f32, qwen4_router_softmax_topk8_f32, qwen4_moe_group_rows_256, qwen4_shared_gate_add_f32, qwen4_moe_group_prefill_256, qwen4_hc_up_mix_reduce_fp8_f32, qwen4_gdn_conv1d_silu_prefill_f32, qwen4_hc_down_inj_fp8_f32, qwen4_lmhead_argmax_f32, qwen4_argmax_reduce_f32, qwen4_route_publish_f32, qwen4_token_publish_f32, qwen4_doorbell_publish_f32, qwen4_router_doorbell_group_256, qwen4_doorbell_wait_scatter_f32, inkling2_router_doorbell_group_128, inkling2_doorbell_wait_group_128, nemochonk_wide_read_rmsnorm_f32, nemochonk_wide_read_dual_rmsnorm_f32, nemochonk_wide_write_f32, nemochonk_wide_write_read_rmsnorm_f32, nemochonk_wide_write_read_dual_rmsnorm_f32, nemochonk_clamped_relu2_f32, nemochonk_gdp_recurrent_f32, nemochonk_gdp_chunk_wy_f32, nemochonk_gdp_chunk_recur_f32, nemochonk_gdp_recurrent_rollback_batch_f32, nemochonk_gdp_rmsnorm_gated_f32, nemochonk_layernorm_warp_f32, nemochonk_layernorm_f32, nemochonk_dsa_kv_store_f32, nemochonk_dsa_indexer_score_f32, nemochonk_dsa_indexer_topk_f32, nemochonk_dsa_mqa_attn_wmma_f32, nemochonk_dsa_mqa_attn_reduce_f32, nemochonk_router_topk10_f32, nemochonk_doorbell_publish_f32, nemochonk_doorbell_wait_scatter_f32, nemochonk_moe_group_512, nemochonk_moe_group_512_p32, nemochonk_router_topk10_group_512_f32, nemochonk_moe_w1_mxfp4_grouped, nemochonk_moe_w1_mxfp4_grouped_bm, nemochonk_moe_w1_mxfp4_p32, nemochonk_moe_w2_mxfp4_grouped, nemochonk_moe_w2_mxfp4_grouped_bm, nemochonk_moe_w2_mxfp4_p32, nemochonk_moe_reduce_norm_f32, nemochonk_mtp_input_norm_cat_f32, nemochonk_embed_from_dev_id_bf16, nemochonk_sample_filtered_topp_minp, nemochonk_fp8_w1_relu2_idx, nemochonk_fp8_w2_sparse_r1, nemochonk_fp8_w2_sparse_r4, nemochonk_fp8_w2_sparse_r8, nemochonk_fp8_nt_rows_wmma)
     }
 
     /// Enables/disables per-kernel GPU timing (adds 2 timing events per launch).
     pub fn set_kernel_timing(&self, on: bool) -> Result<()> {
+        self.flush_all_streams()?;
         let mut g = self.kernel_timer.lock().unwrap();
         if on && g.is_none() {
             let mut events = Vec::with_capacity(8192);
@@ -439,6 +614,8 @@ impl HipBackend {
                 }
             }
         }
+        drop(g);
+        self.refresh_has_timers();
         Ok(())
     }
 
@@ -467,6 +644,14 @@ impl HipBackend {
     }
 
     /// Launches `f` with the given argument pointers (each must point at the argument value).
+    ///
+    /// When AutoGraph is on (`SMALLTIDE_HIP_GRAPH=1`), the launch is *collected*
+    /// (argument values copied) instead of issued; the collected run is issued
+    /// (eagerly, or as one graph replay when its shape repeats) at the next
+    /// non-launch operation on the stream — see `raw_stream`, the single flush
+    /// boundary, mirroring the CUDA backend. Launches that bypass this helper
+    /// (`launch_raw` direct callers) obtain their stream via `raw_stream` first,
+    /// which flushes any pending run, preserving order.
     fn launch(
         &self,
         f: crate::ffi::HipFunction,
@@ -476,6 +661,65 @@ impl HipBackend {
         stream: Stream,
         what: &'static str,
     ) -> Result<()> {
+        let timers = self.has_timers.load(Ordering::Relaxed);
+        if self.auto_graph_on
+            && !timers
+            && stream.0 != 0
+            && self.capture_depth.load(Ordering::Relaxed) == 0
+            && args.len() <= 32
+        {
+            let deferred = ARG_SIZES.with(|sz| {
+                let mut sz = sz.borrow_mut();
+                let mut sizes = [0u32; 32];
+                let mut ok = true;
+                for (i, &ptr) in args.iter().enumerate() {
+                    match sz.iter().rev().find(|(a, _)| *a == ptr as usize) {
+                        Some(&(_, n)) => sizes[i] = n,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if sz.len() > 512 {
+                    sz.drain(..256);
+                }
+                if ok {
+                    let mut g = self.auto_graph.lock().unwrap();
+                    let run = g.pending.entry(stream.0).or_default();
+                    if run.items.is_empty() && run.hash == 0 {
+                        run.hash = 0xcbf2_9ce4_8422_2325;
+                    }
+                    let mut h = run.hash;
+                    let mut mix = |v: u64| {
+                        h ^= v;
+                        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                    };
+                    mix(f as usize as u64);
+                    mix(args.len() as u64);
+                    let arg0 = run.arg_meta.len() as u32;
+                    for (i, &ptr) in args.iter().enumerate() {
+                        let bytes = sizes[i] as usize;
+                        let off = run.blob.len().next_multiple_of(2); // 16-byte aligned
+                        run.blob.resize(off + bytes.div_ceil(8).max(1), 0);
+                        unsafe { ptr::copy_nonoverlapping(ptr as *const u8, run.blob.as_mut_ptr().add(off) as *mut u8, bytes) };
+                        run.arg_meta.push((off as u32, bytes as u32));
+                        mix(bytes as u64);
+                    }
+                    run.hash = h;
+                    run.items.push(DeferredLaunch { func: f, grid, block, arg0, n_args: args.len() as u32 });
+                }
+                ok
+            });
+            if deferred {
+                // Counted at flush/launch time instead (single counting site in
+                // launch_raw / graph launch), so stats are not double-counted.
+                return Ok(());
+            }
+            // Unknown argument size: fall through to an eager launch. `launch_raw`
+            // is reached with a stream obtained via `raw_stream` below, which
+            // flushes the pending run first — order is preserved.
+        }
         let s = self.raw_stream(stream)?;
         unsafe {
             check_hip(
@@ -548,6 +792,302 @@ impl HipBackend {
         r
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // HIP AutoGraph: collected launches replayed as one HIP graph (CUDA backend parity).
+    // Enabled by `SMALLTIDE_HIP_GRAPH=1`. A run shape replays only when the manual-graph
+    // symbols exist (`hipGraphCreate`/`hipGraphAddKernelNode`/
+    // `hipGraphExecKernelNodeSetParams`); otherwise runs issue eagerly, still from the
+    // deferred collector (same ordering, one host launch per kernel at flush time).
+    // ---------------------------------------------------------------------------------------------
+
+    fn flush_stream_id(&self, stream_id: u64) -> Result<()> {
+        if !self.auto_graph_on {
+            return Ok(());
+        }
+        let mut guard = self.auto_graph.lock().unwrap();
+        let ag = &mut *guard;
+        let Some(run) = ag.pending.get_mut(&stream_id) else { return Ok(()) };
+        if run.items.is_empty() {
+            return Ok(());
+        }
+        let mut run = std::mem::take(run);
+        let res = self.issue_run(ag, &run, stream_id);
+        run.clear();
+        ag.pending.insert(stream_id, run); // keep the buffers
+        res
+    }
+
+    fn flush_all_streams(&self) -> Result<()> {
+        if !self.auto_graph_on {
+            return Ok(());
+        }
+        let ids: Vec<u64> = {
+            let g = self.auto_graph.lock().unwrap();
+            g.pending.iter().filter(|(_, r)| !r.items.is_empty()).map(|(k, _)| *k).collect()
+        };
+        for id in ids {
+            self.flush_stream_id(id)?;
+        }
+        Ok(())
+    }
+
+    /// Waits until a previously launched exec has finished.
+    /// Must run before `hipGraphExecKernelNodeSetParams` on, or destruction of, that exec.
+    fn ag_sync_entry(&self, e: &AutoGraphEntry) {
+        unsafe {
+            if e.multi_overflow {
+                // Launched on more streams than tracked: sync them all.
+                let handles: Vec<HipStream> = self.streams.lock().unwrap().values().map(|s| s.0).collect();
+                for s in handles {
+                    let _ = (self.rt.hip_stream_synchronize)(s);
+                }
+            } else if e.n_alt_streams > 0 {
+                // The done event covers only the latest launch stream; sync each.
+                if !e.last_stream.is_null() {
+                    let _ = (self.rt.hip_stream_synchronize)(e.last_stream);
+                }
+                for i in 0..e.n_alt_streams {
+                    let _ = (self.rt.hip_stream_synchronize)(e.alt_streams[i]);
+                }
+            } else if !e.done_event.is_null() {
+                let _ = (self.rt.hip_event_synchronize)(e.done_event);
+            } else if !e.last_stream.is_null() {
+                let _ = (self.rt.hip_stream_synchronize)(e.last_stream);
+            }
+        }
+    }
+
+    fn ag_destroy_entry(&self, e: AutoGraphEntry) {
+        self.ag_sync_entry(&e);
+        unsafe {
+            let _ = (self.rt.hip_graph_exec_destroy)(e.exec);
+            let _ = (self.rt.hip_graph_destroy)(e.graph);
+            if !e.done_event.is_null() {
+                let _ = (self.rt.hip_event_destroy)(e.done_event);
+            }
+        }
+    }
+
+    fn ag_record_done(&self, e: &mut AutoGraphEntry, s: HipStream) {
+        if e.last_stream.is_null() {
+            e.last_stream = s;
+        } else if s != e.last_stream && !e.alt_streams[..e.n_alt_streams].contains(&s) {
+            if e.n_alt_streams < e.alt_streams.len() {
+                e.alt_streams[e.n_alt_streams] = s;
+                e.n_alt_streams += 1;
+            } else {
+                e.multi_overflow = true;
+            }
+        }
+        if !e.done_event.is_null() {
+            unsafe {
+                let _ = (self.rt.hip_event_record)(e.done_event, s);
+            }
+        }
+    }
+
+    fn issue_run(&self, ag: &mut AutoGraph, run: &PendingRun, stream_id: u64) -> Result<()> {
+        self.bind();
+        let s = self.raw_stream_nf(Stream(stream_id))?;
+        ag.tick += 1;
+        let mut ptrs: Vec<*mut c_void> = Vec::with_capacity(32);
+        let fill = |ptrs: &mut Vec<*mut c_void>, it: &DeferredLaunch, blob: &[u64], meta: &[(u32, u32)]| {
+            ptrs.clear();
+            for k in 0..it.n_args as usize {
+                let (off, _) = meta[it.arg0 as usize + k];
+                ptrs.push(unsafe { blob.as_ptr().add(off as usize) } as *mut c_void);
+            }
+        };
+        let graphs_ok = run.items.len() >= AUTO_GRAPH_MIN_RUN
+            && self.rt.hip_graph_create.is_some()
+            && self.rt.hip_graph_add_kernel_node.is_some()
+            && self.rt.hip_graph_exec_kernel_node_set_params.is_some();
+        if graphs_ok {
+            let set_params = self.rt.hip_graph_exec_kernel_node_set_params.unwrap();
+            // Replay: same kernels, grids and argument sizes; update the arguments that changed.
+            if let Some(e) = ag.cache.get_mut(&run.hash).filter(|e| e.nodes.len() == run.items.len() && e.arg_meta == run.arg_meta) {
+                let mut updates = 0u64;
+                let mut synced = false;
+                for (i, it) in run.items.iter().enumerate() {
+                    let (a0, n) = (it.arg0 as usize, it.n_args as usize);
+                    let (w0, w1) = if n == 0 {
+                        (0usize, 0usize)
+                    } else {
+                        let (last_off, last_sz) = run.arg_meta[a0 + n - 1];
+                        (run.arg_meta[a0].0 as usize, last_off as usize + (last_sz as usize).div_ceil(8))
+                    };
+                    let dims = [it.grid.0, it.grid.1, it.grid.2, it.block];
+                    if run.blob[w0..w1] != e.blob[w0..w1] || e.dims[i] != dims {
+                        if !synced {
+                            // Never mutate an exec that may still be executing.
+                            self.ag_sync_entry(e);
+                            synced = true;
+                        }
+                        e.dims[i] = dims;
+                        fill(&mut ptrs, it, &run.blob, &run.arg_meta);
+                        let p = HipKernelNodeParams {
+                            block_dim: [it.block, 1, 1],
+                            extra: ptr::null_mut(),
+                            func: it.func,
+                            grid_dim: [it.grid.0, it.grid.1, it.grid.2],
+                            kernel_params: ptrs.as_mut_ptr(),
+                            shared_mem_bytes: 0,
+                        };
+                        check_hip(unsafe { set_params(e.exec, e.nodes[i], &p) }, "hipGraphExecKernelNodeSetParams")?;
+                        e.blob[w0..w1].copy_from_slice(&run.blob[w0..w1]);
+                        updates += 1;
+                    }
+                }
+                e.last_used = ag.tick;
+                ag.stat_graph_runs += 1;
+                ag.stat_graph_nodes += run.items.len() as u64;
+                ag.stat_updates += updates;
+                self.stat_launches.fetch_add(run.items.len() as u64, Ordering::Relaxed);
+                self.launch_epoch.fetch_add(run.items.len() as u64, Ordering::Relaxed);
+                let exec = e.exec;
+                let res = check_hip(unsafe { (self.rt.hip_graph_launch)(exec, s) }, "hipGraphLaunch");
+                if res.is_ok() {
+                    self.ag_record_done(e, s);
+                }
+                return res;
+            }
+            // Second sighting of a shape: build its graph.
+            let seen = ag.seen.entry(run.hash).or_insert(0);
+            if *seen != u32::MAX {
+                *seen += 1;
+                if *seen >= 2 {
+                    match self.build_graph(run, &mut ptrs) {
+                        Some(mut e) => {
+                            // Hash-collision replace: never leak the old exec.
+                            if let Some(old) = ag.cache.remove(&run.hash) {
+                                self.ag_destroy_entry(old);
+                            }
+                            if ag.cache.len() >= AUTO_GRAPH_CACHE {
+                                if let Some((&old, _)) = ag.cache.iter().min_by_key(|(_, e)| e.last_used) {
+                                    if let Some(o) = ag.cache.remove(&old) {
+                                        self.ag_destroy_entry(o);
+                                    }
+                                }
+                            }
+                            e.last_used = ag.tick;
+                            let exec = e.exec;
+                            ag.cache.insert(run.hash, e);
+                            ag.seen.remove(&run.hash);
+                            ag.stat_builds += 1;
+                            ag.stat_graph_runs += 1;
+                            ag.stat_graph_nodes += run.items.len() as u64;
+                            self.stat_launches.fetch_add(run.items.len() as u64, Ordering::Relaxed);
+                            self.launch_epoch.fetch_add(run.items.len() as u64, Ordering::Relaxed);
+                            let res = check_hip(unsafe { (self.rt.hip_graph_launch)(exec, s) }, "hipGraphLaunch");
+                            if res.is_ok() {
+                                if let Some(ce) = ag.cache.get_mut(&run.hash) {
+                                    self.ag_record_done(ce, s);
+                                }
+                            }
+                            return res;
+                        }
+                        None => {
+                            ag.seen.insert(run.hash, u32::MAX);
+                        }
+                    }
+                }
+            }
+        }
+        ag.stat_eager += run.items.len() as u64;
+        for it in &run.items {
+            fill(&mut ptrs, it, &run.blob, &run.arg_meta);
+            check_hip(
+                unsafe { self.launch_raw(it.func, it.grid.0, it.grid.1, it.grid.2, it.block, 1, 1, 0, s, ptrs.as_mut_ptr(), ptr::null_mut()) },
+                "autograph eager launch",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A linear graph of the run's kernels (each node depends on the one before it).
+    fn build_graph(&self, run: &PendingRun, ptrs: &mut Vec<*mut c_void>) -> Option<AutoGraphEntry> {
+        let (create, add) = (self.rt.hip_graph_create?, self.rt.hip_graph_add_kernel_node?);
+        let mut graph: HipGraph = ptr::null_mut();
+        if unsafe { create(&mut graph, 0) } != 0 {
+            return None;
+        }
+        let destroy = |g: HipGraph| unsafe {
+            let _ = (self.rt.hip_graph_destroy)(g);
+        };
+        let mut nodes: Vec<HipGraphNode> = Vec::with_capacity(run.items.len());
+        let mut last: Option<HipGraphNode> = None;
+        for it in &run.items {
+            ptrs.clear();
+            for k in 0..it.n_args as usize {
+                let (off, _) = run.arg_meta[it.arg0 as usize + k];
+                ptrs.push(unsafe { run.blob.as_ptr().add(off as usize) } as *mut c_void);
+            }
+            let p = HipKernelNodeParams {
+                block_dim: [it.block, 1, 1],
+                extra: ptr::null_mut(),
+                func: it.func,
+                grid_dim: [it.grid.0, it.grid.1, it.grid.2],
+                kernel_params: ptrs.as_mut_ptr(),
+                shared_mem_bytes: 0,
+            };
+            let mut node: HipGraphNode = ptr::null_mut();
+            let (dep, n_dep) = match last.as_ref() {
+                Some(prev) => (prev as *const HipGraphNode, 1usize),
+                None => (ptr::null(), 0usize),
+            };
+            if unsafe { add(&mut node, graph, dep, n_dep, &p) } != 0 {
+                destroy(graph);
+                return None;
+            }
+            nodes.push(node);
+            last = Some(node);
+        }
+        let mut exec: HipGraphExec = ptr::null_mut();
+        if unsafe { (self.rt.hip_graph_instantiate)(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0) } != 0 {
+            destroy(graph);
+            return None;
+        }
+        let dims = run.items.iter().map(|it| [it.grid.0, it.grid.1, it.grid.2, it.block]).collect();
+        let mut done_event: HipEvent = ptr::null_mut();
+        unsafe {
+            let _ = (self.rt.hip_event_create_with_flags)(&mut done_event, HIP_EVENT_DISABLE_TIMING);
+        }
+        Some(AutoGraphEntry { graph, exec, nodes, arg_meta: run.arg_meta.clone(), blob: run.blob.clone(), dims, last_used: 0, last_stream: ptr::null_mut(), done_event, alt_streams: [ptr::null_mut(); 4], n_alt_streams: 0, multi_overflow: false })
+    }
+
+    /// Mixes an explicit caller tag into the current AutoGraph run hash so distinct
+    /// shapes (e.g. layers with baked weight pointers) keep independent graphs.
+    pub fn tag_auto_graph(&self, stream: Stream, tag: u64) {
+        if !self.auto_graph_on || stream.0 == 0 {
+            return;
+        }
+        let mut g = self.auto_graph.lock().unwrap();
+        let run = g.pending.entry(stream.0).or_default();
+        if run.items.is_empty() && run.hash == 0 {
+            run.hash = 0xcbf2_9ce4_8422_2325;
+        }
+        run.hash ^= tag.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        run.hash = run.hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    pub fn auto_graph_enabled(&self) -> bool {
+        self.auto_graph_on
+    }
+
+    /// (graph replays, kernels replayed, argument updates, kernels launched eagerly, graphs built).
+    pub fn auto_graph_stats(&self) -> (u64, u64, u64, u64, u64) {
+        let g = self.auto_graph.lock().unwrap();
+        (g.stat_graph_runs, g.stat_graph_nodes, g.stat_updates, g.stat_eager, g.stat_builds)
+    }
+
+    fn refresh_has_timers(&self) {
+        // Scope each lock separately: temporaries in a single expression would
+        // hold both guards at once (ABBA against seg_mark's seg->kernel order).
+        let k_on = { self.kernel_timer.lock().unwrap().is_some() };
+        let s_on = { self.seg_timer.lock().unwrap().is_some() };
+        self.has_timers.store(k_on || s_on, Ordering::Relaxed);
+    }
+
     fn next_handle(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -606,7 +1146,15 @@ impl HipBackend {
             })
     }
 
+    /// The stream's handle for anything but a deferred launch: the launches
+    /// collected for it are issued first, so the caller's operation lands after
+    /// them (the AutoGraph flush boundary; CUDA parity).
     fn raw_stream(&self, stream: Stream) -> Result<HipStream> {
+        self.flush_stream_id(stream.0)?;
+        self.raw_stream_nf(stream)
+    }
+
+    fn raw_stream_nf(&self, stream: Stream) -> Result<HipStream> {
         if stream.0 == 0 {
             return Ok(ptr::null_mut());
         }
@@ -634,6 +1182,20 @@ impl HipBackend {
 
 impl Drop for HipBackend {
     fn drop(&mut self) {
+        // Issue any deferred runs, then wait for cached execs to finish before
+        // destroying them (streams/buffers/module are torn down right after).
+        let _ = self.flush_all_streams();
+        let cached: Vec<AutoGraphEntry> = self.auto_graph.get_mut().unwrap().cache.drain().map(|(_, g)| g).collect();
+        for g in cached {
+            self.ag_destroy_entry(g);
+        }
+        // Explicit-graph execs too: wait for all streams before destroying any.
+        let stream_handles: Vec<HipStream> = self.streams.get_mut().unwrap().values().map(|s| s.0).collect();
+        for s in stream_handles {
+            unsafe {
+                let _ = (self.rt.hip_stream_synchronize)(s);
+            }
+        }
         for (_, g) in self.graphs.get_mut().unwrap().drain() {
             unsafe {
                 let _ = (self.rt.hip_graph_exec_destroy)(g.exec);
@@ -652,10 +1214,22 @@ impl Drop for HipBackend {
         for (_, p) in self.pinned_bufs.get_mut().unwrap().drain() {
             unsafe { let _ = (self.rt.hip_host_free)(p.ptr); }
         }
+        if let Some(rel) = self.rt.vmm.and_then(|v| v.release) {
+            for (_, (h, _)) in self.vmm_handles.get_mut().unwrap().drain() {
+                unsafe { let _ = rel(h as *mut c_void); }
+            }
+        }
         for (_, d) in self.dev_bufs.get_mut().unwrap().drain() {
-            if !d.borrowed {
+            if d.vmm_reserved {
+                if let Some(f) = self.rt.vmm.and_then(|v| v.address_free) {
+                    unsafe { let _ = f(d.ptr, d.size_bytes); }
+                }
+            } else if !d.borrowed {
                 unsafe { let _ = (self.rt.hip_free)(d.ptr); }
             }
+        }
+        if self.auto_graph_on {
+            HIP_AUTO_GRAPH_ACTIVE.fetch_sub(1, Ordering::Relaxed);
         }
         unsafe {
             let _ = (self.rt.hip_module_unload)(self.kernels.module);
@@ -690,7 +1264,7 @@ impl ComputeBackend for HipBackend {
         self.dev_bufs
             .lock()
             .unwrap()
-            .insert(id, DeviceAlloc { ptr, size_bytes, borrowed: false });
+            .insert(id, DeviceAlloc { ptr, size_bytes, borrowed: false, vmm_reserved: false });
         let buf = DeviceBuf { id, offset_bytes: 0, size_bytes };
         if size_bytes >= 4 && self.touch_on_alloc.load(Ordering::Relaxed) {
             self.zero_f32(buf, size_bytes / 4, Stream(0))?;
@@ -700,6 +1274,7 @@ impl ComputeBackend for HipBackend {
     }
 
     fn free_device(&self, buf: DeviceBuf) -> Result<()> {
+        self.flush_all_streams()?; // a collected launch may still use the buffer
         if buf.offset_bytes != 0 {
             return Err(SmallTideError::Backend {
                 backend: "hip",
@@ -707,7 +1282,11 @@ impl ComputeBackend for HipBackend {
             });
         }
         if let Some(a) = self.dev_bufs.lock().unwrap().remove(&buf.id) {
-            if !a.borrowed {
+            if a.vmm_reserved {
+                if let Some(f) = self.rt.vmm.and_then(|v| v.address_free) {
+                    unsafe { check_hip(f(a.ptr, a.size_bytes), "hipMemAddressFree")? };
+                }
+            } else if !a.borrowed {
                 unsafe { check_hip((self.rt.hip_free)(a.ptr), "hipFree")? };
             }
         }
@@ -732,8 +1311,8 @@ impl ComputeBackend for HipBackend {
         let mut ptr: *mut c_void = ptr::null_mut();
         unsafe { check_hip((v.reserve)(&mut ptr, size, 0, ptr::null_mut(), 0), "hipMemAddressReserve")? };
         let id = self.next_handle();
-        // Address space only: never hipFree'd (it lives as long as the process).
-        self.dev_bufs.lock().unwrap().insert(id, DeviceAlloc { ptr, size_bytes: size, borrowed: true });
+        // Virtual address reservation: freed via `hipMemAddressFree` (never `hipFree`).
+        self.dev_bufs.lock().unwrap().insert(id, DeviceAlloc { ptr, size_bytes: size, borrowed: false, vmm_reserved: true });
         Ok(DeviceBuf { id, offset_bytes: 0, size_bytes: size })
     }
 
@@ -749,7 +1328,9 @@ impl ComputeBackend for HipBackend {
     }
 
     fn vmm_map(&self, va: DeviceBuf, offset: usize, handle: u64) -> Result<()> {
+        self.flush_all_streams()?;
         let v = self.rt.vmm.ok_or_else(|| SmallTideError::Unsupported("hip vmm".into()))?;
+        self.bind();
         let (h, size) = *self.vmm_handles.lock().unwrap().get(&handle).ok_or_else(|| SmallTideError::Backend {
             backend: "hip",
             message: format!("vmm_map: unknown handle {handle}"),
@@ -764,9 +1345,24 @@ impl ComputeBackend for HipBackend {
     }
 
     fn vmm_unmap(&self, va: DeviceBuf, offset: usize, size: usize) -> Result<()> {
+        self.flush_all_streams()?;
         let v = self.rt.vmm.ok_or_else(|| SmallTideError::Unsupported("hip vmm".into()))?;
+        self.bind();
         let base = self.dev_ptr(va)? as usize + offset;
         unsafe { check_hip((v.unmap)(base as *mut c_void, size), "hipMemUnmap") }
+    }
+
+    fn vmm_release(&self, handle: u64) -> Result<()> {
+        let f = self
+            .rt
+            .vmm
+            .and_then(|v| v.release)
+            .ok_or_else(|| SmallTideError::Unsupported("hip vmm release".into()))?;
+        self.bind();
+        if let Some((h, _size)) = self.vmm_handles.lock().unwrap().remove(&handle) {
+            unsafe { check_hip(f(h as *mut c_void), "hipMemRelease")? };
+        }
+        Ok(())
     }
 
     fn stream_wait_value_ge(&self, stream: Stream, flag: DeviceBuf, value: u32) -> Result<()> {
@@ -814,7 +1410,7 @@ impl ComputeBackend for HipBackend {
         self.dev_bufs
             .lock()
             .unwrap()
-            .insert(did, DeviceAlloc { ptr: dptr, size_bytes, borrowed: true });
+            .insert(did, DeviceAlloc { ptr: dptr, size_bytes, borrowed: true, vmm_reserved: false });
         Ok((DeviceBuf { id: did, offset_bytes: 0, size_bytes }, PinnedBuf { id: pid, size_bytes }))
     }
 
@@ -923,7 +1519,7 @@ impl ComputeBackend for HipBackend {
         self.dev_bufs
             .lock()
             .unwrap()
-            .insert(did, DeviceAlloc { ptr: dptr, size_bytes, borrowed: true });
+            .insert(did, DeviceAlloc { ptr: dptr, size_bytes, borrowed: true, vmm_reserved: false });
         Ok((DeviceBuf { id: did, offset_bytes: 0, size_bytes }, PinnedBuf { id: pid, size_bytes }))
     }
 
@@ -945,6 +1541,7 @@ impl ComputeBackend for HipBackend {
     }
 
     fn free_pinned(&self, buf: PinnedBuf) -> Result<()> {
+        self.flush_all_streams()?; // a deferred kernel may still dereference it
         if let Some(a) = self.pinned_bufs.lock().unwrap().remove(&buf.id) {
             unsafe { check_hip((self.rt.hip_host_free)(a.ptr), "hipHostFree")? };
         }
@@ -971,6 +1568,9 @@ impl ComputeBackend for HipBackend {
     }
 
     fn destroy_stream(&self, stream: Stream) -> Result<()> {
+        // Issue any deferred run first, then drop its (now empty) pending entry.
+        self.flush_stream_id(stream.0)?;
+        self.auto_graph.lock().unwrap().pending.remove(&stream.0);
         if let Some(s) = self.streams.lock().unwrap().remove(&stream.0) {
             unsafe { check_hip((self.rt.hip_stream_destroy)(s.0), "hipStreamDestroy")? };
         }
@@ -1026,12 +1626,25 @@ impl ComputeBackend for HipBackend {
     }
 
     fn seg_mark(&self, label: &'static str, stream: Stream) {
-        let mut g = self.seg_timer.lock().unwrap();
-        let Some(t) = g.as_mut() else { return };
-        if t.marks.len() + 1 >= t.events.len() {
-            self.flush_segments(t);
+        // Fast path when segment timing is off.
+        {
+            let g = self.seg_timer.lock().unwrap();
+            if g.is_none() {
+                return;
+            }
         }
+        // Flush any AutoGraph run BEFORE taking the seg lock: issue_run's eager
+        // path goes through launch_raw, which re-locks seg_timer when
+        // SMALLTIDE_SEGTIME_KERNELS is set (holding it here would self-deadlock).
         if let Ok(s) = self.raw_stream(stream) {
+            let mut g = self.seg_timer.lock().unwrap();
+            let Some(t) = g.as_mut() else { return };
+            if t.marks.len() + 1 >= t.events.len() {
+                self.flush_segments_partial(t);
+                if t.marks.len() + 1 >= t.events.len() {
+                    self.flush_segments(t);
+                }
+            }
             let i = t.marks.len();
             unsafe { let _ = (self.rt.hip_event_record)(t.events[i], s); }
             t.marks.push(label);
@@ -1203,26 +1816,38 @@ impl ComputeBackend for HipBackend {
 
     fn begin_graph_capture(&self, stream: Stream) -> Result<()> {
         self.bind();
-        let s = self.raw_stream(stream)?;
+        // GLOBAL capture mode: flush every stream's collected run first, or a
+        // later flush on another stream would issue work during capture.
+        self.flush_all_streams()?;
+        let s = self.raw_stream_nf(stream)?;
         unsafe {
             check_hip(
                 (self.rt.hip_stream_begin_capture)(s, HIP_STREAM_CAPTURE_MODE_GLOBAL),
                 "hipStreamBeginCapture",
-            )
+            )?;
         }
+        self.capture_depth.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     fn end_graph_capture(&self, stream: Stream) -> Result<Graph> {
-        let s = self.raw_stream(stream)?;
+        let s = self.raw_stream_nf(stream)?;
         let mut graph: HipGraph = ptr::null_mut();
         let mut exec: HipGraphExec = ptr::null_mut();
-        unsafe {
-            check_hip((self.rt.hip_stream_end_capture)(s, &mut graph), "hipStreamEndCapture")?;
-            check_hip(
-                (self.rt.hip_graph_instantiate)(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0),
-                "hipGraphInstantiate",
-            )?;
-        }
+        let res = unsafe {
+            (|| {
+                check_hip((self.rt.hip_stream_end_capture)(s, &mut graph), "hipStreamEndCapture")?;
+                check_hip(
+                    (self.rt.hip_graph_instantiate)(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0),
+                    "hipGraphInstantiate",
+                )
+            })()
+        };
+        // Decrement only after capture actually ended (refcount, not a store):
+        // launches between end-of-capture and here still go eager, never deferred
+        // into a half-open capture.
+        let _ = self.capture_depth.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+        res?;
         let id = self.next_handle();
         self.graphs
             .lock()
@@ -1244,6 +1869,14 @@ impl ComputeBackend for HipBackend {
                 })?
         };
         unsafe { check_hip((self.rt.hip_graph_launch)(exec, s), "hipGraphLaunch") }
+    }
+
+    fn tag_auto_graph(&self, stream: Stream, tag: u64) {
+        HipBackend::tag_auto_graph(self, stream, tag);
+    }
+
+    fn auto_graph_stats(&self) -> Option<(u64, u64, u64, u64, u64)> {
+        self.auto_graph_on.then(|| HipBackend::auto_graph_stats(self))
     }
 
     fn take_host_stats(&self) -> (u64, f64, u64, f64) {
@@ -1287,7 +1920,7 @@ impl ComputeBackend for HipBackend {
             || rows > 8
             || vocab == 0
             || k_cols == 0
-            || k_cols > 2048
+            || k_cols > 4096
             || k_cols % 16 != 0
             || chunk_cols < 4
             || chunk_cols % 4 != 0
@@ -1399,6 +2032,7 @@ impl ComputeBackend for HipBackend {
         route: DeviceBuf,
         slot_table: DeviceBuf,
         x_mixed: DeviceBuf,
+        d_mc_vram: Option<DeviceBuf>,
         layer: usize,
         rows: usize,
         hidden: usize,
@@ -1410,11 +2044,12 @@ impl ComputeBackend for HipBackend {
                 "qwen4_doorbell_publish supports rows 1..=8, hidden <= 2048 (got {rows}, {hidden})"
             )));
         }
-        let (mut pm, mut pr, mut ps, mut px) = (
+        let (mut pm, mut pr, mut ps, mut px, mut pmc) = (
             self.dev_ptr(mapped_ring)?,
             self.dev_ptr(route)?,
             self.dev_ptr(slot_table)?,
             self.dev_ptr(x_mixed)?,
+            self.opt_dev_ptr(d_mc_vram)?,
         );
         let (mut lay, mut nr, mut h, mut sq) = (layer as u32, rows as u32, hidden as u32, step_seq);
         let mut args = [
@@ -1426,6 +2061,7 @@ impl ComputeBackend for HipBackend {
             p(&mut nr),
             p(&mut h),
             p(&mut sq),
+            p(&mut pmc),
         ];
         self.launch(
             self.kernels.qwen4_doorbell_publish_f32,
@@ -2458,6 +3094,222 @@ impl ComputeBackend for HipBackend {
         self.launch(self.kernels.gemv_fp8_rows, (n.div_ceil(4), 1, 1), 128, &mut args, stream, "launch(gemv_fp8_rows)")
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_rows_decode_relu2(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || n_rows == 0 {
+            return Ok(());
+        }
+        if (1..=8).contains(&rows)
+            && n_rows % 16 == 0
+            && k_cols % 32 == 0
+            && env_cached("SMALLTIDE_NO_WMMA_DECODE").is_none()
+        {
+            let (mut py, mut px, mut pw, mut psc) = (
+                self.dev_ptr(y)?,
+                self.dev_ptr(x)?,
+                self.dev_ptr(w_fp8)?,
+                self.dev_ptr(row_scales)?,
+            );
+            let mut pnz: *mut c_void = ptr::null_mut();
+            let mut pnext: *mut c_void = ptr::null_mut();
+            let mut pzy: *mut c_void = ptr::null_mut();
+            let (mut zelems, mut m, mut n, mut k, mut cs, mut eps) = (
+                0u32,
+                rows as u32,
+                n_rows as u32,
+                k_cols as u32,
+                clamp_scale,
+                0.0f32,
+            );
+            let kw = 8u32.min((k / 32).max(1));
+            let mut args = [
+                p(&mut py), p(&mut px), p(&mut pw), p(&mut psc),
+                p(&mut pnz), p(&mut pnext), p(&mut pzy), p(&mut zelems),
+                p(&mut m), p(&mut n), p(&mut k), p(&mut cs), p(&mut eps),
+            ];
+            return self.launch(
+                self.kernels.nemochonk_fp8_w1_relu2_idx,
+                (n.div_ceil(16), 1, 1),
+                kw * 32,
+                &mut args,
+                stream,
+                "launch(nemochonk_fp8_w1_relu2_idx)",
+            );
+        }
+        self.gemm_fp8_rows_decode(y, x, w_fp8, row_scales, rows, n_rows, k_cols, stream)?;
+        self.nemochonk_clamped_relu2(y, y, rows * n_rows, clamp_scale, stream)
+    }
+
+    fn supports_fp8_sparse_w2(&self) -> bool {
+        env_cached("SMALLTIDE_SPARSE_W2").map_or(true, |v| v.trim() != "0")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_rows_decode_relu2_idx(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        nz_meta: DeviceBuf,
+        next_nz_meta: Option<DeviceBuf>,
+        zero_y: Option<DeviceBuf>,
+        zero_n: usize,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || n_rows == 0 {
+            return Ok(());
+        }
+        if (1..=8).contains(&rows) && n_rows % 16 == 0 && k_cols % 32 == 0 {
+            let (mut py, mut px, mut pw, mut psc, mut pnz, mut pnext, mut pzy) = (
+                self.dev_ptr(y)?,
+                self.dev_ptr(x)?,
+                self.dev_ptr(w_fp8)?,
+                self.dev_ptr(row_scales)?,
+                self.dev_ptr(nz_meta)?,
+                self.opt_dev_ptr(next_nz_meta)?,
+                self.opt_dev_ptr(zero_y)?,
+            );
+            let (mut zelems, mut m, mut n, mut k, mut cs, mut eps) = (
+                (rows * zero_n) as u32,
+                rows as u32,
+                n_rows as u32,
+                k_cols as u32,
+                clamp_scale,
+                sparse_w2_eps(),
+            );
+            let kw = 8u32.min((k / 32).max(1));
+            let mut args = [
+                p(&mut py), p(&mut px), p(&mut pw), p(&mut psc),
+                p(&mut pnz), p(&mut pnext), p(&mut pzy), p(&mut zelems),
+                p(&mut m), p(&mut n), p(&mut k), p(&mut cs), p(&mut eps),
+            ];
+            return self.launch(
+                self.kernels.nemochonk_fp8_w1_relu2_idx,
+                (n.div_ceil(16), 1, 1),
+                kw * 32,
+                &mut args,
+                stream,
+                "launch(nemochonk_fp8_w1_relu2_idx)",
+            );
+        }
+        self.gemm_fp8_rows_decode_relu2(y, x, w_fp8, row_scales, rows, n_rows, k_cols, clamp_scale, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_w2_sparse(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8_nm: DeviceBuf,
+        row_scales: DeviceBuf,
+        nz_meta: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || n_rows == 0 {
+            return Ok(());
+        }
+        if rows > 8 || n_rows % 4 != 0 {
+            return self.gemm_fp8_nt_rows(y, x, w_fp8_nm, row_scales, rows, n_rows, k_cols, stream);
+        }
+        let (mut py, mut px, mut pw, mut psc, mut pnz) = (
+            self.dev_ptr(y)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(w_fp8_nm)?,
+            self.dev_ptr(row_scales)?,
+            self.dev_ptr(nz_meta)?,
+        );
+        let (mut m, mut n, mut k) = (rows as u32, n_rows as u32, k_cols as u32);
+        let mut args = [
+            p(&mut py), p(&mut px), p(&mut pw), p(&mut psc), p(&mut pnz),
+            p(&mut m), p(&mut n), p(&mut k),
+        ];
+        let wide8 = rows <= 4 && n_rows % 8 == 0;
+        let tile_n = if wide8 { 256u32 } else { 128u32 };
+        let n_tiles = n.div_ceil(tile_n);
+        let split_k = 64u32.div_ceil(n_tiles.max(1)).clamp(1, 8);
+        let (kfn, kname) = if rows == 1 && wide8 {
+            (self.kernels.nemochonk_fp8_w2_sparse_r1, "launch(nemochonk_fp8_w2_sparse_r1)")
+        } else if rows <= 4 && wide8 {
+            (self.kernels.nemochonk_fp8_w2_sparse_r4, "launch(nemochonk_fp8_w2_sparse_r4)")
+        } else {
+            (self.kernels.nemochonk_fp8_w2_sparse_r8, "launch(nemochonk_fp8_w2_sparse_r8)")
+        };
+        self.launch(kfn, (n_tiles, split_k, 1), 256, &mut args, stream, kname)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_nt_rows(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8_nm: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || n_rows == 0 {
+            return Ok(());
+        }
+        if k_cols % 32 != 0 || n_rows % 16 != 0 {
+            return Err(SmallTideError::Unsupported(format!(
+                "gemm_fp8_nt_rows requires k_cols%32==0, n_rows%16==0 (got {rows}x{n_rows}x{k_cols})"
+            )));
+        }
+        let need = rows * k_cols * 2;
+        let x16 = {
+            let mut g = self.gemm_x16.lock().unwrap();
+            if g.map_or(true, |buf| buf.size_bytes < need) {
+                if let Some(old) = g.take() {
+                    self.sync_stream(stream)?;
+                    self.free_device(old)?;
+                }
+                *g = Some(self.alloc_device(need.max(1 << 20))?);
+            }
+            g.unwrap()
+        };
+        self.f32_to_f16(x16, x, rows * k_cols, stream)?;
+        let (mut py, mut px16, mut pw, mut psc) = (
+            self.dev_ptr(y)?,
+            self.dev_ptr(x16)?,
+            self.dev_ptr(w_fp8_nm)?,
+            self.dev_ptr(row_scales)?,
+        );
+        let (mut m, mut n, mut k) = (rows as u32, n_rows as u32, k_cols as u32);
+        let mut args = [
+            p(&mut py), p(&mut px16), p(&mut pw), p(&mut psc),
+            p(&mut m), p(&mut n), p(&mut k),
+        ];
+        self.launch(
+            self.kernels.nemochonk_fp8_nt_rows_wmma,
+            (n.div_ceil(64), m.div_ceil(64), 1),
+            128,
+            &mut args,
+            stream,
+            "launch(nemochonk_fp8_nt_rows_wmma)",
+        )
+    }
+
     fn gemv_bf16(&self, out: DeviceBuf, x: DeviceBuf, w_bf16: DeviceBuf,
         n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> {
         let (mut a, mut b, mut c) = (self.dev_ptr(out)?, self.dev_ptr(x)?, self.dev_ptr(w_bf16)?);
@@ -2889,6 +3741,28 @@ impl ComputeBackend for HipBackend {
         let (mut r, mut h) = (rows as u32, heads as u32);
         let mut args = [p(&mut a), p(&mut b), p(&mut r), p(&mut h)];
         self.launch(self.kernels.vit_attn_hd72, (r.div_ceil(64), h, 1), 64, &mut args, stream, "launch(vit_attn_hd72)")
+    }
+
+    fn vit_rms(&self, out: DeviceBuf, x: DeviceBuf, w: DeviceBuf, rows: usize, n: usize, eps: f32, stream: Stream) -> Result<()> {
+        let (mut a, mut bb, mut c) = (self.dev_ptr(out)?, self.dev_ptr(x)?, self.dev_ptr(w)?);
+        let (mut r, mut nn, mut e) = (rows as u32, n as u32, eps);
+        let mut args = [p(&mut a), p(&mut bb), p(&mut c), p(&mut r), p(&mut nn), p(&mut e)];
+        self.launch(self.kernels.vit_rms, (r, 1, 1), 256, &mut args, stream, "launch(vit_rms)")
+    }
+
+    fn vit_rope_il(&self, qkv: DeviceBuf, rows: usize, heads: usize, head_dim: usize, cs: DeviceBuf, sn: DeviceBuf,
+        stream: Stream) -> Result<()> {
+        let (mut a, mut c, mut d) = (self.dev_ptr(qkv)?, self.dev_ptr(cs)?, self.dev_ptr(sn)?);
+        let (mut r, mut h, mut hd) = (rows as u32, heads as u32, head_dim as u32);
+        let mut args = [p(&mut a), p(&mut r), p(&mut h), p(&mut hd), p(&mut c), p(&mut d)];
+        self.launch(self.kernels.vit_rope_il, (r, 1, 1), 256, &mut args, stream, "launch(vit_rope_il)")
+    }
+
+    fn vit_attn_hd128(&self, out: DeviceBuf, qkv: DeviceBuf, rows: usize, heads: usize, stream: Stream) -> Result<()> {
+        let (mut a, mut b) = (self.dev_ptr(out)?, self.dev_ptr(qkv)?);
+        let (mut r, mut h) = (rows as u32, heads as u32);
+        let mut args = [p(&mut a), p(&mut b), p(&mut r), p(&mut h)];
+        self.launch(self.kernels.vit_attn_hd128, (r.div_ceil(64), h, 1), 128, &mut args, stream, "launch(vit_attn_hd128)")
     }
 
     fn f32_to_f16(&self, out: DeviceBuf, x: DeviceBuf, n: usize, stream: Stream) -> Result<()> {
@@ -4606,10 +5480,1376 @@ impl ComputeBackend for HipBackend {
         }
         Ok(())
     }
+
+    // --- NemoChonk (Mistral 5 Nano / Flash) kernels ---
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_read_rmsnorm(
+        &self,
+        out: DeviceBuf,
+        streams: DeviceBuf,
+        alpha: [f32; 3],
+        norm_w: Option<DeviceBuf>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut po, mut ps, mut pnw) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(streams)?,
+            self.opt_dev_ptr(norm_w)?,
+        );
+        let (mut a0, mut a1, mut a2, mut r, mut h, mut ep) = (
+            alpha[0],
+            alpha[1],
+            alpha[2],
+            rows as u32,
+            hidden as u32,
+            eps,
+        );
+        let mut args = [
+            p(&mut po), p(&mut ps),
+            p(&mut a0), p(&mut a1), p(&mut a2),
+            p(&mut pnw), p(&mut r), p(&mut h), p(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_read_rmsnorm_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(nemochonk_wide_read_rmsnorm)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_read_dual_rmsnorm(
+        &self,
+        out_a: DeviceBuf,
+        out_b: DeviceBuf,
+        streams: DeviceBuf,
+        alpha_a: [f32; 3],
+        norm_w_a: DeviceBuf,
+        alpha_b: [f32; 3],
+        norm_w_b: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut poa, mut pob, mut ps, mut pnwa, mut pnwb) = (
+            self.dev_ptr(out_a)?,
+            self.dev_ptr(out_b)?,
+            self.dev_ptr(streams)?,
+            self.dev_ptr(norm_w_a)?,
+            self.dev_ptr(norm_w_b)?,
+        );
+        let (mut aa0, mut aa1, mut aa2, mut ab0, mut ab1, mut ab2, mut r, mut h, mut ep) = (
+            alpha_a[0], alpha_a[1], alpha_a[2],
+            alpha_b[0], alpha_b[1], alpha_b[2],
+            rows as u32, hidden as u32, eps,
+        );
+        let mut args = [
+            p(&mut poa), p(&mut pob), p(&mut ps),
+            p(&mut aa0), p(&mut aa1), p(&mut aa2), p(&mut pnwa),
+            p(&mut ab0), p(&mut ab1), p(&mut ab2), p(&mut pnwb),
+            p(&mut r), p(&mut h), p(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_read_dual_rmsnorm_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(nemochonk_wide_read_dual_rmsnorm)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write(
+        &self,
+        streams: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        rows: usize,
+        hidden: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut ps, mut pu, mut pu2) = (
+            self.dev_ptr(streams)?,
+            self.dev_ptr(update)?,
+            self.opt_dev_ptr(add_update2)?,
+        );
+        let (mut g0, mut g1, mut g2, mut w0, mut w1, mut w2, mut r, mut h) = (
+            gamma[0], gamma[1], gamma[2], w[0], w[1], w[2], rows as u32, hidden as u32,
+        );
+        let units = if hidden % 4 == 0 { hidden / 4 } else { hidden };
+        let gx = (units.div_ceil(256) as u32).max(1);
+        let mut args = [
+            p(&mut ps), p(&mut pu), p(&mut pu2),
+            p(&mut g0), p(&mut g1), p(&mut g2),
+            p(&mut w0), p(&mut w1), p(&mut w2),
+            p(&mut r), p(&mut h),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_write_f32,
+            (gx, r, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(nemochonk_wide_write)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_rmsnorm(
+        &self,
+        out: DeviceBuf,
+        streams: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha: [f32; 3],
+        norm_w: Option<DeviceBuf>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut po, mut ps, mut pu, mut pu2, mut pnw) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(streams)?,
+            self.dev_ptr(update)?,
+            self.opt_dev_ptr(add_update2)?,
+            self.opt_dev_ptr(norm_w)?,
+        );
+        let (mut g0, mut g1, mut g2, mut w0, mut w1, mut w2) = (gamma[0], gamma[1], gamma[2], w[0], w[1], w[2]);
+        let (mut a0, mut a1, mut a2) = (alpha[0], alpha[1], alpha[2]);
+        let (mut r, mut h, mut ep) = (rows as u32, hidden as u32, eps);
+        let mut args = [
+            p(&mut po), p(&mut ps), p(&mut pu), p(&mut pu2),
+            p(&mut g0), p(&mut g1), p(&mut g2),
+            p(&mut w0), p(&mut w1), p(&mut w2),
+            p(&mut a0), p(&mut a1), p(&mut a2),
+            p(&mut pnw), p(&mut r), p(&mut h), p(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_write_read_rmsnorm_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(nemochonk_wide_write_read_rmsnorm)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_dual_rmsnorm(
+        &self,
+        out_a: DeviceBuf,
+        out_b: DeviceBuf,
+        streams: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha_a: [f32; 3],
+        norm_w_a: DeviceBuf,
+        alpha_b: [f32; 3],
+        norm_w_b: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut poa, mut pob, mut ps, mut pu, mut pu2, mut pnwa, mut pnwb) = (
+            self.dev_ptr(out_a)?,
+            self.dev_ptr(out_b)?,
+            self.dev_ptr(streams)?,
+            self.dev_ptr(update)?,
+            self.opt_dev_ptr(add_update2)?,
+            self.dev_ptr(norm_w_a)?,
+            self.dev_ptr(norm_w_b)?,
+        );
+        let (mut g0, mut g1, mut g2, mut w0, mut w1, mut w2) = (gamma[0], gamma[1], gamma[2], w[0], w[1], w[2]);
+        let (mut aa0, mut aa1, mut aa2) = (alpha_a[0], alpha_a[1], alpha_a[2]);
+        let (mut ab0, mut ab1, mut ab2) = (alpha_b[0], alpha_b[1], alpha_b[2]);
+        let (mut r, mut h, mut ep) = (rows as u32, hidden as u32, eps);
+        let mut args = [
+            p(&mut poa), p(&mut pob), p(&mut ps), p(&mut pu), p(&mut pu2),
+            p(&mut g0), p(&mut g1), p(&mut g2),
+            p(&mut w0), p(&mut w1), p(&mut w2),
+            p(&mut aa0), p(&mut aa1), p(&mut aa2), p(&mut pnwa),
+            p(&mut ab0), p(&mut ab1), p(&mut ab2), p(&mut pnwb),
+            p(&mut r), p(&mut h), p(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_write_read_dual_rmsnorm_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(nemochonk_wide_write_read_dual_rmsnorm)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_clamped_relu2(
+        &self,
+        out: DeviceBuf,
+        x: DeviceBuf,
+        n: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let (mut po, mut px) = (self.dev_ptr(out)?, self.dev_ptr(x)?);
+        let (mut nn, mut cs) = (n as u32, clamp_scale);
+        let mut args = [p(&mut po), p(&mut px), p(&mut nn), p(&mut cs)];
+        self.launch(
+            self.kernels.nemochonk_clamped_relu2_f32,
+            (n.div_ceil(1024) as u32, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(nemochonk_clamped_relu2)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_recurrent(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        qkv_conv: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || num_heads == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pso, mut psi, mut pqkv, mut par, mut pbr, mut pal, mut pdb) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(state_out)?,
+            self.dev_ptr(state_in)?,
+            self.dev_ptr(qkv_conv)?,
+            self.dev_ptr(a_raw)?,
+            self.dev_ptr(b_raw)?,
+            self.dev_ptr(a_log)?,
+            self.dev_ptr(dt_bias)?,
+        );
+        let (mut nh, mut np, mut dlb, mut r) = (
+            num_heads as u32,
+            num_householder as u32,
+            decay_lower_bound,
+            rows as u32,
+        );
+        let mut args = [
+            p(&mut po), p(&mut pso), p(&mut psi), p(&mut pqkv),
+            p(&mut par), p(&mut pbr), p(&mut pal), p(&mut pdb),
+            p(&mut nh), p(&mut np), p(&mut dlb), p(&mut r),
+        ];
+        self.launch(
+            self.kernels.nemochonk_gdp_recurrent_f32,
+            (nh, 4, 1),
+            128,
+            &mut args,
+            stream,
+            "launch(nemochonk_gdp_recurrent)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_prefill_wy(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        qkv_conv: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        wy_scratch: DeviceBuf,
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        // Tile into `<= 512`-row sub-chunks (~31 MB `wy_scratch`) so Stage 1 -> Stage 2 stays
+        // resident in RDNA 4's 64 MB Infinity Cache (override via `SMALLTIDE_NC_GDP_WY_SUB`).
+        let sub_cap = env_cached("SMALLTIDE_NC_GDP_WY_SUB")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(512)
+            .clamp(64, 2048);
+        let first_take = rows.min(sub_cap);
+        let calc_need = |n: usize| {
+            let w_b = (n * 3 * 24 * 128 * 2).next_multiple_of(256);
+            let k_b = (n * 3 * 24 * 128 * 2).next_multiple_of(256);
+            let u_b = (n * 3 * 24 * 64 * 4).next_multiple_of(256);
+            let q_b = (n * 24 * 128 * 2).next_multiple_of(256);
+            let qk_b = (n * 24 * 48 * 2).next_multiple_of(256);
+            let gc_b = (n * 24 * 4).next_multiple_of(256);
+            (w_b, k_b, u_b, q_b, qk_b, w_b + k_b + u_b + q_b + qk_b + gc_b)
+        };
+        let (_, _, _, _, _, total_need) = calc_need(first_take);
+        if rows < 64
+            || num_heads != 24
+            || num_householder != 3
+            || wy_scratch.size_bytes < total_need
+            || env_cached("SMALLTIDE_NC_GDP_SCALAR").is_some()
+        {
+            return self.nemochonk_gdp_recurrent(
+                out, state_out, state_in, qkv_conv, a_raw, b_raw, a_log, dt_bias,
+                num_heads, num_householder, decay_lower_bound, rows, stream,
+            );
+        }
+        let base = self.dev_ptr(wy_scratch)? as *mut u8;
+        let (po_base, mut pso, psi_init, pqkv_base, par_base, pbr_base, mut pal, mut pdb) = (
+            self.dev_ptr(out)? as *mut u8,
+            self.dev_ptr(state_out)?,
+            self.dev_ptr(state_in)?,
+            self.dev_ptr(qkv_conv)? as *mut u8,
+            self.dev_ptr(a_raw)? as *mut u8,
+            self.dev_ptr(b_raw)? as *mut u8,
+            self.dev_ptr(a_log)?,
+            self.dev_ptr(dt_bias)?,
+        );
+        let qkv_row_bytes = (24 * 128 * 4 + 24 * 3 * 64) * 4;
+        let out_row_bytes = 24 * 64 * 4;
+        let a_row_bytes = 24 * 4;
+        let b_row_bytes = 24 * 3 * 4;
+        let mut dlb = decay_lower_bound;
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let take = (rows - r0).min(sub_cap);
+            let (w_bytes, k_bytes, u_bytes, q_bytes, qk_bytes, _) = calc_need(take);
+            let (mut pw16, mut pk16, mut pu32, mut pq16, mut pqk16, mut pgc) = unsafe {
+                let w = base;
+                let k = w.add(w_bytes);
+                let u = k.add(k_bytes);
+                let q = u.add(u_bytes);
+                let qk = q.add(q_bytes);
+                let gc = qk.add(qk_bytes);
+                (
+                    w as *mut c_void,
+                    k as *mut c_void,
+                    u as *mut c_void,
+                    q as *mut c_void,
+                    qk as *mut c_void,
+                    gc as *mut c_void,
+                )
+            };
+            let (mut po, mut pqkv, mut par, mut pbr) = unsafe {
+                (
+                    po_base.add(r0 * out_row_bytes) as *mut c_void,
+                    pqkv_base.add(r0 * qkv_row_bytes) as *mut c_void,
+                    par_base.add(r0 * a_row_bytes) as *mut c_void,
+                    pbr_base.add(r0 * b_row_bytes) as *mut c_void,
+                )
+            };
+            let mut psi = if r0 == 0 { psi_init } else { pso };
+            let mut r = take as u32;
+            let n_chunks = take.div_ceil(16) as u32;
+            let mut wy_args = [
+                p(&mut pw16), p(&mut pk16), p(&mut pu32), p(&mut pq16), p(&mut pqk16), p(&mut pgc),
+                p(&mut pqkv), p(&mut par), p(&mut pbr), p(&mut pal), p(&mut pdb),
+                p(&mut dlb), p(&mut r),
+            ];
+            self.launch(
+                self.kernels.nemochonk_gdp_chunk_wy_f32,
+                (24, n_chunks, 1),
+                128,
+                &mut wy_args,
+                stream,
+                "launch(nemochonk_gdp_chunk_wy)",
+            )?;
+
+            let mut rec_args = [
+                p(&mut po), p(&mut pso), p(&mut psi),
+                p(&mut pw16), p(&mut pk16), p(&mut pu32), p(&mut pq16), p(&mut pqk16), p(&mut pgc),
+                p(&mut r),
+            ];
+            self.launch(
+                self.kernels.nemochonk_gdp_chunk_recur_f32,
+                (24, 4, 1),
+                128,
+                &mut rec_args,
+                stream,
+                "launch(nemochonk_gdp_chunk_recur)",
+            )?;
+            r0 += take;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_recurrent_rollback_batch(
+        &self,
+        layers: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)],
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || layers.is_empty() || num_heads == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct GdpRollbackArgsC {
+            state: [u64; 32],
+            qkv: [u64; 32],
+            a_raw: [u64; 32],
+            b_raw: [u64; 32],
+            a_log: [u64; 32],
+            dt_bias: [u64; 32],
+            n_layers: u32,
+            _pad: u32,
+        }
+        for chunk in layers.chunks(32) {
+            let mut a = GdpRollbackArgsC {
+                state: [0; 32],
+                qkv: [0; 32],
+                a_raw: [0; 32],
+                b_raw: [0; 32],
+                a_log: [0; 32],
+                dt_bias: [0; 32],
+                n_layers: chunk.len() as u32,
+                _pad: 0,
+            };
+            for (i, &(st, qkv, ar, br, al, db)) in chunk.iter().enumerate() {
+                a.state[i] = self.dev_ptr(st)? as usize as u64;
+                a.qkv[i] = self.dev_ptr(qkv)? as usize as u64;
+                a.a_raw[i] = self.dev_ptr(ar)? as usize as u64;
+                a.b_raw[i] = self.dev_ptr(br)? as usize as u64;
+                a.a_log[i] = self.dev_ptr(al)? as usize as u64;
+                a.dt_bias[i] = self.dev_ptr(db)? as usize as u64;
+            }
+            let (mut nh, mut np, mut dlb, mut r) = (
+                num_heads as u32,
+                num_householder as u32,
+                decay_lower_bound,
+                rows as u32,
+            );
+            let nl = a.n_layers;
+            let mut args = [p(&mut a), p(&mut nh), p(&mut np), p(&mut dlb), p(&mut r)];
+            self.launch(
+                self.kernels.nemochonk_gdp_recurrent_rollback_batch_f32,
+                (nh, 4, nl),
+                128,
+                &mut args,
+                stream,
+                "launch(nemochonk_gdp_recurrent_rollback_batch)",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_rmsnorm_gated(
+        &self,
+        out: DeviceBuf,
+        o_in: DeviceBuf,
+        z_gate: DeviceBuf,
+        weight: DeviceBuf,
+        num_heads: usize,
+        head_dim: usize,
+        rows: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || num_heads == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        let (mut po, mut poi, mut pz, mut pw) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(o_in)?,
+            self.dev_ptr(z_gate)?,
+            self.dev_ptr(weight)?,
+        );
+        let (mut nh, mut hd, mut r, mut ep) = (num_heads as u32, head_dim as u32, rows as u32, eps);
+        let mut args = [p(&mut po), p(&mut poi), p(&mut pz), p(&mut pw), p(&mut nh), p(&mut hd), p(&mut r), p(&mut ep)];
+        let gx = ((rows * num_heads).div_ceil(4) as u32).max(1);
+        self.launch(
+            self.kernels.nemochonk_gdp_rmsnorm_gated_f32,
+            (gx, 1, 1),
+            128,
+            &mut args,
+            stream,
+            "launch(nemochonk_gdp_rmsnorm_gated)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_layernorm(
+        &self,
+        out: DeviceBuf,
+        x: DeviceBuf,
+        weight: DeviceBuf,
+        bias: DeviceBuf,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let (mut po, mut px, mut pw, mut pb) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(weight)?,
+            self.dev_ptr(bias)?,
+        );
+        let (mut r, mut d, mut ep) = (rows as u32, dim as u32, eps);
+        let mut args = [p(&mut po), p(&mut px), p(&mut pw), p(&mut pb), p(&mut r), p(&mut d), p(&mut ep)];
+        if dim <= 128 {
+            self.launch(
+                self.kernels.nemochonk_layernorm_warp_f32,
+                (rows.div_ceil(4) as u32, 1, 1),
+                128,
+                &mut args,
+                stream,
+                "launch(nemochonk_layernorm_warp)",
+            )
+        } else {
+            self.launch(
+                self.kernels.nemochonk_layernorm_f32,
+                (r, 1, 1),
+                256,
+                &mut args,
+                stream,
+                "launch(nemochonk_layernorm)",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_kv_store(
+        &self,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        v_cache: DeviceBuf,
+        v_scales: DeviceBuf,
+        ik_cache: DeviceBuf,
+        k_in: DeviceBuf,
+        v_in: DeviceBuf,
+        ik_raw: DeviceBuf,
+        k_ln_w: DeviceBuf,
+        k_ln_b: DeviceBuf,
+        page_table: DeviceBuf,
+        pos0: usize,
+        rows: usize,
+        ln_eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pkc, mut pks, mut pvc, mut pvs, mut pikc) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(v_scales)?,
+            self.dev_ptr(ik_cache)?,
+        );
+        let (mut pki, mut pvi, mut pikr, mut plw, mut plb, mut ppt) = (
+            self.dev_ptr(k_in)?,
+            self.dev_ptr(v_in)?,
+            self.dev_ptr(ik_raw)?,
+            self.dev_ptr(k_ln_w)?,
+            self.dev_ptr(k_ln_b)?,
+            self.dev_ptr(page_table)?,
+        );
+        let (mut p0, mut r, mut ep) = (pos0 as u32, rows as u32, ln_eps);
+        let mut args = [
+            p(&mut pkc), p(&mut pks), p(&mut pvc), p(&mut pvs), p(&mut pikc),
+            p(&mut pki), p(&mut pvi), p(&mut pikr), p(&mut plw), p(&mut plb), p(&mut ppt),
+            p(&mut p0), p(&mut r), p(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_dsa_kv_store_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(nemochonk_dsa_kv_store)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_indexer_topk(
+        &self,
+        scores_scratch: DeviceBuf,
+        topk_indices_out: DeviceBuf,
+        q_idx: DeviceBuf,
+        w_idx_raw: DeviceBuf,
+        ik_cache: DeviceBuf,
+        page_table: DeviceBuf,
+        pos0: usize,
+        rows: usize,
+        score_stride: usize,
+        topk: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || topk == 0 || pos0 + rows <= topk {
+            return Ok(());
+        }
+        let (mut psc, mut ptk, mut pq, mut pw, mut pik, mut ppt) = (
+            self.dev_ptr(scores_scratch)?,
+            self.dev_ptr(topk_indices_out)?,
+            self.dev_ptr(q_idx)?,
+            self.dev_ptr(w_idx_raw)?,
+            self.dev_ptr(ik_cache)?,
+            self.dev_ptr(page_table)?,
+        );
+        let (mut p0, mut r, mut ss, mut tk) = (pos0 as u32, rows as u32, score_stride as u32, topk as u32);
+        let gx = ((pos0 + rows).div_ceil(32) as u32).max(1);
+        let mut sargs = [
+            p(&mut psc), p(&mut pq), p(&mut pw), p(&mut pik), p(&mut ppt),
+            p(&mut p0), p(&mut r), p(&mut ss), p(&mut tk),
+        ];
+        self.launch(
+            self.kernels.nemochonk_dsa_indexer_score_f32,
+            (gx, r, 1),
+            256,
+            &mut sargs,
+            stream,
+            "launch(nemochonk_dsa_indexer_score)",
+        )?;
+        let mut targs = [p(&mut ptk), p(&mut psc), p(&mut p0), p(&mut r), p(&mut ss), p(&mut tk)];
+        self.launch(
+            self.kernels.nemochonk_dsa_indexer_topk_f32,
+            (r, 1, 1),
+            256,
+            &mut targs,
+            stream,
+            "launch(nemochonk_dsa_indexer_topk)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_mqa_attn(
+        &self,
+        out: DeviceBuf,
+        part_o: DeviceBuf,
+        part_m: DeviceBuf,
+        part_l: DeviceBuf,
+        q: DeviceBuf,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        v_cache: DeviceBuf,
+        v_scales: DeviceBuf,
+        page_table: DeviceBuf,
+        topk_indices: Option<DeviceBuf>,
+        n_q_heads: usize,
+        pos0: usize,
+        rows: usize,
+        topk: usize,
+        num_splits: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || n_q_heads == 0 {
+            return Ok(());
+        }
+        let mut ns = num_splits.clamp(1, 128) as u32;
+        let (mut pout, mut ppo, mut ppm, mut ppl, mut pq) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(part_o)?,
+            self.dev_ptr(part_m)?,
+            self.dev_ptr(part_l)?,
+            self.dev_ptr(q)?,
+        );
+        let (mut pkc, mut pks, mut pvc, mut pvs, mut ppt, mut ptk) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(v_scales)?,
+            self.dev_ptr(page_table)?,
+            self.opt_dev_ptr(topk_indices)?,
+        );
+        let (mut nq, mut p0, mut r, mut tk) = (n_q_heads as u32, pos0 as u32, rows as u32, topk as u32);
+        let mut args = [
+            p(&mut pout), p(&mut ppo), p(&mut ppm), p(&mut ppl), p(&mut pq),
+            p(&mut pkc), p(&mut pks), p(&mut pvc), p(&mut pvs), p(&mut ppt), p(&mut ptk),
+            p(&mut nq), p(&mut p0), p(&mut r), p(&mut tk), p(&mut ns),
+        ];
+        let gy = (n_q_heads.div_ceil(16) as u32).max(1);
+        self.launch(
+            self.kernels.nemochonk_dsa_mqa_attn_wmma_f32,
+            (r, gy, ns),
+            128,
+            &mut args,
+            stream,
+            "launch(nemochonk_dsa_mqa_attn_wmma)",
+        )?;
+        if ns > 1 {
+            let mut rargs = [
+                p(&mut pout), p(&mut ppo), p(&mut ppm), p(&mut ppl),
+                p(&mut nq), p(&mut r), p(&mut ns),
+            ];
+            self.launch(
+                self.kernels.nemochonk_dsa_mqa_attn_reduce_f32,
+                (nq, r, 1),
+                64,
+                &mut rargs,
+                stream,
+                "launch(nemochonk_dsa_mqa_attn_reduce)",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_router_topk10(
+        &self,
+        route: DeviceBuf,
+        logits: DeviceBuf,
+        router_biases: DeviceBuf,
+        routed_scale: f32,
+        bias_in_logit_space: bool,
+        num_experts: usize,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if num_experts < 10 || num_experts > 1024 {
+            return Err(SmallTideError::Unsupported(format!(
+                "nemochonk_router_topk10: unsupported num_experts={num_experts}"
+            )));
+        }
+        let (mut pr, mut pl, mut pb) = (
+            self.dev_ptr(route)?,
+            self.dev_ptr(logits)?,
+            self.dev_ptr(router_biases)?,
+        );
+        let (mut rs, mut bl, mut ne, mut r) = (
+            routed_scale,
+            u32::from(bias_in_logit_space),
+            num_experts as u32,
+            rows as u32,
+        );
+        let mut args = [p(&mut pr), p(&mut pl), p(&mut pb), p(&mut rs), p(&mut bl), p(&mut ne), p(&mut r)];
+        self.launch(
+            self.kernels.nemochonk_router_topk10_f32,
+            (rows.div_ceil(4) as u32, 1, 1),
+            128,
+            &mut args,
+            stream,
+            "launch(nemochonk_router_topk10)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_doorbell_publish(
+        &self,
+        mapped_ring: DeviceBuf,
+        d_mc_vram: Option<DeviceBuf>,
+        route: DeviceBuf,
+        slot_table: DeviceBuf,
+        z_in: DeviceBuf,
+        layer: usize,
+        rows: usize,
+        hidden: usize,
+        step_seq: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || rows > 8 || hidden > 2048 || hidden % 16 != 0 {
+            return Err(SmallTideError::Unsupported(format!(
+                "nemochonk_doorbell_publish unavailable (rows={rows}, hidden={hidden})"
+            )));
+        }
+        let (mut pm, mut pmc, mut pr, mut ps, mut pz) = (
+            self.dev_ptr(mapped_ring)?,
+            self.opt_dev_ptr(d_mc_vram)?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(slot_table)?,
+            self.dev_ptr(z_in)?,
+        );
+        let (mut lay, mut nr, mut h, mut sq) = (layer as u32, rows as u32, hidden as u32, step_seq);
+        let mut args = [
+            p(&mut pm), p(&mut pmc), p(&mut pr), p(&mut ps), p(&mut pz),
+            p(&mut lay), p(&mut nr), p(&mut h), p(&mut sq),
+        ];
+        self.launch(
+            self.kernels.nemochonk_doorbell_publish_f32,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(nemochonk_doorbell_publish)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_doorbell_wait_scatter(
+        &self,
+        moe_tmp: DeviceBuf,
+        mapped_ring: DeviceBuf,
+        d_mc_vram: Option<DeviceBuf>,
+        layer: usize,
+        hidden: usize,
+        step_seq: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if hidden > 2048 || hidden % 4 != 0 {
+            return Err(SmallTideError::Unsupported(format!(
+                "nemochonk_doorbell_wait_scatter unavailable (hidden={hidden})"
+            )));
+        }
+        let (mut pt, mut pm, mut pmc) = (
+            self.dev_ptr(moe_tmp)?,
+            self.dev_ptr(mapped_ring)?,
+            self.opt_dev_ptr(d_mc_vram)?,
+        );
+        let (mut lay, mut h, mut sq) = (layer as u32, hidden as u32, step_seq);
+        let mut args = [p(&mut pt), p(&mut pm), p(&mut pmc), p(&mut lay), p(&mut h), p(&mut sq)];
+        self.launch(
+            self.kernels.nemochonk_doorbell_wait_scatter_f32,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(nemochonk_doorbell_wait_scatter)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_moe_mxfp4_grouped(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || params.top_k == 0 {
+            return Ok(());
+        }
+        if params.hidden_size % 32 != 0 || params.intermediate_size % 32 != 0 {
+            return Err(SmallTideError::Unsupported(format!(
+                "nemochonk_moe_mxfp4_grouped requires H & I multiples of 32 (H={}, I={})",
+                params.hidden_size, params.intermediate_size
+            )));
+        }
+        let total_pairs = rows * params.top_k;
+        let pairs_bytes = total_pairs * 4;
+        if desc.size_bytes < pairs_bytes + 16 {
+            return Err(SmallTideError::Backend {
+                backend: "hip",
+                message: format!("nemochonk_moe_mxfp4_grouped: desc {}B too small for {total_pairs} pairs", desc.size_bytes),
+            });
+        }
+        let use_p32 = rows >= 128 && env_cached("SMALLTIDE_MOE_NO_P32").is_none();
+        let avail_work = (desc.size_bytes - pairs_bytes) / 16;
+        let worst_work = if use_p32 {
+            total_pairs.min(total_pairs / 32 + 512).max(1)
+        } else {
+            total_pairs.min(total_pairs / 16 + 512).max(1)
+        };
+        let max_work = worst_work.min(avail_work).max(1);
+        let n_launch_work = max_work as u32;
+        let pairs_off_bytes = max_work * 16;
+        let (mut pdesc, mut proute, mut pslot, mut px16, mut pzin) = (
+            self.dev_ptr(desc)?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(slot_table)?,
+            self.dev_ptr(xscratch)?,
+            self.dev_ptr(z_in)?,
+        );
+        let (mut r, mut h, mut tk, mut po_u32, mut mw, mut nlw) = (
+            rows as u32,
+            params.hidden_size as u32,
+            params.top_k as u32,
+            (pairs_off_bytes / 4) as u32,
+            max_work as u32,
+            n_launch_work,
+        );
+        let n_elems = rows * params.hidden_size;
+        let extra_blocks = if n_elems > 12288 { n_elems.div_ceil(2048) as u32 } else { 0 };
+        let mut gargs = [
+            p(&mut pdesc), p(&mut proute), p(&mut pslot), p(&mut px16), p(&mut pzin),
+            p(&mut r), p(&mut h), p(&mut tk), p(&mut po_u32), p(&mut mw), p(&mut nlw),
+        ];
+        self.launch(
+            if use_p32 { self.kernels.nemochonk_moe_group_512_p32 } else { self.kernels.nemochonk_moe_group_512 },
+            (1 + extra_blocks, 1, 1),
+            512,
+            &mut gargs,
+            stream,
+            if use_p32 { "launch(nemochonk_moe_group_512_p32)" } else { "launch(nemochonk_moe_group_512)" },
+        )?;
+
+        let (mut pmid, mut ptmp, mut ppool) = (
+            self.dev_ptr(mid)?,
+            self.dev_ptr(tmp)?,
+            self.dev_ptr(pool)?,
+        );
+        let mut ppairs = unsafe { (pdesc as *mut u8).add(pairs_off_bytes) as *mut c_void };
+        let (mut stride, mut inter) = (params.expert_stride_bytes as u64, params.intermediate_size as u32);
+        if use_p32 {
+            let mut w1args = [
+                p(&mut pmid), p(&mut px16), p(&mut ppool), p(&mut pdesc), p(&mut ppairs),
+                p(&mut stride), p(&mut h), p(&mut inter), p(&mut tk),
+            ];
+            self.launch(
+                self.kernels.nemochonk_moe_w1_mxfp4_p32,
+                (n_launch_work, inter.div_ceil(64), 1),
+                128,
+                &mut w1args,
+                stream,
+                "launch(nemochonk_moe_w1_mxfp4_p32)",
+            )?;
+            let mut w2args = [
+                p(&mut ptmp), p(&mut pmid), p(&mut ppool), p(&mut pdesc), p(&mut ppairs),
+                p(&mut stride), p(&mut h), p(&mut inter), p(&mut tk),
+            ];
+            return self.launch(
+                self.kernels.nemochonk_moe_w2_mxfp4_p32,
+                (n_launch_work, h.div_ceil(128), 1),
+                256,
+                &mut w2args,
+                stream,
+                "launch(nemochonk_moe_w2_mxfp4_p32)",
+            );
+        }
+        let bm_off = (pairs_off_bytes + pairs_bytes).next_multiple_of(64);
+        let use_bm = rows <= 8
+            && params.intermediate_size == 4096
+            && desc.size_bytes >= bm_off + max_work * 512
+            && env_cached("SMALLTIDE_MOE_W2_BM").map_or(true, |v| v.trim() != "0");
+        if use_bm {
+            let mut pbm = unsafe { (pdesc as *mut u8).add(bm_off) as *mut c_void };
+            let mut eps = sparse_w2_eps();
+            let mut w1args = [
+                p(&mut pmid), p(&mut px16), p(&mut ppool), p(&mut pdesc), p(&mut ppairs),
+                p(&mut pbm), p(&mut stride), p(&mut h), p(&mut inter), p(&mut tk), p(&mut eps),
+            ];
+            self.launch(
+                self.kernels.nemochonk_moe_w1_mxfp4_grouped_bm,
+                (n_launch_work, inter.div_ceil(64), 1),
+                128,
+                &mut w1args,
+                stream,
+                "launch(nemochonk_moe_w1_mxfp4_grouped_bm)",
+            )?;
+            let mut w2args = [
+                p(&mut ptmp), p(&mut pmid), p(&mut ppool), p(&mut pdesc), p(&mut ppairs),
+                p(&mut pbm), p(&mut stride), p(&mut h), p(&mut inter), p(&mut tk),
+            ];
+            return self.launch(
+                self.kernels.nemochonk_moe_w2_mxfp4_grouped_bm,
+                (n_launch_work, h.div_ceil(64), 1),
+                256,
+                &mut w2args,
+                stream,
+                "launch(nemochonk_moe_w2_mxfp4_grouped_bm)",
+            );
+        }
+        let mut w1args = [
+            p(&mut pmid), p(&mut px16), p(&mut ppool), p(&mut pdesc), p(&mut ppairs),
+            p(&mut stride), p(&mut h), p(&mut inter), p(&mut tk),
+        ];
+        self.launch(
+            self.kernels.nemochonk_moe_w1_mxfp4_grouped,
+            (n_launch_work, inter.div_ceil(64), 1),
+            128,
+            &mut w1args,
+            stream,
+            "launch(nemochonk_moe_w1_mxfp4_grouped)",
+        )?;
+
+        let mut w2args = [
+            p(&mut ptmp), p(&mut pmid), p(&mut ppool), p(&mut pdesc), p(&mut ppairs),
+            p(&mut stride), p(&mut h), p(&mut inter), p(&mut tk),
+        ];
+        self.launch(
+            self.kernels.nemochonk_moe_w2_mxfp4_grouped,
+            (n_launch_work, h.div_ceil(64), 1),
+            256,
+            &mut w2args,
+            stream,
+            "launch(nemochonk_moe_w2_mxfp4_grouped)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_router_moe_mxfp4_grouped(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        router_logits: DeviceBuf,
+        router_biases: DeviceBuf,
+        routed_scale: f32,
+        bias_in_logit_space: bool,
+        num_experts: usize,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || params.top_k == 0 {
+            return Ok(());
+        }
+        if rows > 16 || num_experts != 512 || params.top_k != 10 {
+            self.nemochonk_router_topk10(
+                route,
+                router_logits,
+                router_biases,
+                routed_scale,
+                bias_in_logit_space,
+                num_experts,
+                rows,
+                stream,
+            )?;
+            return self.nemochonk_moe_mxfp4_grouped(
+                mid, tmp, z_in, xscratch, route, slot_table, pool, desc, rows, params, stream,
+            );
+        }
+        if params.hidden_size % 32 != 0 || params.intermediate_size % 32 != 0 {
+            return Err(SmallTideError::Unsupported(format!(
+                "nemochonk_router_moe_mxfp4_grouped requires H & I multiples of 32 (H={}, I={})",
+                params.hidden_size, params.intermediate_size
+            )));
+        }
+        let total_pairs = rows * params.top_k;
+        let pairs_bytes = total_pairs * 4;
+        if desc.size_bytes < pairs_bytes + 16 {
+            return Err(SmallTideError::Backend {
+                backend: "hip",
+                message: format!("nemochonk_router_moe_mxfp4_grouped: desc {}B too small for {total_pairs} pairs", desc.size_bytes),
+            });
+        }
+        let avail_work = (desc.size_bytes - pairs_bytes) / 16;
+        let worst_work = total_pairs.min(total_pairs / 16 + 512).max(1);
+        let max_work = worst_work.min(avail_work).max(1);
+        let n_launch_work = max_work as u32;
+        let pairs_off_bytes = max_work * 16;
+
+        let (mut pdesc, mut proute, mut px16, mut plogits, mut pbiases, mut pslot, mut pzin) = (
+            self.dev_ptr(desc)?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(xscratch)?,
+            self.dev_ptr(router_logits)?,
+            self.dev_ptr(router_biases)?,
+            self.dev_ptr(slot_table)?,
+            self.dev_ptr(z_in)?,
+        );
+        let (mut sc_f, mut bls, mut r, mut h, mut po_u32, mut mw, mut nlw) = (
+            routed_scale,
+            u32::from(bias_in_logit_space),
+            rows as u32,
+            params.hidden_size as u32,
+            (pairs_off_bytes / 4) as u32,
+            max_work as u32,
+            n_launch_work,
+        );
+        let mut gargs = [
+            p(&mut pdesc), p(&mut proute), p(&mut px16), p(&mut plogits),
+            p(&mut pbiases), p(&mut pslot), p(&mut pzin),
+            p(&mut sc_f), p(&mut bls), p(&mut r), p(&mut h),
+            p(&mut po_u32), p(&mut mw), p(&mut nlw),
+        ];
+        self.launch(
+            self.kernels.nemochonk_router_topk10_group_512_f32,
+            (1, 1, 1),
+            512,
+            &mut gargs,
+            stream,
+            "launch(nemochonk_router_topk10_group_512)",
+        )?;
+
+        let (mut pmid, mut ptmp, mut ppool) = (
+            self.dev_ptr(mid)?,
+            self.dev_ptr(tmp)?,
+            self.dev_ptr(pool)?,
+        );
+        let mut ppairs = unsafe { (pdesc as *mut u8).add(pairs_off_bytes) as *mut c_void };
+        let (mut stride, mut inter, mut tk) = (
+            params.expert_stride_bytes as u64,
+            params.intermediate_size as u32,
+            params.top_k as u32,
+        );
+        let bm_off = (pairs_off_bytes + pairs_bytes).next_multiple_of(64);
+        let use_bm = rows <= 8
+            && params.intermediate_size == 4096
+            && desc.size_bytes >= bm_off + max_work * 512
+            && env_cached("SMALLTIDE_MOE_W2_BM").map_or(true, |v| v.trim() != "0");
+        if use_bm {
+            let mut pbm = unsafe { (pdesc as *mut u8).add(bm_off) as *mut c_void };
+            let mut eps = sparse_w2_eps();
+            let mut w1args = [
+                p(&mut pmid), p(&mut px16), p(&mut ppool), p(&mut pdesc), p(&mut ppairs),
+                p(&mut pbm), p(&mut stride), p(&mut h), p(&mut inter), p(&mut tk), p(&mut eps),
+            ];
+            self.launch(
+                self.kernels.nemochonk_moe_w1_mxfp4_grouped_bm,
+                (n_launch_work, inter.div_ceil(64), 1),
+                128,
+                &mut w1args,
+                stream,
+                "launch(nemochonk_moe_w1_mxfp4_grouped_bm)",
+            )?;
+            let mut w2args = [
+                p(&mut ptmp), p(&mut pmid), p(&mut ppool), p(&mut pdesc), p(&mut ppairs),
+                p(&mut pbm), p(&mut stride), p(&mut h), p(&mut inter), p(&mut tk),
+            ];
+            return self.launch(
+                self.kernels.nemochonk_moe_w2_mxfp4_grouped_bm,
+                (n_launch_work, h.div_ceil(64), 1),
+                256,
+                &mut w2args,
+                stream,
+                "launch(nemochonk_moe_w2_mxfp4_grouped_bm)",
+            );
+        }
+        let mut w1args = [
+            p(&mut pmid), p(&mut px16), p(&mut ppool), p(&mut pdesc), p(&mut ppairs),
+            p(&mut stride), p(&mut h), p(&mut inter), p(&mut tk),
+        ];
+        self.launch(
+            self.kernels.nemochonk_moe_w1_mxfp4_grouped,
+            (n_launch_work, inter.div_ceil(64), 1),
+            128,
+            &mut w1args,
+            stream,
+            "launch(nemochonk_moe_w1_mxfp4_grouped)",
+        )?;
+
+        let mut w2args = [
+            p(&mut ptmp), p(&mut pmid), p(&mut ppool), p(&mut pdesc), p(&mut ppairs),
+            p(&mut stride), p(&mut h), p(&mut inter), p(&mut tk),
+        ];
+        self.launch(
+            self.kernels.nemochonk_moe_w2_mxfp4_grouped,
+            (n_launch_work, h.div_ceil(64), 1),
+            256,
+            &mut w2args,
+            stream,
+            "launch(nemochonk_moe_w2_mxfp4_grouped)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_moe_reduce_norm(
+        &self,
+        out: DeviceBuf,
+        tmp: DeviceBuf,
+        route: DeviceBuf,
+        renorm_slot_table: Option<DeviceBuf>,
+        norm_w: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        top_k: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pt, mut pr, mut prst, mut pnw) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(tmp)?,
+            self.dev_ptr(route)?,
+            self.opt_dev_ptr(renorm_slot_table)?,
+            self.dev_ptr(norm_w)?,
+        );
+        let (mut r, mut h, mut tk, mut ep) = (rows as u32, hidden as u32, top_k as u32, eps);
+        let mut args = [
+            p(&mut po), p(&mut pt), p(&mut pr), p(&mut prst), p(&mut pnw),
+            p(&mut r), p(&mut h), p(&mut tk), p(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_moe_reduce_norm_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(nemochonk_moe_reduce_norm)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_mtp_input_norm_cat(
+        &self,
+        out_cat: DeviceBuf,
+        emb_in: DeviceBuf,
+        h_in: DeviceBuf,
+        norm_e_w: DeviceBuf,
+        norm_h_w: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut poc, mut pe, mut ph, mut pnew, mut pnhw) = (
+            self.dev_ptr(out_cat)?,
+            self.dev_ptr(emb_in)?,
+            self.dev_ptr(h_in)?,
+            self.dev_ptr(norm_e_w)?,
+            self.dev_ptr(norm_h_w)?,
+        );
+        let (mut r, mut h, mut ep) = (rows as u32, hidden as u32, eps);
+        let mut args = [
+            p(&mut poc), p(&mut pe), p(&mut ph), p(&mut pnew), p(&mut pnhw),
+            p(&mut r), p(&mut h), p(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_mtp_input_norm_cat_f32,
+            (2, r, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(nemochonk_mtp_input_norm_cat)",
+        )
+    }
+
+    fn supports_nemochonk_zero_sync_draft(&self) -> bool {
+        env_cached("SMALLTIDE_ZERO_SYNC_DRAFT").map_or(true, |v| v.trim() != "0")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_embed_from_dev_id_bf16(
+        &self,
+        out: DeviceBuf,
+        emb_bf16: DeviceBuf,
+        token_ids: DeviceBuf,
+        count: usize,
+        hidden: usize,
+        vocab_cap: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if count == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pe, mut pt) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(emb_bf16)?,
+            self.dev_ptr(token_ids)?,
+        );
+        let (mut c, mut h, mut vc) = (count as u32, hidden as u32, vocab_cap as u32);
+        let mut args = [p(&mut po), p(&mut pe), p(&mut pt), p(&mut c), p(&mut h), p(&mut vc)];
+        self.launch(
+            self.kernels.nemochonk_embed_from_dev_id_bf16,
+            (c, hidden.div_ceil(1024) as u32, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(nemochonk_embed_from_dev_id_bf16)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_sample_filtered_topp_minp(
+        &self,
+        out_token: DeviceBuf,
+        out_q_slot: DeviceBuf,
+        in_cnt: DeviceBuf,
+        in_ids: DeviceBuf,
+        in_vals: DeviceBuf,
+        logits_fallback: DeviceBuf,
+        vocab: usize,
+        cap: usize,
+        inv_t: f32,
+        top_p: f32,
+        top_k: usize,
+        min_p: f32,
+        uniform_u: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        let (mut pt, mut pq, mut pc, mut pi, mut pv, mut pl) = (
+            self.dev_ptr(out_token)?,
+            self.dev_ptr(out_q_slot)?,
+            self.dev_ptr(in_cnt)?,
+            self.dev_ptr(in_ids)?,
+            self.dev_ptr(in_vals)?,
+            self.dev_ptr(logits_fallback)?,
+        );
+        let (mut vv, mut cc, mut it, mut tp, mut tk, mut mp, mut uu) = (
+            vocab as u32,
+            cap as u32,
+            inv_t,
+            top_p,
+            top_k as u32,
+            min_p,
+            uniform_u,
+        );
+        let mut args = [
+            p(&mut pt), p(&mut pq), p(&mut pc), p(&mut pi), p(&mut pv), p(&mut pl),
+            p(&mut vv), p(&mut cc), p(&mut it), p(&mut tp), p(&mut tk), p(&mut mp), p(&mut uu),
+        ];
+        self.launch(
+            self.kernels.nemochonk_sample_filtered_topp_minp,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(nemochonk_sample_filtered_topp_minp)",
+        )
+    }
 }
 
-/// Kernel-argument pointer helper.
+/// Kernel-argument pointer helper. Also registers the pointee size for the
+/// deferred-launch (AutoGraph) collector, exactly like the CUDA backend's `arg()`.
 #[inline]
 fn p<T>(v: &mut T) -> *mut c_void {
+    if HIP_AUTO_GRAPH_ACTIVE.load(Ordering::Relaxed) > 0 {
+        ARG_SIZES.with(|s| {
+            let mut s = s.borrow_mut();
+            s.push((v as *mut T as usize, std::mem::size_of::<T>() as u32));
+            // Bound the registry; launches copy at most 32 argument values, so keeping
+            // the newest 2048 registrations is far more than any single collect can need.
+            if s.len() > 4096 {
+                s.drain(..2048);
+            }
+        });
+    }
     v as *mut T as *mut c_void
 }

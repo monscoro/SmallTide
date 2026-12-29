@@ -302,7 +302,17 @@ extern "C" __global__ void smalltide_vec_add_f32(
     const float* __restrict__ b,
     uint32_t n
 ) {
+    st_pdl_wait();
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if ((n & 3u) == 0u && (((uintptr_t)out | (uintptr_t)a | (uintptr_t)b) & 15u) == 0u) {
+        uint32_t n4 = n >> 2;
+        if (i < n4) {
+            float4 va = reinterpret_cast<const float4*>(a)[i];
+            float4 vb = reinterpret_cast<const float4*>(b)[i];
+            reinterpret_cast<float4*>(out)[i] = make_float4(va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w);
+        }
+        return;
+    }
     if (i < n) out[i] = a[i] + b[i];
 }
 
@@ -320,6 +330,7 @@ extern "C" __global__ void smalltide_vec_copy_f32(
     const float* __restrict__ src,
     uint32_t n
 ) {
+    st_pdl_wait();
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if ((n & 3u) == 0u && (((uintptr_t)dst | (uintptr_t)src) & 15u) == 0u) {
         const uint32_t n4 = n >> 2;

@@ -1651,6 +1651,92 @@ __device__ __forceinline__ void hc_down_inj_row_block_hip(
     }
 }
 
+// Interleave-2 HC down+inject: one block computes two adjacent output rows,
+// loading x once per k-chunk and reusing it for both rows. Measured on gfx1200
+// (bench/rdna4/hc_down_variants.hip, bitwise vs previous paths): rows=2..8
+// 1.1-2.7x faster than template/generic; rows=1 keeps the template path.
+// Caller guarantees rows>=2 and even n_down/n_inj (pairs never cross the
+// down/inj boundary); odd blocks exit immediately.
+__device__ __forceinline__ void hc_down_inj_pair_hip(
+    float* __restrict__ y_down,
+    float* __restrict__ y_inj,
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ w_down,
+    const float* __restrict__ sc_down,
+    const uint8_t* __restrict__ w_inj,
+    const float* __restrict__ sc_inj,
+    uint32_t rows,
+    uint32_t n_down,
+    uint32_t n_inj,
+    uint32_t k_cols,
+    uint32_t row_base
+) {
+    uint32_t tid = threadIdx.x;
+    uint32_t wid = tid >> 5;
+    uint32_t lane = tid & 31u;
+    bool is_inj = (row_base >= n_down);
+    uint32_t n_lim = is_inj ? n_inj : n_down;
+    uint32_t row_loc = is_inj ? (row_base - n_down) : row_base;
+    const uint8_t* wmat = is_inj ? w_inj : w_down;
+    const float* scv = is_inj ? sc_inj : sc_down;
+    float* yout = is_inj ? y_inj : y_down;
+
+    float acc[2][8];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j)
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) acc[j][r] = 0.0f;
+
+    uint32_t k16 = k_cols >> 4;
+    for (uint32_t i = tid; i < k16; i += 256u) {
+        uint4 wv[2];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            wv[j] = reinterpret_cast<const uint4*>(wmat + static_cast<size_t>(row_loc + j) * k_cols)[i];
+        uint32_t x4_off = i << 2;
+        #pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            if (r < rows) {
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * k_cols) + x4_off;
+                float4 x0 = xp[0u], x1 = xp[1u], x2 = xp[2u], x3 = xp[3u];
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    float4 f0 = decode_fp8x4(wv[j].x);
+                    float4 f1 = decode_fp8x4(wv[j].y);
+                    float4 f2 = decode_fp8x4(wv[j].z);
+                    float4 f3 = decode_fp8x4(wv[j].w);
+                    float s = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f0.z, x0.z, f0.w * x0.w)));
+                    s = fmaf(f1.x, x1.x, fmaf(f1.y, x1.y, fmaf(f1.z, x1.z, fmaf(f1.w, x1.w, s))));
+                    s = fmaf(f2.x, x2.x, fmaf(f2.y, x2.y, fmaf(f2.z, x2.z, fmaf(f2.w, x2.w, s))));
+                    s = fmaf(f3.x, x3.x, fmaf(f3.y, x3.y, fmaf(f3.z, x3.z, f3.w * x3.w + s)));
+                    acc[j][r] += s;
+                }
+            }
+        }
+    }
+
+    __shared__ float s_red[2][8][8];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        #pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            if (r < rows) {
+                float ws = wave32_sum(acc[j][r]);
+                if (lane == 0u) s_red[j][r][wid] = ws;
+            }
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (tid < rows && (row_loc + j) < n_lim) {
+            float tot = s_red[j][tid][0] + s_red[j][tid][1] + s_red[j][tid][2] + s_red[j][tid][3]
+                      + s_red[j][tid][4] + s_red[j][tid][5] + s_red[j][tid][6] + s_red[j][tid][7];
+            yout[static_cast<size_t>(tid) * n_lim + row_loc + j] = tot * scv[row_loc + j];
+        }
+    }
+}
+
 extern "C" __global__ void smalltide_qwen4_hc_down_inj_fp8_f32(
     float* __restrict__ y_down,
     float* __restrict__ y_inj,
@@ -1669,6 +1755,16 @@ extern "C" __global__ void smalltide_qwen4_hc_down_inj_fp8_f32(
     uint32_t row_w = is_inj ? (b - n_down) : b;
     if (is_inj && row_w >= n_inj) return;
 
+    // Interleave-2 path for multi-row batches (measured 1.1-2.7x on gfx1200);
+    // odd blocks exit, even blocks compute the pair. Falls back to the
+    // template/generic paths below for rows==1 or odd n_down/n_inj shapes.
+    if (rows >= 2u && (n_down & 1u) == 0u && (n_inj & 1u) == 0u) {
+        if ((b & 1u) == 0u) {
+            hc_down_inj_pair_hip(y_down, y_inj, x, w_down, sc_down, w_inj, sc_inj, rows, n_down, n_inj, k_cols, b);
+        }
+        return;
+    }
+
     const uint8_t* wp = (is_inj ? w_inj : w_down) + static_cast<size_t>(row_w) * k_cols;
     float sc = is_inj ? sc_inj[row_w] : sc_down[row_w];
 
@@ -1676,8 +1772,10 @@ extern "C" __global__ void smalltide_qwen4_hc_down_inj_fp8_f32(
     if (rows == 2u) { hc_down_inj_row_block_hip<2u>(y_down, y_inj, x, wp, sc, is_inj, row_w, n_down, n_inj, k_cols); return; }
     if (rows == 3u) { hc_down_inj_row_block_hip<3u>(y_down, y_inj, x, wp, sc, is_inj, row_w, n_down, n_inj, k_cols); return; }
     if (rows == 4u) { hc_down_inj_row_block_hip<4u>(y_down, y_inj, x, wp, sc, is_inj, row_w, n_down, n_inj, k_cols); return; }
-    if (rows == 5u) { hc_down_inj_row_block_hip<5u>(y_down, y_inj, x, wp, sc, is_inj, row_w, n_down, n_inj, k_cols); return; }
-    if (rows == 8u) { hc_down_inj_row_block_hip<8u>(y_down, y_inj, x, wp, sc, is_inj, row_w, n_down, n_inj, k_cols); return; }
+    // rows>=5 intentionally take the generic acc[8] path below: on gfx1200 the
+    // <5>/<6>/<7>/<8> template instantiations measured 2-5x SLOWER than generic
+    // (register-pressure cliff in accum_w; bench/rdna4/hc_down_bench.hip, see
+    // docs/rdna4/benchmark-results.md). Revisit only with VGPR/spill evidence.
 
     uint32_t tid = threadIdx.x;
     uint32_t wid = tid >> 5;
@@ -2122,7 +2220,11 @@ extern "C" __global__ void smalltide_qwen4_router_topk8_group_256(
         #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
             uint32_t e = j * 32u + lane;
-            vals[j] = (e < num_experts) ? (vals[j] * inv_s) : -1.0f;
+            float v = (e < num_experts) ? (vals[j] * inv_s) : -1.0f;
+            // NaN-safe (#18): a NaN row would leave `bi = 0xFFFFFFFF`, and that id indexes the
+            // slot table / expert pool out of bounds (a page fault, surfacing as hipError_t=719).
+            // Map non-finite weights to 0 so a bad row still routes to valid ids with weight 0.
+            vals[j] = (e < num_experts && !(v >= 0.0f)) ? 0.0f : v;
         }
 
         uint32_t top_i[8];
@@ -2155,7 +2257,7 @@ extern "C" __global__ void smalltide_qwen4_router_topk8_group_256(
             w_tot += bv;
             #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j) {
-                if (j * 32u + lane == bi) vals[j] = -1.0f;
+                if (j * 32u + lane == bi) vals[j] = -3.0f;  // below the -2 start: never re-picked
             }
         }
         if (lane < 8u) {
@@ -2362,8 +2464,97 @@ extern "C" __global__ void smalltide_qwen4_gdn_recurrent_rollback_batch_f32(
 // Fused FP8 LM-head chunked greedy argmax: computes FP8 logits on the fly per vocab chunk and
 // tracks the running max in registers (no [rows, vocab] logits buffer materialized in VRAM).
 // Grid: (n_chunks, 1), Block: 128 (4 Wave32 warps, each owns chunk_cols/4 vocab rows).
-// Contract: 1 <= rows <= 8, k_cols <= 2048, k_cols % 16 == 0, chunk_cols >= 4, chunk_cols % 4 == 0.
+// Contract: 1 <= rows <= 8, k_cols <= 4096, k_cols % 16 == 0, chunk_cols >= 4, chunk_cols % 4 == 0.
 // =================================================================================================
+// Interleaved vocab-row loop for the LM-head argmax: V vocab rows per warp
+// iteration share one load of x (reused V times). Measured on gfx1200
+// (bench/rdna4/lmhead_variants.hip): V=2 gives ~296 GB/s effective weight
+// bandwidth at rows<=4 vs ~186 GB/s for the serial loop; V=4 wins at rows>=5.
+// Per-row FMA accumulation order is unchanged from the serial kernel.
+// Weight chunks are loaded inside the chunk loop (one uint4 per vocab row at a
+// time) so the kernel stays correct for k_cols up to 4096 (8 chunks/lane)
+// without holding V*8 uint4 in registers.
+template <uint32_t V>
+__device__ __forceinline__ void lmhead_argmax_rows_impl(
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scales,
+    uint32_t rows,
+    uint32_t k_cols,
+    uint32_t v_base,
+    uint32_t v_end,
+    uint32_t lane,
+    float* best_val,
+    uint32_t* best_idx
+) {
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const uint32_t k16 = k_cols >> 4;
+    uint32_t v = v_base;
+    for (; v + V <= v_end; v += V) {
+        const uint4* w4[V];
+        float scw[V];
+        #pragma unroll
+        for (uint32_t s = 0u; s < V; ++s) {
+            w4[s] = reinterpret_cast<const uint4*>(w_fp8 + static_cast<size_t>(v + s) * k_cols);
+            scw[s] = row_scales[v + s];
+        }
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const float4* xr = x4 + static_cast<size_t>(r) * (k_cols >> 2);
+            float acc[V][4];
+            #pragma unroll
+            for (uint32_t s = 0u; s < V; ++s)
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) acc[s][j] = 0.0f;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                uint32_t c = lane + i * 32u;
+                if (c >= k16) break;
+                uint32_t base4 = c << 2;
+                float4 xv0 = xr[base4 + 0], xv1 = xr[base4 + 1], xv2 = xr[base4 + 2], xv3 = xr[base4 + 3];
+                #pragma unroll
+                for (uint32_t s = 0u; s < V; ++s) {
+                    uint4 w = w4[s][c];
+                    float4 f0 = decode_fp8x4(w.x), f1 = decode_fp8x4(w.y);
+                    float4 f2 = decode_fp8x4(w.z), f3 = decode_fp8x4(w.w);
+                    acc[s][0] = fmaf(f0.x, xv0.x, acc[s][0]); acc[s][0] = fmaf(f0.y, xv0.y, acc[s][0]); acc[s][0] = fmaf(f0.z, xv0.z, acc[s][0]); acc[s][0] = fmaf(f0.w, xv0.w, acc[s][0]);
+                    acc[s][1] = fmaf(f1.x, xv1.x, acc[s][1]); acc[s][1] = fmaf(f1.y, xv1.y, acc[s][1]); acc[s][1] = fmaf(f1.z, xv1.z, acc[s][1]); acc[s][1] = fmaf(f1.w, xv1.w, acc[s][1]);
+                    acc[s][2] = fmaf(f2.x, xv2.x, acc[s][2]); acc[s][2] = fmaf(f2.y, xv2.y, acc[s][2]); acc[s][2] = fmaf(f2.z, xv2.z, acc[s][2]); acc[s][2] = fmaf(f2.w, xv2.w, acc[s][2]);
+                    acc[s][3] = fmaf(f3.x, xv3.x, acc[s][3]); acc[s][3] = fmaf(f3.y, xv3.y, acc[s][3]); acc[s][3] = fmaf(f3.z, xv3.z, acc[s][3]); acc[s][3] = fmaf(f3.w, xv3.w, acc[s][3]);
+                }
+            }
+            #pragma unroll
+            for (uint32_t s = 0u; s < V; ++s) {
+                float logit = wave32_sum((acc[s][0] + acc[s][1]) + (acc[s][2] + acc[s][3])) * scw[s];
+                if (lane == 0u && logit > best_val[r]) { best_val[r] = logit; best_idx[r] = v + s; }
+            }
+        }
+    }
+    for (; v < v_end; ++v) {
+        const uint4* w4 = reinterpret_cast<const uint4*>(w_fp8 + static_cast<size_t>(v) * k_cols);
+        float sc_w = row_scales[v];
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const float4* xr = x4 + static_cast<size_t>(r) * (k_cols >> 2);
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                uint32_t c = lane + i * 32u;
+                if (c >= k16) break;
+                uint32_t base4 = c << 2;
+                float4 xv0 = xr[base4 + 0], xv1 = xr[base4 + 1], xv2 = xr[base4 + 2], xv3 = xr[base4 + 3];
+                uint4 w = w4[c];
+                float4 f0 = decode_fp8x4(w.x), f1 = decode_fp8x4(w.y);
+                float4 f2 = decode_fp8x4(w.z), f3 = decode_fp8x4(w.w);
+                a0 = fmaf(f0.x, xv0.x, a0); a0 = fmaf(f0.y, xv0.y, a0); a0 = fmaf(f0.z, xv0.z, a0); a0 = fmaf(f0.w, xv0.w, a0);
+                a1 = fmaf(f1.x, xv1.x, a1); a1 = fmaf(f1.y, xv1.y, a1); a1 = fmaf(f1.z, xv1.z, a1); a1 = fmaf(f1.w, xv1.w, a1);
+                a2 = fmaf(f2.x, xv2.x, a2); a2 = fmaf(f2.y, xv2.y, a2); a2 = fmaf(f2.z, xv2.z, a2); a2 = fmaf(f2.w, xv2.w, a2);
+                a3 = fmaf(f3.x, xv3.x, a3); a3 = fmaf(f3.y, xv3.y, a3); a3 = fmaf(f3.z, xv3.z, a3); a3 = fmaf(f3.w, xv3.w, a3);
+            }
+            float logit = wave32_sum((a0 + a1) + (a2 + a3)) * sc_w;
+            if (lane == 0u && logit > best_val[r]) { best_val[r] = logit; best_idx[r] = v; }
+        }
+    }
+}
+
 extern "C" __global__ void smalltide_qwen4_lmhead_argmax_f32(
     float* __restrict__ part_val,
     uint32_t* __restrict__ part_idx,
@@ -2375,7 +2566,7 @@ extern "C" __global__ void smalltide_qwen4_lmhead_argmax_f32(
     uint32_t k_cols,
     uint32_t chunk_cols
 ) {
-    if (rows == 0u || rows > 8u || k_cols == 0u || k_cols > 2048u || (k_cols & 15u) != 0u ||
+    if (rows == 0u || rows > 8u || k_cols == 0u || k_cols > 4096u || (k_cols & 15u) != 0u ||
         chunk_cols < 4u || (chunk_cols & 3u) != 0u) {
         return;
     }
@@ -2387,9 +2578,6 @@ extern "C" __global__ void smalltide_qwen4_lmhead_argmax_f32(
     uint32_t v_end = min(v_base + per_warp, vocab);
     uint32_t n_chunks = (vocab + chunk_cols - 1u) / chunk_cols;
 
-    const float4* x4 = reinterpret_cast<const float4*>(x);
-    uint32_t k16 = k_cols >> 4;
-
     float best_val[8];
     uint32_t best_idx[8];
     #pragma unroll
@@ -2397,36 +2585,12 @@ extern "C" __global__ void smalltide_qwen4_lmhead_argmax_f32(
         best_val[r] = -3.4028235e38f;
         best_idx[r] = 0u;
     }
-    for (uint32_t v = v_base; v < v_end; ++v) {
-        const uint4* w4 = reinterpret_cast<const uint4*>(w_fp8 + static_cast<size_t>(v) * k_cols);
-        uint4 wv[4];
-        #pragma unroll
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            uint32_t c = lane + i * 32u;
-            wv[i] = (c < k16) ? w4[c] : make_uint4(0u, 0u, 0u, 0u);
-        }
-        float sc_w = row_scales[v];
-        for (uint32_t r = 0u; r < rows; ++r) {
-            const float4* xr = x4 + static_cast<size_t>(r) * (k_cols >> 2);
-            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-            #pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                uint32_t c = lane + i * 32u;
-                if (c >= k16) break;
-                uint32_t base4 = c << 2;
-                float4 xv0 = xr[base4 + 0], xv1 = xr[base4 + 1], xv2 = xr[base4 + 2], xv3 = xr[base4 + 3];
-                float4 f0 = decode_fp8x4(wv[i].x), f1 = decode_fp8x4(wv[i].y), f2 = decode_fp8x4(wv[i].z), f3 = decode_fp8x4(wv[i].w);
-                a0 = fmaf(f0.x, xv0.x, a0); a0 = fmaf(f0.y, xv0.y, a0); a0 = fmaf(f0.z, xv0.z, a0); a0 = fmaf(f0.w, xv0.w, a0);
-                a1 = fmaf(f1.x, xv1.x, a1); a1 = fmaf(f1.y, xv1.y, a1); a1 = fmaf(f1.z, xv1.z, a1); a1 = fmaf(f1.w, xv1.w, a1);
-                a2 = fmaf(f2.x, xv2.x, a2); a2 = fmaf(f2.y, xv2.y, a2); a2 = fmaf(f2.z, xv2.z, a2); a2 = fmaf(f2.w, xv2.w, a2);
-                a3 = fmaf(f3.x, xv3.x, a3); a3 = fmaf(f3.y, xv3.y, a3); a3 = fmaf(f3.z, xv3.z, a3); a3 = fmaf(f3.w, xv3.w, a3);
-            }
-            float logit = wave32_sum((a0 + a1) + (a2 + a3)) * sc_w;
-            if (lane == 0u && logit > best_val[r]) {
-                best_val[r] = logit;
-                best_idx[r] = v;
-            }
-        }
+    if (rows <= 4u) {
+        lmhead_argmax_rows_impl<2u>(x, w_fp8, row_scales, rows, k_cols, v_base, v_end, lane, best_val, best_idx);
+    } else if (k_cols <= 2048u) {
+        lmhead_argmax_rows_impl<4u>(x, w_fp8, row_scales, rows, k_cols, v_base, v_end, lane, best_val, best_idx);
+    } else {
+        lmhead_argmax_rows_impl<2u>(x, w_fp8, row_scales, rows, k_cols, v_base, v_end, lane, best_val, best_idx);
     }
 
     __shared__ float s_val[8][4];
@@ -2551,7 +2715,8 @@ extern "C" __global__ void smalltide_qwen4_doorbell_publish_f32(
     uint32_t layer,
     uint32_t rows,
     uint32_t hidden,
-    uint64_t step_seq
+    uint64_t step_seq,
+    uint32_t* __restrict__ d_mc_vram
 ) {
     if (rows == 0u || rows > 8u || hidden > 2048u) return;
     uint32_t tid = threadIdx.x;
@@ -2595,8 +2760,12 @@ extern "C" __global__ void smalltide_qwen4_doorbell_publish_f32(
                 s_act_rows[n_act++] = static_cast<uint8_t>(r);
             }
         }
-        *reinterpret_cast<uint32_t*>(slot + 16u) = mc;
-        *reinterpret_cast<uint32_t*>(slot + 20u) = rows;
+        __hip_atomic_store(reinterpret_cast<uint32_t*>(slot + 16u), mc, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(reinterpret_cast<uint32_t*>(slot + 20u), rows, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        // Mirror miss_count into VRAM (same `desc+4092` word the fused router path uses)
+        // so `doorbell_wait_scatter` can exit on zero-miss layers with ZERO PCIe reads,
+        // also on the unfused/single-row path. Written unconditionally every layer/step.
+        if (d_mc_vram != nullptr) *d_mc_vram = mc;
         s_miss_cnt = mc;
         s_n_act = n_act;
     }
@@ -2655,6 +2824,10 @@ extern "C" __global__ void smalltide_qwen4_doorbell_publish_f32(
                 *dst16 = make_uint4(0u, 0u, 0u, 0u);
             }
         }
+        __threadfence_system();
+        __syncthreads();
+    } else {
+        __threadfence_system();
         __syncthreads();
     }
 
@@ -2737,7 +2910,11 @@ extern "C" __global__ void smalltide_qwen4_router_doorbell_group_256(
         #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
             uint32_t e = j * 32u + lane;
-            vals[j] = (e < num_experts) ? (vals[j] * inv_s) : -1.0f;
+            float v = (e < num_experts) ? (vals[j] * inv_s) : -1.0f;
+            // NaN-safe (#18): a NaN row would leave `bi = 0xFFFFFFFF`, and that id indexes the
+            // slot table / expert pool out of bounds (a page fault, surfacing as hipError_t=719).
+            // Map non-finite weights to 0 so a bad row still routes to valid ids with weight 0.
+            vals[j] = (e < num_experts && !(v >= 0.0f)) ? 0.0f : v;
         }
 
         uint32_t top_i[8];
@@ -2770,7 +2947,7 @@ extern "C" __global__ void smalltide_qwen4_router_doorbell_group_256(
             w_tot += bv;
             #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j) {
-                if (j * 32u + lane == bi) vals[j] = -1.0f;
+                if (j * 32u + lane == bi) vals[j] = -3.0f;  // below the -2 start: never re-picked
             }
         }
         if (lane < 8u) {
@@ -2841,8 +3018,8 @@ extern "C" __global__ void smalltide_qwen4_router_doorbell_group_256(
                 s_act_rows[n_act++] = static_cast<uint8_t>(r);
             }
         }
-        *reinterpret_cast<uint32_t*>(slot_ring + 16u) = mc;
-        *reinterpret_cast<uint32_t*>(slot_ring + 20u) = rows;
+        __hip_atomic_store(reinterpret_cast<uint32_t*>(slot_ring + 16u), mc, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(reinterpret_cast<uint32_t*>(slot_ring + 20u), rows, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         work[1023u] = mc;
         s_miss_cnt = mc;
         s_n_act = n_act;
@@ -2906,6 +3083,10 @@ extern "C" __global__ void smalltide_qwen4_router_doorbell_group_256(
                 *dst16 = make_uint4(0u, 0u, 0u, 0u);
             }
         }
+        __threadfence_system();
+        __syncthreads();
+    } else {
+        __threadfence_system();
         __syncthreads();
     }
     if (tid == 0u) {
@@ -2963,7 +3144,7 @@ extern "C" __global__ void smalltide_qwen4_doorbell_wait_scatter_f32(
     if (tid == 0u) {
         uint32_t mc = (d_mc_vram != nullptr)
             ? *d_mc_vram
-            : *reinterpret_cast<const volatile uint32_t*>(slot + 16u);
+            : __hip_atomic_load(const_cast<uint32_t*>(reinterpret_cast<const uint32_t*>(slot + 16u)), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
         s_mc = mc;
         if (mc > 0u) {
             uint64_t seq = (step_seq != 0ull)
@@ -2972,10 +3153,11 @@ extern "C" __global__ void smalltide_qwen4_doorbell_wait_scatter_f32(
             const uint64_t* done_ptr = reinterpret_cast<const uint64_t*>(slot + 8u);
             const uint32_t* abort_ptr = reinterpret_cast<const uint32_t*>(slot + 24u);
             uint32_t spins = 0u;
+            // Stay safely under Windows WDDM's ~2 s TDR timeout (~0.5-1 us/spin over PCIe).
             while (__hip_atomic_load(const_cast<uint64_t*>(done_ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq) {
                 __builtin_amdgcn_s_sleep(2);
                 if ((++spins & 255u) == 0u) {
-                    if (__hip_atomic_load(const_cast<uint32_t*>(abort_ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u || spins > 20000000u) {
+                    if (__hip_atomic_load(const_cast<uint32_t*>(abort_ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u || spins > 1500000u) {
                         s_mc = 0u;
                         break;
                     }
@@ -2987,6 +3169,10 @@ extern "C" __global__ void smalltide_qwen4_doorbell_wait_scatter_f32(
 
     uint32_t mc = s_mc;
     if (mc == 0u) return;
+    // Ensure every wave invalidates L0 before reading host-written outputs from coherent mapped memory.
+    if ((tid & 31u) == 0u) {
+        (void)__hip_atomic_load(const_cast<uint64_t*>(reinterpret_cast<const uint64_t*>(slot + 8u)), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
     if (tid < mc) {
         s_pairs[tid] = *reinterpret_cast<const volatile uint16_t*>(slot + 448u + tid * 2u);
     }

@@ -320,3 +320,195 @@ extern "C" __global__ void __launch_bounds__(64) smalltide_vit_attn_hd72(
         for (uint32_t d = 0u; d < 72u; ++d) o[d] = acc[d] * inv;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Pixtral ViT (Mistral 5 Nano / NemoChonk vision tower): RMSNorm without bias, interleaved-pair
+// 2D RoPE, and full bidirectional attention for head_dim = 128.
+// ---------------------------------------------------------------------------
+
+// RMSNorm over `rows` rows of `n`: out = x * rsqrt(mean(x^2) + eps) * w (bf16 [n]). `out` may be `x`.
+// Grid: (rows), Block: 256.
+extern "C" __global__ void smalltide_vit_rms(
+    float* out, const float* x, const uint16_t* __restrict__ w, uint32_t rows, uint32_t n, float eps
+) {
+    uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    const float* xr = x + static_cast<size_t>(r) * n;
+    float* orow = out + static_cast<size_t>(r) * n;
+    __shared__ float s_part[8];
+    __shared__ float s_rstd;
+    uint32_t lane = threadIdx.x & 31u, wid = threadIdx.x >> 5;
+    float sq = 0.0f;
+    for (uint32_t i = threadIdx.x; i < n; i += 256u) {
+        float v = xr[i];
+        sq += v * v;
+    }
+    sq = wave32_sum(sq);
+    if (lane == 0u) s_part[wid] = sq;
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        float t = 0.0f;
+        for (uint32_t i = 0u; i < 8u; ++i) t += s_part[i];
+        s_rstd = rsqrtf(t / static_cast<float>(n) + eps);
+    }
+    __syncthreads();
+    float rstd = s_rstd;
+    for (uint32_t i = threadIdx.x; i < n; i += 256u) {
+        orow[i] = xr[i] * rstd * vit_bf16(w[i]);
+    }
+}
+
+// Interleaved-pair (complex) 2D RoPE on q and k of qkv [N][3][H][head_dim] in place: pair j is
+// dims (2j, 2j+1), rotated by cs / sn f32 [N][head_dim / 2]. Grid: (N), Block: 256.
+extern "C" __global__ void smalltide_vit_rope_il(
+    float* qkv, uint32_t n_rows, uint32_t heads, uint32_t head_dim,
+    const float* __restrict__ cs, const float* __restrict__ sn
+) {
+    uint32_t r = blockIdx.x;
+    if (r >= n_rows) return;
+    uint32_t half = head_dim >> 1;
+    uint32_t width = heads * head_dim;
+    float* row = qkv + static_cast<size_t>(r) * 3u * width;
+    uint32_t pairs = heads * half * 2u;
+    for (uint32_t pi = threadIdx.x; pi < pairs; pi += 256u) {
+        uint32_t which = pi / (heads * half);
+        uint32_t in = pi % (heads * half);
+        uint32_t hd = in / half;
+        uint32_t j = in % half;
+        float* p = row + which * width + hd * head_dim + 2u * j;
+        float c = cs[static_cast<size_t>(r) * half + j];
+        float s = sn[static_cast<size_t>(r) * half + j];
+        float x1 = p[0], x2 = p[1];
+        p[0] = x1 * c - x2 * s;
+        p[1] = x2 * c + x1 * s;
+    }
+}
+
+// Full bidirectional image attention for head_dim = 128 on RDNA 4 BF16 WMMA (FlashAttention-2
+// style online softmax, f32 accumulate; Pixtral: scale 1/sqrt(128)): qkv [N][3][H][128] f32 ->
+// out [N][H][128] f32. A block is 4 waves x 16 queries; key tiles of 64 are staged in LDS as BF16
+// (K row-major, V transposed, rows padded and 16-byte aligned).
+// The scores are computed transposed, S^T = K Q^T (A = K tile, B = Q^T), so each lane ends up
+// holding one query's scores for 8 keys: exactly the B operand of O^T = V^T P^T. P never leaves
+// registers, and every lane carries the softmax state of a single query (lane & 15).
+// Grid: (ceil(N / 64), H), Block: 128.
+#define VA_KT 64u
+#define VA_KS 136u
+#define VA_VS 72u
+extern "C" __global__ void __launch_bounds__(128) smalltide_vit_attn_hd128(
+    float* __restrict__ out, const float* __restrict__ qkv, uint32_t n_rows, uint32_t heads
+) {
+    __shared__ __attribute__((aligned(16))) uint16_t s_k[VA_KT * VA_KS];
+    __shared__ __attribute__((aligned(16))) uint16_t s_vt[128u * VA_VS];
+    uint32_t wave = threadIdx.x >> 5, l = threadIdx.x & 31u;
+    uint32_t lo = l & 15u, h8 = (l >> 4) * 8u;
+    uint32_t hd = blockIdx.y;
+    size_t stride = static_cast<size_t>(heads) * 384u;
+    size_t k_off = static_cast<size_t>(heads) * 128u + hd * 128u;
+    size_t v_off = static_cast<size_t>(heads) * 256u + hd * 128u;
+    uint32_t q = blockIdx.x * 64u + wave * 16u + lo;
+    bool okq = q < n_rows;
+    const float* qr = qkv + static_cast<size_t>(okq ? q : 0u) * stride + hd * 128u;
+
+    // B = Q^T fragments: lane (q = lo) holds dims ks * 16 + h8 .. + 8 for each of the 8 k-steps.
+    st_short8 qf[8];
+    #pragma unroll
+    for (uint32_t ks = 0u; ks < 8u; ++ks) {
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) qf[ks][i] = okq ? vit_to_bf16(qr[ks * 16u + h8 + i]) : (short)0;
+    }
+
+    // O^T tiles: o[dj][i] = O[q = lo][d = dj * 16 + h8 + i]
+    st_float8 o[8] = {};
+    float m = -1.0e30f, lsum = 0.0f;
+    const float sl2 = 0.08838834764831845f * 1.4426950408889634f; // 1/sqrt(128) * log2(e)
+
+    for (uint32_t k0 = 0u; k0 < n_rows; k0 += VA_KT) {
+        __syncthreads();
+        for (uint32_t i = threadIdx.x; i < VA_KT * 32u; i += 128u) {
+            uint32_t r = i >> 5, c4 = (i & 31u) * 4u;
+            uint32_t key = k0 + r;
+            float4 kv = key < n_rows ? *reinterpret_cast<const float4*>(qkv + static_cast<size_t>(key) * stride + k_off + c4)
+                                     : make_float4(0.f, 0.f, 0.f, 0.f);
+            uint16_t* dst = s_k + r * VA_KS + c4;
+            dst[0] = static_cast<uint16_t>(vit_to_bf16(kv.x));
+            dst[1] = static_cast<uint16_t>(vit_to_bf16(kv.y));
+            dst[2] = static_cast<uint16_t>(vit_to_bf16(kv.z));
+            dst[3] = static_cast<uint16_t>(vit_to_bf16(kv.w));
+        }
+        for (uint32_t i = threadIdx.x; i < VA_KT * 32u; i += 128u) {
+            uint32_t r = i & (VA_KT - 1u), c4 = (i / VA_KT) * 4u;
+            uint32_t key = k0 + r;
+            float4 vv = key < n_rows ? *reinterpret_cast<const float4*>(qkv + static_cast<size_t>(key) * stride + v_off + c4)
+                                     : make_float4(0.f, 0.f, 0.f, 0.f);
+            s_vt[(c4 + 0u) * VA_VS + r] = static_cast<uint16_t>(vit_to_bf16(vv.x));
+            s_vt[(c4 + 1u) * VA_VS + r] = static_cast<uint16_t>(vit_to_bf16(vv.y));
+            s_vt[(c4 + 2u) * VA_VS + r] = static_cast<uint16_t>(vit_to_bf16(vv.z));
+            s_vt[(c4 + 3u) * VA_VS + r] = static_cast<uint16_t>(vit_to_bf16(vv.w));
+        }
+        __syncthreads();
+
+        // S^T tiles: s[j][i] = score(q = lo, key = k0 + j * 16 + h8 + i)
+        st_float8 s[4] = {};
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 8u; ++ks) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                st_short8 a = *reinterpret_cast<const st_short8*>(s_k + (j * 16u + lo) * VA_KS + ks * 16u + h8);
+                s[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, qf[ks], s[j]);
+            }
+        }
+
+        float mx = m;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                uint32_t key = k0 + j * 16u + h8 + i;
+                float v = key < n_rows ? s[j][i] * sl2 : -1.0e30f;
+                s[j][i] = v;
+                mx = fmaxf(mx, v);
+            }
+        }
+        mx = fmaxf(mx, __shfl_xor(mx, 16));
+        float al = exp2f(m - mx);
+        m = mx;
+        float sum = 0.0f;
+        st_short8 pf[4];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                float p = exp2f(s[j][i] - mx);
+                sum += p;
+                pf[j][i] = vit_to_bf16(p);
+            }
+        }
+        lsum = lsum * al + sum;
+        #pragma unroll
+        for (uint32_t dj = 0u; dj < 8u; ++dj) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) o[dj][i] *= al;
+        }
+        // O^T[d][q] += V^T[d][key] P^T[key][q]: A = V^T rows (d = dj * 16 + lo), keys j * 16 + h8 .. + 8.
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            #pragma unroll
+            for (uint32_t dj = 0u; dj < 8u; ++dj) {
+                st_short8 a = *reinterpret_cast<const st_short8*>(s_vt + (dj * 16u + lo) * VA_VS + j * 16u + h8);
+                o[dj] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, pf[j], o[dj]);
+            }
+        }
+    }
+
+    lsum += __shfl_xor(lsum, 16);
+    if (okq) {
+        float inv = 1.0f / lsum;
+        float* orow = out + static_cast<size_t>(q) * heads * 128u + hd * 128u;
+        #pragma unroll
+        for (uint32_t dj = 0u; dj < 8u; ++dj) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) orow[dj * 16u + h8 + i] = o[dj][i] * inv;
+        }
+    }
+}

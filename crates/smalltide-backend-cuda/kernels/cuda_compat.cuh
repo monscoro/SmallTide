@@ -15,6 +15,13 @@
 #include <stdint.h>
 #include <math.h>
 
+#ifndef SMALLTIDE_NC_PTR_BATCH8_DEFINED
+#define SMALLTIDE_NC_PTR_BATCH8_DEFINED
+struct NcPtrBatch8 {
+    uint64_t ptr[8];
+};
+#endif
+
 // ---------------------------------------------------------------------------
 // 1. Warp primitives (warpSize == 32 matches RDNA 4 Wave32)
 // ---------------------------------------------------------------------------
@@ -25,6 +32,132 @@ __device__ __forceinline__ void st_wave_barrier() {
 __device__ __forceinline__ void st_spin_sleep() {
 #if __CUDA_ARCH__ >= 700
     __nanosleep(500);
+#endif
+}
+
+// Hopper/Blackwell (`sm_90+`) Programmatic Dependent Launch (PDL) barriers.
+// `st_pdl_wait()` pauses until all upstream kernels on programmatic graph edges have
+// completed and flushed global writes; read-only static weight prefetches may safely
+// execute BEFORE `st_pdl_wait()` to overlap DRAM latency with upstream tail drain.
+__device__ __forceinline__ void st_pdl_wait() {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void st_pdl_launch_dependents() {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+// Non-allocating streaming global loads/stores (sm_80+: Ampere/Ada/Blackwell).
+// Prevents streaming large weight matrices or 48 MiB recurrent states from evicting hot L1/L2 lines.
+__device__ __forceinline__ uint32_t st_ld_noalloc_u32(const uint32_t* p) {
+#if __CUDA_ARCH__ >= 800
+    uint32_t v;
+    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint32_t st_ld_efl2_u32(const uint32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    uint32_t v;
+    asm("ld.global.nc.L1::evict_first.L2::128B.L2::cache_hint.u32 %0, [%1], %2;"
+        : "=r"(v) : "l"(p), "l"(policy));
+    return v;
+#elif __CUDA_ARCH__ >= 800
+    uint32_t v;
+    asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint2 st_ld_noalloc_u2(const uint2* p) {
+#if __CUDA_ARCH__ >= 800
+    uint2 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint4 st_ld_noalloc_u4(const uint4* p) {
+#if __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
+// L2-streaming global load (`L1::evict_first` + `L2::evict_first` via `createpolicy` cache hint)
+// for massive one-shot matrices like `lm_head` (~805 MiB) so they do not evict hot trunk weights,
+// active MoE experts, or KV cache from the 24 MB L2 on GB10 / Ada / Blackwell GPUs.
+__device__ __forceinline__ uint4 st_ld_l2_evict_u4(const uint4* p) {
+#if __CUDA_ARCH__ >= 800
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    uint4 v;
+    asm volatile("ld.global.nc.L1::evict_first.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p), "l"(policy));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint32_t st_ld_l2_evict_u32(const uint32_t* p) {
+#if __CUDA_ARCH__ >= 800
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    uint32_t v;
+    asm volatile("ld.global.nc.L1::evict_first.L2::cache_hint.u32 %0, [%1], %2;"
+                 : "=r"(v)
+                 : "l"(p), "l"(policy));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ float4 st_ld_cs_f4(const float4* p) {
+#if __CUDA_ARCH__ >= 700
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ void st_st_cs_f4(float4* p, float4 v) {
+#if __CUDA_ARCH__ >= 700
+    asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+#else
+    *p = v;
+#endif
+}
+
+__device__ __forceinline__ void st_st_cs_u2(uint2* p, uint2 v) {
+#if __CUDA_ARCH__ >= 700
+    asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
+                 :: "l"(p), "r"(v.x), "r"(v.y) : "memory");
+#else
+    *p = v;
 #endif
 }
 
@@ -43,6 +176,15 @@ __device__ __forceinline__ float wave32_max(float v) {
     v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
     v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
     v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
+    return v;
+}
+
+__device__ __forceinline__ float wave32_min(float v) {
+    v = fminf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 16));
+    v = fminf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 8));
+    v = fminf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
+    v = fminf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
+    v = fminf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
     return v;
 }
 

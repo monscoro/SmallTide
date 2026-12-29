@@ -18,6 +18,20 @@ pub type HipModule = *mut c_void;
 pub type HipFunction = *mut c_void;
 pub type HipGraph = *mut c_void;
 pub type HipGraphExec = *mut c_void;
+pub type HipGraphNode = *mut c_void;
+
+/// Layout mirrors `hipKernelNodeParams` in `hip_runtime_api.h` (ROCm 7.2):
+/// `dim3 blockDim; void** extra; void* func; dim3 gridDim; void** kernelParams;
+/// unsigned int sharedMemBytes;` (`dim3` = 3 × u32).
+#[repr(C)]
+pub struct HipKernelNodeParams {
+    pub block_dim: [c_uint; 3],
+    pub extra: *mut *mut c_void,
+    pub func: *mut c_void,
+    pub grid_dim: [c_uint; 3],
+    pub kernel_params: *mut *mut c_void,
+    pub shared_mem_bytes: c_uint,
+}
 
 pub const HIP_SUCCESS: HipError = 0;
 pub const HIP_MEMCPY_HOST_TO_DEVICE: c_int = 1;
@@ -78,8 +92,10 @@ pub type FnHipMemCreate = unsafe extern "C" fn(*mut *mut c_void, usize, *const H
 pub type FnHipMemMap = unsafe extern "C" fn(*mut c_void, usize, usize, *mut c_void, u64) -> HipError;
 pub type FnHipMemSetAccess = unsafe extern "C" fn(*mut c_void, usize, *const HipMemAccessDesc, usize) -> HipError;
 pub type FnHipMemUnmap = unsafe extern "C" fn(*mut c_void, usize) -> HipError;
+pub type FnHipMemRelease = unsafe extern "C" fn(*mut c_void) -> HipError;
+pub type FnHipMemAddressFree = unsafe extern "C" fn(*mut c_void, usize) -> HipError;
 
-/// Optional virtual-memory entry points (paged KV); all present or the set is `None`.
+/// Optional virtual-memory entry points (paged KV / VMM expert pools); all core fns present or `None`.
 #[derive(Clone, Copy)]
 pub struct HipVmm {
     pub granularity: FnHipMemGetAllocationGranularity,
@@ -88,6 +104,8 @@ pub struct HipVmm {
     pub map: FnHipMemMap,
     pub set_access: FnHipMemSetAccess,
     pub unmap: FnHipMemUnmap,
+    pub release: Option<FnHipMemRelease>,
+    pub address_free: Option<FnHipMemAddressFree>,
 }
 type FnHipEventElapsedTime = unsafe extern "C" fn(*mut f32, HipEvent, HipEvent) -> HipError;
 type FnHipMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> HipError;
@@ -120,6 +138,19 @@ type FnHipGraphInstantiate = unsafe extern "C" fn(
     usize,
 ) -> HipError;
 type FnHipGraphLaunch = unsafe extern "C" fn(HipGraphExec, HipStream) -> HipError;
+type FnHipGraphCreate = unsafe extern "C" fn(*mut HipGraph, c_uint) -> HipError;
+type FnHipGraphAddKernelNode = unsafe extern "C" fn(
+    *mut HipGraphNode,
+    HipGraph,
+    *const HipGraphNode,
+    usize,
+    *const HipKernelNodeParams,
+) -> HipError;
+type FnHipGraphExecKernelNodeSetParams = unsafe extern "C" fn(
+    HipGraphExec,
+    HipGraphNode,
+    *const HipKernelNodeParams,
+) -> HipError;
 type FnHipGraphExecDestroy = unsafe extern "C" fn(HipGraphExec) -> HipError;
 type FnHipGraphDestroy = unsafe extern "C" fn(HipGraph) -> HipError;
 
@@ -238,6 +269,9 @@ pub struct CoreKernels {
     pub vit_rope_neox: HipFunction,
     pub vit_attn: HipFunction,
     pub vit_attn_hd72: HipFunction,
+    pub vit_rms: HipFunction,
+    pub vit_rope_il: HipFunction,
+    pub vit_attn_hd128: HipFunction,
     pub attn_prefill_wmma: HipFunction,
     pub attn_prefill_wmma_vt: HipFunction,
     pub kv_v_tiles_f16: HipFunction,
@@ -344,6 +378,46 @@ pub struct CoreKernels {
     pub qwen4_doorbell_wait_scatter_f32: HipFunction,
     pub inkling2_router_doorbell_group_128: HipFunction,
     pub inkling2_doorbell_wait_group_128: HipFunction,
+    // NemoChonk (Mistral 5 Nano / Flash) (`nemochonk_ops.hip`)
+    pub nemochonk_wide_read_rmsnorm_f32: HipFunction,
+    pub nemochonk_wide_read_dual_rmsnorm_f32: HipFunction,
+    pub nemochonk_wide_write_f32: HipFunction,
+    pub nemochonk_wide_write_read_rmsnorm_f32: HipFunction,
+    pub nemochonk_wide_write_read_dual_rmsnorm_f32: HipFunction,
+    pub nemochonk_clamped_relu2_f32: HipFunction,
+    pub nemochonk_gdp_recurrent_f32: HipFunction,
+    pub nemochonk_gdp_chunk_wy_f32: HipFunction,
+    pub nemochonk_gdp_chunk_recur_f32: HipFunction,
+    pub nemochonk_gdp_recurrent_rollback_batch_f32: HipFunction,
+    pub nemochonk_gdp_rmsnorm_gated_f32: HipFunction,
+    pub nemochonk_layernorm_warp_f32: HipFunction,
+    pub nemochonk_layernorm_f32: HipFunction,
+    pub nemochonk_dsa_kv_store_f32: HipFunction,
+    pub nemochonk_dsa_indexer_score_f32: HipFunction,
+    pub nemochonk_dsa_indexer_topk_f32: HipFunction,
+    pub nemochonk_dsa_mqa_attn_wmma_f32: HipFunction,
+    pub nemochonk_dsa_mqa_attn_reduce_f32: HipFunction,
+    pub nemochonk_router_topk10_f32: HipFunction,
+    pub nemochonk_doorbell_publish_f32: HipFunction,
+    pub nemochonk_doorbell_wait_scatter_f32: HipFunction,
+    pub nemochonk_moe_group_512: HipFunction,
+    pub nemochonk_moe_group_512_p32: HipFunction,
+    pub nemochonk_router_topk10_group_512_f32: HipFunction,
+    pub nemochonk_moe_w1_mxfp4_grouped: HipFunction,
+    pub nemochonk_moe_w1_mxfp4_grouped_bm: HipFunction,
+    pub nemochonk_moe_w1_mxfp4_p32: HipFunction,
+    pub nemochonk_moe_w2_mxfp4_grouped: HipFunction,
+    pub nemochonk_moe_w2_mxfp4_grouped_bm: HipFunction,
+    pub nemochonk_moe_w2_mxfp4_p32: HipFunction,
+    pub nemochonk_moe_reduce_norm_f32: HipFunction,
+    pub nemochonk_mtp_input_norm_cat_f32: HipFunction,
+    pub nemochonk_embed_from_dev_id_bf16: HipFunction,
+    pub nemochonk_sample_filtered_topp_minp: HipFunction,
+    pub nemochonk_fp8_w1_relu2_idx: HipFunction,
+    pub nemochonk_fp8_w2_sparse_r1: HipFunction,
+    pub nemochonk_fp8_w2_sparse_r4: HipFunction,
+    pub nemochonk_fp8_w2_sparse_r8: HipFunction,
+    pub nemochonk_fp8_nt_rows_wmma: HipFunction,
 }
 
 pub struct HipRuntime {
@@ -387,6 +461,10 @@ pub struct HipRuntime {
     pub hip_graph_launch: FnHipGraphLaunch,
     pub hip_graph_exec_destroy: FnHipGraphExecDestroy,
     pub hip_graph_destroy: FnHipGraphDestroy,
+    /// Optional (AutoGraph): manual graph construction + exec node param updates.
+    pub hip_graph_create: Option<FnHipGraphCreate>,
+    pub hip_graph_add_kernel_node: Option<FnHipGraphAddKernelNode>,
+    pub hip_graph_exec_kernel_node_set_params: Option<FnHipGraphExecKernelNodeSetParams>,
 }
 
 unsafe impl Send for HipRuntime {}
@@ -516,6 +594,8 @@ impl HipRuntime {
                         map: *lib.get::<FnHipMemMap>(b"hipMemMap\0").ok()?,
                         set_access: *lib.get::<FnHipMemSetAccess>(b"hipMemSetAccess\0").ok()?,
                         unmap: *lib.get::<FnHipMemUnmap>(b"hipMemUnmap\0").ok()?,
+                        release: lib.get::<FnHipMemRelease>(b"hipMemRelease\0").ok().map(|f| *f),
+                        address_free: lib.get::<FnHipMemAddressFree>(b"hipMemAddressFree\0").ok().map(|f| *f),
                     })
                 })()
             },
@@ -538,6 +618,11 @@ impl HipRuntime {
             hip_graph_launch: load_sym!(b"hipGraphLaunch\0", FnHipGraphLaunch),
             hip_graph_exec_destroy: load_sym!(b"hipGraphExecDestroy\0", FnHipGraphExecDestroy),
             hip_graph_destroy: load_sym!(b"hipGraphDestroy\0", FnHipGraphDestroy),
+            hip_graph_create: unsafe { lib.get::<FnHipGraphCreate>(b"hipGraphCreate\0").ok().map(|f| *f) },
+            hip_graph_add_kernel_node: unsafe { lib.get::<FnHipGraphAddKernelNode>(b"hipGraphAddKernelNode\0").ok().map(|f| *f) },
+            hip_graph_exec_kernel_node_set_params: unsafe {
+                lib.get::<FnHipGraphExecKernelNodeSetParams>(b"hipGraphExecKernelNodeSetParams\0").ok().map(|f| *f)
+            },
             _lib: lib,
             loaded_dll,
         })
@@ -685,6 +770,9 @@ impl HipRuntime {
             vit_rope_neox: get_fn("smalltide_vit_rope_neox")?,
             vit_attn: get_fn("smalltide_vit_attn")?,
             vit_attn_hd72: get_fn("smalltide_vit_attn_hd72")?,
+            vit_rms: get_fn("smalltide_vit_rms")?,
+            vit_rope_il: get_fn("smalltide_vit_rope_il")?,
+            vit_attn_hd128: get_fn("smalltide_vit_attn_hd128")?,
             attn_prefill_wmma: get_fn("smalltide_attn_prefill_wmma")?,
             attn_prefill_wmma_vt: get_fn("smalltide_attn_prefill_wmma_vt")?,
             kv_v_tiles_f16: get_fn("smalltide_kv_v_tiles_f16")?,
@@ -790,6 +878,45 @@ impl HipRuntime {
             qwen4_doorbell_wait_scatter_f32: get_fn("smalltide_qwen4_doorbell_wait_scatter_f32")?,
             inkling2_router_doorbell_group_128: get_fn("smalltide_inkling2_router_doorbell_group_128")?,
             inkling2_doorbell_wait_group_128: get_fn("smalltide_inkling2_doorbell_wait_group_128")?,
+            nemochonk_wide_read_rmsnorm_f32: get_fn("smalltide_nemochonk_wide_read_rmsnorm_f32")?,
+            nemochonk_wide_read_dual_rmsnorm_f32: get_fn("smalltide_nemochonk_wide_read_dual_rmsnorm_f32")?,
+            nemochonk_wide_write_f32: get_fn("smalltide_nemochonk_wide_write_f32")?,
+            nemochonk_wide_write_read_rmsnorm_f32: get_fn("smalltide_nemochonk_wide_write_read_rmsnorm_f32")?,
+            nemochonk_wide_write_read_dual_rmsnorm_f32: get_fn("smalltide_nemochonk_wide_write_read_dual_rmsnorm_f32")?,
+            nemochonk_clamped_relu2_f32: get_fn("smalltide_nemochonk_clamped_relu2_f32")?,
+            nemochonk_gdp_recurrent_f32: get_fn("smalltide_nemochonk_gdp_recurrent_f32")?,
+            nemochonk_gdp_chunk_wy_f32: get_fn("smalltide_nemochonk_gdp_chunk_wy_f32")?,
+            nemochonk_gdp_chunk_recur_f32: get_fn("smalltide_nemochonk_gdp_chunk_recur_f32")?,
+            nemochonk_gdp_recurrent_rollback_batch_f32: get_fn("smalltide_nemochonk_gdp_recurrent_rollback_batch_f32")?,
+            nemochonk_gdp_rmsnorm_gated_f32: get_fn("smalltide_nemochonk_gdp_rmsnorm_gated_f32")?,
+            nemochonk_layernorm_warp_f32: get_fn("smalltide_nemochonk_layernorm_warp_f32")?,
+            nemochonk_layernorm_f32: get_fn("smalltide_nemochonk_layernorm_f32")?,
+            nemochonk_dsa_kv_store_f32: get_fn("smalltide_nemochonk_dsa_kv_store_f32")?,
+            nemochonk_dsa_indexer_score_f32: get_fn("smalltide_nemochonk_dsa_indexer_score_f32")?,
+            nemochonk_dsa_indexer_topk_f32: get_fn("smalltide_nemochonk_dsa_indexer_topk_f32")?,
+            nemochonk_dsa_mqa_attn_wmma_f32: get_fn("smalltide_nemochonk_dsa_mqa_attn_wmma_f32")?,
+            nemochonk_dsa_mqa_attn_reduce_f32: get_fn("smalltide_nemochonk_dsa_mqa_attn_reduce_f32")?,
+            nemochonk_router_topk10_f32: get_fn("smalltide_nemochonk_router_topk10_f32")?,
+            nemochonk_doorbell_publish_f32: get_fn("smalltide_nemochonk_doorbell_publish_f32")?,
+            nemochonk_doorbell_wait_scatter_f32: get_fn("smalltide_nemochonk_doorbell_wait_scatter_f32")?,
+            nemochonk_moe_group_512: get_fn("smalltide_nemochonk_moe_group_512")?,
+            nemochonk_moe_group_512_p32: get_fn("smalltide_nemochonk_moe_group_512_p32")?,
+            nemochonk_router_topk10_group_512_f32: get_fn("smalltide_nemochonk_router_topk10_group_512_f32")?,
+            nemochonk_moe_w1_mxfp4_grouped: get_fn("smalltide_nemochonk_moe_w1_mxfp4_grouped")?,
+            nemochonk_moe_w1_mxfp4_grouped_bm: get_fn("smalltide_nemochonk_moe_w1_mxfp4_grouped_bm")?,
+            nemochonk_moe_w1_mxfp4_p32: get_fn("smalltide_nemochonk_moe_w1_mxfp4_p32")?,
+            nemochonk_moe_w2_mxfp4_grouped: get_fn("smalltide_nemochonk_moe_w2_mxfp4_grouped")?,
+            nemochonk_moe_w2_mxfp4_grouped_bm: get_fn("smalltide_nemochonk_moe_w2_mxfp4_grouped_bm")?,
+            nemochonk_moe_w2_mxfp4_p32: get_fn("smalltide_nemochonk_moe_w2_mxfp4_p32")?,
+            nemochonk_moe_reduce_norm_f32: get_fn("smalltide_nemochonk_moe_reduce_norm_f32")?,
+            nemochonk_mtp_input_norm_cat_f32: get_fn("smalltide_nemochonk_mtp_input_norm_cat_f32")?,
+            nemochonk_embed_from_dev_id_bf16: get_fn("smalltide_nemochonk_embed_from_dev_id_bf16")?,
+            nemochonk_sample_filtered_topp_minp: get_fn("smalltide_nemochonk_sample_filtered_topp_minp")?,
+            nemochonk_fp8_w1_relu2_idx: get_fn("smalltide_nemochonk_fp8_w1_relu2_idx")?,
+            nemochonk_fp8_w2_sparse_r1: get_fn("smalltide_nemochonk_fp8_w2_sparse_r1")?,
+            nemochonk_fp8_w2_sparse_r4: get_fn("smalltide_nemochonk_fp8_w2_sparse_r4")?,
+            nemochonk_fp8_w2_sparse_r8: get_fn("smalltide_nemochonk_fp8_w2_sparse_r8")?,
+            nemochonk_fp8_nt_rows_wmma: get_fn("smalltide_nemochonk_fp8_nt_rows_wmma")?,
         })
     }
 

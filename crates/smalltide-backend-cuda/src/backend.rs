@@ -1,22 +1,41 @@
 //! NVIDIA CUDA Driver API `ComputeBackend` implementation (RTX 5070 Ti / Blackwell `sm_120`).
 
 use crate::ffi::{
-    check_cu, select_cubin_for_arch, CuContext, CuDevice, CuDevicePtr, CuEvent, CuFunction, CuGraph, CuGraphNode, CuKernelNodeParams,
-    CuGraphExec, CuMemAccessDesc, CuMemAllocFlags, CuMemAllocationProp,
-    CuMemGenericAllocationHandle, CuMemLocation, CuModule, CuStream, CudaDeviceSummary,
-    CudaRuntime, CUDA_ERROR_NOT_READY, CU_EVENT_DISABLE_TIMING, CU_MEMHOSTALLOC_DEVICEMAP,
-    CU_MEMHOSTALLOC_PORTABLE, CU_STREAM_CAPTURE_MODE_GLOBAL, CU_STREAM_NON_BLOCKING,
+    check_cu, select_cubin_for_arch, CuContext, CuDevice, CuDevicePtr, CuEvent, CuFunction, CuGraph,
+    CuGraphEdgeData, CuGraphExec, CuGraphNode, CuKernelNodeParams, CuMemAccessDesc, CuMemAllocFlags,
+    CuMemAllocationProp, CuMemGenericAllocationHandle, CuMemLocation, CuModule, CuStream,
+    CuTensorMap, CudaDeviceSummary, CudaRuntime, CUDA_ERROR_NOT_READY, CU_EVENT_DISABLE_TIMING,
+    CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC, CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
+    CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC, CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE,
+    CU_STREAM_CAPTURE_MODE_GLOBAL, CU_STREAM_NON_BLOCKING, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+    CU_TENSOR_MAP_DATA_TYPE_UINT8, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+    CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_SWIZZLE_64B,
 };
 use smalltide_core::backend::{
-    AttnPrepParams, ComputeBackend, DeviceBuf, DeviceInfo, Event, FlashDecodeParams, FusedMixParams,
-    GemvSegment, Graph, GroupedMoeParams, MixRowsParams, MoeDispatchParams, PinnedBuf,
-    PrefillAttnParams, QueueKind, Stream,
+    AttnPrepParams, Bf16Pico12Segment, ComputeBackend, DeviceBuf, DeviceInfo, Event,
+    FlashDecodeParams, FusedMixParams, GemvSegment, Graph, GroupedMoeParams, MixRowsParams,
+    MoeDispatchParams, PinnedBuf, PrefillAttnParams, QueueKind, Stream,
 };
 use smalltide_core::{DType, Result, SmallTideError};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+fn sparse_w2_eps() -> f32 {
+    match env_cached("SMALLTIDE_SPARSE_W2_EPS").map(|v| v.trim()) {
+        None | Some("") | Some("0") | Some("exact") => 0.0f32,
+        Some("near") | Some("1") => 0.05f32,
+        Some(s) => s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0f32),
+    }
+}
+
+fn sparse_w2_max_rows() -> usize {
+    match env_cached("SMALLTIDE_SPARSE_W2_MAX_ROWS").map(|v| v.trim()) {
+        None | Some("") => 16,
+        Some(s) => s.parse::<usize>().unwrap_or(16).min(16),
+    }
+}
 
 /// Environment switches read on launch paths, looked up once per name: a lookup is a system call
 /// plus a UTF-16 round trip on Windows, and a decode step makes over a thousand of them.
@@ -216,11 +235,32 @@ struct KernelTable {
     gemv_multi_bf16_hstream_sk: Option<CuFunction>,
     gemm_bf16_staged: Option<CuFunction>,
     gemm_fp8_staged: Option<CuFunction>,
+    f32_to_fp8_rows: Option<CuFunction>,
+    bf16_to_fp8_rows: Option<CuFunction>,
+    clamped_relu2_to_fp8_rows: Option<CuFunction>,
+    gemm_fp8_e4m3_staged: Option<CuFunction>,
+    gemm_fp8_e4m3_staged_bf16: Option<CuFunction>,
+    gemm_fp8_e4m3_3s: Option<CuFunction>,
+    gemm_fp8_e4m3_3s_bf16: Option<CuFunction>,
+    gemm_fp8_e4m3_3s_clamped_relu2_bf16: Option<CuFunction>,
+    gemm_bf16_3s: Option<CuFunction>,
+    gemm_bf16_3s_bf16: Option<CuFunction>,
+    gemm_bf16_3s_clamped_relu2_bf16: Option<CuFunction>,
+    gemm_bf16_tma: Option<CuFunction>,
+    gemm_bf16_tma_bf16: Option<CuFunction>,
+    gemm_bf16_tma_clamped_relu2_bf16: Option<CuFunction>,
+    gemm_fp8_tma: Option<CuFunction>,
+    gemm_fp8_tma_bf16: Option<CuFunction>,
+    gemm_fp8_tma_clamped_relu2_bf16: Option<CuFunction>,
+    gemm_fp8_e4m3_nt_staged: Option<CuFunction>,
+    gemm_f32_tf32_staged: Option<CuFunction>,
+    gemm_f32_tf32_smalln: Option<CuFunction>,
     f32_to_bf16_multi: Option<CuFunction>,
     gemm_f32_rows_few: Option<CuFunction>,
     gemm_f32_rows_few_ldg: Option<CuFunction>,
     gemm_f32_rows_wide: Option<CuFunction>,
     gemv_multi_f32_few: Option<CuFunction>,
+    gemv_multi_f32_few_kw: Option<CuFunction>,
     f32_to_bf16: Option<CuFunction>,
     attn_prefill_staged: Option<CuFunction>,
     attn_prefill_staged_nv: Option<CuFunction>,
@@ -308,6 +348,9 @@ struct KernelTable {
     vit_rope_neox: Option<CuFunction>,
     vit_attn: Option<CuFunction>,
     vit_attn_hd72: Option<CuFunction>,
+    vit_rms: Option<CuFunction>,
+    vit_rope_il: Option<CuFunction>,
+    vit_attn_hd128: Option<CuFunction>,
     had_r_128_f32: Option<CuFunction>,
     exl3_4bpw_gemv_f32: Option<CuFunction>,
     exl3_4bpw_reconstruct_f16: Option<CuFunction>,
@@ -385,6 +428,7 @@ struct KernelTable {
     qwen4_ple_gate_f32: Option<CuFunction>,
     qwen4_ple_conv_add_f32: Option<CuFunction>,
     qwen4_gdn_conv1d_silu_f32: Option<CuFunction>,
+    qwen4_gdn_conv1d_silu_batch_f32: Option<CuFunction>,
     qwen4_gdn_gate_f32: Option<CuFunction>,
     qwen4_gdn_recurrent_f32: Option<CuFunction>,
     qwen4_rmsnorm_gated_f32: Option<CuFunction>,
@@ -396,6 +440,7 @@ struct KernelTable {
     qwen4_qsa_attn_split_f32: Option<CuFunction>,
     qwen4_qsa_attn_reduce_f32: Option<CuFunction>,
     qwen4_qsa_attn_probs_f32: Option<CuFunction>,
+    qwen4_qsa_query_vjp_f32: Option<CuFunction>,
     qwen4_router_softmax_topk8_f32: Option<CuFunction>,
     qwen4_moe_group_rows_256: Option<CuFunction>,
     qwen4_shared_gate_add_f32: Option<CuFunction>,
@@ -405,12 +450,40 @@ struct KernelTable {
     qwen4_gdn_chunk_wy_f32: Option<CuFunction>,
     qwen4_gdn_chunk_recur_f32: Option<CuFunction>,
     qwen4_gdn_conv1d_silu_prefill_f32: Option<CuFunction>,
+    qwen4_gdn_conv1d_silu_prefill_bf16: Option<CuFunction>,
+    qwen4_gdn_conv1d_state_from_bf16: Option<CuFunction>,
     qwen4_hc_down_inj_fp8_f32: Option<CuFunction>,
     qwen4_hc_inject_moe_f32: Option<CuFunction>,
     qwen4_router_topk8_group_256: Option<CuFunction>,
     vec_copy_batch_f32: Option<CuFunction>,
     qwen4_gdn_recurrent_rollback_batch_f32: Option<CuFunction>,
+    gemv_fp8_e4m3_f32_l2s: Option<CuFunction>,
+    gemv_multi_wmma_n8_l2s: Option<CuFunction>,
     gemv_multi_wmma_n8_nw4: Option<CuFunction>,
+    gemv_multi_wmma_n8_nw4_l2s: Option<CuFunction>,
+    gemv_multi_wmma_n8_relu2: Option<CuFunction>,
+    gemv_multi_wmma_n8_nw4_relu2: Option<CuFunction>,
+    gemv_multi_wmma_n16_nw4: Option<CuFunction>,
+    gemv_multi_wmma_n16_nw4_relu2: Option<CuFunction>,
+    gemv_multi_wmma_n16_nw2: Option<CuFunction>,
+    gemv_multi_wmma_n16_nw2_relu2: Option<CuFunction>,
+    gemv_multi_wmma_n16_sk: Option<CuFunction>,
+    gemv_multi_wmma_n16_sk_r16: Option<CuFunction>,
+    gemv_multi_wmma_n16_sk_l2s: Option<CuFunction>,
+    gemv_multi_wmma_n16_sk_l2s_r16: Option<CuFunction>,
+    gemv_multi_wmma_n16_sk_relu2: Option<CuFunction>,
+    gemv_multi_wmma_n16_sk_relu2_r16: Option<CuFunction>,
+    gemv_multi_wmma_n16_sk_relu2_l2s: Option<CuFunction>,
+    gemv_multi_wmma_n16_sk_relu2_l2s_r16: Option<CuFunction>,
+    gemv_multi_wmma_n16_sk_relu2_idx: Option<CuFunction>,
+    gemv_fp8_w2_sparse_r1: Option<CuFunction>,
+    gemv_fp8_w2_sparse_r4: Option<CuFunction>,
+    gemv_fp8_w2_sparse_r8: Option<CuFunction>,
+    gemv_fp8_w2_sparse_r16: Option<CuFunction>,
+    gemv_multi_wmma_n32_nw2: Option<CuFunction>,
+    gemv_multi_wmma_n32_nw2_relu2: Option<CuFunction>,
+    gemv_multi_wmma_n32_nw1: Option<CuFunction>,
+    gemv_multi_wmma_n32_nw1_relu2: Option<CuFunction>,
     gemv_fp8_swiglu_xstream_kw: Option<CuFunction>,
     qwen4_gdn_conv1d_silu_gate_f32: Option<CuFunction>,
     qwen4_lmhead_argmax_f32: Option<CuFunction>,
@@ -434,9 +507,147 @@ struct KernelTable {
     tsuki_moe_vjp_w13t: Option<CuFunction>,
     tsuki_moe_vjp_finish: Option<CuFunction>,
     tsuki_rmsnorm_vjp_f32: Option<CuFunction>,
+    inkling2_query_vjp_f32: Option<CuFunction>,
     tsuki_mix_ptrs_fwd_f32: Option<CuFunction>,
     tsuki_mix_ptrs_vjp_f32: Option<CuFunction>,
     tsuki_axpy_f32: Option<CuFunction>,
+    // NemoChonk (Mistral 5 Nano / Flash)
+    nemochonk_repeat_hc_bf16: Option<CuFunction>,
+    nemochonk_wide_read_rmsnorm_f32: Option<CuFunction>,
+    nemochonk_wide_read_rmsnorm_bf16s: Option<CuFunction>,
+    nemochonk_wide_read_dual_rmsnorm_f32: Option<CuFunction>,
+    nemochonk_wide_read_dual_rmsnorm_bf16s: Option<CuFunction>,
+    nemochonk_wide_write_f32: Option<CuFunction>,
+    nemochonk_wide_write_read_rmsnorm_f32: Option<CuFunction>,
+    nemochonk_wide_write_read_rmsnorm_bf16s: Option<CuFunction>,
+    nemochonk_wide_write_read_dual_rmsnorm_f32: Option<CuFunction>,
+    nemochonk_wide_write_read_dual_rmsnorm_bf16s: Option<CuFunction>,
+    nemochonk_wide_write_read_rmsnorm_quant_bf16s: Option<CuFunction>,
+    nemochonk_wide_write_read_rmsnorm_quant_bf16s_ubf16: Option<CuFunction>,
+    nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s: Option<CuFunction>,
+    nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s_ubf16: Option<CuFunction>,
+    lmhead_q4_pack: Option<CuFunction>,
+    lmhead_q4_init: Option<CuFunction>,
+    lmhead_q4_screen_r1: Option<CuFunction>,
+    lmhead_q4_screen_r4: Option<CuFunction>,
+    lmhead_q4_screen_r8: Option<CuFunction>,
+    lmhead_q4_screen_r16: Option<CuFunction>,
+    lmhead_fp8_rescore_top1: Option<CuFunction>,
+    lmhead_q4_draft_argmax: Option<CuFunction>,
+    lmhead_q4_collect_cands: Option<CuFunction>,
+    lmhead_fp8_rescore_cands: Option<CuFunction>,
+    lmhead_fp8_rescore_overflow_batch: Option<CuFunction>,
+    lmhead_q4_pack_bf16: Option<CuFunction>,
+    lmhead_bf16_rescore_top1: Option<CuFunction>,
+    lmhead_bf16_rescore_cands: Option<CuFunction>,
+    lmhead_bf16_rescore_overflow_batch: Option<CuFunction>,
+    bf16_pico12_hist: Option<CuFunction>,
+    bf16_pico12_row_classify_hist: Option<CuFunction>,
+    bf16_pico12_count_tile_outliers: Option<CuFunction>,
+    bf16_pico12_pack: Option<CuFunction>,
+    gemv_multi_bf16_pico12_wmma_n16_sk: Option<CuFunction>,
+    gemv_multi_bf16_pico12_wmma_n16_sk_r16: Option<CuFunction>,
+    gemv_multi_bf16_pico12_wmma_n16_sk_l2s: Option<CuFunction>,
+    gemv_multi_bf16_pico12_wmma_n16_sk_l2s_r16: Option<CuFunction>,
+    gemv_multi_bf16_pico12_2pal_wmma_n16_sk_l2s: Option<CuFunction>,
+    gemv_multi_bf16_pico12_2pal_wmma_n16_sk_l2s_r16: Option<CuFunction>,
+    nemochonk_clamped_relu2_f32: Option<CuFunction>,
+    nemochonk_gdp_recurrent_f32: Option<CuFunction>,
+    nemochonk_gdp_recurrent_batch_f32: Option<CuFunction>,
+    nemochonk_gdp_prefill_f32: Option<CuFunction>,
+    nemochonk_gdp_chunk_wy_f32: Option<CuFunction>,
+    nemochonk_gdp_chunk_wy_bf16: Option<CuFunction>,
+    nemochonk_gdp_chunk_recur_f32: Option<CuFunction>,
+    nemochonk_gdp_fused_bf16_v8: Option<CuFunction>,
+    nemochonk_gdp_fused_bf16_v16: Option<CuFunction>,
+    nemochonk_gdp_fused_bf16_v32: Option<CuFunction>,
+    nemochonk_gdp_conv_fused_bf16_v32: Option<CuFunction>,
+    nemochonk_gdp_conv_fused_bf16_v32_w16: Option<CuFunction>,
+    nemochonk_gdp_recurrent_rollback_batch_f32: Option<CuFunction>,
+    nemochonk_gdp_recurrent_rollback_batch_multi_f32: Option<CuFunction>,
+    nemochonk_gdp_rmsnorm_gated_f32: Option<CuFunction>,
+    nemochonk_gdp_rmsnorm_gated_fp8: Option<CuFunction>,
+    nemochonk_layernorm_warp_f32: Option<CuFunction>,
+    nemochonk_layernorm_f32: Option<CuFunction>,
+    nemochonk_layernorm_fp8: Option<CuFunction>,
+    nemochonk_dsa_kv_store_f32: Option<CuFunction>,
+    nemochonk_dsa_indexer_score_f32: Option<CuFunction>,
+    nemochonk_dsa_indexer_score_mma_f32: Option<CuFunction>,
+    nemochonk_dsa_indexer_score_mma_fp16_bf16sc: Option<CuFunction>,
+    nemochonk_dsa_indexer_topk_f32: Option<CuFunction>,
+    nemochonk_dsa_indexer_topk_1024_f32: Option<CuFunction>,
+    nemochonk_dsa_kv_store_fp8_f32: Option<CuFunction>,
+    nemochonk_dsa_indexer_score_fp8_u16: Option<CuFunction>,
+    nemochonk_dsa_indexer_score_mma_fp8_bf16sc: Option<CuFunction>,
+    nemochonk_dsa_indexer_topk_1024_u16: Option<CuFunction>,
+    nemochonk_dsa_mqa_attn_wmma_f32: Option<CuFunction>,
+    nemochonk_dsa_mqa_attn_reduce_f32: Option<CuFunction>,
+    nemochonk_gdn_conv1d_silu_verify_batch_f32: Option<CuFunction>,
+    nemochonk_gdp_recurrent_verify_batch_f32: Option<CuFunction>,
+    nemochonk_dsa_kv_store_fp8_verify_batch_f32: Option<CuFunction>,
+    nemochonk_dsa_mqa_attn_wmma_verify_batch_f32: Option<CuFunction>,
+    nemochonk_dsa_mqa_attn_reduce_verify_batch_f32: Option<CuFunction>,
+    nemochonk_dsa_kv_store_bf16_f32: Option<CuFunction>,
+    nemochonk_dsa_kv_store_bf16_verify_batch_f32: Option<CuFunction>,
+    nemochonk_dsa_mqa_attn_wmma_bf16_f32: Option<CuFunction>,
+    nemochonk_dsa_mqa_attn_wmma_bf16_h32_prefill_f32: Option<CuFunction>,
+    nemochonk_dsa_mqa_attn_wmma_bf16_h16_dense_pair_f32: Option<CuFunction>,
+    nemochonk_dsa_mqa_attn_wmma_bf16_h16_sparse_t32_f32: Option<CuFunction>,
+    nemochonk_dsa_mqa_attn_wmma_fp8_h16_dense_pair_f32: Option<CuFunction>,
+    nemochonk_dsa_mqa_attn_wmma_fp8_h16_sparse_t32_f32: Option<CuFunction>,
+    nemochonk_dsa_mqa_attn_wmma_bf16_verify_batch_f32: Option<CuFunction>,
+    nemochonk_gdn_conv1d_silu_tree_f32: Option<CuFunction>,
+    nemochonk_gdn_conv1d_commit_tree_f32: Option<CuFunction>,
+    nemochonk_gdp_recurrent_tree_f32: Option<CuFunction>,
+    nemochonk_gdp_recurrent_tree_commit_batch_f32: Option<CuFunction>,
+    nemochonk_dsa_mqa_attn_wmma_tree_f32: Option<CuFunction>,
+    nemochonk_dsa_mqa_attn_wmma_tree_bf16_f32: Option<CuFunction>,
+    nemochonk_dsa_kv_compact_f32: Option<CuFunction>,
+    nemochonk_dsa_kv_compact_bf16_f32: Option<CuFunction>,
+    top2_row_f32: Option<CuFunction>,
+    nemochonk_router_topk10_f32: Option<CuFunction>,
+    nemochonk_plan_rescue: Option<CuFunction>,
+    nemochonk_stage_rescue: Option<CuFunction>,
+    nemochonk_doorbell_publish_f32: Option<CuFunction>,
+    nemochonk_doorbell_wait_scatter_f32: Option<CuFunction>,
+    nemochonk_moe_group_512: Option<CuFunction>,
+    nemochonk_moe_group_512_p32: Option<CuFunction>,
+    nemochonk_moe_group_512_p64: Option<CuFunction>,
+    nemochonk_moe_group_512_p64_mxf8: Option<CuFunction>,
+    nemochonk_moe_group_512_p128_mxf8: Option<CuFunction>,
+    nemochonk_router_topk10_group_512_f32: Option<CuFunction>,
+    nemochonk_moe_w1_mxfp4_grouped: Option<CuFunction>,
+    nemochonk_moe_w1_mxfp4_grouped_bm: Option<CuFunction>,
+    nemochonk_moe_w1_mxfp4_p32: Option<CuFunction>,
+    nemochonk_moe_w1_mxfp4_p64: Option<CuFunction>,
+    nemochonk_moe_w1_mxfp4_p64_mxf8: Option<CuFunction>,
+    nemochonk_moe_w1_mxfp4_p64_mxf8_mid4: Option<CuFunction>,
+    nemochonk_moe_w1_mxfp4_p128_mxf8: Option<CuFunction>,
+    nemochonk_moe_w1_mxfp4_p128_mxf8_mid4: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_grouped: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_grouped_bm: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_grouped_bm128: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_grouped_bm256: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_prefill: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p32: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p64: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p64_mxf8: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p64_mxf8_bf16tmp: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p128_mxf8: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p128_mxf8_bf16tmp: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p64_mxf4: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p64_mxf4_bf16tmp: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p64_mxf4_n384: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p64_mxf4_n384_bf16tmp: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p128_mxf4: Option<CuFunction>,
+    nemochonk_moe_w2_mxfp4_p128_mxf4_bf16tmp: Option<CuFunction>,
+    nemochonk_moe_reduce_norm_f32: Option<CuFunction>,
+    nemochonk_moe_reduce_norm_bf16tmp_f32: Option<CuFunction>,
+    nemochonk_moe_reduce_norm_f32tmp_fp8: Option<CuFunction>,
+    nemochonk_moe_reduce_norm_bf16tmp_fp8: Option<CuFunction>,
+    nemochonk_mtp_input_norm_cat_f32: Option<CuFunction>,
+    nemochonk_embed_from_dev_id_bf16: Option<CuFunction>,
+    nemochonk_sample_filtered_topp_minp: Option<CuFunction>,
 }
 unsafe impl Send for KernelTable {}
 unsafe impl Sync for KernelTable {}
@@ -509,11 +720,32 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_gemv_multi_bf16_hstream_sk",
     "smalltide_gemm_bf16_staged",
     "smalltide_gemm_fp8_staged",
+    "smalltide_f32_to_fp8_rows",
+    "smalltide_bf16_to_fp8_rows",
+    "smalltide_clamped_relu2_to_fp8_rows",
+    "smalltide_gemm_fp8_e4m3_staged",
+    "smalltide_gemm_fp8_e4m3_staged_bf16",
+    "smalltide_gemm_fp8_e4m3_3s",
+    "smalltide_gemm_fp8_e4m3_3s_bf16",
+    "smalltide_gemm_fp8_e4m3_3s_clamped_relu2_bf16",
+    "smalltide_gemm_bf16_3s",
+    "smalltide_gemm_bf16_3s_bf16",
+    "smalltide_gemm_bf16_3s_clamped_relu2_bf16",
+    "smalltide_gemm_bf16_tma",
+    "smalltide_gemm_bf16_tma_bf16",
+    "smalltide_gemm_bf16_tma_clamped_relu2_bf16",
+    "smalltide_gemm_fp8_tma",
+    "smalltide_gemm_fp8_tma_bf16",
+    "smalltide_gemm_fp8_tma_clamped_relu2_bf16",
+    "smalltide_gemm_fp8_e4m3_nt_staged",
+    "smalltide_gemm_f32_tf32_staged",
+    "smalltide_gemm_f32_tf32_smalln",
     "smalltide_f32_to_bf16_multi",
     "smalltide_gemm_f32_rows_few",
     "smalltide_gemm_f32_rows_few_ldg",
     "smalltide_gemm_f32_rows_wide",
     "smalltide_gemv_multi_f32_few",
+    "smalltide_gemv_multi_f32_few_kw",
     "smalltide_f32_to_bf16",
     "smalltide_attn_prefill_staged",
     "smalltide_attn_prefill_staged_nv",
@@ -601,6 +833,9 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_vit_rope_neox",
     "smalltide_vit_attn",
     "smalltide_vit_attn_hd72",
+    "smalltide_vit_rms",
+    "smalltide_vit_rope_il",
+    "smalltide_vit_attn_hd128",
     "smalltide_had_r_128_f32",
     "smalltide_exl3_4bpw_gemv_f32",
     "smalltide_exl3_4bpw_reconstruct_f16",
@@ -677,6 +912,7 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_qwen4_ple_gate_f32",
     "smalltide_qwen4_ple_conv_add_f32",
     "smalltide_qwen4_gdn_conv1d_silu_f32",
+    "smalltide_qwen4_gdn_conv1d_silu_batch_f32",
     "smalltide_qwen4_gdn_gate_f32",
     "smalltide_qwen4_gdn_recurrent_f32",
     "smalltide_qwen4_rmsnorm_gated_f32",
@@ -688,6 +924,7 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_qwen4_qsa_attn_split_f32",
     "smalltide_qwen4_qsa_attn_reduce_f32",
     "smalltide_qwen4_qsa_attn_probs_f32",
+    "smalltide_qwen4_qsa_query_vjp_f32",
     "smalltide_qwen4_router_softmax_topk8_f32",
     "smalltide_qwen4_moe_group_rows_256",
     "smalltide_qwen4_shared_gate_add_f32",
@@ -697,12 +934,40 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_qwen4_gdn_chunk_wy_f32",
     "smalltide_qwen4_gdn_chunk_recur_f32",
     "smalltide_qwen4_gdn_conv1d_silu_prefill_f32",
+    "smalltide_qwen4_gdn_conv1d_silu_prefill_bf16",
+    "smalltide_qwen4_gdn_conv1d_state_from_bf16",
     "smalltide_qwen4_hc_down_inj_fp8_f32",
     "smalltide_qwen4_hc_inject_moe_f32",
     "smalltide_qwen4_router_topk8_group_256",
     "smalltide_vec_copy_batch_f32",
     "smalltide_qwen4_gdn_recurrent_rollback_batch_f32",
+    "smalltide_gemv_fp8_e4m3_f32_l2s",
+    "smalltide_gemv_multi_wmma_n8_l2s",
     "smalltide_gemv_multi_wmma_n8_nw4",
+    "smalltide_gemv_multi_wmma_n8_nw4_l2s",
+    "smalltide_gemv_multi_wmma_n8_relu2",
+    "smalltide_gemv_multi_wmma_n8_nw4_relu2",
+    "smalltide_gemv_multi_wmma_n16_nw4",
+    "smalltide_gemv_multi_wmma_n16_nw4_relu2",
+    "smalltide_gemv_multi_wmma_n16_nw2",
+    "smalltide_gemv_multi_wmma_n16_nw2_relu2",
+    "smalltide_gemv_multi_wmma_n16_sk",
+    "smalltide_gemv_multi_wmma_n16_sk_r16",
+    "smalltide_gemv_multi_wmma_n16_sk_l2s",
+    "smalltide_gemv_multi_wmma_n16_sk_l2s_r16",
+    "smalltide_gemv_multi_wmma_n16_sk_relu2",
+    "smalltide_gemv_multi_wmma_n16_sk_relu2_r16",
+    "smalltide_gemv_multi_wmma_n16_sk_relu2_l2s",
+    "smalltide_gemv_multi_wmma_n16_sk_relu2_l2s_r16",
+    "smalltide_gemv_multi_wmma_n16_sk_relu2_idx",
+    "smalltide_gemv_fp8_w2_sparse_r1",
+    "smalltide_gemv_fp8_w2_sparse_r4",
+    "smalltide_gemv_fp8_w2_sparse_r8",
+    "smalltide_gemv_fp8_w2_sparse_r16",
+    "smalltide_gemv_multi_wmma_n32_nw2",
+    "smalltide_gemv_multi_wmma_n32_nw2_relu2",
+    "smalltide_gemv_multi_wmma_n32_nw1",
+    "smalltide_gemv_multi_wmma_n32_nw1_relu2",
     "smalltide_gemv_fp8_swiglu_xstream_kw",
     "smalltide_qwen4_gdn_conv1d_silu_gate_f32",
     "smalltide_qwen4_lmhead_argmax_f32",
@@ -726,9 +991,145 @@ pub const EXPECTED_KERNEL_NAMES: &[&str] = &[
     "smalltide_tsuki_moe_vjp_w13t",
     "smalltide_tsuki_moe_vjp_finish",
     "smalltide_tsuki_rmsnorm_vjp_f32",
+    "smalltide_inkling2_query_vjp_f32",
     "smalltide_tsuki_mix_ptrs_fwd_f32",
     "smalltide_tsuki_mix_ptrs_vjp_f32",
     "smalltide_tsuki_axpy_f32",
+    "smalltide_nemochonk_repeat_hc_bf16",
+    "smalltide_nemochonk_wide_read_rmsnorm_f32",
+    "smalltide_nemochonk_wide_read_rmsnorm_bf16s",
+    "smalltide_nemochonk_wide_read_dual_rmsnorm_f32",
+    "smalltide_nemochonk_wide_read_dual_rmsnorm_bf16s",
+    "smalltide_nemochonk_wide_write_f32",
+    "smalltide_nemochonk_wide_write_read_rmsnorm_f32",
+    "smalltide_nemochonk_wide_write_read_rmsnorm_bf16s",
+    "smalltide_nemochonk_wide_write_read_dual_rmsnorm_f32",
+    "smalltide_nemochonk_wide_write_read_dual_rmsnorm_bf16s",
+    "smalltide_nemochonk_wide_write_read_rmsnorm_quant_bf16s",
+    "smalltide_nemochonk_wide_write_read_rmsnorm_quant_bf16s_ubf16",
+    "smalltide_nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s",
+    "smalltide_nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s_ubf16",
+    "smalltide_lmhead_q4_pack",
+    "smalltide_lmhead_q4_init",
+    "smalltide_lmhead_q4_screen_r1",
+    "smalltide_lmhead_q4_screen_r4",
+    "smalltide_lmhead_q4_screen_r8",
+    "smalltide_lmhead_q4_screen_r16",
+    "smalltide_lmhead_fp8_rescore_top1",
+    "smalltide_lmhead_q4_draft_argmax",
+    "smalltide_lmhead_q4_collect_cands",
+    "smalltide_lmhead_fp8_rescore_cands",
+    "smalltide_lmhead_fp8_rescore_overflow_batch",
+    "smalltide_lmhead_q4_pack_bf16",
+    "smalltide_lmhead_bf16_rescore_top1",
+    "smalltide_lmhead_bf16_rescore_cands",
+    "smalltide_lmhead_bf16_rescore_overflow_batch",
+    "smalltide_bf16_pico12_hist",
+    "smalltide_bf16_pico12_row_classify_hist",
+    "smalltide_bf16_pico12_count_tile_outliers",
+    "smalltide_bf16_pico12_pack",
+    "smalltide_gemv_multi_bf16_pico12_wmma_n16_sk",
+    "smalltide_gemv_multi_bf16_pico12_wmma_n16_sk_r16",
+    "smalltide_gemv_multi_bf16_pico12_wmma_n16_sk_l2s",
+    "smalltide_gemv_multi_bf16_pico12_wmma_n16_sk_l2s_r16",
+    "smalltide_gemv_multi_bf16_pico12_2pal_wmma_n16_sk_l2s",
+    "smalltide_gemv_multi_bf16_pico12_2pal_wmma_n16_sk_l2s_r16",
+    "smalltide_nemochonk_clamped_relu2_f32",
+    "smalltide_nemochonk_gdp_recurrent_f32",
+    "smalltide_nemochonk_gdp_recurrent_batch_f32",
+    "smalltide_nemochonk_gdp_prefill_f32",
+    "smalltide_nemochonk_gdp_chunk_wy_f32",
+    "smalltide_nemochonk_gdp_chunk_wy_bf16",
+    "smalltide_nemochonk_gdp_chunk_recur_f32",
+    "smalltide_nemochonk_gdp_fused_bf16_v8",
+    "smalltide_nemochonk_gdp_fused_bf16_v16",
+    "smalltide_nemochonk_gdp_fused_bf16_v32",
+    "smalltide_nemochonk_gdp_conv_fused_bf16_v32",
+    "smalltide_nemochonk_gdp_conv_fused_bf16_v32_w16",
+    "smalltide_nemochonk_gdp_recurrent_rollback_batch_f32",
+    "smalltide_nemochonk_gdp_recurrent_rollback_batch_multi_f32",
+    "smalltide_nemochonk_gdp_rmsnorm_gated_f32",
+    "smalltide_nemochonk_gdp_rmsnorm_gated_fp8",
+    "smalltide_nemochonk_layernorm_warp_f32",
+    "smalltide_nemochonk_layernorm_f32",
+    "smalltide_nemochonk_layernorm_fp8",
+    "smalltide_nemochonk_dsa_kv_store_f32",
+    "smalltide_nemochonk_dsa_indexer_score_f32",
+    "smalltide_nemochonk_dsa_indexer_score_mma_f32",
+    "smalltide_nemochonk_dsa_indexer_score_mma_fp16_bf16sc",
+    "smalltide_nemochonk_dsa_indexer_topk_1024_f32",
+    "smalltide_nemochonk_dsa_kv_store_fp8_f32",
+    "smalltide_nemochonk_dsa_indexer_score_fp8_u16",
+    "smalltide_nemochonk_dsa_indexer_score_mma_fp8_bf16sc",
+    "smalltide_nemochonk_dsa_indexer_topk_1024_u16",
+    "smalltide_nemochonk_dsa_mqa_attn_wmma_f32",
+    "smalltide_nemochonk_dsa_mqa_attn_reduce_f32",
+    "smalltide_nemochonk_gdn_conv1d_silu_verify_batch_f32",
+    "smalltide_nemochonk_gdp_recurrent_verify_batch_f32",
+    "smalltide_nemochonk_dsa_kv_store_fp8_verify_batch_f32",
+    "smalltide_nemochonk_dsa_mqa_attn_wmma_verify_batch_f32",
+    "smalltide_nemochonk_dsa_mqa_attn_reduce_verify_batch_f32",
+    "smalltide_nemochonk_dsa_kv_store_bf16_f32",
+    "smalltide_nemochonk_dsa_kv_store_bf16_verify_batch_f32",
+    "smalltide_nemochonk_dsa_mqa_attn_wmma_bf16_f32",
+    "smalltide_nemochonk_dsa_mqa_attn_wmma_bf16_h32_prefill_f32",
+    "smalltide_nemochonk_dsa_mqa_attn_wmma_bf16_h16_dense_pair_f32",
+    "smalltide_nemochonk_dsa_mqa_attn_wmma_bf16_h16_sparse_t32_f32",
+    "smalltide_nemochonk_dsa_mqa_attn_wmma_fp8_h16_dense_pair_f32",
+    "smalltide_nemochonk_dsa_mqa_attn_wmma_fp8_h16_sparse_t32_f32",
+    "smalltide_nemochonk_dsa_mqa_attn_wmma_bf16_verify_batch_f32",
+    "smalltide_nemochonk_gdn_conv1d_silu_tree_f32",
+    "smalltide_nemochonk_gdn_conv1d_commit_tree_f32",
+    "smalltide_nemochonk_gdp_recurrent_tree_f32",
+    "smalltide_nemochonk_gdp_recurrent_tree_commit_batch_f32",
+    "smalltide_nemochonk_dsa_mqa_attn_wmma_tree_f32",
+    "smalltide_nemochonk_dsa_mqa_attn_wmma_tree_bf16_f32",
+    "smalltide_nemochonk_dsa_kv_compact_f32",
+    "smalltide_nemochonk_dsa_kv_compact_bf16_f32",
+    "smalltide_top2_row_f32",
+    "smalltide_nemochonk_router_topk10_f32",
+    "smalltide_nemochonk_plan_rescue",
+    "smalltide_nemochonk_stage_rescue",
+    "smalltide_nemochonk_doorbell_publish_f32",
+    "smalltide_nemochonk_doorbell_wait_scatter_f32",
+    "smalltide_nemochonk_moe_group_512",
+    "smalltide_nemochonk_moe_group_512_p32",
+    "smalltide_nemochonk_moe_group_512_p64",
+    "smalltide_nemochonk_moe_group_512_p64_mxf8",
+    "smalltide_nemochonk_moe_group_512_p128_mxf8",
+    "smalltide_nemochonk_router_topk10_group_512_f32",
+    "smalltide_nemochonk_moe_w1_mxfp4_grouped",
+    "smalltide_nemochonk_moe_w1_mxfp4_grouped_bm",
+    "smalltide_nemochonk_moe_w1_mxfp4_p32",
+    "smalltide_nemochonk_moe_w1_mxfp4_p64",
+    "smalltide_nemochonk_moe_w1_mxfp4_p64_mxf8",
+    "smalltide_nemochonk_moe_w1_mxfp4_p64_mxf8_mid4",
+    "smalltide_nemochonk_moe_w1_mxfp4_p128_mxf8",
+    "smalltide_nemochonk_moe_w1_mxfp4_p128_mxf8_mid4",
+    "smalltide_nemochonk_moe_w2_mxfp4_grouped",
+    "smalltide_nemochonk_moe_w2_mxfp4_grouped_bm",
+    "smalltide_nemochonk_moe_w2_mxfp4_grouped_bm128",
+    "smalltide_nemochonk_moe_w2_mxfp4_grouped_bm256",
+    "smalltide_nemochonk_moe_w2_mxfp4_prefill",
+    "smalltide_nemochonk_moe_w2_mxfp4_p32",
+    "smalltide_nemochonk_moe_w2_mxfp4_p64",
+    "smalltide_nemochonk_moe_w2_mxfp4_p64_mxf8",
+    "smalltide_nemochonk_moe_w2_mxfp4_p64_mxf8_bf16tmp",
+    "smalltide_nemochonk_moe_w2_mxfp4_p128_mxf8",
+    "smalltide_nemochonk_moe_w2_mxfp4_p128_mxf8_bf16tmp",
+    "smalltide_nemochonk_moe_w2_mxfp4_p64_mxf4",
+    "smalltide_nemochonk_moe_w2_mxfp4_p64_mxf4_bf16tmp",
+    "smalltide_nemochonk_moe_w2_mxfp4_p64_mxf4_n384",
+    "smalltide_nemochonk_moe_w2_mxfp4_p64_mxf4_n384_bf16tmp",
+    "smalltide_nemochonk_moe_w2_mxfp4_p128_mxf4",
+    "smalltide_nemochonk_moe_w2_mxfp4_p128_mxf4_bf16tmp",
+    "smalltide_nemochonk_moe_reduce_norm_f32",
+    "smalltide_nemochonk_moe_reduce_norm_bf16tmp_f32",
+    "smalltide_nemochonk_moe_reduce_norm_f32tmp_fp8",
+    "smalltide_nemochonk_moe_reduce_norm_bf16tmp_fp8",
+    "smalltide_nemochonk_mtp_input_norm_cat_f32",
+    "smalltide_nemochonk_embed_from_dev_id_bf16",
+    "smalltide_nemochonk_sample_filtered_topp_minp",
 ];
 
 struct SegTimer {
@@ -774,6 +1175,7 @@ pub struct CudaBackend {
     graphs: Mutex<HashMap<u64, GraphEntry>>,
     vmm_handles: Mutex<HashMap<u64, (CuMemGenericAllocationHandle, usize)>>,
     gemm_x16: Mutex<Option<DeviceBuf>>,
+    tma_map_cache: Mutex<HashMap<(u64, u32, u32, bool), CuTensorMap>>,
     gdn_wy_scratch: Mutex<Option<DeviceBuf>>,
     /// Persistent scratch buffers `(o_part, lse_part)` for Split-K WMMA MLA sparse attention (`seq_len <= 8`).
     mla_splitk: Mutex<Option<(DeviceBuf, DeviceBuf)>>,
@@ -850,6 +1252,10 @@ thread_local! {
     static DETACH_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+const DAG_FORK: u8 = 1;
+const DAG_BRANCH: u8 = 2;
+const DAG_JOIN: u8 = 4;
+
 struct DeferredLaunch {
     func: CuFunction,
     grid: (u32, u32, u32),
@@ -862,6 +1268,8 @@ struct DeferredLaunch {
     /// A node nothing waits for (a prefetch): the next kernel depends on the one before it.
     /// It exists only in a replayed graph; an eager run skips it.
     detached: bool,
+    /// Fork-join DAG edge hints applied before adding this node to an AutoGraph.
+    dag_pre: u8,
 }
 
 #[derive(Default)]
@@ -871,6 +1279,7 @@ struct PendingRun {
     arg_meta: Vec<(u32, u32)>,
     blob: Vec<u64>,
     hash: u64,
+    next_dag_pre: u8,
 }
 
 impl PendingRun {
@@ -879,6 +1288,7 @@ impl PendingRun {
         self.arg_meta.clear();
         self.blob.clear();
         self.hash = 0xcbf2_9ce4_8422_2325;
+        self.next_dag_pre = 0;
     }
 }
 
@@ -930,12 +1340,13 @@ fn gemm_staged_tile(m: usize, n: usize, sms: usize, rn_max: usize) -> (u32, u32)
     const N_MAX: usize = 256;
     let mut best = (f64::INFINITY, 128.min(rn_max.saturating_sub(N_MAX)).max(4), N_MAX);
     let cb_min = n.div_ceil(N_MAX).max(1);
+    let max_waves = (m.div_ceil(R_MAX) * cb_min).div_ceil(sms.max(1)).max(64) + 8;
     for cb in cb_min..=sms.max(cb_min).min(n.div_ceil(32).max(cb_min)) {
         let nb = n.div_ceil(cb).div_ceil(32) * 32;
         if nb > N_MAX {
             continue;
         }
-        for waves in 1..=64usize {
+        for waves in 1..=max_waves {
             let rb = sms * waves / cb;
             if rb == 0 {
                 continue;
@@ -1058,7 +1469,17 @@ impl CudaBackend {
         let mut ctx: CuContext = std::ptr::null_mut();
         check_cu(unsafe { (rt.cu_ctx_create)(&mut ctx, 0, device) }, "cuCtxCreate")?;
 
-        let (_cubin_arch, cubin_bytes) = select_cubin_for_arch(&summary.arch_name);
+        let (_cubin_arch, embedded) = select_cubin_for_arch(&summary.arch_name);
+        // Dev/test hook: load the kernel image from a file instead (a cubin, or PTX that the driver
+        // JIT-compiles). E.g. `nvcc -ptx -arch=compute_86` PTX runs the RTX 3090 (`__CUDA_ARCH__ = 860`)
+        // fallback paths on a newer card.
+        let override_image = std::env::var("SMALLTIDE_CUDA_MODULE_FILE").ok().map(|p| {
+            let mut b = std::fs::read(&p).unwrap_or_else(|e| panic!("SMALLTIDE_CUDA_MODULE_FILE {p}: {e}"));
+            b.push(0); // PTX must be NUL-terminated (harmless for a cubin)
+            eprintln!("[cuda] kernels from SMALLTIDE_CUDA_MODULE_FILE={p} ({} bytes)", b.len() - 1);
+            b
+        });
+        let cubin_bytes: &[u8] = override_image.as_deref().unwrap_or(embedded);
         let module = if !cubin_bytes.is_empty() {
             let mut m: CuModule = std::ptr::null_mut();
             check_cu(
@@ -1140,11 +1561,32 @@ impl CudaBackend {
             gemv_multi_bf16_hstream_sk: load_fn("smalltide_gemv_multi_bf16_hstream_sk"),
             gemm_bf16_staged: load_fn("smalltide_gemm_bf16_staged"),
             gemm_fp8_staged: load_fn("smalltide_gemm_fp8_staged"),
+            f32_to_fp8_rows: load_fn("smalltide_f32_to_fp8_rows"),
+            bf16_to_fp8_rows: load_fn("smalltide_bf16_to_fp8_rows"),
+            clamped_relu2_to_fp8_rows: load_fn("smalltide_clamped_relu2_to_fp8_rows"),
+            gemm_fp8_e4m3_staged: load_fn("smalltide_gemm_fp8_e4m3_staged"),
+            gemm_fp8_e4m3_staged_bf16: load_fn("smalltide_gemm_fp8_e4m3_staged_bf16"),
+            gemm_fp8_e4m3_3s: load_fn("smalltide_gemm_fp8_e4m3_3s"),
+            gemm_fp8_e4m3_3s_bf16: load_fn("smalltide_gemm_fp8_e4m3_3s_bf16"),
+            gemm_fp8_e4m3_3s_clamped_relu2_bf16: load_fn("smalltide_gemm_fp8_e4m3_3s_clamped_relu2_bf16"),
+            gemm_bf16_3s: load_fn("smalltide_gemm_bf16_3s"),
+            gemm_bf16_3s_bf16: load_fn("smalltide_gemm_bf16_3s_bf16"),
+            gemm_bf16_3s_clamped_relu2_bf16: load_fn("smalltide_gemm_bf16_3s_clamped_relu2_bf16"),
+            gemm_bf16_tma: load_fn("smalltide_gemm_bf16_tma"),
+            gemm_bf16_tma_bf16: load_fn("smalltide_gemm_bf16_tma_bf16"),
+            gemm_bf16_tma_clamped_relu2_bf16: load_fn("smalltide_gemm_bf16_tma_clamped_relu2_bf16"),
+            gemm_fp8_tma: load_fn("smalltide_gemm_fp8_tma"),
+            gemm_fp8_tma_bf16: load_fn("smalltide_gemm_fp8_tma_bf16"),
+            gemm_fp8_tma_clamped_relu2_bf16: load_fn("smalltide_gemm_fp8_tma_clamped_relu2_bf16"),
+            gemm_fp8_e4m3_nt_staged: load_fn("smalltide_gemm_fp8_e4m3_nt_staged"),
+            gemm_f32_tf32_staged: load_fn("smalltide_gemm_f32_tf32_staged"),
+            gemm_f32_tf32_smalln: load_fn("smalltide_gemm_f32_tf32_smalln"),
             f32_to_bf16_multi: load_fn("smalltide_f32_to_bf16_multi"),
             gemm_f32_rows_few: load_fn("smalltide_gemm_f32_rows_few"),
             gemm_f32_rows_few_ldg: load_fn("smalltide_gemm_f32_rows_few_ldg"),
             gemm_f32_rows_wide: load_fn("smalltide_gemm_f32_rows_wide"),
             gemv_multi_f32_few: load_fn("smalltide_gemv_multi_f32_few"),
+            gemv_multi_f32_few_kw: load_fn("smalltide_gemv_multi_f32_few_kw"),
             f32_to_bf16: load_fn("smalltide_f32_to_bf16"),
             attn_prefill_staged: load_fn("smalltide_attn_prefill_staged"),
             attn_prefill_staged_nv: load_fn("smalltide_attn_prefill_staged_nv"),
@@ -1232,6 +1674,9 @@ impl CudaBackend {
             vit_rope_neox: load_fn("smalltide_vit_rope_neox"),
             vit_attn: load_fn("smalltide_vit_attn"),
             vit_attn_hd72: load_fn("smalltide_vit_attn_hd72"),
+            vit_rms: load_fn("smalltide_vit_rms"),
+            vit_rope_il: load_fn("smalltide_vit_rope_il"),
+            vit_attn_hd128: load_fn("smalltide_vit_attn_hd128"),
             had_r_128_f32: load_fn("smalltide_had_r_128_f32"),
             exl3_4bpw_gemv_f32: load_fn("smalltide_exl3_4bpw_gemv_f32"),
             exl3_4bpw_reconstruct_f16: load_fn("smalltide_exl3_4bpw_reconstruct_f16"),
@@ -1308,6 +1753,7 @@ impl CudaBackend {
             qwen4_ple_gate_f32: load_fn("smalltide_qwen4_ple_gate_f32"),
             qwen4_ple_conv_add_f32: load_fn("smalltide_qwen4_ple_conv_add_f32"),
             qwen4_gdn_conv1d_silu_f32: load_fn("smalltide_qwen4_gdn_conv1d_silu_f32"),
+            qwen4_gdn_conv1d_silu_batch_f32: load_fn("smalltide_qwen4_gdn_conv1d_silu_batch_f32"),
             qwen4_gdn_gate_f32: load_fn("smalltide_qwen4_gdn_gate_f32"),
             qwen4_gdn_recurrent_f32: load_fn("smalltide_qwen4_gdn_recurrent_f32"),
             qwen4_rmsnorm_gated_f32: load_fn("smalltide_qwen4_rmsnorm_gated_f32"),
@@ -1319,6 +1765,7 @@ impl CudaBackend {
             qwen4_qsa_attn_split_f32: load_fn("smalltide_qwen4_qsa_attn_split_f32"),
             qwen4_qsa_attn_reduce_f32: load_fn("smalltide_qwen4_qsa_attn_reduce_f32"),
             qwen4_qsa_attn_probs_f32: load_fn("smalltide_qwen4_qsa_attn_probs_f32"),
+            qwen4_qsa_query_vjp_f32: load_fn("smalltide_qwen4_qsa_query_vjp_f32"),
             qwen4_router_softmax_topk8_f32: load_fn("smalltide_qwen4_router_softmax_topk8_f32"),
             qwen4_moe_group_rows_256: load_fn("smalltide_qwen4_moe_group_rows_256"),
             qwen4_shared_gate_add_f32: load_fn("smalltide_qwen4_shared_gate_add_f32"),
@@ -1328,12 +1775,40 @@ impl CudaBackend {
             qwen4_gdn_chunk_wy_f32: load_fn("smalltide_qwen4_gdn_chunk_wy_f32"),
             qwen4_gdn_chunk_recur_f32: load_fn("smalltide_qwen4_gdn_chunk_recur_f32"),
             qwen4_gdn_conv1d_silu_prefill_f32: load_fn("smalltide_qwen4_gdn_conv1d_silu_prefill_f32"),
+            qwen4_gdn_conv1d_silu_prefill_bf16: load_fn("smalltide_qwen4_gdn_conv1d_silu_prefill_bf16"),
+            qwen4_gdn_conv1d_state_from_bf16: load_fn("smalltide_qwen4_gdn_conv1d_state_from_bf16"),
             qwen4_hc_down_inj_fp8_f32: load_fn("smalltide_qwen4_hc_down_inj_fp8_f32"),
             qwen4_hc_inject_moe_f32: load_fn("smalltide_qwen4_hc_inject_moe_f32"),
             qwen4_router_topk8_group_256: load_fn("smalltide_qwen4_router_topk8_group_256"),
             vec_copy_batch_f32: load_fn("smalltide_vec_copy_batch_f32"),
             qwen4_gdn_recurrent_rollback_batch_f32: load_fn("smalltide_qwen4_gdn_recurrent_rollback_batch_f32"),
+            gemv_fp8_e4m3_f32_l2s: load_fn("smalltide_gemv_fp8_e4m3_f32_l2s"),
+            gemv_multi_wmma_n8_l2s: load_fn("smalltide_gemv_multi_wmma_n8_l2s"),
             gemv_multi_wmma_n8_nw4: load_fn("smalltide_gemv_multi_wmma_n8_nw4"),
+            gemv_multi_wmma_n8_nw4_l2s: load_fn("smalltide_gemv_multi_wmma_n8_nw4_l2s"),
+            gemv_multi_wmma_n8_relu2: load_fn("smalltide_gemv_multi_wmma_n8_relu2"),
+            gemv_multi_wmma_n8_nw4_relu2: load_fn("smalltide_gemv_multi_wmma_n8_nw4_relu2"),
+            gemv_multi_wmma_n16_nw4: load_fn("smalltide_gemv_multi_wmma_n16_nw4"),
+            gemv_multi_wmma_n16_nw4_relu2: load_fn("smalltide_gemv_multi_wmma_n16_nw4_relu2"),
+            gemv_multi_wmma_n16_nw2: load_fn("smalltide_gemv_multi_wmma_n16_nw2"),
+            gemv_multi_wmma_n16_nw2_relu2: load_fn("smalltide_gemv_multi_wmma_n16_nw2_relu2"),
+            gemv_multi_wmma_n16_sk: load_fn("smalltide_gemv_multi_wmma_n16_sk"),
+            gemv_multi_wmma_n16_sk_r16: load_fn("smalltide_gemv_multi_wmma_n16_sk_r16"),
+            gemv_multi_wmma_n16_sk_l2s: load_fn("smalltide_gemv_multi_wmma_n16_sk_l2s"),
+            gemv_multi_wmma_n16_sk_l2s_r16: load_fn("smalltide_gemv_multi_wmma_n16_sk_l2s_r16"),
+            gemv_multi_wmma_n16_sk_relu2: load_fn("smalltide_gemv_multi_wmma_n16_sk_relu2"),
+            gemv_multi_wmma_n16_sk_relu2_r16: load_fn("smalltide_gemv_multi_wmma_n16_sk_relu2_r16"),
+            gemv_multi_wmma_n16_sk_relu2_l2s: load_fn("smalltide_gemv_multi_wmma_n16_sk_relu2_l2s"),
+            gemv_multi_wmma_n16_sk_relu2_l2s_r16: load_fn("smalltide_gemv_multi_wmma_n16_sk_relu2_l2s_r16"),
+            gemv_multi_wmma_n16_sk_relu2_idx: load_fn("smalltide_gemv_multi_wmma_n16_sk_relu2_idx"),
+            gemv_fp8_w2_sparse_r1: load_fn("smalltide_gemv_fp8_w2_sparse_r1"),
+            gemv_fp8_w2_sparse_r4: load_fn("smalltide_gemv_fp8_w2_sparse_r4"),
+            gemv_fp8_w2_sparse_r8: load_fn("smalltide_gemv_fp8_w2_sparse_r8"),
+            gemv_fp8_w2_sparse_r16: load_fn("smalltide_gemv_fp8_w2_sparse_r16"),
+            gemv_multi_wmma_n32_nw2: load_fn("smalltide_gemv_multi_wmma_n32_nw2"),
+            gemv_multi_wmma_n32_nw2_relu2: load_fn("smalltide_gemv_multi_wmma_n32_nw2_relu2"),
+            gemv_multi_wmma_n32_nw1: load_fn("smalltide_gemv_multi_wmma_n32_nw1"),
+            gemv_multi_wmma_n32_nw1_relu2: load_fn("smalltide_gemv_multi_wmma_n32_nw1_relu2"),
             gemv_fp8_swiglu_xstream_kw: load_fn("smalltide_gemv_fp8_swiglu_xstream_kw"),
             qwen4_gdn_conv1d_silu_gate_f32: load_fn("smalltide_qwen4_gdn_conv1d_silu_gate_f32"),
             qwen4_lmhead_argmax_f32: load_fn("smalltide_qwen4_lmhead_argmax_f32"),
@@ -1357,9 +1832,146 @@ impl CudaBackend {
             tsuki_moe_vjp_w13t: load_fn("smalltide_tsuki_moe_vjp_w13t"),
             tsuki_moe_vjp_finish: load_fn("smalltide_tsuki_moe_vjp_finish"),
             tsuki_rmsnorm_vjp_f32: load_fn("smalltide_tsuki_rmsnorm_vjp_f32"),
+            inkling2_query_vjp_f32: load_fn("smalltide_inkling2_query_vjp_f32"),
             tsuki_mix_ptrs_fwd_f32: load_fn("smalltide_tsuki_mix_ptrs_fwd_f32"),
             tsuki_mix_ptrs_vjp_f32: load_fn("smalltide_tsuki_mix_ptrs_vjp_f32"),
             tsuki_axpy_f32: load_fn("smalltide_tsuki_axpy_f32"),
+            nemochonk_repeat_hc_bf16: load_fn("smalltide_nemochonk_repeat_hc_bf16"),
+            nemochonk_wide_read_rmsnorm_f32: load_fn("smalltide_nemochonk_wide_read_rmsnorm_f32"),
+            nemochonk_wide_read_rmsnorm_bf16s: load_fn("smalltide_nemochonk_wide_read_rmsnorm_bf16s"),
+            nemochonk_wide_read_dual_rmsnorm_f32: load_fn("smalltide_nemochonk_wide_read_dual_rmsnorm_f32"),
+            nemochonk_wide_read_dual_rmsnorm_bf16s: load_fn("smalltide_nemochonk_wide_read_dual_rmsnorm_bf16s"),
+            nemochonk_wide_write_f32: load_fn("smalltide_nemochonk_wide_write_f32"),
+            nemochonk_wide_write_read_rmsnorm_f32: load_fn("smalltide_nemochonk_wide_write_read_rmsnorm_f32"),
+            nemochonk_wide_write_read_rmsnorm_bf16s: load_fn("smalltide_nemochonk_wide_write_read_rmsnorm_bf16s"),
+            nemochonk_wide_write_read_dual_rmsnorm_f32: load_fn("smalltide_nemochonk_wide_write_read_dual_rmsnorm_f32"),
+            nemochonk_wide_write_read_dual_rmsnorm_bf16s: load_fn("smalltide_nemochonk_wide_write_read_dual_rmsnorm_bf16s"),
+            nemochonk_wide_write_read_rmsnorm_quant_bf16s: load_fn("smalltide_nemochonk_wide_write_read_rmsnorm_quant_bf16s"),
+            nemochonk_wide_write_read_rmsnorm_quant_bf16s_ubf16: load_fn("smalltide_nemochonk_wide_write_read_rmsnorm_quant_bf16s_ubf16"),
+            nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s: load_fn("smalltide_nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s"),
+            nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s_ubf16: load_fn("smalltide_nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s_ubf16"),
+            lmhead_q4_pack: load_fn("smalltide_lmhead_q4_pack"),
+            lmhead_q4_init: load_fn("smalltide_lmhead_q4_init"),
+            lmhead_q4_screen_r1: load_fn("smalltide_lmhead_q4_screen_r1"),
+            lmhead_q4_screen_r4: load_fn("smalltide_lmhead_q4_screen_r4"),
+            lmhead_q4_screen_r8: load_fn("smalltide_lmhead_q4_screen_r8"),
+            lmhead_q4_screen_r16: load_fn("smalltide_lmhead_q4_screen_r16"),
+            lmhead_fp8_rescore_top1: load_fn("smalltide_lmhead_fp8_rescore_top1"),
+            lmhead_q4_draft_argmax: load_fn("smalltide_lmhead_q4_draft_argmax"),
+            lmhead_q4_collect_cands: load_fn("smalltide_lmhead_q4_collect_cands"),
+            lmhead_fp8_rescore_cands: load_fn("smalltide_lmhead_fp8_rescore_cands"),
+            lmhead_fp8_rescore_overflow_batch: load_fn("smalltide_lmhead_fp8_rescore_overflow_batch"),
+            lmhead_q4_pack_bf16: load_fn("smalltide_lmhead_q4_pack_bf16"),
+            lmhead_bf16_rescore_top1: load_fn("smalltide_lmhead_bf16_rescore_top1"),
+            lmhead_bf16_rescore_cands: load_fn("smalltide_lmhead_bf16_rescore_cands"),
+            lmhead_bf16_rescore_overflow_batch: load_fn("smalltide_lmhead_bf16_rescore_overflow_batch"),
+            bf16_pico12_hist: load_fn("smalltide_bf16_pico12_hist"),
+            bf16_pico12_row_classify_hist: load_fn("smalltide_bf16_pico12_row_classify_hist"),
+            bf16_pico12_count_tile_outliers: load_fn("smalltide_bf16_pico12_count_tile_outliers"),
+            bf16_pico12_pack: load_fn("smalltide_bf16_pico12_pack"),
+            gemv_multi_bf16_pico12_wmma_n16_sk: load_fn("smalltide_gemv_multi_bf16_pico12_wmma_n16_sk"),
+            gemv_multi_bf16_pico12_wmma_n16_sk_r16: load_fn("smalltide_gemv_multi_bf16_pico12_wmma_n16_sk_r16"),
+            gemv_multi_bf16_pico12_wmma_n16_sk_l2s: load_fn("smalltide_gemv_multi_bf16_pico12_wmma_n16_sk_l2s"),
+            gemv_multi_bf16_pico12_wmma_n16_sk_l2s_r16: load_fn("smalltide_gemv_multi_bf16_pico12_wmma_n16_sk_l2s_r16"),
+            gemv_multi_bf16_pico12_2pal_wmma_n16_sk_l2s: load_fn("smalltide_gemv_multi_bf16_pico12_2pal_wmma_n16_sk_l2s"),
+            gemv_multi_bf16_pico12_2pal_wmma_n16_sk_l2s_r16: load_fn("smalltide_gemv_multi_bf16_pico12_2pal_wmma_n16_sk_l2s_r16"),
+            nemochonk_clamped_relu2_f32: load_fn("smalltide_nemochonk_clamped_relu2_f32"),
+            nemochonk_gdp_recurrent_f32: load_fn("smalltide_nemochonk_gdp_recurrent_f32"),
+            nemochonk_gdp_recurrent_batch_f32: load_fn("smalltide_nemochonk_gdp_recurrent_batch_f32"),
+            nemochonk_gdp_prefill_f32: load_fn("smalltide_nemochonk_gdp_prefill_f32"),
+            nemochonk_gdp_chunk_wy_f32: load_fn("smalltide_nemochonk_gdp_chunk_wy_f32"),
+            nemochonk_gdp_chunk_wy_bf16: load_fn("smalltide_nemochonk_gdp_chunk_wy_bf16"),
+            nemochonk_gdp_chunk_recur_f32: load_fn("smalltide_nemochonk_gdp_chunk_recur_f32"),
+            nemochonk_gdp_fused_bf16_v8: load_fn("smalltide_nemochonk_gdp_fused_bf16_v8"),
+            nemochonk_gdp_fused_bf16_v16: load_fn("smalltide_nemochonk_gdp_fused_bf16_v16"),
+            nemochonk_gdp_fused_bf16_v32: load_fn("smalltide_nemochonk_gdp_fused_bf16_v32"),
+            nemochonk_gdp_conv_fused_bf16_v32: load_fn("smalltide_nemochonk_gdp_conv_fused_bf16_v32"),
+            nemochonk_gdp_conv_fused_bf16_v32_w16: load_fn("smalltide_nemochonk_gdp_conv_fused_bf16_v32_w16"),
+            nemochonk_gdp_recurrent_rollback_batch_f32: load_fn("smalltide_nemochonk_gdp_recurrent_rollback_batch_f32"),
+            nemochonk_gdp_recurrent_rollback_batch_multi_f32: load_fn("smalltide_nemochonk_gdp_recurrent_rollback_batch_multi_f32"),
+            nemochonk_gdp_rmsnorm_gated_f32: load_fn("smalltide_nemochonk_gdp_rmsnorm_gated_f32"),
+            nemochonk_gdp_rmsnorm_gated_fp8: load_fn("smalltide_nemochonk_gdp_rmsnorm_gated_fp8"),
+            nemochonk_layernorm_warp_f32: load_fn("smalltide_nemochonk_layernorm_warp_f32"),
+            nemochonk_layernorm_f32: load_fn("smalltide_nemochonk_layernorm_f32"),
+            nemochonk_layernorm_fp8: load_fn("smalltide_nemochonk_layernorm_fp8"),
+            nemochonk_dsa_kv_store_f32: load_fn("smalltide_nemochonk_dsa_kv_store_f32"),
+            nemochonk_dsa_indexer_score_f32: load_fn("smalltide_nemochonk_dsa_indexer_score_f32"),
+            nemochonk_dsa_indexer_score_mma_f32: load_fn("smalltide_nemochonk_dsa_indexer_score_mma_f32"),
+            nemochonk_dsa_indexer_score_mma_fp16_bf16sc: load_fn("smalltide_nemochonk_dsa_indexer_score_mma_fp16_bf16sc"),
+            nemochonk_dsa_indexer_topk_f32: load_fn("smalltide_nemochonk_dsa_indexer_topk_f32"),
+            nemochonk_dsa_indexer_topk_1024_f32: load_fn("smalltide_nemochonk_dsa_indexer_topk_1024_f32"),
+            nemochonk_dsa_kv_store_fp8_f32: load_fn("smalltide_nemochonk_dsa_kv_store_fp8_f32"),
+            nemochonk_dsa_indexer_score_fp8_u16: load_fn("smalltide_nemochonk_dsa_indexer_score_fp8_u16"),
+            nemochonk_dsa_indexer_score_mma_fp8_bf16sc: load_fn("smalltide_nemochonk_dsa_indexer_score_mma_fp8_bf16sc"),
+            nemochonk_dsa_indexer_topk_1024_u16: load_fn("smalltide_nemochonk_dsa_indexer_topk_1024_u16"),
+            nemochonk_dsa_mqa_attn_wmma_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_wmma_f32"),
+            nemochonk_dsa_mqa_attn_reduce_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_reduce_f32"),
+            nemochonk_gdn_conv1d_silu_verify_batch_f32: load_fn("smalltide_nemochonk_gdn_conv1d_silu_verify_batch_f32"),
+            nemochonk_gdp_recurrent_verify_batch_f32: load_fn("smalltide_nemochonk_gdp_recurrent_verify_batch_f32"),
+            nemochonk_dsa_kv_store_fp8_verify_batch_f32: load_fn("smalltide_nemochonk_dsa_kv_store_fp8_verify_batch_f32"),
+            nemochonk_dsa_mqa_attn_wmma_verify_batch_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_wmma_verify_batch_f32"),
+            nemochonk_dsa_mqa_attn_reduce_verify_batch_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_reduce_verify_batch_f32"),
+            nemochonk_dsa_kv_store_bf16_f32: load_fn("smalltide_nemochonk_dsa_kv_store_bf16_f32"),
+            nemochonk_dsa_kv_store_bf16_verify_batch_f32: load_fn("smalltide_nemochonk_dsa_kv_store_bf16_verify_batch_f32"),
+            nemochonk_dsa_mqa_attn_wmma_bf16_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_wmma_bf16_f32"),
+            nemochonk_dsa_mqa_attn_wmma_bf16_h32_prefill_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_wmma_bf16_h32_prefill_f32"),
+            nemochonk_dsa_mqa_attn_wmma_bf16_h16_dense_pair_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_wmma_bf16_h16_dense_pair_f32"),
+            nemochonk_dsa_mqa_attn_wmma_bf16_h16_sparse_t32_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_wmma_bf16_h16_sparse_t32_f32"),
+            nemochonk_dsa_mqa_attn_wmma_fp8_h16_dense_pair_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_wmma_fp8_h16_dense_pair_f32"),
+            nemochonk_dsa_mqa_attn_wmma_fp8_h16_sparse_t32_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_wmma_fp8_h16_sparse_t32_f32"),
+            nemochonk_dsa_mqa_attn_wmma_bf16_verify_batch_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_wmma_bf16_verify_batch_f32"),
+            nemochonk_gdn_conv1d_silu_tree_f32: load_fn("smalltide_nemochonk_gdn_conv1d_silu_tree_f32"),
+            nemochonk_gdn_conv1d_commit_tree_f32: load_fn("smalltide_nemochonk_gdn_conv1d_commit_tree_f32"),
+            nemochonk_gdp_recurrent_tree_f32: load_fn("smalltide_nemochonk_gdp_recurrent_tree_f32"),
+            nemochonk_gdp_recurrent_tree_commit_batch_f32: load_fn("smalltide_nemochonk_gdp_recurrent_tree_commit_batch_f32"),
+            nemochonk_dsa_mqa_attn_wmma_tree_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_wmma_tree_f32"),
+            nemochonk_dsa_mqa_attn_wmma_tree_bf16_f32: load_fn("smalltide_nemochonk_dsa_mqa_attn_wmma_tree_bf16_f32"),
+            nemochonk_dsa_kv_compact_f32: load_fn("smalltide_nemochonk_dsa_kv_compact_f32"),
+            nemochonk_dsa_kv_compact_bf16_f32: load_fn("smalltide_nemochonk_dsa_kv_compact_bf16_f32"),
+            top2_row_f32: load_fn("smalltide_top2_row_f32"),
+            nemochonk_router_topk10_f32: load_fn("smalltide_nemochonk_router_topk10_f32"),
+            nemochonk_plan_rescue: load_fn("smalltide_nemochonk_plan_rescue"),
+            nemochonk_stage_rescue: load_fn("smalltide_nemochonk_stage_rescue"),
+            nemochonk_doorbell_publish_f32: load_fn("smalltide_nemochonk_doorbell_publish_f32"),
+            nemochonk_doorbell_wait_scatter_f32: load_fn("smalltide_nemochonk_doorbell_wait_scatter_f32"),
+            nemochonk_moe_group_512: load_fn("smalltide_nemochonk_moe_group_512"),
+            nemochonk_moe_group_512_p32: load_fn("smalltide_nemochonk_moe_group_512_p32"),
+            nemochonk_moe_group_512_p64: load_fn("smalltide_nemochonk_moe_group_512_p64"),
+            nemochonk_moe_group_512_p64_mxf8: load_fn("smalltide_nemochonk_moe_group_512_p64_mxf8"),
+            nemochonk_moe_group_512_p128_mxf8: load_fn("smalltide_nemochonk_moe_group_512_p128_mxf8"),
+            nemochonk_router_topk10_group_512_f32: load_fn("smalltide_nemochonk_router_topk10_group_512_f32"),
+            nemochonk_moe_w1_mxfp4_grouped: load_fn("smalltide_nemochonk_moe_w1_mxfp4_grouped"),
+            nemochonk_moe_w1_mxfp4_grouped_bm: load_fn("smalltide_nemochonk_moe_w1_mxfp4_grouped_bm"),
+            nemochonk_moe_w1_mxfp4_p32: load_fn("smalltide_nemochonk_moe_w1_mxfp4_p32"),
+            nemochonk_moe_w1_mxfp4_p64: load_fn("smalltide_nemochonk_moe_w1_mxfp4_p64"),
+            nemochonk_moe_w1_mxfp4_p64_mxf8: load_fn("smalltide_nemochonk_moe_w1_mxfp4_p64_mxf8"),
+            nemochonk_moe_w1_mxfp4_p64_mxf8_mid4: load_fn("smalltide_nemochonk_moe_w1_mxfp4_p64_mxf8_mid4"),
+            nemochonk_moe_w1_mxfp4_p128_mxf8: load_fn("smalltide_nemochonk_moe_w1_mxfp4_p128_mxf8"),
+            nemochonk_moe_w1_mxfp4_p128_mxf8_mid4: load_fn("smalltide_nemochonk_moe_w1_mxfp4_p128_mxf8_mid4"),
+            nemochonk_moe_w2_mxfp4_grouped: load_fn("smalltide_nemochonk_moe_w2_mxfp4_grouped"),
+            nemochonk_moe_w2_mxfp4_grouped_bm: load_fn("smalltide_nemochonk_moe_w2_mxfp4_grouped_bm"),
+            nemochonk_moe_w2_mxfp4_grouped_bm128: load_fn("smalltide_nemochonk_moe_w2_mxfp4_grouped_bm128"),
+            nemochonk_moe_w2_mxfp4_grouped_bm256: load_fn("smalltide_nemochonk_moe_w2_mxfp4_grouped_bm256"),
+            nemochonk_moe_w2_mxfp4_prefill: load_fn("smalltide_nemochonk_moe_w2_mxfp4_prefill"),
+            nemochonk_moe_w2_mxfp4_p32: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p32"),
+            nemochonk_moe_w2_mxfp4_p64: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p64"),
+            nemochonk_moe_w2_mxfp4_p64_mxf8: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p64_mxf8"),
+            nemochonk_moe_w2_mxfp4_p64_mxf8_bf16tmp: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p64_mxf8_bf16tmp"),
+            nemochonk_moe_w2_mxfp4_p128_mxf8: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p128_mxf8"),
+            nemochonk_moe_w2_mxfp4_p128_mxf8_bf16tmp: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p128_mxf8_bf16tmp"),
+            nemochonk_moe_w2_mxfp4_p64_mxf4: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p64_mxf4"),
+            nemochonk_moe_w2_mxfp4_p64_mxf4_bf16tmp: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p64_mxf4_bf16tmp"),
+            nemochonk_moe_w2_mxfp4_p64_mxf4_n384: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p64_mxf4_n384"),
+            nemochonk_moe_w2_mxfp4_p64_mxf4_n384_bf16tmp: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p64_mxf4_n384_bf16tmp"),
+            nemochonk_moe_w2_mxfp4_p128_mxf4: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p128_mxf4"),
+            nemochonk_moe_w2_mxfp4_p128_mxf4_bf16tmp: load_fn("smalltide_nemochonk_moe_w2_mxfp4_p128_mxf4_bf16tmp"),
+            nemochonk_moe_reduce_norm_f32: load_fn("smalltide_nemochonk_moe_reduce_norm_f32"),
+            nemochonk_moe_reduce_norm_bf16tmp_f32: load_fn("smalltide_nemochonk_moe_reduce_norm_bf16tmp_f32"),
+            nemochonk_moe_reduce_norm_f32tmp_fp8: load_fn("smalltide_nemochonk_moe_reduce_norm_f32tmp_fp8"),
+            nemochonk_moe_reduce_norm_bf16tmp_fp8: load_fn("smalltide_nemochonk_moe_reduce_norm_bf16tmp_fp8"),
+            nemochonk_mtp_input_norm_cat_f32: load_fn("smalltide_nemochonk_mtp_input_norm_cat_f32"),
+            nemochonk_embed_from_dev_id_bf16: load_fn("smalltide_nemochonk_embed_from_dev_id_bf16"),
+            nemochonk_sample_filtered_topp_minp: load_fn("smalltide_nemochonk_sample_filtered_topp_minp"),
         };
 
         // The streaming GEMV sizes its shared memory to the rows it serves (up to 96 KB; the
@@ -1374,13 +1986,43 @@ impl CudaBackend {
         }
         // The staged GEMMs take all the shared memory a block can have (tiles are sized to it).
         let staged_shared = (summary.max_shared_optin.max(0) as usize).min(GEMM_STAGED_SHARED_MAX);
-        for k in [&mut kernels.gemm_bf16_staged, &mut kernels.gemm_fp8_staged] {
+        for k in [&mut kernels.gemm_bf16_staged, &mut kernels.gemm_fp8_staged, &mut kernels.gemm_fp8_e4m3_staged, &mut kernels.gemm_fp8_e4m3_staged_bf16, &mut kernels.gemm_fp8_e4m3_nt_staged] {
             let ok = match (*k, rt.cu_func_set_attribute) {
                 (Some(f), Some(set)) if staged_shared >= 64 * 1024 => (unsafe { set(f, 8, staged_shared as i32) }) == 0,
                 _ => false,
             };
             if !ok {
                 *k = None;
+            }
+        }
+        // `gemm_fp8_e4m3_3s` / `_bf16` / `_clamped_relu2_bf16` use exactly 48 KiB dynamic shared memory per CTA (2 CTAs/SM in 99 KiB).
+        for k in [
+            &mut kernels.gemm_fp8_e4m3_3s,
+            &mut kernels.gemm_fp8_e4m3_3s_bf16,
+            &mut kernels.gemm_fp8_e4m3_3s_clamped_relu2_bf16,
+            &mut kernels.gemm_bf16_3s,
+            &mut kernels.gemm_bf16_3s_bf16,
+            &mut kernels.gemm_bf16_3s_clamped_relu2_bf16,
+        ] {
+            if let (Some(f), Some(set)) = (*k, rt.cu_func_set_attribute) {
+                if (unsafe { set(f, 8, 48 * 1024) }) != 0 {
+                    *k = None;
+                }
+            }
+        }
+        // Wave 13B warp-specialized TMA GEMMs use 49,200 B dynamic SMEM (3 stages + 48 B mbarriers; 2 CTAs/SM in 99 KiB).
+        for k in [
+            &mut kernels.gemm_bf16_tma,
+            &mut kernels.gemm_bf16_tma_bf16,
+            &mut kernels.gemm_bf16_tma_clamped_relu2_bf16,
+            &mut kernels.gemm_fp8_tma,
+            &mut kernels.gemm_fp8_tma_bf16,
+            &mut kernels.gemm_fp8_tma_clamped_relu2_bf16,
+        ] {
+            if let (Some(f), Some(set)) = (*k, rt.cu_func_set_attribute) {
+                if (unsafe { set(f, 8, 49_200) }) != 0 {
+                    *k = None;
+                }
             }
         }
         // Avoid setting `MAX_DYNAMIC_SHARED_SIZE_BYTES = 96 KB` on kernels that only use <= 48 KB
@@ -1418,6 +2060,7 @@ impl CudaBackend {
                 *k = None;
             }
         }
+        #[cfg_attr(not(windows), allow(unused_variables))]
         let total_vram_bytes = summary.total_vram_bytes;
         // Opt-in (`SMALLTIDE_MOE_NATIVE=1`): native sm_120a FP4xFP4 MoE quantizes prefill
         // activations to 4-bit E2M1, whereas the official Inkling-2 reference and ROCm/HIP keep
@@ -1453,6 +2096,7 @@ impl CudaBackend {
             graphs: Mutex::new(HashMap::new()),
             vmm_handles: Mutex::new(HashMap::new()),
             gemm_x16: Mutex::new(None),
+            tma_map_cache: Mutex::new(HashMap::new()),
             gdn_wy_scratch: Mutex::new(None),
             mla_splitk: Mutex::new(None),
             rel16: Mutex::new(HashMap::new()),
@@ -1496,6 +2140,32 @@ impl CudaBackend {
         self.launch_epoch.load(Ordering::Relaxed)
     }
 
+    /// True when this CUDA device shares unified system memory with the host CPU (e.g. NVIDIA GB10 / DGX Spark).
+    #[allow(dead_code)]
+    fn is_unified_memory(&self) -> bool {
+        self.summary.is_integrated
+            || self.summary.arch_name == "sm_121"
+            || self.summary.name.to_ascii_lowercase().contains("gb10")
+    }
+
+    /// On Linux unified-memory GPUs (e.g. GB10 / DGX Spark), `cuMemGetInfo` only counts `MemFree`
+    /// and excludes reclaimable Linux page cache (`buff/cache`), which can drop below 17 GiB right
+    /// after reading checkpoint files even with 80+ GiB reclaimable — causing `EXPERT_VRAM_MB=0`
+    /// with multi-lane KV allocations (`LANES=8`) to fall out of 100%-resident mode.
+    /// Incorporate `/proc/meminfo`'s `MemAvailable` so auto-sizing reflects actual reclaimable memory.
+    fn effective_free_vram(&self, cu_free: usize, total: usize) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            if self.is_unified_memory() {
+                if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
+                    return adjust_unified_free_vram(cu_free, total, parse_proc_meminfo_available(&txt), true);
+                }
+            }
+        }
+        let _ = total;
+        cu_free
+    }
+
     pub fn resident_vram_info(&self) -> Option<(u64, u64)> {
         #[cfg(windows)]
         if let Some(a) = self.wddm.as_ref() {
@@ -1517,7 +2187,8 @@ impl CudaBackend {
         self.bind();
         let (mut free, mut total) = (0usize, 0usize);
         if unsafe { (self.rt.cu_mem_get_info)(&mut free, &mut total) } == 0 {
-            Some((total.saturating_sub(free) as u64, total as u64))
+            let eff_free = self.effective_free_vram(free, total);
+            Some((total.saturating_sub(eff_free) as u64, total as u64))
         } else {
             None
         }
@@ -1547,8 +2218,10 @@ impl CudaBackend {
         self.bind();
         let mut g = self.seg_timer.lock().unwrap();
         if on && g.is_none() {
-            let mut events = Vec::with_capacity(4096);
-            for _ in 0..4096 {
+            // Sized for long profiling runs (Qwen4 segprof emits ~320 marks/token);
+            // see the HIP backend for why the flush-on-full sync must be rare.
+            let mut events = Vec::with_capacity(65536);
+            for _ in 0..65536 {
                 let mut e: CuEvent = std::ptr::null_mut();
                 check_cu(unsafe { (self.rt.cu_event_create)(&mut e, 0) }, "cuEventCreate(seg)")?;
                 events.push(e);
@@ -1564,6 +2237,39 @@ impl CudaBackend {
             }
         }
         Ok(())
+    }
+
+    /// Books only the already-completed prefix of segments without synchronizing
+    /// the stream (HIP parity; see the HIP backend's rationale).
+    fn flush_segments_partial(&self, t: &mut SegTimer) {
+        let n = t.marks.len();
+        if n < 2 {
+            return;
+        }
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let code = unsafe { (self.rt.cu_event_query)(t.events[mid]) };
+            if code == 0 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let done = lo;
+        if done < 2 {
+            return;
+        }
+        for i in 0..done - 1 {
+            let mut ms = 0.0f32;
+            unsafe { let _ = (self.rt.cu_event_elapsed_time)(&mut ms, t.events[i], t.events[i + 1]); }
+            let e = t.totals.entry(t.marks[i]).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += ms as f64;
+        }
+        let rem_start = done - 1;
+        t.events.rotate_left(rem_start);
+        t.marks.drain(..rem_start);
     }
 
     fn flush_segments(&self, t: &mut SegTimer) {
@@ -1837,8 +2543,12 @@ impl CudaBackend {
                     run.arg_meta.push((off as u32, bytes as u32));
                     mix(bytes as u64);
                 }
+                let dag_pre = std::mem::take(&mut run.next_dag_pre);
+                if dag_pre != 0 {
+                    mix(0xda60_0000u64 | dag_pre as u64);
+                }
                 run.hash = h;
-                run.items.push(DeferredLaunch { func: f, grid, block: block_x, shared: shared_bytes, name, arg0, n_args: args.len() as u32, detached });
+                run.items.push(DeferredLaunch { func: f, grid, block: block_x, shared: shared_bytes, name, arg0, n_args: args.len() as u32, detached, dag_pre });
                 // Dev: `SMALLTIDE_DUP=name,name` launches those kernels twice (for kernels whose
                 // outputs do not feed their own inputs the results are the same and the step's
                 // extra time is the kernel's cost).
@@ -1846,7 +2556,7 @@ impl CudaBackend {
                 let dup = DUP.get_or_init(|| env_cached("SMALLTIDE_DUP").map(|v| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default());
                 if !dup.is_empty() && dup.iter().any(|x| x == name) {
                     run.hash = run.hash.wrapping_mul(31).wrapping_add(7);
-                    run.items.push(DeferredLaunch { func: f, grid, block: block_x, shared: shared_bytes, name, arg0, n_args: args.len() as u32, detached });
+                    run.items.push(DeferredLaunch { func: f, grid, block: block_x, shared: shared_bytes, name, arg0, n_args: args.len() as u32, detached, dag_pre: 0 });
                 }
             }
             ok
@@ -1991,6 +2701,396 @@ impl CudaBackend {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn launch_nemochonk_gdp_fused_bf16(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        qkv_conv_bf16: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        decay_lower_bound: f32,
+        rows: usize,
+        vtile: usize,
+        stream: Stream,
+    ) -> Result<bool> {
+        let (func, grid_x, block, name) = match vtile {
+            32 => (
+                self.kernels.nemochonk_gdp_fused_bf16_v32,
+                2u32,
+                256u32,
+                "nemochonk_gdp_fused_bf16_v32",
+            ),
+            16 => (
+                self.kernels.nemochonk_gdp_fused_bf16_v16,
+                4u32,
+                128u32,
+                "nemochonk_gdp_fused_bf16_v16",
+            ),
+            _ => (
+                self.kernels.nemochonk_gdp_fused_bf16_v8,
+                8u32,
+                128u32,
+                "nemochonk_gdp_fused_bf16_v8",
+            ),
+        };
+        if func.is_none() {
+            return Ok(false);
+        }
+        if rows == 0 {
+            return Ok(true);
+        }
+        let (mut po, mut pso, mut psi, mut pqkv, mut par, mut pbr, mut pal, mut pdb) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(state_out)?,
+            self.dev_ptr(state_in)?,
+            self.dev_ptr(qkv_conv_bf16)?,
+            self.dev_ptr(a_raw)?,
+            self.dev_ptr(b_raw)?,
+            self.dev_ptr(a_log)?,
+            self.dev_ptr(dt_bias)?,
+        );
+        let mut dlb = decay_lower_bound;
+        let mut r = rows as u32;
+        let mut args = [
+            arg(&mut po),
+            arg(&mut pso),
+            arg(&mut psi),
+            arg(&mut pqkv),
+            arg(&mut par),
+            arg(&mut pbr),
+            arg(&mut pal),
+            arg(&mut pdb),
+            arg(&mut dlb),
+            arg(&mut r),
+        ];
+        self.launch(func, (grid_x, 24, 1), block, &mut args, stream, name)?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_nemochonk_gdp_conv_fused_bf16_variant(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        conv_state_out: DeviceBuf,
+        conv_state_in: DeviceBuf,
+        qkv_bf16: DeviceBuf,
+        conv_weight: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        decay_lower_bound: f32,
+        rows: usize,
+        variant: u32,
+        stream: Stream,
+    ) -> Result<bool> {
+        let (func, gx, block, kname) = match variant {
+            3216 => (
+                self.kernels.nemochonk_gdp_conv_fused_bf16_v32_w16,
+                2u32,
+                512u32,
+                "nemochonk_gdp_conv_fused_bf16_v32_w16",
+            ),
+            _ => (
+                self.kernels.nemochonk_gdp_conv_fused_bf16_v32,
+                2u32,
+                256u32,
+                "nemochonk_gdp_conv_fused_bf16_v32",
+            ),
+        };
+        if func.is_none() {
+            return Ok(false);
+        }
+        if rows == 0 {
+            return Ok(true);
+        }
+        let (mut po, mut pso, mut psi, mut pco, mut pci, mut pqkv, mut pcw, mut par, mut pbr, mut pal, mut pdb) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(state_out)?,
+            self.dev_ptr(state_in)?,
+            self.dev_ptr(conv_state_out)?,
+            self.dev_ptr(conv_state_in)?,
+            self.dev_ptr(qkv_bf16)?,
+            self.dev_ptr(conv_weight)?,
+            self.dev_ptr(a_raw)?,
+            self.dev_ptr(b_raw)?,
+            self.dev_ptr(a_log)?,
+            self.dev_ptr(dt_bias)?,
+        );
+        let inplace_conv = pco == pci;
+        if inplace_conv {
+            if rows < 3 || self.kernels.qwen4_gdn_conv1d_state_from_bf16.is_none() {
+                return Ok(false);
+            }
+            pco = 0;
+        }
+        let mut dlb = decay_lower_bound;
+        let mut r = rows as u32;
+        let mut args = [
+            arg(&mut po),
+            arg(&mut pso),
+            arg(&mut psi),
+            arg(&mut pco),
+            arg(&mut pci),
+            arg(&mut pqkv),
+            arg(&mut pcw),
+            arg(&mut par),
+            arg(&mut pbr),
+            arg(&mut pal),
+            arg(&mut pdb),
+            arg(&mut dlb),
+            arg(&mut r),
+        ];
+        self.launch(
+            func,
+            (gx, 24, 1),
+            block,
+            &mut args,
+            stream,
+            kname,
+        )?;
+        if inplace_conv {
+            let mut dim = 16_896u32;
+            let mut sargs = [arg(&mut pci), arg(&mut pqkv), arg(&mut dim), arg(&mut r)];
+            self.launch(
+                self.kernels.qwen4_gdn_conv1d_state_from_bf16,
+                (dim.div_ceil(256), 1, 1),
+                256,
+                &mut sargs,
+                stream,
+                "qwen4_gdn_conv1d_state_from_bf16",
+            )?;
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_nemochonk_gdp_conv_fused_bf16(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        conv_state_out: DeviceBuf,
+        conv_state_in: DeviceBuf,
+        qkv_bf16: DeviceBuf,
+        conv_weight: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        decay_lower_bound: f32,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<bool> {
+        let variant = match env_cached("SMALLTIDE_NC_GDP_CONV_W16").map(str::trim) {
+            Some("1") => 3216u32,
+            Some("0") => 32u32,
+            _ => if self.summary.sm_count <= 64 { 3216u32 } else { 32u32 },
+        };
+        self.launch_nemochonk_gdp_conv_fused_bf16_variant(
+            out, state_out, state_in, conv_state_out, conv_state_in, qkv_bf16,
+            conv_weight, a_raw, b_raw, a_log, dt_bias, decay_lower_bound, rows, variant, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_prefill_wy_impl(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        qkv_conv: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        wy_scratch: DeviceBuf,
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        rows: usize,
+        qkv_bf16: bool,
+        stream: Stream,
+    ) -> Result<bool> {
+        let default_fused = self.summary.sm_count <= 64;
+        let use_fused = qkv_bf16
+            && num_heads == 24
+            && num_householder == 3
+            && env_cached("SMALLTIDE_NC_GDP_SCALAR").is_none()
+            && env_cached("SMALLTIDE_NC_GDP_FUSED").map_or(default_fused, |v| v.trim() != "0");
+        if use_fused {
+            let vtile = env_cached("SMALLTIDE_NC_GDP_FUSED_VTILE")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&v| matches!(v, 8 | 16 | 32))
+                .unwrap_or(32);
+            if self.launch_nemochonk_gdp_fused_bf16(
+                out,
+                state_out,
+                state_in,
+                qkv_conv,
+                a_raw,
+                b_raw,
+                a_log,
+                dt_bias,
+                decay_lower_bound,
+                rows,
+                vtile,
+                stream,
+            )? {
+                return Ok(true);
+            }
+        }
+        self.nemochonk_gdp_prefill_wy_unfused_impl(
+            out,
+            state_out,
+            state_in,
+            qkv_conv,
+            a_raw,
+            b_raw,
+            a_log,
+            dt_bias,
+            wy_scratch,
+            num_heads,
+            num_householder,
+            decay_lower_bound,
+            rows,
+            qkv_bf16,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_prefill_wy_unfused_impl(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        qkv_conv: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        wy_scratch: DeviceBuf,
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        rows: usize,
+        qkv_bf16: bool,
+        stream: Stream,
+    ) -> Result<bool> {
+        // L2-aware sub-chunk default: 256 rows (~15.6 MiB) for 24 MB L2 GPUs (e.g. GB10, 48 SMs),
+        // 1024 rows (~62.3 MiB) for 128 MB L2 GPUs (e.g. RTX PRO 6000).
+        let default_sub = if self.summary.sm_count <= 64 { 256 } else { 1024 };
+        let sub_cap = env_cached("SMALLTIDE_NC_GDP_WY_SUB")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(default_sub)
+            .clamp(64, 2048);
+        let first_take = rows.min(sub_cap);
+        let calc_need = |n: usize| {
+            let w_b = (n * 3 * 24 * 128 * 2).next_multiple_of(256);
+            let k_b = (n * 3 * 24 * 128 * 2).next_multiple_of(256);
+            let u_b = (n * 3 * 24 * 64 * 4).next_multiple_of(256);
+            let q_b = (n * 24 * 128 * 2).next_multiple_of(256);
+            let qk_b = (n * 24 * 48 * 2).next_multiple_of(256);
+            let gc_b = (n * 24 * 4).next_multiple_of(256);
+            (w_b, k_b, u_b, q_b, qk_b, w_b + k_b + u_b + q_b + qk_b + gc_b)
+        };
+        let (_, _, _, _, _, total_need) = calc_need(first_take);
+        let wy_fn = if qkv_bf16 {
+            self.kernels.nemochonk_gdp_chunk_wy_bf16
+        } else {
+            self.kernels.nemochonk_gdp_chunk_wy_f32
+        };
+        if rows < 64
+            || num_heads != 24
+            || num_householder != 3
+            || wy_scratch.size_bytes < total_need
+            || wy_fn.is_none()
+            || self.kernels.nemochonk_gdp_chunk_recur_f32.is_none()
+            || env_cached("SMALLTIDE_NC_GDP_SCALAR").is_some()
+        {
+            if qkv_bf16 {
+                return Ok(false);
+            }
+            self.nemochonk_gdp_recurrent(
+                out, state_out, state_in, qkv_conv, a_raw, b_raw, a_log, dt_bias,
+                num_heads, num_householder, decay_lower_bound, rows, stream,
+            )?;
+            return Ok(true);
+        }
+        let base = self.dev_ptr(wy_scratch)?;
+        let (po_base, mut pso, psi_init, pqkv_base, par_base, pbr_base, mut pal, mut pdb) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(state_out)?,
+            self.dev_ptr(state_in)?,
+            self.dev_ptr(qkv_conv)?,
+            self.dev_ptr(a_raw)?,
+            self.dev_ptr(b_raw)?,
+            self.dev_ptr(a_log)?,
+            self.dev_ptr(dt_bias)?,
+        );
+        if qkv_bf16 && pqkv_base == base {
+            return Ok(false);
+        }
+        let qkv_row_bytes = (24 * 128 * 4 + 24 * 3 * 64) * if qkv_bf16 { 2 } else { 4 };
+        let out_row_bytes = 24 * 64 * 4;
+        let a_row_bytes = 24 * 4;
+        let b_row_bytes = 24 * 3 * 4;
+        let wy_name = if qkv_bf16 {
+            "nemochonk_gdp_chunk_wy_bf16"
+        } else {
+            "nemochonk_gdp_chunk_wy_f32"
+        };
+        let mut dlb = decay_lower_bound;
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let take = (rows - r0).min(sub_cap);
+            let (w_bytes, k_bytes, u_bytes, q_bytes, qk_bytes, _) = calc_need(take);
+            let mut pw16 = base;
+            let mut pk16 = pw16 + w_bytes as u64;
+            let mut pu32 = pk16 + k_bytes as u64;
+            let mut pq16 = pu32 + u_bytes as u64;
+            let mut pqk16 = pq16 + q_bytes as u64;
+            let mut pgc = pqk16 + qk_bytes as u64;
+
+            let mut po = po_base + (r0 * out_row_bytes) as u64;
+            let mut psi = if r0 == 0 { psi_init } else { pso };
+            let mut pqkv = pqkv_base + (r0 * qkv_row_bytes) as u64;
+            let mut par = par_base + (r0 * a_row_bytes) as u64;
+            let mut pbr = pbr_base + (r0 * b_row_bytes) as u64;
+            let mut r = take as u32;
+            let n_chunks = take.div_ceil(16) as u32;
+            let mut wy_args = [
+                arg(&mut pw16), arg(&mut pk16), arg(&mut pu32), arg(&mut pq16), arg(&mut pqk16), arg(&mut pgc),
+                arg(&mut pqkv), arg(&mut par), arg(&mut pbr), arg(&mut pal), arg(&mut pdb),
+                arg(&mut dlb), arg(&mut r),
+            ];
+            self.launch(wy_fn, (24, n_chunks, 1), 128, &mut wy_args, stream, wy_name)?;
+
+            let mut rec_args = [
+                arg(&mut po), arg(&mut pso), arg(&mut psi),
+                arg(&mut pw16), arg(&mut pk16), arg(&mut pu32), arg(&mut pq16), arg(&mut pqk16), arg(&mut pgc),
+                arg(&mut r),
+            ];
+            self.launch(
+                self.kernels.nemochonk_gdp_chunk_recur_f32,
+                (8, 24, 1),
+                128,
+                &mut rec_args,
+                stream,
+                "nemochonk_gdp_chunk_recur_f32",
+            )?;
+            r0 += take;
+        }
+        Ok(true)
+    }
+
     fn gemv_multi_impl(&self, segs: &[GemvSegment], rows: Option<u32>, stream: Stream) -> Result<()> {
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -2066,7 +3166,7 @@ impl CudaBackend {
                             !sg.is_bf16 && sg.row_scales.is_some() && sg.n_rows % 16 == 0 && sg.k_cols % 32 == 0
                         });
                     let can_fp8_n8 = r >= 2
-                        && r <= 8
+                        && r <= 16
                         && !no_wmma
                         && self.kernels.gemv_multi_wmma_n8.is_some()
                         && env_cached("SMALLTIDE_WMMA_N8").map_or(true, |v| v.trim() != "0")
@@ -2175,9 +3275,29 @@ impl CudaBackend {
                             self.launch_shared(self.kernels.gemv_multi_bf16_hstream, (blocks, 1, 1), warps * 32, 2 * r * 512, &mut hargs, stream, "gemv_multi_bf16_hstream")?;
                         }
                     } else if can_f32_few {
-                        let warps = 1u32;
-                        let blocks: u32 = chunk.iter().map(|sg| (sg.n_rows as u32).div_ceil(warps)).sum();
-                        self.launch(self.kernels.gemv_multi_f32_few, (blocks, 1, 1), warps * 32, &mut args, stream, "gemv_multi_f32_few")?;
+                        let min_k = chunk.iter().map(|sg| sg.k_cols as u32).min().unwrap_or(0);
+                        let kw_cfg = env_cached("SMALLTIDE_F32_FEW_KW")
+                            .and_then(|v| v.trim().parse::<u32>().ok());
+                        let use_kw = self.kernels.gemv_multi_f32_few_kw.is_some()
+                            && kw_cfg != Some(0)
+                            && a.total_rows <= 1024
+                            && min_k >= 512;
+                        if use_kw {
+                            let want = kw_cfg.unwrap_or_else(|| if a.total_rows <= 128 { 8 } else { 4 });
+                            let kw = want.clamp(2, 8).min((min_k / 128).max(1));
+                            self.launch(
+                                self.kernels.gemv_multi_f32_few_kw,
+                                (a.total_rows, 1, 1),
+                                kw * 32,
+                                &mut args,
+                                stream,
+                                "gemv_multi_f32_few_kw",
+                            )?;
+                        } else {
+                            let warps = 1u32;
+                            let blocks: u32 = chunk.iter().map(|sg| (sg.n_rows as u32).div_ceil(warps)).sum();
+                            self.launch(self.kernels.gemv_multi_f32_few, (blocks, 1, 1), warps * 32, &mut args, stream, "gemv_multi_f32_few")?;
+                        }
                     } else if can_xstream {
                         let target = 2 * self.summary.sm_count.max(1) as u32;
                         let mut warps = 16u32;
@@ -2263,21 +3383,148 @@ impl CudaBackend {
                         self.launch(self.kernels.gemv_multi_bf16_stream, (a.total_rows.div_ceil(16), 1, 1), 128, &mut args, stream, "gemv_multi_bf16_stream")?;
                     } else if can_fp8_n8 {
                         let n_tiles8 = a.total_rows.div_ceil(8);
+                        let n_tiles16 = a.total_rows.div_ceil(16);
                         let min_k = chunk.iter().map(|sg| sg.k_cols as u32).min().unwrap_or(64);
-                        let target = 2 * self.summary.sm_count.max(1) as u32;
-                        if n_tiles8 >= 16 * target
+                        let sm = self.summary.sm_count.max(1) as u32;
+                        let target = 2 * sm;
+                        let all_n16 = chunk.iter().all(|sg| sg.n_rows % 16 == 0);
+                        let all_n32 = chunk.iter().all(|sg| sg.n_rows % 32 == 0);
+                        // Cold-GDDR7 microbench across all Nemochonk shapes (3072x3072 .. 131072x3072)
+                        // proved `n16_sk` with `kw=8` (512B contiguous DRAM bursts/row, 256 threads/CTA,
+                        // 2x fewer `x` loads & MMAs than `n8`) saturates 1.36–1.56 TB/s everywhere!
+                        // `n32` stays opt-in (`SMALLTIDE_WMMA_N32=1`) for future architectures.
+                        let use_n32 = r <= 8 && all_n32 && env_cached("SMALLTIDE_WMMA_N32").map_or(false, |v| v.trim() == "1");
+                        let use_n16_sk = all_n16 && env_cached("SMALLTIDE_WMMA_N16_SK").map_or(true, |v| v.trim() != "0");
+                        let use_n16 = r <= 8 && all_n16 && env_cached("SMALLTIDE_WMMA_N16").map_or(true, |v| v.trim() != "0");
+                        let nw4_mult: u32 = env_cached("SMALLTIDE_WMMA_N8_NW4_MULT")
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(1);
+                        // On narrow Blackwell GPUs (`sm <= 64`, e.g. GB10 48 SMs, 24 MB L2), use `_l2s`
+                        // (`st_ld_efl2_256` 256-bit EFL2) on all `n16_sk` calls; on wide discrete GPUs
+                        // (`sm > 64`, e.g. RTX PRO 6000 188 SMs, 128 MB L2), use `_l2s` only on streaming
+                        // `lm_head` (`>= 32K` rows) so trunk decode keeps 128-bit `__ldg` (1.4–1.6 TB/s).
+                        let use_l2s = (sm <= 64 || (a.n_seg == 1 && a.total_rows >= 32768))
+                            && env_cached("SMALLTIDE_LM_HEAD_L2_STREAM").map_or(true, |v| v.trim() != "0");
+                        if use_n32
+                            && a.total_rows >= 128 * sm
+                            && self.kernels.gemv_multi_wmma_n32_nw2.is_some()
+                        {
+                            self.launch(
+                                self.kernels.gemv_multi_wmma_n32_nw2,
+                                (a.total_rows.div_ceil(64), 1, 1),
+                                64,
+                                &mut args,
+                                stream,
+                                "gemv_multi_wmma_n32_nw2",
+                            )?;
+                        } else if use_n32
+                            && a.total_rows >= 64 * sm
+                            && self.kernels.gemv_multi_wmma_n32_nw1.is_some()
+                        {
+                            self.launch(
+                                self.kernels.gemv_multi_wmma_n32_nw1,
+                                (a.total_rows.div_ceil(32), 1, 1),
+                                32,
+                                &mut args,
+                                stream,
+                                "gemv_multi_wmma_n32_nw1",
+                            )?;
+                        } else if use_n16_sk
+                            && n_tiles16 * 2 >= sm
+                            && if r > 8 {
+                                self.kernels.gemv_multi_wmma_n16_sk_r16.is_some()
+                            } else {
+                                self.kernels.gemv_multi_wmma_n16_sk.is_some()
+                            }
+                        {
+                            let k_blks = if use_l2s && min_k % 128 == 0 {
+                                (min_k / 128).max(1)
+                            } else {
+                                (min_k / 64).max(1)
+                            };
+                            let kw = match env_cached("SMALLTIDE_WMMA_N16_SK_KW").and_then(|v| v.trim().parse::<u32>().ok()) {
+                                Some(v) => v.clamp(1, 8).min(k_blks),
+                                None => {
+                                    // Pick largest `kw <= 8` that evenly divides `k_blks` so warps never suffer
+                                    // tail imbalance (e.g. `K=768` = 6 x 128B blks -> `kw=6` = 1 iter/warp vs `kw=8` 2 idle!).
+                                    // On narrow Blackwell GPUs (`sm <= 64`, e.g. GB10 48 SMs), cap `kw <= 4` when
+                                    // `n_tiles16 >= 8 * sm` so we avoid excessive split-K SMEM barrier overhead!
+                                    let max_kw = if sm <= 64 && n_tiles16 >= 8 * sm {
+                                        4u32
+                                    } else {
+                                        8u32
+                                    };
+                                    let mut best = k_blks.min(max_kw);
+                                    for cand in [8u32, 6, 4, 3, 2, 1] {
+                                        if cand <= max_kw && cand <= k_blks && k_blks % cand == 0 {
+                                            best = cand;
+                                            break;
+                                        }
+                                    }
+                                    best
+                                }
+                            };
+                            let (kfn, kname) = if r > 8 {
+                                if use_l2s && self.kernels.gemv_multi_wmma_n16_sk_l2s_r16.is_some() {
+                                    (self.kernels.gemv_multi_wmma_n16_sk_l2s_r16, "gemv_multi_wmma_n16_sk_l2s_r16")
+                                } else {
+                                    (self.kernels.gemv_multi_wmma_n16_sk_r16, "gemv_multi_wmma_n16_sk_r16")
+                                }
+                            } else if use_l2s && self.kernels.gemv_multi_wmma_n16_sk_l2s.is_some() {
+                                (self.kernels.gemv_multi_wmma_n16_sk_l2s, "gemv_multi_wmma_n16_sk_l2s")
+                            } else {
+                                (self.kernels.gemv_multi_wmma_n16_sk, "gemv_multi_wmma_n16_sk")
+                            };
+                            self.launch(
+                                kfn,
+                                (n_tiles16, 1, 1),
+                                kw * 32,
+                                &mut args,
+                                stream,
+                                kname,
+                            )?;
+                        } else if use_n16
+                            && a.total_rows >= 128 * sm
+                            && self.kernels.gemv_multi_wmma_n16_nw4.is_some()
+                        {
+                            self.launch(
+                                self.kernels.gemv_multi_wmma_n16_nw4,
+                                (a.total_rows.div_ceil(64), 1, 1),
+                                128,
+                                &mut args,
+                                stream,
+                                "gemv_multi_wmma_n16_nw4",
+                            )?;
+                        } else if use_n16
+                            && a.total_rows >= 64 * sm
+                            && self.kernels.gemv_multi_wmma_n16_nw2.is_some()
+                        {
+                            self.launch(
+                                self.kernels.gemv_multi_wmma_n16_nw2,
+                                (a.total_rows.div_ceil(32), 1, 1),
+                                64,
+                                &mut args,
+                                stream,
+                                "gemv_multi_wmma_n16_nw2",
+                            )?;
+                        } else if n_tiles8 >= nw4_mult.saturating_mul(target)
                             && self.kernels.gemv_multi_wmma_n8_nw4.is_some()
                             && env_cached("SMALLTIDE_WMMA_N8_NW4").map_or(true, |v| v.trim() != "0")
                         {
                             // Wide matrices (e.g. lm_head [248320, 2048], Gdn QKV+Z [12288, 2048]):
                             // 4 independent warps/block = 32 rows/block, ZERO SMEM, ZERO __syncthreads(), 3-ahead __ldg!
+                            let (kfn, kname) = if use_l2s && self.kernels.gemv_multi_wmma_n8_nw4_l2s.is_some() {
+                                (self.kernels.gemv_multi_wmma_n8_nw4_l2s, "gemv_multi_wmma_n8_nw4_l2s")
+                            } else {
+                                (self.kernels.gemv_multi_wmma_n8_nw4, "gemv_multi_wmma_n8_nw4")
+                            };
                             self.launch(
-                                self.kernels.gemv_multi_wmma_n8_nw4,
+                                kfn,
                                 (a.total_rows.div_ceil(32), 1, 1),
                                 128,
                                 &mut args,
                                 stream,
-                                "gemv_multi_wmma_n8_nw4",
+                                kname,
                             )?;
                         } else {
                             let want = match env_cached("SMALLTIDE_WMMA_KW").and_then(|v| v.trim().parse::<u32>().ok()) {
@@ -2285,13 +3532,18 @@ impl CudaBackend {
                                 None => if n_tiles8 <= 128 { 8u32 } else if n_tiles8 <= 512 { 4u32 } else { 2u32 },
                             };
                             let kw = want.min((min_k / 64).max(1));
+                            let (kfn, kname) = if use_l2s && self.kernels.gemv_multi_wmma_n8_l2s.is_some() {
+                                (self.kernels.gemv_multi_wmma_n8_l2s, "gemv_multi_wmma_n8_l2s")
+                            } else {
+                                (self.kernels.gemv_multi_wmma_n8, "gemv_multi_wmma_n8")
+                            };
                             self.launch(
-                                self.kernels.gemv_multi_wmma_n8,
+                                kfn,
                                 (n_tiles8, 1, 1),
                                 kw * 32,
                                 &mut args,
                                 stream,
-                                "gemv_multi_wmma_n8",
+                                kname,
                             )?;
                         }
                     } else if can_wmma_fp8 {
@@ -2306,7 +3558,7 @@ impl CudaBackend {
                             let all_k64 = chunk.iter().all(|sg| sg.k_cols % 64 == 0);
                             let all_n8 = chunk.iter().all(|sg| sg.n_rows % 8 == 0);
                             let min_k = chunk.iter().map(|sg| sg.k_cols as u32).min().unwrap_or(0);
-                            let use_n8 = r <= 8
+                            let use_n8 = r <= 16
                                 && all_k64
                                 && all_n8
                                 && self.kernels.gemv_multi_wmma_n8.is_some()
@@ -2668,30 +3920,175 @@ impl CudaBackend {
         // replay yields each kernel's time on the device as it runs in the real sequence
         // (timing with a sync per launch measures the host's launch gap for small kernels).
         let timing = env_cached("SMALLTIDE_GRAPH_KTIMING").is_some() && self.rt.cu_graph_add_event_record_node.is_some();
+        let pdl_port: u8 = if timing || self.summary.cc_major < 9 || self.rt.cu_graph_add_dependencies_v2.is_none() {
+            0
+        } else {
+            match env_cached("SMALLTIDE_GRAPH_PDL").map(|v| v.trim()) {
+                Some("0") => 0,
+                Some("2") => CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC,
+                _ => CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
+            }
+        };
+        let is_pdl_safe = |name: &str| -> bool {
+            matches!(
+                name,
+                "gemv_multi_wmma_n8"
+                    | "gemv_multi_wmma_n8_l2s"
+                    | "gemv_multi_wmma_n8_relu2"
+                    | "gemv_multi_wmma_n8_nw4"
+                    | "gemv_multi_wmma_n8_nw4_l2s"
+                    | "gemv_multi_wmma_n8_nw4_relu2"
+                    | "gemv_multi_wmma_n16_nw4"
+                    | "gemv_multi_wmma_n16_nw4_relu2"
+                    | "gemv_multi_wmma_n16_nw2"
+                    | "gemv_multi_wmma_n16_nw2_relu2"
+                    | "gemv_multi_wmma_n16_sk"
+                    | "gemv_multi_wmma_n16_sk_r16"
+                    | "gemv_multi_wmma_n16_sk_l2s"
+                    | "gemv_multi_wmma_n16_sk_l2s_r16"
+                    | "gemv_multi_wmma_n16_sk_relu2"
+                    | "gemv_multi_wmma_n16_sk_relu2_r16"
+                    | "gemv_multi_wmma_n16_sk_relu2_l2s"
+                    | "gemv_multi_wmma_n16_sk_relu2_l2s_r16"
+                    | "gemv_multi_wmma_n16_sk_relu2_idx"
+                    | "gemv_multi_bf16_pico12_wmma_n16_sk"
+                    | "gemv_multi_bf16_pico12_wmma_n16_sk_r16"
+                    | "gemv_multi_bf16_pico12_wmma_n16_sk_l2s"
+                    | "gemv_multi_bf16_pico12_wmma_n16_sk_l2s_r16"
+                    | "gemv_multi_bf16_pico12_2pal_wmma_n16_sk_l2s"
+                    | "gemv_multi_bf16_pico12_2pal_wmma_n16_sk_l2s_r16"
+                    | "gemv_fp8_w2_sparse_r1"
+                    | "gemv_fp8_w2_sparse_r4"
+                    | "gemv_fp8_w2_sparse_r8"
+                    | "gemv_fp8_w2_sparse_r16"
+                    | "gemv_multi_wmma_n32_nw2"
+                    | "gemv_multi_wmma_n32_nw2_relu2"
+                    | "gemv_multi_wmma_n32_nw1"
+                    | "gemv_multi_wmma_n32_nw1_relu2"
+                    | "gemv_multi_f32_few_kw"
+                    | "qwen4_gdn_conv1d_silu_f32"
+                    | "qwen4_gdn_conv1d_silu_batch_f32"
+                    | "nemochonk_wide_read_rmsnorm_f32"
+                    | "nemochonk_wide_read_rmsnorm_bf16s"
+                    | "nemochonk_wide_write_read_rmsnorm_f32"
+                    | "nemochonk_wide_write_read_rmsnorm_bf16s"
+                    | "nemochonk_wide_write_read_dual_rmsnorm_f32"
+                    | "nemochonk_wide_write_read_dual_rmsnorm_bf16s"
+                    | "nemochonk_wide_write_read_rmsnorm_quant_bf16s"
+                    | "nemochonk_wide_write_read_rmsnorm_quant_bf16s_ubf16"
+                    | "nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s"
+                    | "nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s_ubf16"
+                    | "lmhead_q4_init"
+                    | "lmhead_q4_screen_r1"
+                    | "lmhead_q4_screen_r4"
+                    | "lmhead_q4_screen_r8"
+                    | "lmhead_q4_screen_r16"
+                    | "lmhead_fp8_rescore_top1"
+                    | "lmhead_q4_draft_argmax"
+                    | "lmhead_q4_collect_cands"
+                    | "lmhead_fp8_rescore_cands"
+                    | "lmhead_fp8_rescore_overflow_batch"
+                    | "lmhead_bf16_rescore_top1"
+                    | "lmhead_bf16_rescore_cands"
+                    | "lmhead_bf16_rescore_overflow_batch"
+                    | "nemochonk_gdp_recurrent_f32"
+                    | "nemochonk_gdp_recurrent_batch_f32"
+                    | "nemochonk_gdp_rmsnorm_gated_f32"
+                    | "nemochonk_gdp_rmsnorm_gated_fp8"
+                    | "nemochonk_layernorm_fp8"
+                    | "nemochonk_dsa_kv_store_f32"
+                    | "nemochonk_dsa_kv_store_fp8_f32"
+                    | "nemochonk_dsa_mqa_attn_wmma_f32"
+                    | "nemochonk_router_topk10_group_512_f32"
+                    | "nemochonk_moe_w1_mxfp4_grouped"
+                    | "nemochonk_moe_w1_mxfp4_grouped_bm"
+                    | "nemochonk_moe_w2_mxfp4_grouped"
+                    | "nemochonk_moe_w2_mxfp4_grouped_bm"
+                    | "nemochonk_moe_w2_mxfp4_grouped_bm128"
+                    | "nemochonk_moe_w2_mxfp4_grouped_bm256"
+                    | "nemochonk_moe_reduce_norm_f32"
+                    | "nemochonk_moe_reduce_norm_bf16tmp_f32"
+                    | "nemochonk_moe_reduce_norm_f32tmp_fp8"
+                    | "nemochonk_moe_reduce_norm_bf16tmp_fp8"
+                    | "nemochonk_mtp_input_norm_cat_f32"
+                    | "nemochonk_embed_from_dev_id_bf16"
+                    | "nemochonk_sample_filtered_topp_minp"
+                    | "nemochonk_clamped_relu2_f32"
+                    | "nemochonk_dsa_mqa_attn_reduce_f32"
+                    | "nemochonk_gdn_conv1d_silu_verify_batch_f32"
+                    | "nemochonk_gdp_recurrent_verify_batch_f32"
+                    | "nemochonk_dsa_kv_store_fp8_verify_batch_f32"
+                    | "nemochonk_dsa_mqa_attn_wmma_verify_batch_f32"
+                    | "nemochonk_dsa_mqa_attn_reduce_verify_batch_f32"
+                    | "nemochonk_dsa_kv_store_bf16_f32"
+                    | "nemochonk_dsa_kv_store_bf16_verify_batch_f32"
+                    | "nemochonk_dsa_mqa_attn_wmma_bf16_f32"
+                    | "nemochonk_dsa_mqa_attn_wmma_bf16_verify_batch_f32"
+                    | "nemochonk_gdn_conv1d_silu_tree_f32"
+                    | "nemochonk_gdn_conv1d_commit_tree_f32"
+                    | "nemochonk_gdp_recurrent_tree_f32"
+                    | "nemochonk_gdp_recurrent_tree_commit_batch_f32"
+                    | "nemochonk_dsa_mqa_attn_wmma_tree_f32"
+                    | "nemochonk_dsa_mqa_attn_wmma_tree_bf16_f32"
+                    | "nemochonk_dsa_kv_compact_f32"
+                    | "nemochonk_dsa_kv_compact_bf16_f32"
+                    | "top2_row_f32"
+                    | "rmsnorm_f32"
+                    | "gemv_fp8_e4m3_f32"
+                    | "gemv_fp8_e4m3_f32_l2s"
+                    | "vec_add_f32"
+                    | "vec_copy_f32"
+                    | "qwen4_lmhead_argmax_f32"
+                    | "qwen4_argmax_reduce_f32"
+                    | "argmax_rows_part"
+                    | "argmax_rows_reduce"
+            )
+        };
         let mut events: Vec<CuEvent> = Vec::new();
-        let mut last: Option<CuGraphNode> = None;
-        let add_event = |last: &mut Option<CuGraphNode>, events: &mut Vec<CuEvent>| -> bool {
+        let mut cur_deps: Vec<CuGraphNode> = Vec::with_capacity(4);
+        let mut fork_stack: Vec<(Vec<CuGraphNode>, Vec<CuGraphNode>)> = Vec::with_capacity(4);
+        let add_event = |cur_deps: &mut Vec<CuGraphNode>, events: &mut Vec<CuEvent>| -> bool {
             let mut ev: CuEvent = std::ptr::null_mut();
             if unsafe { (self.rt.cu_event_create)(&mut ev, 0) } != 0 {
                 return false;
             }
             let mut node: CuGraphNode = std::ptr::null_mut();
-            let (dep, n_dep) = match last.as_ref() {
-                Some(prev) => (prev as *const CuGraphNode, 1usize),
-                None => (std::ptr::null(), 0usize),
+            let (dep, n_dep) = if cur_deps.is_empty() {
+                (std::ptr::null(), 0usize)
+            } else {
+                (cur_deps.as_ptr(), cur_deps.len())
             };
             if unsafe { (self.rt.cu_graph_add_event_record_node.unwrap())(&mut node, graph, dep, n_dep, ev) } != 0 {
                 return false;
             }
             events.push(ev);
-            *last = Some(node);
+            cur_deps.clear();
+            cur_deps.push(node);
             true
         };
-        if timing && !add_event(&mut last, &mut events) {
+        if timing && !add_event(&mut cur_deps, &mut events) {
             destroy(graph);
             return None;
         }
         for it in &run.items {
+            if !timing && it.dag_pre != 0 {
+                if (it.dag_pre & DAG_JOIN) != 0 {
+                    if let Some((_anchor, tips)) = fork_stack.pop() {
+                        cur_deps.extend(tips);
+                        cur_deps.sort_unstable();
+                        cur_deps.dedup();
+                    }
+                }
+                if (it.dag_pre & DAG_FORK) != 0 {
+                    fork_stack.push((cur_deps.clone(), Vec::new()));
+                }
+                if (it.dag_pre & DAG_BRANCH) != 0 {
+                    if let Some((anchor, tips)) = fork_stack.last_mut() {
+                        tips.extend(cur_deps.drain(..));
+                        cur_deps = anchor.clone();
+                    }
+                }
+            }
             ptrs.clear();
             for k in 0..it.n_args as usize {
                 let (off, _) = run.arg_meta[it.arg0 as usize + k];
@@ -2703,19 +4100,47 @@ impl CudaBackend {
                 kernel_params: ptrs.as_mut_ptr(), extra: std::ptr::null_mut(), kern: std::ptr::null_mut(), ctx: std::ptr::null_mut(),
             };
             let mut node: CuGraphNode = std::ptr::null_mut();
-            let (dep, n_dep) = match last.as_ref() {
-                Some(prev) => (prev as *const CuGraphNode, 1usize),
-                None => (std::ptr::null(), 0usize),
-            };
-            if unsafe { add(&mut node, graph, dep, n_dep, &p) } != 0 {
-                destroy(graph);
-                return None;
+            let use_pdl = pdl_port != 0 && !cur_deps.is_empty() && is_pdl_safe(it.name);
+            if use_pdl {
+                if unsafe { add(&mut node, graph, std::ptr::null(), 0, &p) } != 0 {
+                    destroy(graph);
+                    return None;
+                }
+                let add_deps = self.rt.cu_graph_add_dependencies_v2.unwrap();
+                let to_nodes: Vec<CuGraphNode> = vec![node; cur_deps.len()];
+                let edge_data: Vec<CuGraphEdgeData> = vec![
+                    CuGraphEdgeData {
+                        from_port: pdl_port,
+                        to_port: 0,
+                        dep_type: CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC,
+                        reserved: [0; 5],
+                    };
+                    cur_deps.len()
+                ];
+                if unsafe { add_deps(graph, cur_deps.as_ptr(), to_nodes.as_ptr(), edge_data.as_ptr(), cur_deps.len()) } != 0 {
+                    let def_data: Vec<CuGraphEdgeData> = vec![CuGraphEdgeData::default(); cur_deps.len()];
+                    if unsafe { add_deps(graph, cur_deps.as_ptr(), to_nodes.as_ptr(), def_data.as_ptr(), cur_deps.len()) } != 0 {
+                        destroy(graph);
+                        return None;
+                    }
+                }
+            } else {
+                let (dep, n_dep) = if cur_deps.is_empty() {
+                    (std::ptr::null(), 0usize)
+                } else {
+                    (cur_deps.as_ptr(), cur_deps.len())
+                };
+                if unsafe { add(&mut node, graph, dep, n_dep, &p) } != 0 {
+                    destroy(graph);
+                    return None;
+                }
             }
             nodes.push(node);
             if !it.detached || timing {
-                last = Some(node);
+                cur_deps.clear();
+                cur_deps.push(node);
             }
-            if timing && !add_event(&mut last, &mut events) {
+            if timing && !add_event(&mut cur_deps, &mut events) {
                 destroy(graph);
                 return None;
             }
@@ -2727,6 +4152,72 @@ impl CudaBackend {
         }
         let dims = run.items.iter().map(|it| [it.grid.0, it.grid.1, it.grid.2, it.block, it.shared]).collect();
         Some(AutoGraphEntry { graph, exec, nodes, arg_meta: run.arg_meta.clone(), blob: run.blob.clone(), dims, last_used: 0, events })
+    }
+
+    /// Test/benchmark helper to launch a specific FP8 decode WMMA kernel variant directly.
+    #[doc(hidden)]
+    pub fn launch_fp8_decode_wmma_variant(
+        &self,
+        variant: &str,
+        kw: u32,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: Option<f32>,
+        stream: Stream,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct SegC { w: u64, scale: u64, x: u64, y: u64, n_rows: u32, k_cols: u32, row_start: u32, is_bf16: u32 }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ArgsC { seg: [SegC; 8], n_seg: u32, total_rows: u32 }
+        let mut a = ArgsC { seg: [SegC::default(); 8], n_seg: 1, total_rows: n_rows as u32 };
+        a.seg[0] = SegC {
+            w: self.dev_ptr(w_fp8)?,
+            scale: self.dev_ptr(row_scales)?,
+            x: self.dev_ptr(x)?,
+            y: self.dev_ptr(y)?,
+            n_rows: n_rows as u32,
+            k_cols: k_cols as u32,
+            row_start: 0,
+            is_bf16: 0,
+        };
+        let mut rr = rows as u32;
+        let mut cs = clamp_scale.unwrap_or(0.0);
+        let is_relu = clamp_scale.is_some();
+        let (kfn, grid, block, name): (Option<CuFunction>, (u32, u32, u32), u32, &'static str) = match (variant, is_relu) {
+            ("n8", false) => (self.kernels.gemv_multi_wmma_n8, (a.total_rows.div_ceil(8), 1, 1), kw.clamp(1, 8) * 32, "gemv_multi_wmma_n8"),
+            ("n8_nw4", false) => (self.kernels.gemv_multi_wmma_n8_nw4, (a.total_rows.div_ceil(32), 1, 1), 128, "gemv_multi_wmma_n8_nw4"),
+            ("n16_nw4", false) => (self.kernels.gemv_multi_wmma_n16_nw4, (a.total_rows.div_ceil(64), 1, 1), 128, "gemv_multi_wmma_n16_nw4"),
+            ("n16_nw2", false) => (self.kernels.gemv_multi_wmma_n16_nw2, (a.total_rows.div_ceil(32), 1, 1), 64, "gemv_multi_wmma_n16_nw2"),
+            ("n16_sk", false) => if rows > 8 {
+                (self.kernels.gemv_multi_wmma_n16_sk_r16, (a.total_rows.div_ceil(16), 1, 1), kw.clamp(1, 8) * 32, "gemv_multi_wmma_n16_sk_r16")
+            } else {
+                (self.kernels.gemv_multi_wmma_n16_sk, (a.total_rows.div_ceil(16), 1, 1), kw.clamp(1, 8) * 32, "gemv_multi_wmma_n16_sk")
+            },
+            ("n16_sk", true) => if rows > 8 {
+                (self.kernels.gemv_multi_wmma_n16_sk_relu2_r16, (a.total_rows.div_ceil(16), 1, 1), kw.clamp(1, 8) * 32, "gemv_multi_wmma_n16_sk_relu2_r16")
+            } else {
+                (self.kernels.gemv_multi_wmma_n16_sk_relu2, (a.total_rows.div_ceil(16), 1, 1), kw.clamp(1, 8) * 32, "gemv_multi_wmma_n16_sk_relu2")
+            },
+            ("n32_nw2", false) => (self.kernels.gemv_multi_wmma_n32_nw2, (a.total_rows.div_ceil(64), 1, 1), 64, "gemv_multi_wmma_n32_nw2"),
+            ("n32_nw2", true) => (self.kernels.gemv_multi_wmma_n32_nw2_relu2, (a.total_rows.div_ceil(64), 1, 1), 64, "gemv_multi_wmma_n32_nw2_relu2"),
+            ("n32_nw1", false) => (self.kernels.gemv_multi_wmma_n32_nw1, (a.total_rows.div_ceil(32), 1, 1), 32, "gemv_multi_wmma_n32_nw1"),
+            ("n32_nw1", true) => (self.kernels.gemv_multi_wmma_n32_nw1_relu2, (a.total_rows.div_ceil(32), 1, 1), 32, "gemv_multi_wmma_n32_nw1_relu2"),
+            _ => return Err(SmallTideError::Backend { backend: "cuda", message: format!("unknown variant {variant}") }),
+        };
+        if is_relu {
+            let mut args = [arg(&mut a), arg(&mut rr), arg(&mut cs)];
+            self.launch(kfn, grid, block, &mut args, stream, name)
+        } else {
+            let mut args = [arg(&mut a), arg(&mut rr)];
+            self.launch(kfn, grid, block, &mut args, stream, name)
+        }
     }
 
     /// Mixes an explicit caller tag (e.g., `(layer_idx << 8) | rows`) into the current AutoGraph
@@ -2743,6 +4234,33 @@ impl CudaBackend {
         }
         run.hash ^= tag.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         run.hash = run.hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    fn set_dag_pre(&self, stream: Stream, bit: u8) {
+        if !self.auto_graph_on
+            || stream.0 == 0
+            || env_cached("SMALLTIDE_GRAPH_FORK").map_or(false, |v| v.trim() == "0")
+        {
+            return;
+        }
+        let mut g = self.auto_graph.lock().unwrap();
+        let run = g.pending.entry(stream.0).or_default();
+        if run.items.is_empty() && run.hash == 0 {
+            run.hash = 0xcbf2_9ce4_8422_2325;
+        }
+        run.next_dag_pre |= bit;
+    }
+
+    pub fn auto_graph_fork(&self, stream: Stream) {
+        self.set_dag_pre(stream, DAG_FORK);
+    }
+
+    pub fn auto_graph_branch(&self, stream: Stream) {
+        self.set_dag_pre(stream, DAG_BRANCH);
+    }
+
+    pub fn auto_graph_join(&self, stream: Stream) {
+        self.set_dag_pre(stream, DAG_JOIN);
     }
 
     /// (graph replays, kernels replayed, argument updates, kernels launched eagerly, graphs built) since start.
@@ -2782,11 +4300,211 @@ impl Drop for CudaBackend {
     }
 }
 
+impl CudaBackend {
+    #[inline]
+    fn tma_bf16_enabled(&self) -> bool {
+        if self.summary.cc_major < 12 || self.rt.cu_tensor_map_encode_tiled.is_none() {
+            return false;
+        }
+        if let Some(v) = env_cached("SMALLTIDE_GEMM_BF16_TMA").map(str::trim) {
+            return v != "0";
+        }
+        env_cached("SMALLTIDE_GEMM_TMA").map_or(true, |v| v.trim() != "0")
+    }
+
+    #[inline]
+    fn tma_fp8_enabled(&self) -> bool {
+        if self.summary.cc_major < 12 || self.rt.cu_tensor_map_encode_tiled.is_none() {
+            return false;
+        }
+        if let Some(v) = env_cached("SMALLTIDE_GEMM_FP8_TMA").map(str::trim) {
+            return v != "0";
+        }
+        match env_cached("SMALLTIDE_GEMM_TMA").map(str::trim) {
+            Some("0") => false,
+            _ => self.summary.sm_count > 64,
+        }
+    }
+
+    fn get_or_encode_tma_2d(
+        &self,
+        ptr: u64,
+        rows: u32,
+        k_cols: u32,
+        is_fp8: bool,
+    ) -> Result<Option<CuTensorMap>> {
+        if (ptr & 15) != 0 || rows == 0 || k_cols == 0 {
+            return Ok(None);
+        }
+        let Some(encode) = self.rt.cu_tensor_map_encode_tiled else {
+            return Ok(None);
+        };
+        let key = (ptr, rows, k_cols, is_fp8);
+        if let Some(&tm) = self.tma_map_cache.lock().unwrap().get(&key) {
+            return Ok(Some(tm));
+        }
+        let (dtype, elem_bytes, box_k) = if is_fp8 {
+            (CU_TENSOR_MAP_DATA_TYPE_UINT8, 1u64, 64u32)
+        } else {
+            (CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2u64, 32u32)
+        };
+        let global_dim: [u64; 2] = [k_cols as u64, rows as u64];
+        let global_strides: [u64; 1] = [k_cols as u64 * elem_bytes];
+        let box_dim: [u32; 2] = [box_k, 128u32];
+        let element_strides: [u32; 2] = [1u32, 1u32];
+        let mut tm = CuTensorMap([0u64; 16]);
+        let res = unsafe {
+            encode(
+                &mut tm,
+                dtype,
+                2,
+                ptr as *mut c_void,
+                global_dim.as_ptr(),
+                global_strides.as_ptr(),
+                box_dim.as_ptr(),
+                element_strides.as_ptr(),
+                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                CU_TENSOR_MAP_SWIZZLE_64B,
+                CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+            )
+        };
+        if res != 0 {
+            return Ok(None);
+        }
+        let mut cache = self.tma_map_cache.lock().unwrap();
+        if cache.len() > 4096 {
+            cache.clear();
+        }
+        cache.insert(key, tm);
+        Ok(Some(tm))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_launch_gemm_bf16_tma(
+        &self,
+        func: Option<CuFunction>,
+        y_ptr: u64,
+        a_ptr: u64,
+        b_ptr: u64,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: Option<f32>,
+        stream: Stream,
+        name: &'static str,
+    ) -> Result<bool> {
+        if !self.tma_bf16_enabled()
+            || func.is_none()
+            || rows < 128
+            || n_rows == 0
+            || n_rows % 128 != 0
+            || k_cols == 0
+            || k_cols % 32 != 0
+            || (a_ptr & 15) != 0
+            || (b_ptr & 15) != 0
+        {
+            return Ok(false);
+        }
+        let (mut m, mut n, mut k) = (rows as u32, n_rows as u32, k_cols as u32);
+        let Some(mut tma_a) = self.get_or_encode_tma_2d(a_ptr, m, k, false)? else {
+            return Ok(false);
+        };
+        let Some(mut tma_b) = self.get_or_encode_tma_2d(b_ptr, n, k, false)? else {
+            return Ok(false);
+        };
+        let grid = (n.div_ceil(128) * m.div_ceil(128), 1, 1);
+        let mut y = y_ptr;
+        if let Some(mut cs) = clamp_scale {
+            let mut targs = [arg(&mut tma_a), arg(&mut tma_b), arg(&mut y), arg(&mut m), arg(&mut n), arg(&mut k), arg(&mut cs)];
+            self.launch_shared(func, grid, 160, 49_200, &mut targs, stream, name)?;
+        } else {
+            let mut targs = [arg(&mut tma_a), arg(&mut tma_b), arg(&mut y), arg(&mut m), arg(&mut n), arg(&mut k)];
+            self.launch_shared(func, grid, 160, 49_200, &mut targs, stream, name)?;
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_launch_gemm_fp8_tma(
+        &self,
+        func: Option<CuFunction>,
+        y_ptr: u64,
+        a_ptr: u64,
+        a_scales_ptr: u64,
+        b_ptr: u64,
+        b_scales_ptr: u64,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: Option<f32>,
+        stream: Stream,
+        name: &'static str,
+    ) -> Result<bool> {
+        if !self.tma_fp8_enabled() {
+            return Ok(false);
+        }
+        self.try_launch_gemm_fp8_tma_impl(
+            func, y_ptr, a_ptr, a_scales_ptr, b_ptr, b_scales_ptr,
+            rows, n_rows, k_cols, clamp_scale, stream, name,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_launch_gemm_fp8_tma_impl(
+        &self,
+        func: Option<CuFunction>,
+        y_ptr: u64,
+        a_ptr: u64,
+        a_scales_ptr: u64,
+        b_ptr: u64,
+        b_scales_ptr: u64,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: Option<f32>,
+        stream: Stream,
+        name: &'static str,
+    ) -> Result<bool> {
+        if self.summary.cc_major < 12
+            || self.rt.cu_tensor_map_encode_tiled.is_none()
+            || func.is_none()
+            || rows < 128
+            || n_rows == 0
+            || n_rows % 128 != 0
+            || k_cols == 0
+            || k_cols % 64 != 0
+            || (a_ptr & 15) != 0
+            || (b_ptr & 15) != 0
+        {
+            return Ok(false);
+        }
+        let (mut m, mut n, mut k) = (rows as u32, n_rows as u32, k_cols as u32);
+        let Some(mut tma_a) = self.get_or_encode_tma_2d(a_ptr, m, k, true)? else {
+            return Ok(false);
+        };
+        let Some(mut tma_b) = self.get_or_encode_tma_2d(b_ptr, n, k, true)? else {
+            return Ok(false);
+        };
+        let grid = (n.div_ceil(128) * m.div_ceil(128), 1, 1);
+        let (mut y, mut asc, mut bsc) = (y_ptr, a_scales_ptr, b_scales_ptr);
+        if let Some(mut cs) = clamp_scale {
+            let mut targs = [arg(&mut tma_a), arg(&mut tma_b), arg(&mut y), arg(&mut asc), arg(&mut bsc), arg(&mut m), arg(&mut n), arg(&mut k), arg(&mut cs)];
+            self.launch_shared(func, grid, 160, 49_200, &mut targs, stream, name)?;
+        } else {
+            let mut targs = [arg(&mut tma_a), arg(&mut tma_b), arg(&mut y), arg(&mut asc), arg(&mut bsc), arg(&mut m), arg(&mut n), arg(&mut k)];
+            self.launch_shared(func, grid, 160, 49_200, &mut targs, stream, name)?;
+        }
+        Ok(true)
+    }
+}
+
 impl ComputeBackend for CudaBackend {
     fn device_info(&self) -> Result<DeviceInfo> {
         self.bind();
         let (mut free, mut total) = (0usize, 0usize);
         check_cu(unsafe { (self.rt.cu_mem_get_info)(&mut free, &mut total) }, "cuMemGetInfo")?;
+        let free = self.effective_free_vram(free, total);
         Ok(DeviceInfo {
             backend_name: "cuda",
             device_name: self.summary.name.clone(),
@@ -2984,6 +4702,18 @@ impl ComputeBackend for CudaBackend {
         check_cu(unsafe { f(base + offset as u64, size) }, "cuMemUnmap")
     }
 
+    fn vmm_release(&self, handle: u64) -> Result<()> {
+        let f = self
+            .rt
+            .cu_mem_release
+            .ok_or_else(|| SmallTideError::Unsupported("cuda vmm release".into()))?;
+        self.bind();
+        if let Some((h, _size)) = self.vmm_handles.lock().unwrap().remove(&handle) {
+            check_cu(unsafe { f(h) }, "cuMemRelease")?;
+        }
+        Ok(())
+    }
+
     fn stream_wait_value_ge(&self, stream: Stream, flag: DeviceBuf, value: u32) -> Result<()> {
         let f = self
             .rt
@@ -3154,7 +4884,10 @@ impl ComputeBackend for CudaBackend {
         let mut g = self.seg_timer.lock().unwrap();
         let Some(t) = g.as_mut() else { return };
         if t.marks.len() + 1 >= t.events.len() {
-            self.flush_segments(t);
+            self.flush_segments_partial(t);
+            if t.marks.len() + 1 >= t.events.len() {
+                self.flush_segments(t);
+            }
         }
         if let Ok(s) = self.raw_stream(stream) {
             let i = t.marks.len();
@@ -3236,11 +4969,12 @@ impl ComputeBackend for CudaBackend {
         if dst.is_empty() {
             return self.sync_stream(stream);
         }
-        // Single-sync stream-ordered bounce for tiny readbacks (<= 4 KiB: argmax, scalar status).
-        // Larger D2H copies (> 4 KiB, e.g. 131 KiB filtered logits) sync `stream` FIRST so a
-        // queued Copy-Engine D2H waiting on `compute_stream` can never block `copy_stream`'s
-        // concurrent H2D DMAs during mapped-doorbell execution on WDDM.
-        const MAX_INLINE_BOUNCE_BYTES: usize = 4096;
+        // Single-sync stream-ordered bounce for small readbacks (<= 16 KiB: argmax, scalar status,
+        // and multi-row `logits_filter_rows` payloads up to 8 KiB for `m = 4` verify).
+        // Larger D2H copies (> 16 KiB, e.g. 131 KiB+ logits) sync `stream` FIRST so a queued
+        // Copy-Engine D2H waiting on `compute_stream` can never block `copy_stream`'s concurrent
+        // H2D DMAs during mapped-doorbell execution on WDDM.
+        const MAX_INLINE_BOUNCE_BYTES: usize = 24576;
         if dst.len() <= MAX_INLINE_BOUNCE_BYTES {
             self.bind();
             {
@@ -3391,7 +5125,7 @@ impl ComputeBackend for CudaBackend {
             || rows > 8
             || vocab == 0
             || k_cols == 0
-            || k_cols > 2048
+            || k_cols > 4096
             || k_cols % 16 != 0
             || chunk_cols < 4
             || chunk_cols % 4 != 0
@@ -3505,6 +5239,7 @@ impl ComputeBackend for CudaBackend {
         route: DeviceBuf,
         slot_table: DeviceBuf,
         x_mixed: DeviceBuf,
+        d_mc_vram: Option<DeviceBuf>,
         layer: usize,
         rows: usize,
         hidden: usize,
@@ -3516,11 +5251,12 @@ impl ComputeBackend for CudaBackend {
                 "qwen4_doorbell_publish unavailable (rows={rows}, hidden={hidden})"
             )));
         }
-        let (mut pm, mut pr, mut ps, mut px) = (
+        let (mut pm, mut pr, mut ps, mut px, mut pmc) = (
             self.dev_ptr(mapped_ring)?,
             self.dev_ptr(route)?,
             self.dev_ptr(slot_table)?,
             self.dev_ptr(x_mixed)?,
+            self.opt_dev_ptr(d_mc_vram)?,
         );
         let (mut lay, mut nr, mut h, mut sq) = (layer as u32, rows as u32, hidden as u32, step_seq);
         let mut args = [
@@ -3532,6 +5268,7 @@ impl ComputeBackend for CudaBackend {
             arg(&mut nr),
             arg(&mut h),
             arg(&mut sq),
+            arg(&mut pmc),
         ];
         self.launch(
             self.kernels.qwen4_doorbell_publish_f32,
@@ -3687,7 +5424,15 @@ impl ComputeBackend for CudaBackend {
         let (mut y, mut xx, mut w, mut sc) = (self.dev_ptr(out)?, self.dev_ptr(x)?, self.dev_ptr(w_fp8)?, self.dev_ptr(row_scales)?);
         let (mut nn, mut kk) = (n_rows as u32, k_cols as u32);
         let mut args = [arg(&mut y), arg(&mut xx), arg(&mut w), arg(&mut sc), arg(&mut nn), arg(&mut kk)];
-        self.launch(self.kernels.gemv_fp8_e4m3_f32, (nn.div_ceil(4), 1, 1), 128, &mut args, stream, "gemv_fp8_e4m3_f32")
+        let use_l2s = n_rows >= 32768
+            && self.kernels.gemv_fp8_e4m3_f32_l2s.is_some()
+            && env_cached("SMALLTIDE_LM_HEAD_L2_STREAM").map_or(true, |v| v.trim() != "0");
+        let (kfn, kname) = if use_l2s {
+            (self.kernels.gemv_fp8_e4m3_f32_l2s, "gemv_fp8_e4m3_f32_l2s")
+        } else {
+            (self.kernels.gemv_fp8_e4m3_f32, "gemv_fp8_e4m3_f32")
+        };
+        self.launch(kfn, (nn.div_ceil(4), 1, 1), 128, &mut args, stream, kname)
     }
 
     fn gemv_bf16(&self, out: DeviceBuf, x: DeviceBuf, w_bf16: DeviceBuf, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> {
@@ -3891,7 +5636,7 @@ impl ComputeBackend for CudaBackend {
         let mut args = [arg(&mut a), arg(&mut b), arg(&mut c), arg(&mut d), arg(&mut m), arg(&mut n), arg(&mut k)];
         if k_cols % 32 == 0 && env_cached("SMALLTIDE_GEMM_SCALAR").is_none() {
             if rows >= 2
-                && rows <= 8
+                && rows <= 16
                 && n_rows % 8 == 0
                 && k_cols % 64 == 0
                 && self.kernels.gemv_multi_wmma_n8.is_some()
@@ -3904,7 +5649,7 @@ impl ComputeBackend for CudaBackend {
                 );
             }
             if rows <= 16 {
-                let use_n8 = rows <= 8
+                let use_n8 = rows <= 16
                     && k_cols % 64 == 0
                     && n_rows % 8 == 0
                     && self.kernels.gemm_fp8_rows_wmma_n8.is_some()
@@ -3939,6 +5684,85 @@ impl ComputeBackend for CudaBackend {
                 return self.launch(self.kernels.gemm_fp8_rows_wmma_small, (n_tiles, 1, 1), kw * 32, &mut args, stream, "gemm_fp8_rows_wmma_small");
             }
             if env_cached("SMALLTIDE_GEMM_NO_X16").is_none() {
+                let fp8_e4m3_hw = self.summary.cc_major >= 9
+                    || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+                if rows > 64
+                    && n_rows >= 16
+                    && k_cols % 32 == 0
+                    && fp8_e4m3_hw
+                    && self.kernels.f32_to_fp8_rows.is_some()
+                    && self.kernels.gemm_fp8_e4m3_staged.is_some()
+                    && env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+                    && env_cached("SMALLTIDE_GEMM_FP8_E4M3").map_or(true, |v| v.trim() != "0")
+                {
+                    let x8_bytes = (rows * k_cols).next_multiple_of(256);
+                    let need = x8_bytes + rows * 4;
+                    let scratch = {
+                        let mut g = self.gemm_x16.lock().unwrap();
+                        if g.map_or(true, |buf| buf.size_bytes < need) {
+                            if let Some(old) = g.take() {
+                                self.sync_stream(stream)?;
+                                self.free_device(old)?;
+                            }
+                            *g = Some(self.alloc_device(need)?);
+                        }
+                        g.unwrap()
+                    };
+                    let mut px8 = self.dev_ptr(scratch)?;
+                    let mut pxsc = px8 + x8_bytes as u64;
+                    let mut qargs = [arg(&mut px8), arg(&mut pxsc), arg(&mut b), arg(&mut m), arg(&mut k)];
+                    self.launch(self.kernels.f32_to_fp8_rows, (m, 1, 1), 256, &mut qargs, stream, "f32_to_fp8_rows")?;
+                    if self.try_launch_gemm_fp8_tma(
+                        self.kernels.gemm_fp8_tma,
+                        a,
+                        px8,
+                        pxsc,
+                        c,
+                        d,
+                        rows,
+                        n_rows,
+                        k_cols,
+                        None,
+                        stream,
+                        "gemm_fp8_tma",
+                    )? {
+                        return Ok(());
+                    }
+                    if rows >= 256
+                        && n_rows >= 256
+                        && k_cols % 64 == 0
+                        && self.kernels.gemm_fp8_e4m3_3s.is_some()
+                        && match env_cached("SMALLTIDE_GEMM_FP8_3S").map(str::trim) {
+                            Some("1") => true,
+                            Some("0") => false,
+                            _ => self.summary.cc_major >= 12,
+                        }
+                    {
+                        let mut sargs = [arg(&mut a), arg(&mut px8), arg(&mut pxsc), arg(&mut c), arg(&mut d), arg(&mut m), arg(&mut n), arg(&mut k)];
+                        return self.launch_shared(
+                            self.kernels.gemm_fp8_e4m3_3s,
+                            (n.div_ceil(128), m.div_ceil(128), 1),
+                            256,
+                            49_152,
+                            &mut sargs,
+                            stream,
+                            "gemm_fp8_e4m3_3s",
+                        );
+                    }
+                    let shared_max = (self.summary.max_shared_optin.max(0) as usize).min(GEMM_STAGED_SHARED_MAX);
+                    let (mut tr, mut tn) = gemm_staged_tile(rows, n_rows, self.summary.sm_count.max(1) as usize, shared_max / 256);
+                    let shmem = (tr + tn) * 256;
+                    let mut sargs = [arg(&mut a), arg(&mut px8), arg(&mut pxsc), arg(&mut c), arg(&mut d), arg(&mut m), arg(&mut n), arg(&mut k), arg(&mut tr), arg(&mut tn)];
+                    return self.launch_shared(
+                        self.kernels.gemm_fp8_e4m3_staged,
+                        (n.div_ceil(tn), m.div_ceil(tr), 1),
+                        512,
+                        shmem,
+                        &mut sargs,
+                        stream,
+                        "gemm_fp8_e4m3_staged",
+                    );
+                }
                 let need = rows * k_cols * 2;
                 let x16 = {
                     let mut g = self.gemm_x16.lock().unwrap();
@@ -3986,8 +5810,777 @@ impl ComputeBackend for CudaBackend {
         self.launch(self.kernels.gemm_fp8_e4m3_batched_f32, (n.div_ceil(4), m.div_ceil(8), 1), 128, &mut args, stream, "gemm_fp8_rows")
     }
 
+    fn gemm_fp8_rows_decode_relu2(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows >= 2
+            && rows <= 16
+            && k_cols % 64 == 0
+            && n_rows % 8 == 0
+            && self.kernels.gemv_multi_wmma_n8_relu2.is_some()
+            && env_cached("SMALLTIDE_NO_WMMA_DECODE").is_none()
+        {
+            #[repr(C)]
+            #[derive(Clone, Copy, Default)]
+            struct SegC { w: u64, scale: u64, x: u64, y: u64, n_rows: u32, k_cols: u32, row_start: u32, is_bf16: u32 }
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct ArgsC { seg: [SegC; 8], n_seg: u32, total_rows: u32 }
+            let mut a = ArgsC { seg: [SegC::default(); 8], n_seg: 1, total_rows: n_rows as u32 };
+            a.seg[0] = SegC {
+                w: self.dev_ptr(w_fp8)?,
+                scale: self.dev_ptr(row_scales)?,
+                x: self.dev_ptr(x)?,
+                y: self.dev_ptr(y)?,
+                n_rows: n_rows as u32,
+                k_cols: k_cols as u32,
+                row_start: 0,
+                is_bf16: 0,
+            };
+            let mut rr = rows as u32;
+            let mut cs = clamp_scale;
+            let mut args = [arg(&mut a), arg(&mut rr), arg(&mut cs)];
+            let n_tiles8 = (n_rows as u32).div_ceil(8);
+            let n_tiles16 = (n_rows as u32).div_ceil(16);
+            let sm = self.summary.sm_count.max(1) as u32;
+            let target = 2 * sm;
+            let use_n32 = rows <= 8 && n_rows % 32 == 0 && env_cached("SMALLTIDE_WMMA_N32").map_or(false, |v| v.trim() == "1");
+            let use_n16_sk = n_rows % 16 == 0 && env_cached("SMALLTIDE_WMMA_N16_SK").map_or(true, |v| v.trim() != "0");
+            let use_n16 = rows <= 8 && n_rows % 16 == 0 && env_cached("SMALLTIDE_WMMA_N16").map_or(true, |v| v.trim() != "0");
+            let nw4_mult: u32 = env_cached("SMALLTIDE_WMMA_N8_NW4_MULT")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(1);
+            if use_n32
+                && a.total_rows >= 128 * sm
+                && self.kernels.gemv_multi_wmma_n32_nw2_relu2.is_some()
+            {
+                return self.launch(
+                    self.kernels.gemv_multi_wmma_n32_nw2_relu2,
+                    (a.total_rows.div_ceil(64), 1, 1),
+                    64,
+                    &mut args,
+                    stream,
+                    "gemv_multi_wmma_n32_nw2_relu2",
+                );
+            }
+            if use_n32
+                && a.total_rows >= 64 * sm
+                && self.kernels.gemv_multi_wmma_n32_nw1_relu2.is_some()
+            {
+                return self.launch(
+                    self.kernels.gemv_multi_wmma_n32_nw1_relu2,
+                    (a.total_rows.div_ceil(32), 1, 1),
+                    32,
+                    &mut args,
+                    stream,
+                    "gemv_multi_wmma_n32_nw1_relu2",
+                );
+            }
+            if use_n16_sk
+                && n_tiles16 * 2 >= sm
+                && if rows > 8 {
+                    self.kernels.gemv_multi_wmma_n16_sk_relu2_r16.is_some()
+                } else {
+                    self.kernels.gemv_multi_wmma_n16_sk_relu2.is_some()
+                }
+            {
+                let want_l2s = env_cached("SMALLTIDE_WMMA_N16_SK_L2S").map_or(
+                    sm <= 64,
+                    |v| v.trim() != "0",
+                );
+                let use_l2s = want_l2s
+                    && if rows > 8 {
+                        self.kernels.gemv_multi_wmma_n16_sk_relu2_l2s_r16.is_some()
+                    } else {
+                        self.kernels.gemv_multi_wmma_n16_sk_relu2_l2s.is_some()
+                    };
+                let k_blks = if use_l2s && k_cols % 128 == 0 {
+                    ((k_cols as u32) / 128).max(1)
+                } else {
+                    ((k_cols as u32) / 64).max(1)
+                };
+                let kw = match env_cached("SMALLTIDE_WMMA_N16_SK_KW").and_then(|v| v.trim().parse::<u32>().ok()) {
+                    Some(v) => v.clamp(1, 8).min(k_blks),
+                    None => {
+                        let max_kw = if sm <= 64 && n_tiles16 >= 8 * sm { 4u32 } else { 8u32 };
+                        let mut best = k_blks.min(max_kw);
+                        for cand in [8u32, 6, 4, 3, 2, 1] {
+                            if cand <= max_kw && cand <= k_blks && k_blks % cand == 0 {
+                                best = cand;
+                                break;
+                            }
+                        }
+                        best
+                    }
+                };
+                let (kfn, kname) = match (rows > 8, use_l2s) {
+                    (true, true) => (
+                        self.kernels.gemv_multi_wmma_n16_sk_relu2_l2s_r16,
+                        "gemv_multi_wmma_n16_sk_relu2_l2s_r16",
+                    ),
+                    (false, true) => (
+                        self.kernels.gemv_multi_wmma_n16_sk_relu2_l2s,
+                        "gemv_multi_wmma_n16_sk_relu2_l2s",
+                    ),
+                    (true, false) => (
+                        self.kernels.gemv_multi_wmma_n16_sk_relu2_r16,
+                        "gemv_multi_wmma_n16_sk_relu2_r16",
+                    ),
+                    (false, false) => (
+                        self.kernels.gemv_multi_wmma_n16_sk_relu2,
+                        "gemv_multi_wmma_n16_sk_relu2",
+                    ),
+                };
+                return self.launch(
+                    kfn,
+                    (n_tiles16, 1, 1),
+                    kw * 32,
+                    &mut args,
+                    stream,
+                    kname,
+                );
+            }
+            if use_n16
+                && a.total_rows >= 128 * sm
+                && self.kernels.gemv_multi_wmma_n16_nw4_relu2.is_some()
+            {
+                return self.launch(
+                    self.kernels.gemv_multi_wmma_n16_nw4_relu2,
+                    (a.total_rows.div_ceil(64), 1, 1),
+                    128,
+                    &mut args,
+                    stream,
+                    "gemv_multi_wmma_n16_nw4_relu2",
+                );
+            }
+            if use_n16
+                && a.total_rows >= 64 * sm
+                && self.kernels.gemv_multi_wmma_n16_nw2_relu2.is_some()
+            {
+                return self.launch(
+                    self.kernels.gemv_multi_wmma_n16_nw2_relu2,
+                    (a.total_rows.div_ceil(32), 1, 1),
+                    64,
+                    &mut args,
+                    stream,
+                    "gemv_multi_wmma_n16_nw2_relu2",
+                );
+            }
+            if n_tiles8 >= nw4_mult.saturating_mul(target)
+                && self.kernels.gemv_multi_wmma_n8_nw4_relu2.is_some()
+                && env_cached("SMALLTIDE_WMMA_N8_NW4").map_or(true, |v| v.trim() != "0")
+            {
+                return self.launch(
+                    self.kernels.gemv_multi_wmma_n8_nw4_relu2,
+                    (a.total_rows.div_ceil(32), 1, 1),
+                    128,
+                    &mut args,
+                    stream,
+                    "gemv_multi_wmma_n8_nw4_relu2",
+                );
+            }
+            let want = match env_cached("SMALLTIDE_WMMA_KW").and_then(|v| v.trim().parse::<u32>().ok()) {
+                Some(v) => v.clamp(1, 8),
+                None => if n_tiles8 <= 128 { 8u32 } else if n_tiles8 <= 512 { 4u32 } else { 2u32 },
+            };
+            let kw = want.min(((k_cols as u32) / 64).max(1));
+            return self.launch(
+                self.kernels.gemv_multi_wmma_n8_relu2,
+                (n_tiles8, 1, 1),
+                kw * 32,
+                &mut args,
+                stream,
+                "gemv_multi_wmma_n8_relu2",
+            );
+        }
+        self.gemm_fp8_rows_decode(y, x, w_fp8, row_scales, rows, n_rows, k_cols, stream)?;
+        self.nemochonk_clamped_relu2(y, y, rows * n_rows, clamp_scale, stream)
+    }
+
+    fn supports_fp8_sparse_w2(&self) -> bool {
+        let fp8_hw = self.summary.cc_major > 8 || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+        fp8_hw
+            && self.kernels.gemv_multi_wmma_n16_sk_relu2_idx.is_some()
+            && self.kernels.gemv_fp8_w2_sparse_r1.is_some()
+            && self.kernels.gemv_fp8_w2_sparse_r4.is_some()
+            && self.kernels.gemv_fp8_w2_sparse_r8.is_some()
+            && self.kernels.gemm_fp8_e4m3_nt_staged.is_some()
+            && self.kernels.f32_to_fp8_rows.is_some()
+            && env_cached("SMALLTIDE_SPARSE_W2").map_or(true, |v| v.trim() != "0")
+    }
+
+    fn gemm_fp8_rows_decode_relu2_idx(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        nz_meta: DeviceBuf,
+        next_nz_meta: Option<DeviceBuf>,
+        zero_y: Option<DeviceBuf>,
+        zero_n: usize,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if (1..=16).contains(&rows)
+            && rows <= sparse_w2_max_rows()
+            && k_cols % 64 == 0
+            && n_rows % 16 == 0
+            && self.kernels.gemv_multi_wmma_n16_sk_relu2_idx.is_some()
+        {
+            #[repr(C)]
+            #[derive(Clone, Copy, Default)]
+            struct SegC { w: u64, scale: u64, x: u64, y: u64, n_rows: u32, k_cols: u32, is_f32: u32, row_start: u32 }
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct ArgsC { seg: [SegC; 8], n_seg: u32, total_rows: u32 }
+            let mut a = ArgsC { seg: [SegC::default(); 8], n_seg: 1, total_rows: n_rows as u32 };
+            a.seg[0] = SegC {
+                w: self.dev_ptr(w_fp8)?,
+                scale: self.dev_ptr(row_scales)?,
+                x: self.dev_ptr(x)?,
+                y: self.dev_ptr(y)?,
+                n_rows: n_rows as u32,
+                k_cols: k_cols as u32,
+                is_f32: 0,
+                row_start: 0,
+            };
+            let mut rr = rows as u32;
+            let mut cs = clamp_scale;
+            let mut pnz = self.dev_ptr(nz_meta)?;
+            let mut pnext = match next_nz_meta { Some(b) => self.dev_ptr(b)?, None => 0u64 };
+            let mut pzy = match zero_y { Some(b) => self.dev_ptr(b)?, None => 0u64 };
+            let mut zelems = (rows * zero_n) as u32;
+            let mut eps = sparse_w2_eps();
+            let mut args = [
+                arg(&mut a), arg(&mut rr), arg(&mut cs),
+                arg(&mut pnz), arg(&mut pnext), arg(&mut pzy), arg(&mut zelems), arg(&mut eps),
+            ];
+            let n_tiles16 = (n_rows as u32).div_ceil(16);
+            let kw = 8u32.min(((k_cols as u32) / 64).max(1));
+            return self.launch(
+                self.kernels.gemv_multi_wmma_n16_sk_relu2_idx,
+                (n_tiles16, 1, 1),
+                kw * 32,
+                &mut args,
+                stream,
+                "gemv_multi_wmma_n16_sk_relu2_idx",
+            );
+        }
+        self.gemm_fp8_rows_decode_relu2(y, x, w_fp8, row_scales, rows, n_rows, k_cols, clamp_scale, stream)
+    }
+
+    fn gemm_fp8_w2_sparse(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8_nm: DeviceBuf,
+        row_scales: DeviceBuf,
+        nz_meta: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > 16 || rows > sparse_w2_max_rows() || n_rows % 4 != 0 || (rows > 8 && self.kernels.gemv_fp8_w2_sparse_r16.is_none()) {
+            return self.gemm_fp8_nt_rows(y, x, w_fp8_nm, row_scales, rows, n_rows, k_cols, stream);
+        }
+        let (mut py, mut px, mut pw, mut psc, mut pnz) = (
+            self.dev_ptr(y)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(w_fp8_nm)?,
+            self.dev_ptr(row_scales)?,
+            self.dev_ptr(nz_meta)?,
+        );
+        let (mut m, mut n, mut k) = (rows as u32, n_rows as u32, k_cols as u32);
+        let mut args = [
+            arg(&mut py), arg(&mut px), arg(&mut pw), arg(&mut psc), arg(&mut pnz),
+            arg(&mut m), arg(&mut n), arg(&mut k),
+        ];
+        let wide8 = rows <= 4 && n_rows % 8 == 0;
+        let tile_n = if wide8 { 256u32 } else { 128u32 };
+        let n_tiles = n.div_ceil(tile_n);
+        let sm = self.summary.sm_count.max(1) as u32;
+        let split_k = sm.div_ceil(n_tiles.max(1)).clamp(1, 16);
+        let (kfn, kname) = if rows == 1 && wide8 {
+            (self.kernels.gemv_fp8_w2_sparse_r1, "gemv_fp8_w2_sparse_r1")
+        } else if rows <= 4 && wide8 {
+            (self.kernels.gemv_fp8_w2_sparse_r4, "gemv_fp8_w2_sparse_r4")
+        } else if rows <= 8 {
+            (self.kernels.gemv_fp8_w2_sparse_r8, "gemv_fp8_w2_sparse_r8")
+        } else {
+            (self.kernels.gemv_fp8_w2_sparse_r16, "gemv_fp8_w2_sparse_r16")
+        };
+        self.launch(kfn, (n_tiles, split_k, 1), 256, &mut args, stream, kname)
+    }
+
+    fn gemm_fp8_nt_rows(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8_nm: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if k_cols % 32 != 0 || n_rows % 16 != 0 || self.kernels.gemm_fp8_e4m3_nt_staged.is_none() || self.kernels.f32_to_fp8_rows.is_none() {
+            return Err(SmallTideError::Unsupported(format!(
+                "gemm_fp8_nt_rows requires sm_89+ with k_cols%32==0, n_rows%16==0 (got {rows}x{n_rows}x{k_cols})"
+            )));
+        }
+        let x8_bytes = (rows * k_cols).next_multiple_of(256);
+        let need = x8_bytes + rows * 4;
+        let scratch = {
+            let mut g = self.gemm_x16.lock().unwrap();
+            if g.map_or(true, |buf| buf.size_bytes < need) {
+                if let Some(old) = g.take() {
+                    self.sync_stream(stream)?;
+                    self.free_device(old)?;
+                }
+                *g = Some(self.alloc_device(need.max(1 << 20))?);
+            }
+            g.unwrap()
+        };
+        let mut px8 = self.dev_ptr(scratch)?;
+        let mut pxsc = px8 + x8_bytes as u64;
+        let mut px = self.dev_ptr(x)?;
+        let (mut m, mut n, mut k) = (rows as u32, n_rows as u32, k_cols as u32);
+        let mut qargs = [arg(&mut px8), arg(&mut pxsc), arg(&mut px), arg(&mut m), arg(&mut k)];
+        self.launch(self.kernels.f32_to_fp8_rows, (m, 1, 1), 256, &mut qargs, stream, "f32_to_fp8_rows")?;
+
+        let shared_max = (self.summary.max_shared_optin.max(0) as usize).min(GEMM_STAGED_SHARED_MAX);
+        let (mut tr, mut tn) = gemm_staged_tile(rows, n_rows, self.summary.sm_count.max(1) as usize, shared_max / 160);
+        let mut shmem = tr * 160 + 128 * (tn + 16);
+        while shmem as usize > shared_max && tr > 16 {
+            tr = (tr - 16).max(16);
+            shmem = tr * 160 + 128 * (tn + 16);
+        }
+        let (mut py, mut pw, mut psc) = (self.dev_ptr(y)?, self.dev_ptr(w_fp8_nm)?, self.dev_ptr(row_scales)?);
+        let mut sargs = [
+            arg(&mut py), arg(&mut px8), arg(&mut pxsc), arg(&mut pw), arg(&mut psc),
+            arg(&mut m), arg(&mut n), arg(&mut k), arg(&mut tr), arg(&mut tn),
+        ];
+        self.launch_shared(
+            self.kernels.gemm_fp8_e4m3_nt_staged,
+            (n.div_ceil(tn), m.div_ceil(tr), 1),
+            512,
+            shmem,
+            &mut sargs,
+            stream,
+            "gemm_fp8_e4m3_nt_staged",
+        )
+    }
+
+    fn gemm_fp8_rows_from_relu2_bf16(
+        &self,
+        y_bf16: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<bool> {
+        let fp8_e4m3_hw = self.summary.cc_major >= 9
+            || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+        if rows <= 64
+            || n_rows < 16
+            || k_cols % 32 != 0
+            || !fp8_e4m3_hw
+            || env_cached("SMALLTIDE_GEMM_SCALAR").is_some()
+            || env_cached("SMALLTIDE_GEMM_NO_X16").is_some()
+            || self.kernels.clamped_relu2_to_fp8_rows.is_none()
+            || self.kernels.gemm_fp8_e4m3_staged_bf16.is_none()
+            || !env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+            || !env_cached("SMALLTIDE_GEMM_FP8_E4M3").map_or(true, |v| v.trim() != "0")
+        {
+            return Ok(false);
+        }
+        let x8_bytes = (rows * k_cols).next_multiple_of(256);
+        let need = x8_bytes + rows * 4;
+        let scratch = {
+            let mut g = self.gemm_x16.lock().unwrap();
+            if g.map_or(true, |buf| buf.size_bytes < need) {
+                if let Some(old) = g.take() {
+                    self.sync_stream(stream)?;
+                    self.free_device(old)?;
+                }
+                *g = Some(self.alloc_device(need)?);
+            }
+            g.unwrap()
+        };
+        let (mut b, mut px8) = (self.dev_ptr(x)?, self.dev_ptr(scratch)?);
+        let mut pxsc = px8 + x8_bytes as u64;
+        let (mut m, mut k, mut cs) = (rows as u32, k_cols as u32, clamp_scale);
+        let mut qargs = [arg(&mut px8), arg(&mut pxsc), arg(&mut b), arg(&mut m), arg(&mut k), arg(&mut cs)];
+        self.launch(
+            self.kernels.clamped_relu2_to_fp8_rows,
+            (m, 1, 1),
+            256,
+            &mut qargs,
+            stream,
+            "clamped_relu2_to_fp8_rows",
+        )?;
+        let x8_buf = scratch.slice(0, x8_bytes);
+        let xsc_buf = scratch.slice(x8_bytes, rows * 4);
+        self.gemm_fp8_prequant_multi_rows_out_fmt(
+            x8_buf,
+            xsc_buf,
+            &[(y_bf16, w_fp8, row_scales, n_rows, true)],
+            rows,
+            k_cols,
+            stream,
+        )
+    }
+
+    fn gemm_fp8_prequant_rows_clamped_relu2_bf16(
+        &self,
+        y_bf16: DeviceBuf,
+        x8: DeviceBuf,
+        x_scales: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<bool> {
+        let fp8_e4m3_hw = self.summary.cc_major >= 9
+            || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+        let common_ok = fp8_e4m3_hw
+            && env_cached("SMALLTIDE_GEMM_NO_X16").is_none()
+            && env_cached("SMALLTIDE_GEMM_SCALAR").is_none()
+            && env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+            && env_cached("SMALLTIDE_GEMM_FP8_E4M3").map_or(true, |v| v.trim() != "0");
+        if !common_ok {
+            return Ok(false);
+        }
+        let (mut a, mut px8, mut pxsc, mut c, mut d) = (
+            self.dev_ptr(y_bf16)?,
+            self.dev_ptr(x8)?,
+            self.dev_ptr(x_scales)?,
+            self.dev_ptr(w_fp8)?,
+            self.dev_ptr(row_scales)?,
+        );
+        if self.try_launch_gemm_fp8_tma(
+            self.kernels.gemm_fp8_tma_clamped_relu2_bf16,
+            a,
+            px8,
+            pxsc,
+            c,
+            d,
+            rows,
+            n_rows,
+            k_cols,
+            Some(clamp_scale),
+            stream,
+            "gemm_fp8_tma_clamped_relu2_bf16",
+        )? {
+            return Ok(true);
+        }
+        let use_3s = rows >= 256
+            && n_rows >= 256
+            && k_cols % 64 == 0
+            && self.kernels.gemm_fp8_e4m3_3s_clamped_relu2_bf16.is_some()
+            && match env_cached("SMALLTIDE_GEMM_FP8_3S").map(str::trim) {
+                Some("1") => true,
+                Some("0") => false,
+                _ => self.summary.cc_major >= 12,
+            };
+        if !use_3s {
+            return Ok(false);
+        }
+        let (mut m, mut n, mut k, mut cs) = (rows as u32, n_rows as u32, k_cols as u32, clamp_scale);
+        let mut sargs = [
+            arg(&mut a), arg(&mut px8), arg(&mut pxsc), arg(&mut c), arg(&mut d),
+            arg(&mut m), arg(&mut n), arg(&mut k), arg(&mut cs),
+        ];
+        self.launch_shared(
+            self.kernels.gemm_fp8_e4m3_3s_clamped_relu2_bf16,
+            (n.div_ceil(128), m.div_ceil(128), 1),
+            256,
+            49_152,
+            &mut sargs,
+            stream,
+            "gemm_fp8_e4m3_3s_clamped_relu2_bf16",
+        )?;
+        Ok(true)
+    }
+
+    fn gemm_fp8_rows_from_bf16_out_fmt(
+        &self,
+        y: DeviceBuf,
+        x_bf16: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        out_bf16: bool,
+        stream: Stream,
+    ) -> Result<bool> {
+        let fp8_e4m3_hw = self.summary.cc_major >= 9
+            || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+        let k_gemm_ok = if out_bf16 {
+            self.kernels.gemm_fp8_e4m3_staged_bf16.is_some()
+        } else {
+            self.kernels.gemm_fp8_e4m3_staged.is_some()
+        };
+        if rows <= 64
+            || n_rows < 16
+            || k_cols % 32 != 0
+            || !fp8_e4m3_hw
+            || env_cached("SMALLTIDE_GEMM_SCALAR").is_some()
+            || env_cached("SMALLTIDE_GEMM_NO_X16").is_some()
+            || self.kernels.bf16_to_fp8_rows.is_none()
+            || !k_gemm_ok
+            || !env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+            || !env_cached("SMALLTIDE_GEMM_FP8_E4M3").map_or(true, |v| v.trim() != "0")
+        {
+            return Ok(false);
+        }
+        let x8_bytes = (rows * k_cols).next_multiple_of(256);
+        let need = x8_bytes + rows * 4;
+        let scratch = {
+            let mut g = self.gemm_x16.lock().unwrap();
+            if g.map_or(true, |buf| buf.size_bytes < need) {
+                if let Some(old) = g.take() {
+                    self.sync_stream(stream)?;
+                    self.free_device(old)?;
+                }
+                *g = Some(self.alloc_device(need)?);
+            }
+            g.unwrap()
+        };
+        let (mut px8, mut bx) = (self.dev_ptr(scratch)?, self.dev_ptr(x_bf16)?);
+        let mut pxsc = px8 + x8_bytes as u64;
+        let (mut m, mut k) = (rows as u32, k_cols as u32);
+        let mut qargs = [arg(&mut px8), arg(&mut pxsc), arg(&mut bx), arg(&mut m), arg(&mut k)];
+        self.launch(
+            self.kernels.bf16_to_fp8_rows,
+            (m, 1, 1),
+            256,
+            &mut qargs,
+            stream,
+            "bf16_to_fp8_rows",
+        )?;
+        let x8_buf = scratch.slice(0, x8_bytes);
+        let xsc_buf = scratch.slice(x8_bytes, rows * 4);
+        self.gemm_fp8_prequant_multi_rows_out_fmt(
+            x8_buf,
+            xsc_buf,
+            &[(y, w_fp8, row_scales, n_rows, out_bf16)],
+            rows,
+            k_cols,
+            stream,
+        )
+    }
+
+    fn gemm_fp8_rows_from_relu2(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<bool> {
+        let fp8_e4m3_hw = self.summary.cc_major >= 9
+            || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+        if rows <= 64
+            || n_rows < 16
+            || k_cols % 32 != 0
+            || !fp8_e4m3_hw
+            || env_cached("SMALLTIDE_GEMM_SCALAR").is_some()
+            || env_cached("SMALLTIDE_GEMM_NO_X16").is_some()
+            || self.kernels.clamped_relu2_to_fp8_rows.is_none()
+            || self.kernels.gemm_fp8_e4m3_staged.is_none()
+            || !env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+            || !env_cached("SMALLTIDE_GEMM_FP8_E4M3").map_or(true, |v| v.trim() != "0")
+        {
+            return Ok(false);
+        }
+        let x8_bytes = (rows * k_cols).next_multiple_of(256);
+        let need = x8_bytes + rows * 4;
+        let scratch = {
+            let mut g = self.gemm_x16.lock().unwrap();
+            if g.map_or(true, |buf| buf.size_bytes < need) {
+                if let Some(old) = g.take() {
+                    self.sync_stream(stream)?;
+                    self.free_device(old)?;
+                }
+                *g = Some(self.alloc_device(need)?);
+            }
+            g.unwrap()
+        };
+        let (mut a, mut b, mut c, mut d) = (self.dev_ptr(y)?, self.dev_ptr(x)?, self.dev_ptr(w_fp8)?, self.dev_ptr(row_scales)?);
+        let mut px8 = self.dev_ptr(scratch)?;
+        let mut pxsc = px8 + x8_bytes as u64;
+        let (mut m, mut n, mut k) = (rows as u32, n_rows as u32, k_cols as u32);
+        let mut cs = clamp_scale;
+        let mut qargs = [arg(&mut px8), arg(&mut pxsc), arg(&mut b), arg(&mut m), arg(&mut k), arg(&mut cs)];
+        self.launch(
+            self.kernels.clamped_relu2_to_fp8_rows,
+            (m, 1, 1),
+            256,
+            &mut qargs,
+            stream,
+            "clamped_relu2_to_fp8_rows",
+        )?;
+        if self.try_launch_gemm_fp8_tma(
+            self.kernels.gemm_fp8_tma,
+            a,
+            px8,
+            pxsc,
+            c,
+            d,
+            rows,
+            n_rows,
+            k_cols,
+            None,
+            stream,
+            "gemm_fp8_tma",
+        )? {
+            return Ok(true);
+        }
+        if rows >= 256
+            && n_rows >= 256
+            && k_cols % 64 == 0
+            && self.kernels.gemm_fp8_e4m3_3s.is_some()
+            && match env_cached("SMALLTIDE_GEMM_FP8_3S").map(str::trim) {
+                Some("1") => true,
+                Some("0") => false,
+                _ => self.summary.cc_major >= 12,
+            }
+        {
+            let mut sargs = [arg(&mut a), arg(&mut px8), arg(&mut pxsc), arg(&mut c), arg(&mut d), arg(&mut m), arg(&mut n), arg(&mut k)];
+            self.launch_shared(
+                self.kernels.gemm_fp8_e4m3_3s,
+                (n.div_ceil(128), m.div_ceil(128), 1),
+                256,
+                49_152,
+                &mut sargs,
+                stream,
+                "gemm_fp8_e4m3_3s",
+            )?;
+            return Ok(true);
+        }
+        let shared_max = (self.summary.max_shared_optin.max(0) as usize).min(GEMM_STAGED_SHARED_MAX);
+        let (mut tr, mut tn) = gemm_staged_tile(rows, n_rows, self.summary.sm_count.max(1) as usize, shared_max / 256);
+        let shmem = (tr + tn) * 256;
+        let mut sargs = [arg(&mut a), arg(&mut px8), arg(&mut pxsc), arg(&mut c), arg(&mut d), arg(&mut m), arg(&mut n), arg(&mut k), arg(&mut tr), arg(&mut tn)];
+        self.launch_shared(
+            self.kernels.gemm_fp8_e4m3_staged,
+            (n.div_ceil(tn), m.div_ceil(tr), 1),
+            512,
+            shmem,
+            &mut sargs,
+            stream,
+            "gemm_fp8_e4m3_staged",
+        )?;
+        Ok(true)
+    }
+
+    fn gemm_fp8_nt_rows_from_relu2(
+        &self,
+        y: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8_nm: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<bool> {
+        if rows <= 64
+            || k_cols % 32 != 0
+            || n_rows % 16 != 0
+            || self.kernels.gemm_fp8_e4m3_nt_staged.is_none()
+            || self.kernels.clamped_relu2_to_fp8_rows.is_none()
+        {
+            return Ok(false);
+        }
+        let x8_bytes = (rows * k_cols).next_multiple_of(256);
+        let need = x8_bytes + rows * 4;
+        let scratch = {
+            let mut g = self.gemm_x16.lock().unwrap();
+            if g.map_or(true, |buf| buf.size_bytes < need) {
+                if let Some(old) = g.take() {
+                    self.sync_stream(stream)?;
+                    self.free_device(old)?;
+                }
+                *g = Some(self.alloc_device(need.max(1 << 20))?);
+            }
+            g.unwrap()
+        };
+        let mut px8 = self.dev_ptr(scratch)?;
+        let mut pxsc = px8 + x8_bytes as u64;
+        let mut px = self.dev_ptr(x)?;
+        let (mut m, mut n, mut k) = (rows as u32, n_rows as u32, k_cols as u32);
+        let mut cs = clamp_scale;
+        let mut qargs = [arg(&mut px8), arg(&mut pxsc), arg(&mut px), arg(&mut m), arg(&mut k), arg(&mut cs)];
+        self.launch(
+            self.kernels.clamped_relu2_to_fp8_rows,
+            (m, 1, 1),
+            256,
+            &mut qargs,
+            stream,
+            "clamped_relu2_to_fp8_rows",
+        )?;
+
+        let shared_max = (self.summary.max_shared_optin.max(0) as usize).min(GEMM_STAGED_SHARED_MAX);
+        let (mut tr, mut tn) = gemm_staged_tile(rows, n_rows, self.summary.sm_count.max(1) as usize, shared_max / 160);
+        let mut shmem = tr * 160 + 128 * (tn + 16);
+        while shmem as usize > shared_max && tr > 16 {
+            tr = (tr - 16).max(16);
+            shmem = tr * 160 + 128 * (tn + 16);
+        }
+        let (mut py, mut pw, mut psc) = (self.dev_ptr(y)?, self.dev_ptr(w_fp8_nm)?, self.dev_ptr(row_scales)?);
+        let mut sargs = [
+            arg(&mut py), arg(&mut px8), arg(&mut pxsc), arg(&mut pw), arg(&mut psc),
+            arg(&mut m), arg(&mut n), arg(&mut k), arg(&mut tr), arg(&mut tn),
+        ];
+        self.launch_shared(
+            self.kernels.gemm_fp8_e4m3_nt_staged,
+            (n.div_ceil(tn), m.div_ceil(tr), 1),
+            512,
+            shmem,
+            &mut sargs,
+            stream,
+            "gemm_fp8_e4m3_nt_staged",
+        )?;
+        Ok(true)
+    }
+
     fn gemm_fp8_rows_decode(&self, y: DeviceBuf, x: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf, rows: usize, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> {
-        if rows > 8 || k_cols % 16 != 0 {
+        if rows > 16 || k_cols % 16 != 0 {
             return self.gemm_fp8_rows(y, x, w_fp8, row_scales, rows, n_rows, k_cols, stream);
         }
         if rows >= 2
@@ -4022,7 +6615,7 @@ impl ComputeBackend for CudaBackend {
                 stream,
             );
         }
-        if rows >= 4 && k_cols % 32 == 0 && env_cached("SMALLTIDE_NO_WMMA_DECODE").is_none() {
+        if rows > 8 || (rows >= 4 && k_cols % 32 == 0 && env_cached("SMALLTIDE_NO_WMMA_DECODE").is_none()) {
             return self.gemm_fp8_rows(y, x, w_fp8, row_scales, rows, n_rows, k_cols, stream);
         }
         let (mut a, mut b, mut c, mut d) = (self.dev_ptr(y)?, self.dev_ptr(x)?, self.dev_ptr(w_fp8)?, self.dev_ptr(row_scales)?);
@@ -4072,7 +6665,42 @@ impl ComputeBackend for CudaBackend {
             let mut cargs = [arg(&mut xo), arg(&mut xi), arg(&mut nn)];
             self.launch(self.kernels.f32_to_bf16, (nn.div_ceil(1024), 1, 1), 256, &mut cargs, stream, "f32_to_bf16")?;
             let (mut yy, mut xx, mut ww) = (self.dev_ptr(y)?, self.dev_ptr(xb)?, self.dev_ptr(w_bf16)?);
+            if self.try_launch_gemm_bf16_tma(
+                self.kernels.gemm_bf16_tma,
+                yy,
+                xx,
+                ww,
+                rows,
+                n_rows,
+                k_cols,
+                None,
+                stream,
+                "gemm_bf16_tma",
+            )? {
+                return Ok(());
+            }
             let (mut mm, mut nr, mut kc) = (rows as u32, n_rows as u32, k_cols as u32);
+            let use_bf16_3s = rows >= 128
+                && k_cols % 32 == 0
+                && n_rows % 128 == 0
+                && self.kernels.gemm_bf16_3s.is_some()
+                && match env_cached("SMALLTIDE_GEMM_BF16_3S").map(str::trim) {
+                    Some("1") => true,
+                    Some("0") => false,
+                    _ => self.summary.cc_major >= 12,
+                };
+            if use_bf16_3s {
+                let mut sargs = [arg(&mut yy), arg(&mut xx), arg(&mut ww), arg(&mut mm), arg(&mut nr), arg(&mut kc)];
+                return self.launch_shared(
+                    self.kernels.gemm_bf16_3s,
+                    (nr.div_ceil(128), mm.div_ceil(128), 1),
+                    256,
+                    49_152,
+                    &mut sargs,
+                    stream,
+                    "gemm_bf16_3s",
+                );
+            }
             let shared_max = (self.summary.max_shared_optin.max(0) as usize).min(GEMM_STAGED_SHARED_MAX);
             let (mut tr, mut tn) = gemm_staged_tile(rows, n_rows, self.summary.sm_count.max(1) as usize, shared_max / 256);
             let mut sargs = [arg(&mut yy), arg(&mut xx), arg(&mut ww), arg(&mut mm), arg(&mut nr), arg(&mut kc), arg(&mut tr), arg(&mut tn)];
@@ -4137,6 +6765,32 @@ impl ComputeBackend for CudaBackend {
             // Zero-SMEM L2-cached fallback when `rows * k_cols * 4 > 96 KB` (e.g. rows=7, 8 on K=4096 routers).
             let warps = if n_rows <= 512 { 1u32 } else { 2u32 };
             return self.launch(self.kernels.gemm_f32_rows_few_ldg, (n.div_ceil(warps), 1, 1), warps * 32, &mut args, stream, "gemm_f32_rows_few_ldg");
+        }
+        if rows >= 64
+            && k_cols % 32 == 0
+            && self.summary.cc_major >= 8
+            && env_cached("SMALLTIDE_GEMM_F32_TF32").map_or(true, |v| v.trim() != "0")
+        {
+            if n_rows >= 256 && self.kernels.gemm_f32_tf32_staged.is_some() {
+                return self.launch(
+                    self.kernels.gemm_f32_tf32_staged,
+                    (n.div_ceil(32), m.div_ceil(64), 1),
+                    128,
+                    &mut args,
+                    stream,
+                    "gemm_f32_tf32_staged",
+                );
+            }
+            if rows >= 128 && n_rows >= 16 && self.kernels.gemm_f32_tf32_smalln.is_some() {
+                return self.launch(
+                    self.kernels.gemm_f32_tf32_smalln,
+                    (n.div_ceil(32), m.div_ceil(16), 1),
+                    128,
+                    &mut args,
+                    stream,
+                    "gemm_f32_tf32_smalln",
+                );
+            }
         }
         if rows > 8 && self.kernels.gemm_f32_rows_wide.is_some() && env_cached("SMALLTIDE_GEMM_F32_NARROW").is_none() {
             return self.launch(self.kernels.gemm_f32_rows_wide, (n.div_ceil(16), m.div_ceil(8), 1), 128, &mut args, stream, "gemm_f32_rows_wide");
@@ -4910,6 +7564,27 @@ impl ComputeBackend for CudaBackend {
         self.launch(self.kernels.vit_attn_hd72, (r.div_ceil(64), h, 1), 64, &mut args, stream, "vit_attn_hd72")
     }
 
+    fn vit_rms(&self, out: DeviceBuf, x: DeviceBuf, w: DeviceBuf, rows: usize, n: usize, eps: f32, stream: Stream) -> Result<()> {
+        let (mut a, mut bb, mut c) = (self.dev_ptr(out)?, self.dev_ptr(x)?, self.dev_ptr(w)?);
+        let (mut r, mut nn, mut e) = (rows as u32, n as u32, eps);
+        let mut args = [arg(&mut a), arg(&mut bb), arg(&mut c), arg(&mut r), arg(&mut nn), arg(&mut e)];
+        self.launch(self.kernels.vit_rms, (r, 1, 1), 256, &mut args, stream, "vit_rms")
+    }
+
+    fn vit_rope_il(&self, qkv: DeviceBuf, rows: usize, heads: usize, head_dim: usize, cs: DeviceBuf, sn: DeviceBuf, stream: Stream) -> Result<()> {
+        let (mut a, mut c, mut d) = (self.dev_ptr(qkv)?, self.dev_ptr(cs)?, self.dev_ptr(sn)?);
+        let (mut r, mut h, mut hd) = (rows as u32, heads as u32, head_dim as u32);
+        let mut args = [arg(&mut a), arg(&mut r), arg(&mut h), arg(&mut hd), arg(&mut c), arg(&mut d)];
+        self.launch(self.kernels.vit_rope_il, (r, 1, 1), 256, &mut args, stream, "vit_rope_il")
+    }
+
+    fn vit_attn_hd128(&self, out: DeviceBuf, qkv: DeviceBuf, rows: usize, heads: usize, stream: Stream) -> Result<()> {
+        let (mut a, mut b) = (self.dev_ptr(out)?, self.dev_ptr(qkv)?);
+        let (mut r, mut h) = (rows as u32, heads as u32);
+        let mut args = [arg(&mut a), arg(&mut b), arg(&mut r), arg(&mut h)];
+        self.launch(self.kernels.vit_attn_hd128, (r.div_ceil(64), h, 1), 128, &mut args, stream, "vit_attn_hd128")
+    }
+
     fn dspark_mix_rms(&self, out: DeviceBuf, taps: DeviceBuf, tap_stride: usize, alpha: [f32; 4], w: DeviceBuf, rows: usize, d: usize, eps: f32, stream: Stream) -> Result<()> {
         let (mut o, mut t, mut ts, mut a0, mut a1, mut a2, mut a3, mut ww, mut dd, mut e) = (
             self.dev_ptr(out)?, self.dev_ptr(taps)?, tap_stride as u32, alpha[0], alpha[1], alpha[2], alpha[3],
@@ -5189,6 +7864,21 @@ impl ComputeBackend for CudaBackend {
         self.launch(self.kernels.qwen4_ple_conv_add_f32, (d.div_ceil(256), 1, 1), 256, &mut args, stream, "qwen4_ple_conv_add_f32")
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_rows_bf16_out(
+        &self,
+        y_bf16: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<bool> {
+        self.gemm_fp8_multi_rows_out_fmt(x, &[(y_bf16, w_fp8, row_scales, n_rows, true)], rows, k_cols, stream)
+    }
+
     fn qwen4_gdn_conv1d_silu(
         &self,
         out: DeviceBuf,
@@ -5231,6 +7921,107 @@ impl ComputeBackend for CudaBackend {
         }
         let mut args = [arg(&mut po), arg(&mut pst), arg(&mut px), arg(&mut pw), arg(&mut phist), arg(&mut d), arg(&mut r)];
         self.launch(self.kernels.qwen4_gdn_conv1d_silu_f32, (d.div_ceil(256), 1, 1), 256, &mut args, stream, "qwen4_gdn_conv1d_silu_f32")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_conv1d_silu_prefill_bf16(
+        &self,
+        out_bf16: DeviceBuf,
+        state: DeviceBuf,
+        x_bf16: DeviceBuf,
+        weight: DeviceBuf,
+        dim: usize,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<bool> {
+        if rows == 0 {
+            return Ok(true);
+        }
+        if rows < 128
+            || self.kernels.qwen4_gdn_conv1d_silu_prefill_bf16.is_none()
+            || self.kernels.qwen4_gdn_conv1d_state_from_bf16.is_none()
+        {
+            return Ok(false);
+        }
+        let (mut po, mut pst, mut px, mut pw) = (
+            self.dev_ptr(out_bf16)?,
+            self.dev_ptr(state)?,
+            self.dev_ptr(x_bf16)?,
+            self.dev_ptr(weight)?,
+        );
+        if po == px {
+            return Ok(false);
+        }
+        let (mut d, mut r) = (dim as u32, rows as u32);
+        let mut pargs = [arg(&mut po), arg(&mut pst), arg(&mut px), arg(&mut pw), arg(&mut d), arg(&mut r)];
+        self.launch(
+            self.kernels.qwen4_gdn_conv1d_silu_prefill_bf16,
+            (d.div_ceil(256), r.div_ceil(64), 1),
+            256,
+            &mut pargs,
+            stream,
+            "qwen4_gdn_conv1d_silu_prefill_bf16",
+        )?;
+        let mut sargs = [arg(&mut pst), arg(&mut px), arg(&mut d), arg(&mut r)];
+        self.launch(
+            self.kernels.qwen4_gdn_conv1d_state_from_bf16,
+            (d.div_ceil(256), 1, 1),
+            256,
+            &mut sargs,
+            stream,
+            "qwen4_gdn_conv1d_state_from_bf16",
+        )?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_conv1d_silu_batch(
+        &self,
+        out: DeviceBuf,
+        states: &[DeviceBuf],
+        x: DeviceBuf,
+        weight: DeviceBuf,
+        dim: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if states.is_empty() {
+            return Ok(());
+        }
+        if states.len() == 1 || states.len() > 8 || self.kernels.qwen4_gdn_conv1d_silu_batch_f32.is_none() {
+            let row_bytes = dim * 4;
+            for (b, &st) in states.iter().enumerate() {
+                self.qwen4_gdn_conv1d_silu(
+                    out.slice(b * row_bytes, row_bytes),
+                    st,
+                    x.slice(b * row_bytes, row_bytes),
+                    weight,
+                    None,
+                    dim,
+                    1,
+                    stream,
+                )?;
+            }
+            return Ok(());
+        }
+        #[repr(C)]
+        struct NcPtrBatch8C {
+            ptr: [CuDevicePtr; 8],
+        }
+        let mut st_batch = NcPtrBatch8C { ptr: [0; 8] };
+        for (b, &st) in states.iter().enumerate() {
+            st_batch.ptr[b] = self.dev_ptr(st)?;
+        }
+        let (mut po, mut px, mut pw) = (self.dev_ptr(out)?, self.dev_ptr(x)?, self.dev_ptr(weight)?);
+        let (mut d, mut bs) = (dim as u32, states.len() as u32);
+        let mut args = [arg(&mut po), arg(&mut st_batch), arg(&mut px), arg(&mut pw), arg(&mut d), arg(&mut bs)];
+        self.launch(
+            self.kernels.qwen4_gdn_conv1d_silu_batch_f32,
+            (d.div_ceil(256), bs, 1),
+            256,
+            &mut args,
+            stream,
+            "qwen4_gdn_conv1d_silu_batch_f32",
+        )
     }
 
     fn qwen4_gdn_gate(
@@ -5608,6 +8399,47 @@ impl ComputeBackend for CudaBackend {
         self.launch(self.kernels.qwen4_qsa_attn_probs_f32, (nq, r, 1), 32, &mut args, stream, "qwen4_qsa_attn_probs_f32")
     }
 
+    fn qwen4_qsa_query_vjp(
+        &self,
+        dq: DeviceBuf,
+        u: DeviceBuf,
+        q: DeviceBuf,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        v_cache: DeviceBuf,
+        v_scales: DeviceBuf,
+        page_table: DeviceBuf,
+        topk_groups: Option<DeviceBuf>,
+        n_q_heads: usize,
+        n_kv_heads: usize,
+        pos0: usize,
+        rows: usize,
+        budget_groups: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pd, mut pu, mut pq, mut pkc, mut pks, mut pvc, mut pvs, mut ppt, mut ptg) = (
+            self.dev_ptr(dq)?,
+            self.dev_ptr(u)?,
+            self.dev_ptr(q)?,
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(v_scales)?,
+            self.dev_ptr(page_table)?,
+            self.opt_dev_ptr(topk_groups)?,
+        );
+        let (mut nq, mut nkv, mut p0, mut r, mut bg) =
+            (n_q_heads as u32, n_kv_heads as u32, pos0 as u32, rows as u32, budget_groups as u32);
+        let mut args = [
+            arg(&mut pd), arg(&mut pu), arg(&mut pq), arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs),
+            arg(&mut ppt), arg(&mut ptg), arg(&mut nq), arg(&mut nkv), arg(&mut p0), arg(&mut r), arg(&mut bg),
+        ];
+        self.launch(self.kernels.qwen4_qsa_query_vjp_f32, (nq, r, 1), 32, &mut args, stream, "qwen4_qsa_query_vjp_f32")
+    }
+
     fn qwen4_router_softmax_topk8(
         &self,
         route: DeviceBuf,
@@ -5699,6 +8531,22 @@ impl ComputeBackend for CudaBackend {
 
     fn tag_auto_graph(&self, stream: Stream, tag: u64) {
         CudaBackend::tag_auto_graph(self, stream, tag);
+    }
+
+    fn auto_graph_fork(&self, stream: Stream) {
+        CudaBackend::auto_graph_fork(self, stream);
+    }
+
+    fn auto_graph_branch(&self, stream: Stream) {
+        CudaBackend::auto_graph_branch(self, stream);
+    }
+
+    fn auto_graph_join(&self, stream: Stream) {
+        CudaBackend::auto_graph_join(self, stream);
+    }
+
+    fn auto_graph_stats(&self) -> Option<(u64, u64, u64, u64, u64)> {
+        Some(CudaBackend::auto_graph_stats(self))
     }
 
     fn qwen4_moe_group_prefill_256(
@@ -5796,6 +8644,10 @@ impl ComputeBackend for CudaBackend {
             && k_cols % 64 == 0
             && n_down % 8 == 0
             && n_inj % 8 == 0
+            // The kernel's WMMA branch requires gridDim.x < n_down; only pick
+            // this launch shape when that actually holds (n_inj < 7*n_down-ish),
+            // otherwise fall through to the 256-thread fallback launch.
+            && (nd + ni) / 8 < nd
         {
             let kw = (k / 64).clamp(1, 16);
             // Split rows across gridDim.y (default rows.div_ceil(2): 2..4x more SMs active, zero extra x L2 reads!)
@@ -5811,6 +8663,448 @@ impl ComputeBackend for CudaBackend {
         }
         // rows 1..3 (or fallback): 1 output row per block (272 blocks, 256 threads).
         self.launch(self.kernels.qwen4_hc_down_inj_fp8_f32, (nd + ni, 1, 1), 256, &mut args, stream, "qwen4_hc_down_inj_fp8_f32")
+    }
+
+    fn gemm_fp8_multi_rows_out_fmt(
+        &self,
+        x: DeviceBuf,
+        outs: &[(DeviceBuf, DeviceBuf, DeviceBuf, usize, bool)],
+        rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<bool> {
+        if rows == 0 || outs.is_empty() {
+            return Ok(true);
+        }
+        let any_bf16 = outs.iter().any(|&(_, _, _, _, bf16)| bf16);
+        let any_f32 = outs.iter().any(|&(_, _, _, _, bf16)| !bf16);
+        let fp8_e4m3_hw = self.summary.cc_major >= 9
+            || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+        let e4m3_ok = rows > 64
+            && k_cols % 32 == 0
+            && fp8_e4m3_hw
+            && self.kernels.f32_to_fp8_rows.is_some()
+            && (!any_f32 || self.kernels.gemm_fp8_e4m3_staged.is_some())
+            && (!any_bf16 || self.kernels.gemm_fp8_e4m3_staged_bf16.is_some())
+            && env_cached("SMALLTIDE_GEMM_NO_X16").is_none()
+            && env_cached("SMALLTIDE_GEMM_SCALAR").is_none()
+            && env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+            && env_cached("SMALLTIDE_GEMM_FP8_E4M3").map_or(true, |v| v.trim() != "0")
+            && outs.iter().all(|&(_, _, _, n_rows, _)| n_rows >= 16);
+        if !e4m3_ok {
+            return Ok(false);
+        }
+        let x8_bytes = (rows * k_cols).next_multiple_of(256);
+        let need = x8_bytes + rows * 4;
+        let scratch = {
+            let mut g = self.gemm_x16.lock().unwrap();
+            if g.map_or(true, |buf| buf.size_bytes < need) {
+                if let Some(old) = g.take() {
+                    self.sync_stream(stream)?;
+                    self.free_device(old)?;
+                }
+                *g = Some(self.alloc_device(need)?);
+            }
+            g.unwrap()
+        };
+        let (mut m, mut k) = (rows as u32, k_cols as u32);
+        let mut px8 = self.dev_ptr(scratch)?;
+        let mut pxsc = px8 + x8_bytes as u64;
+        let mut bx = self.dev_ptr(x)?;
+        let mut qargs = [arg(&mut px8), arg(&mut pxsc), arg(&mut bx), arg(&mut m), arg(&mut k)];
+        self.launch(self.kernels.f32_to_fp8_rows, (m, 1, 1), 256, &mut qargs, stream, "f32_to_fp8_rows")?;
+        let x8_buf = scratch.slice(0, x8_bytes);
+        let xsc_buf = scratch.slice(x8_bytes, rows * 4);
+        self.gemm_fp8_prequant_multi_rows_out_fmt(x8_buf, xsc_buf, outs, rows, k_cols, stream)
+    }
+
+    fn gemm_fp8_prequant_multi_rows_out_fmt(
+        &self,
+        x8: DeviceBuf,
+        x_scales: DeviceBuf,
+        outs: &[(DeviceBuf, DeviceBuf, DeviceBuf, usize, bool)],
+        rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<bool> {
+        if rows == 0 || outs.is_empty() {
+            return Ok(true);
+        }
+        let any_bf16 = outs.iter().any(|&(_, _, _, _, bf16)| bf16);
+        let any_f32 = outs.iter().any(|&(_, _, _, _, bf16)| !bf16);
+        let fp8_e4m3_hw = self.summary.cc_major >= 9
+            || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+        let e4m3_ok = rows > 64
+            && k_cols % 32 == 0
+            && fp8_e4m3_hw
+            && (!any_f32 || self.kernels.gemm_fp8_e4m3_staged.is_some())
+            && (!any_bf16 || self.kernels.gemm_fp8_e4m3_staged_bf16.is_some())
+            && env_cached("SMALLTIDE_GEMM_NO_X16").is_none()
+            && env_cached("SMALLTIDE_GEMM_SCALAR").is_none()
+            && env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+            && env_cached("SMALLTIDE_GEMM_FP8_E4M3").map_or(true, |v| v.trim() != "0")
+            && outs.iter().all(|&(_, _, _, n_rows, _)| n_rows >= 16);
+        if !e4m3_ok {
+            return Ok(false);
+        }
+        let (mut m, mut k) = (rows as u32, k_cols as u32);
+        let mut px8 = self.dev_ptr(x8)?;
+        let mut pxsc = self.dev_ptr(x_scales)?;
+        let shared_max = (self.summary.max_shared_optin.max(0) as usize).min(GEMM_STAGED_SHARED_MAX);
+        let sms = self.summary.sm_count.max(1) as usize;
+        let use_3s = rows >= 256
+            && k_cols % 64 == 0
+            && match env_cached("SMALLTIDE_GEMM_FP8_3S").map(str::trim) {
+                Some("1") => true,
+                Some("0") => false,
+                _ => self.summary.cc_major >= 12,
+            };
+        for &(y, w_fp8, row_scales, n_rows, out_bf16) in outs {
+            let (mut a, mut c, mut d) = (self.dev_ptr(y)?, self.dev_ptr(w_fp8)?, self.dev_ptr(row_scales)?);
+            let mut n = n_rows as u32;
+            let k_tma = if out_bf16 { self.kernels.gemm_fp8_tma_bf16 } else { self.kernels.gemm_fp8_tma };
+            if self.try_launch_gemm_fp8_tma(
+                k_tma,
+                a,
+                px8,
+                pxsc,
+                c,
+                d,
+                rows,
+                n_rows,
+                k_cols,
+                None,
+                stream,
+                if out_bf16 { "gemm_fp8_tma_bf16" } else { "gemm_fp8_tma" },
+            )? {
+                continue;
+            }
+            let k_3s = if out_bf16 { self.kernels.gemm_fp8_e4m3_3s_bf16 } else { self.kernels.gemm_fp8_e4m3_3s };
+            if use_3s && n_rows >= 256 && k_3s.is_some() {
+                let mut sargs = [arg(&mut a), arg(&mut px8), arg(&mut pxsc), arg(&mut c), arg(&mut d), arg(&mut m), arg(&mut n), arg(&mut k)];
+                self.launch_shared(
+                    k_3s,
+                    (n.div_ceil(128), m.div_ceil(128), 1),
+                    256,
+                    49_152,
+                    &mut sargs,
+                    stream,
+                    if out_bf16 { "gemm_fp8_e4m3_3s_bf16" } else { "gemm_fp8_e4m3_3s" },
+                )?;
+                continue;
+            }
+            let (mut tr, mut tn) = gemm_staged_tile(rows, n_rows, sms, shared_max / 256);
+            let shmem = (tr + tn) * 256;
+            let mut sargs = [arg(&mut a), arg(&mut px8), arg(&mut pxsc), arg(&mut c), arg(&mut d), arg(&mut m), arg(&mut n), arg(&mut k), arg(&mut tr), arg(&mut tn)];
+            self.launch_shared(
+                if out_bf16 { self.kernels.gemm_fp8_e4m3_staged_bf16 } else { self.kernels.gemm_fp8_e4m3_staged },
+                (n.div_ceil(tn), m.div_ceil(tr), 1),
+                512,
+                shmem,
+                &mut sargs,
+                stream,
+                if out_bf16 { "gemm_fp8_e4m3_staged_bf16" } else { "gemm_fp8_e4m3_staged" },
+            )?;
+        }
+        Ok(true)
+    }
+
+    fn gemm_bf16_prequant_rows(
+        &self,
+        y: DeviceBuf,
+        xb: DeviceBuf,
+        w_bf16: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<bool> {
+        if rows == 0 {
+            return Ok(true);
+        }
+        if rows <= 64
+            || k_cols % 32 != 0
+            || self.kernels.gemm_bf16_staged.is_none()
+            || !env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+        {
+            return Ok(false);
+        }
+        let (mut yy, mut xx, mut ww) = (self.dev_ptr(y)?, self.dev_ptr(xb)?, self.dev_ptr(w_bf16)?);
+        if self.try_launch_gemm_bf16_tma(
+            self.kernels.gemm_bf16_tma,
+            yy,
+            xx,
+            ww,
+            rows,
+            n_rows,
+            k_cols,
+            None,
+            stream,
+            "gemm_bf16_tma",
+        )? {
+            return Ok(true);
+        }
+        let (mut mm, mut nr, mut kc) = (rows as u32, n_rows as u32, k_cols as u32);
+        let use_bf16_3s = rows >= 128
+            && k_cols % 32 == 0
+            && n_rows % 128 == 0
+            && self.kernels.gemm_bf16_3s.is_some()
+            && match env_cached("SMALLTIDE_GEMM_BF16_3S").map(str::trim) {
+                Some("1") => true,
+                Some("0") => false,
+                _ => self.summary.cc_major >= 12,
+            };
+        if use_bf16_3s {
+            let mut sargs = [arg(&mut yy), arg(&mut xx), arg(&mut ww), arg(&mut mm), arg(&mut nr), arg(&mut kc)];
+            self.launch_shared(
+                self.kernels.gemm_bf16_3s,
+                (nr.div_ceil(128), mm.div_ceil(128), 1),
+                256,
+                49_152,
+                &mut sargs,
+                stream,
+                "gemm_bf16_3s",
+            )?;
+            return Ok(true);
+        }
+        let shared_max = (self.summary.max_shared_optin.max(0) as usize).min(GEMM_STAGED_SHARED_MAX);
+        let (mut tr, mut tn) = gemm_staged_tile(rows, n_rows, self.summary.sm_count.max(1) as usize, shared_max / 256);
+        let mut sargs = [arg(&mut yy), arg(&mut xx), arg(&mut ww), arg(&mut mm), arg(&mut nr), arg(&mut kc), arg(&mut tr), arg(&mut tn)];
+        self.launch_shared(
+            self.kernels.gemm_bf16_staged,
+            (nr.div_ceil(tn), mm.div_ceil(tr), 1),
+            512,
+            2 * (tr + tn) * 128,
+            &mut sargs,
+            stream,
+            "gemm_bf16_staged",
+        )?;
+        Ok(true)
+    }
+
+    fn supports_nemochonk_fused_rms_quant_bf16(&self) -> bool {
+        self.summary.cc_major >= 8
+            && self.kernels.nemochonk_wide_write_read_rmsnorm_quant_bf16s.is_some()
+            && self.kernels.nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s.is_some()
+            && self.kernels.nemochonk_wide_write_read_rmsnorm_quant_bf16s_ubf16.is_some()
+            && self.kernels.nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s_ubf16.is_some()
+            && self.kernels.gemm_bf16_staged.is_some()
+            && env_cached("SMALLTIDE_GEMM_SCALAR").is_none()
+            && env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+    }
+
+    fn supports_nemochonk_fused_w1_relu2_bf16_dense(&self) -> bool {
+        self.kernels.gemm_bf16_3s_clamped_relu2_bf16.is_some()
+            && self.kernels.gemm_bf16_3s_bf16.is_some()
+            && self.kernels.gemm_bf16_3s.is_some()
+            && env_cached("SMALLTIDE_GEMM_SCALAR").is_none()
+            && env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+            && match env_cached("SMALLTIDE_GEMM_BF16_3S").map(str::trim) {
+                Some("1") => true,
+                Some("0") => false,
+                _ => self.summary.cc_major >= 12,
+            }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_bf16_prequant_rows_out_fmt(
+        &self,
+        y: DeviceBuf,
+        xb: DeviceBuf,
+        w_bf16: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        out_bf16: bool,
+        stream: Stream,
+    ) -> Result<bool> {
+        if rows == 0 {
+            return Ok(true);
+        }
+        if !out_bf16 {
+            return self.gemm_bf16_prequant_rows(y, xb, w_bf16, rows, n_rows, k_cols, stream);
+        }
+        let (mut yy, mut xx, mut ww) = (self.dev_ptr(y)?, self.dev_ptr(xb)?, self.dev_ptr(w_bf16)?);
+        if self.try_launch_gemm_bf16_tma(
+            self.kernels.gemm_bf16_tma_bf16,
+            yy,
+            xx,
+            ww,
+            rows,
+            n_rows,
+            k_cols,
+            None,
+            stream,
+            "gemm_bf16_tma_bf16",
+        )? {
+            return Ok(true);
+        }
+        let use_bf16_3s = rows >= 128
+            && k_cols % 32 == 0
+            && n_rows % 128 == 0
+            && self.kernels.gemm_bf16_3s_bf16.is_some()
+            && match env_cached("SMALLTIDE_GEMM_BF16_3S").map(str::trim) {
+                Some("1") => true,
+                Some("0") => false,
+                _ => self.summary.cc_major >= 12,
+            };
+        if !use_bf16_3s {
+            return Ok(false);
+        }
+        let (mut mm, mut nr, mut kc) = (rows as u32, n_rows as u32, k_cols as u32);
+        let mut sargs = [arg(&mut yy), arg(&mut xx), arg(&mut ww), arg(&mut mm), arg(&mut nr), arg(&mut kc)];
+        self.launch_shared(
+            self.kernels.gemm_bf16_3s_bf16,
+            (nr.div_ceil(128), mm.div_ceil(128), 1),
+            256,
+            49_152,
+            &mut sargs,
+            stream,
+            "gemm_bf16_3s_bf16",
+        )?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_bf16_prequant_rows_clamped_relu2_bf16(
+        &self,
+        y_bf16: DeviceBuf,
+        xb: DeviceBuf,
+        w_bf16: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<bool> {
+        if rows == 0 {
+            return Ok(true);
+        }
+        let (mut yy, mut xx, mut ww) = (self.dev_ptr(y_bf16)?, self.dev_ptr(xb)?, self.dev_ptr(w_bf16)?);
+        if self.try_launch_gemm_bf16_tma(
+            self.kernels.gemm_bf16_tma_clamped_relu2_bf16,
+            yy,
+            xx,
+            ww,
+            rows,
+            n_rows,
+            k_cols,
+            Some(clamp_scale),
+            stream,
+            "gemm_bf16_tma_clamped_relu2_bf16",
+        )? {
+            return Ok(true);
+        }
+        let use_bf16_3s = rows >= 128
+            && k_cols % 32 == 0
+            && n_rows % 128 == 0
+            && self.kernels.gemm_bf16_3s_clamped_relu2_bf16.is_some()
+            && match env_cached("SMALLTIDE_GEMM_BF16_3S").map(str::trim) {
+                Some("1") => true,
+                Some("0") => false,
+                _ => self.summary.cc_major >= 12,
+            };
+        if !use_bf16_3s {
+            return Ok(false);
+        }
+        let (mut mm, mut nr, mut kc, mut cs) = (rows as u32, n_rows as u32, k_cols as u32, clamp_scale);
+        let mut sargs = [arg(&mut yy), arg(&mut xx), arg(&mut ww), arg(&mut mm), arg(&mut nr), arg(&mut kc), arg(&mut cs)];
+        self.launch_shared(
+            self.kernels.gemm_bf16_3s_clamped_relu2_bf16,
+            (nr.div_ceil(128), mm.div_ceil(128), 1),
+            256,
+            49_152,
+            &mut sargs,
+            stream,
+            "gemm_bf16_3s_clamped_relu2_bf16",
+        )?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_bf16_rows_bf16_out(
+        &self,
+        y_bf16: DeviceBuf,
+        x: DeviceBuf,
+        w_bf16: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<bool> {
+        if rows == 0 {
+            return Ok(true);
+        }
+        let can_bf16_out = rows >= 128
+            && k_cols % 32 == 0
+            && n_rows % 128 == 0
+            && self.kernels.f32_to_bf16.is_some()
+            && ((self.tma_bf16_enabled() && self.kernels.gemm_bf16_tma_bf16.is_some())
+                || (self.kernels.gemm_bf16_3s_bf16.is_some()
+                    && match env_cached("SMALLTIDE_GEMM_BF16_3S").map(str::trim) {
+                        Some("1") => true,
+                        Some("0") => false,
+                        _ => self.summary.cc_major >= 12,
+                    }));
+        if !can_bf16_out {
+            return Ok(false);
+        }
+        let need = rows * k_cols * 2;
+        let xb = {
+            let mut g = self.gemm_x16.lock().unwrap();
+            if g.map_or(true, |buf| buf.size_bytes < need) {
+                if let Some(old) = g.take() {
+                    self.sync_stream(stream)?;
+                    self.free_device(old)?;
+                }
+                *g = Some(self.alloc_device(need)?);
+            }
+            g.unwrap()
+        };
+        let (mut xo, mut xi, mut nn) = (self.dev_ptr(xb)?, self.dev_ptr(x)?, (rows * k_cols) as u32);
+        let mut cargs = [arg(&mut xo), arg(&mut xi), arg(&mut nn)];
+        self.launch(self.kernels.f32_to_bf16, (nn.div_ceil(1024), 1, 1), 256, &mut cargs, stream, "f32_to_bf16")?;
+        self.gemm_bf16_prequant_rows_out_fmt(y_bf16, xb, w_bf16, rows, n_rows, k_cols, true, stream)
+    }
+
+    fn gemm_bf16_multi_rows(
+        &self,
+        x: DeviceBuf,
+        outs: &[(DeviceBuf, DeviceBuf, usize)],
+        rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<bool> {
+        if rows == 0 || outs.is_empty() {
+            return Ok(true);
+        }
+        if rows <= 64
+            || k_cols % 32 != 0
+            || self.kernels.gemm_bf16_staged.is_none()
+            || self.kernels.f32_to_bf16.is_none()
+            || !env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+        {
+            return Ok(false);
+        }
+        let need = rows * k_cols * 2;
+        let xb = {
+            let mut g = self.gemm_x16.lock().unwrap();
+            if g.map_or(true, |buf| buf.size_bytes < need) {
+                if let Some(old) = g.take() {
+                    self.sync_stream(stream)?;
+                    self.free_device(old)?;
+                }
+                *g = Some(self.alloc_device(need)?);
+            }
+            g.unwrap()
+        };
+        let (mut xo, mut xi, mut nn) = (self.dev_ptr(xb)?, self.dev_ptr(x)?, (rows * k_cols) as u32);
+        let mut cargs = [arg(&mut xo), arg(&mut xi), arg(&mut nn)];
+        self.launch(self.kernels.f32_to_bf16, (nn.div_ceil(1024), 1, 1), 256, &mut cargs, stream, "f32_to_bf16")?;
+        for &(y, w_bf16, n_rows) in outs {
+            self.gemm_bf16_prequant_rows(y, xb, w_bf16, rows, n_rows, k_cols, stream)?;
+        }
+        Ok(true)
     }
 
     fn gemm_fp8_multi_rows(
@@ -5829,6 +9123,13 @@ impl ComputeBackend for CudaBackend {
             && env_cached("SMALLTIDE_GEMM_NO_X16").is_none()
             && env_cached("SMALLTIDE_GEMM_SCALAR").is_none()
         {
+            if rows > 64 {
+                let fmt_outs: Vec<(DeviceBuf, DeviceBuf, DeviceBuf, usize, bool)> =
+                    outs.iter().map(|&(y, w, sc, n)| (y, w, sc, n, false)).collect();
+                if self.gemm_fp8_multi_rows_out_fmt(x, &fmt_outs, rows, k_cols, stream)? {
+                    return Ok(());
+                }
+            }
             let need = rows * k_cols * 2;
             let x16 = {
                 let mut g = self.gemm_x16.lock().unwrap();
@@ -6524,6 +9825,26 @@ impl ComputeBackend for CudaBackend {
         self.launch(self.kernels.tsuki_rmsnorm_vjp_f32, (ru, 1, 1), 256, &mut args, stream, "tsuki_rmsnorm_vjp_f32")
     }
 
+    fn inkling2_query_vjp(&self, dq: DeviceBuf, u: DeviceBuf, q_raw: DeviceBuf, q_scale: DeviceBuf, k_cache: DeviceBuf, k_scales: DeviceBuf, v_cache: DeviceBuf, v_scales: DeviceBuf, rel_table: Option<DeviceBuf>, sinks: Option<DeviceBuf>, pp: PrefillAttnParams, threshold: f32, tau: Option<(f32, f32)>, stream: Stream) -> Result<()> {
+        if pp.rows == 0 {
+            return Ok(());
+        }
+        let (mut a0, mut a1, mut a2, mut a3) = (self.dev_ptr(dq)?, self.dev_ptr(u)?, self.dev_ptr(q_raw)?, self.dev_ptr(q_scale)?);
+        let (mut kc, mut ks, mut vc, mut vs) = (self.dev_ptr(k_cache)?, self.dev_ptr(k_scales)?, self.dev_ptr(v_cache)?, self.dev_ptr(v_scales)?);
+        let (mut rt, mut sk, mut pt) = (self.opt_dev_ptr(rel_table)?, self.opt_dev_ptr(sinks)?, self.opt_dev_ptr(pp.page_table)?);
+        let (mut nq, mut nkv, mut ms, mut win, mut p0, mut re, mut isd, mut vq4) = (
+            pp.n_q_heads as u32, pp.n_kv_heads as u32, pp.max_seq as u32, pp.window as u32,
+            pp.pos0 as u32, pp.rel_extent as u32, pp.inv_sqrt_d, pp.v_q4 as u32,
+        );
+        let (mut th, (mut ta, mut tf)) = (threshold, tau.unwrap_or((0.0, 1.0)));
+        let mut args = [
+            arg(&mut a0), arg(&mut a1), arg(&mut a2), arg(&mut a3), arg(&mut kc), arg(&mut ks), arg(&mut vc), arg(&mut vs),
+            arg(&mut rt), arg(&mut sk), arg(&mut pt), arg(&mut nq), arg(&mut nkv), arg(&mut ms), arg(&mut win), arg(&mut p0),
+            arg(&mut re), arg(&mut isd), arg(&mut vq4), arg(&mut th), arg(&mut ta), arg(&mut tf),
+        ];
+        self.launch(self.kernels.inkling2_query_vjp_f32, (nq, pp.rows as u32, 1), 128, &mut args, stream, "inkling2_query_vjp_f32")
+    }
+
     fn tsuki_mix_ptrs_fwd(&self, out: DeviceBuf, states: &[DeviceBuf], query: DeviceBuf, rows: usize, hidden: usize, eps: f32, stream: Stream) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -7059,6 +10380,4959 @@ impl ComputeBackend for CudaBackend {
         let (mut a, mut b, mut h) = (self.dev_ptr(out)?, self.dev_ptr(tmp)?, hidden as u32);
         let mut args = [arg(&mut a), arg(&mut b), arg(&mut h)];
         self.launch(self.kernels.moe_reduce_rows, (h.div_ceil(256), rows as u32, 1), 256, &mut args, stream, "moe_reduce_rows")
+    }
+
+    // --- NemoChonk (Mistral 5 Nano / Flash) kernels ---
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_read_rmsnorm(
+        &self,
+        out: DeviceBuf,
+        streams: DeviceBuf,
+        alpha: [f32; 3],
+        norm_w: Option<DeviceBuf>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut po, mut ps, mut pnw) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(streams)?,
+            self.opt_dev_ptr(norm_w)?,
+        );
+        let (mut a0, mut a1, mut a2, mut r, mut h, mut ep) = (
+            alpha[0],
+            alpha[1],
+            alpha[2],
+            rows as u32,
+            hidden as u32,
+            eps,
+        );
+        let mut args = [
+            arg(&mut po), arg(&mut ps),
+            arg(&mut a0), arg(&mut a1), arg(&mut a2),
+            arg(&mut pnw), arg(&mut r), arg(&mut h), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_read_rmsnorm_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_read_rmsnorm_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_read_dual_rmsnorm(
+        &self,
+        out_a: DeviceBuf,
+        out_b: DeviceBuf,
+        streams: DeviceBuf,
+        alpha_a: [f32; 3],
+        norm_w_a: DeviceBuf,
+        alpha_b: [f32; 3],
+        norm_w_b: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut poa, mut pob, mut ps, mut pnwa, mut pnwb) = (
+            self.dev_ptr(out_a)?,
+            self.dev_ptr(out_b)?,
+            self.dev_ptr(streams)?,
+            self.dev_ptr(norm_w_a)?,
+            self.dev_ptr(norm_w_b)?,
+        );
+        let (mut aa0, mut aa1, mut aa2, mut ab0, mut ab1, mut ab2, mut r, mut h, mut ep) = (
+            alpha_a[0], alpha_a[1], alpha_a[2],
+            alpha_b[0], alpha_b[1], alpha_b[2],
+            rows as u32, hidden as u32, eps,
+        );
+        let mut args = [
+            arg(&mut poa), arg(&mut pob), arg(&mut ps),
+            arg(&mut aa0), arg(&mut aa1), arg(&mut aa2), arg(&mut pnwa),
+            arg(&mut ab0), arg(&mut ab1), arg(&mut ab2), arg(&mut pnwb),
+            arg(&mut r), arg(&mut h), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_read_dual_rmsnorm_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_read_dual_rmsnorm_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write(
+        &self,
+        streams: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        rows: usize,
+        hidden: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut ps, mut pu, mut pu2) = (
+            self.dev_ptr(streams)?,
+            self.dev_ptr(update)?,
+            self.opt_dev_ptr(add_update2)?,
+        );
+        let (mut g0, mut g1, mut g2, mut w0, mut w1, mut w2, mut r, mut h) = (
+            gamma[0], gamma[1], gamma[2], w[0], w[1], w[2], rows as u32, hidden as u32,
+        );
+        let units = if hidden % 4 == 0 { hidden / 4 } else { hidden };
+        let gx = (units.div_ceil(256) as u32).max(1);
+        let mut args = [
+            arg(&mut ps), arg(&mut pu), arg(&mut pu2),
+            arg(&mut g0), arg(&mut g1), arg(&mut g2),
+            arg(&mut w0), arg(&mut w1), arg(&mut w2),
+            arg(&mut r), arg(&mut h),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_write_f32,
+            (gx, r, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_write_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_rmsnorm(
+        &self,
+        out: DeviceBuf,
+        streams: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha: [f32; 3],
+        norm_w: Option<DeviceBuf>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        if self.kernels.nemochonk_wide_write_read_rmsnorm_f32.is_none() {
+            self.nemochonk_wide_write(streams, update, add_update2, gamma, w, rows, hidden, stream)?;
+            return self.nemochonk_wide_read_rmsnorm(out, streams, alpha, norm_w, rows, hidden, eps, stream);
+        }
+        let (mut po, mut ps, mut pu, mut pu2, mut pnw) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(streams)?,
+            self.dev_ptr(update)?,
+            self.opt_dev_ptr(add_update2)?,
+            self.opt_dev_ptr(norm_w)?,
+        );
+        let (mut g0, mut g1, mut g2, mut w0, mut w1, mut w2) = (gamma[0], gamma[1], gamma[2], w[0], w[1], w[2]);
+        let (mut a0, mut a1, mut a2) = (alpha[0], alpha[1], alpha[2]);
+        let (mut r, mut h, mut e) = (rows as u32, hidden as u32, eps);
+        let mut args = [
+            arg(&mut po), arg(&mut ps), arg(&mut pu), arg(&mut pu2),
+            arg(&mut g0), arg(&mut g1), arg(&mut g2),
+            arg(&mut w0), arg(&mut w1), arg(&mut w2),
+            arg(&mut a0), arg(&mut a1), arg(&mut a2),
+            arg(&mut pnw), arg(&mut r), arg(&mut h), arg(&mut e),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_write_read_rmsnorm_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_write_read_rmsnorm_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_dual_rmsnorm(
+        &self,
+        out_a: DeviceBuf,
+        out_b: DeviceBuf,
+        streams: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha_a: [f32; 3],
+        norm_w_a: DeviceBuf,
+        alpha_b: [f32; 3],
+        norm_w_b: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        if self.kernels.nemochonk_wide_write_read_dual_rmsnorm_f32.is_none() {
+            self.nemochonk_wide_write(streams, update, add_update2, gamma, w, rows, hidden, stream)?;
+            return self.nemochonk_wide_read_dual_rmsnorm(
+                out_a, out_b, streams, alpha_a, norm_w_a, alpha_b, norm_w_b, rows, hidden, eps, stream,
+            );
+        }
+        let (mut poa, mut pob, mut ps, mut pu, mut pu2, mut pnwa, mut pnwb) = (
+            self.dev_ptr(out_a)?,
+            self.dev_ptr(out_b)?,
+            self.dev_ptr(streams)?,
+            self.dev_ptr(update)?,
+            self.opt_dev_ptr(add_update2)?,
+            self.dev_ptr(norm_w_a)?,
+            self.dev_ptr(norm_w_b)?,
+        );
+        let (mut g0, mut g1, mut g2, mut w0, mut w1, mut w2) = (gamma[0], gamma[1], gamma[2], w[0], w[1], w[2]);
+        let (mut aa0, mut aa1, mut aa2) = (alpha_a[0], alpha_a[1], alpha_a[2]);
+        let (mut ab0, mut ab1, mut ab2) = (alpha_b[0], alpha_b[1], alpha_b[2]);
+        let (mut r, mut h, mut e) = (rows as u32, hidden as u32, eps);
+        let mut args = [
+            arg(&mut poa), arg(&mut pob), arg(&mut ps), arg(&mut pu), arg(&mut pu2),
+            arg(&mut g0), arg(&mut g1), arg(&mut g2),
+            arg(&mut w0), arg(&mut w1), arg(&mut w2),
+            arg(&mut aa0), arg(&mut aa1), arg(&mut aa2), arg(&mut pnwa),
+            arg(&mut ab0), arg(&mut ab1), arg(&mut ab2), arg(&mut pnwb),
+            arg(&mut r), arg(&mut h), arg(&mut e),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_write_read_dual_rmsnorm_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_write_read_dual_rmsnorm_f32",
+        )
+    }
+
+    fn supports_nemochonk_bf16_streams(&self) -> bool {
+        self.kernels.nemochonk_repeat_hc_bf16.is_some()
+            && self.kernels.nemochonk_wide_read_rmsnorm_bf16s.is_some()
+            && self.kernels.nemochonk_wide_read_dual_rmsnorm_bf16s.is_some()
+            && self.kernels.nemochonk_wide_write_read_rmsnorm_bf16s.is_some()
+            && self.kernels.nemochonk_wide_write_read_dual_rmsnorm_bf16s.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_repeat_hc_bf16(
+        &self,
+        out_bf16: DeviceBuf,
+        emb: DeviceBuf,
+        rows: usize,
+        hc_count: usize,
+        hidden: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pe) = (self.dev_ptr(out_bf16)?, self.dev_ptr(emb)?);
+        let (mut r, mut c, mut h) = (rows as u32, hc_count as u32, hidden as u32);
+        let mut args = [arg(&mut po), arg(&mut pe), arg(&mut r), arg(&mut c), arg(&mut h)];
+        self.launch(
+            self.kernels.nemochonk_repeat_hc_bf16,
+            ((h >> 2).div_ceil(256), r, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_repeat_hc_bf16",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_read_rmsnorm_bf16s(
+        &self,
+        out: DeviceBuf,
+        streams_bf16: DeviceBuf,
+        alpha: [f32; 3],
+        norm_w: Option<DeviceBuf>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut po, mut ps, mut pnw) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(streams_bf16)?,
+            self.opt_dev_ptr(norm_w)?,
+        );
+        let (mut a0, mut a1, mut a2, mut r, mut h, mut ep) = (
+            alpha[0],
+            alpha[1],
+            alpha[2],
+            rows as u32,
+            hidden as u32,
+            eps,
+        );
+        let mut args = [
+            arg(&mut po), arg(&mut ps),
+            arg(&mut a0), arg(&mut a1), arg(&mut a2),
+            arg(&mut pnw), arg(&mut r), arg(&mut h), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_read_rmsnorm_bf16s,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_read_rmsnorm_bf16s",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_read_dual_rmsnorm_bf16s(
+        &self,
+        out_a: DeviceBuf,
+        out_b: DeviceBuf,
+        streams_bf16: DeviceBuf,
+        alpha_a: [f32; 3],
+        norm_w_a: DeviceBuf,
+        alpha_b: [f32; 3],
+        norm_w_b: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut poa, mut pob, mut ps, mut pnwa, mut pnwb) = (
+            self.dev_ptr(out_a)?,
+            self.dev_ptr(out_b)?,
+            self.dev_ptr(streams_bf16)?,
+            self.dev_ptr(norm_w_a)?,
+            self.dev_ptr(norm_w_b)?,
+        );
+        let (mut aa0, mut aa1, mut aa2, mut ab0, mut ab1, mut ab2, mut r, mut h, mut ep) = (
+            alpha_a[0], alpha_a[1], alpha_a[2],
+            alpha_b[0], alpha_b[1], alpha_b[2],
+            rows as u32, hidden as u32, eps,
+        );
+        let mut args = [
+            arg(&mut poa), arg(&mut pob), arg(&mut ps),
+            arg(&mut aa0), arg(&mut aa1), arg(&mut aa2), arg(&mut pnwa),
+            arg(&mut ab0), arg(&mut ab1), arg(&mut ab2), arg(&mut pnwb),
+            arg(&mut r), arg(&mut h), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_read_dual_rmsnorm_bf16s,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_read_dual_rmsnorm_bf16s",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_rmsnorm_bf16s(
+        &self,
+        out: DeviceBuf,
+        streams_bf16: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha: [f32; 3],
+        norm_w: Option<DeviceBuf>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut po, mut ps, mut pu, mut pu2, mut pnw) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(streams_bf16)?,
+            self.dev_ptr(update)?,
+            self.opt_dev_ptr(add_update2)?,
+            self.opt_dev_ptr(norm_w)?,
+        );
+        let (mut g0, mut g1, mut g2, mut w0, mut w1, mut w2) = (gamma[0], gamma[1], gamma[2], w[0], w[1], w[2]);
+        let (mut a0, mut a1, mut a2) = (alpha[0], alpha[1], alpha[2]);
+        let (mut r, mut h, mut e) = (rows as u32, hidden as u32, eps);
+        let mut args = [
+            arg(&mut po), arg(&mut ps), arg(&mut pu), arg(&mut pu2),
+            arg(&mut g0), arg(&mut g1), arg(&mut g2),
+            arg(&mut w0), arg(&mut w1), arg(&mut w2),
+            arg(&mut a0), arg(&mut a1), arg(&mut a2),
+            arg(&mut pnw), arg(&mut r), arg(&mut h), arg(&mut e),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_write_read_rmsnorm_bf16s,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_write_read_rmsnorm_bf16s",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_dual_rmsnorm_bf16s(
+        &self,
+        out_a: DeviceBuf,
+        out_b: DeviceBuf,
+        streams_bf16: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha_a: [f32; 3],
+        norm_w_a: DeviceBuf,
+        alpha_b: [f32; 3],
+        norm_w_b: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut poa, mut pob, mut ps, mut pu, mut pu2, mut pnwa, mut pnwb) = (
+            self.dev_ptr(out_a)?,
+            self.dev_ptr(out_b)?,
+            self.dev_ptr(streams_bf16)?,
+            self.dev_ptr(update)?,
+            self.opt_dev_ptr(add_update2)?,
+            self.dev_ptr(norm_w_a)?,
+            self.dev_ptr(norm_w_b)?,
+        );
+        let (mut g0, mut g1, mut g2, mut w0, mut w1, mut w2) = (gamma[0], gamma[1], gamma[2], w[0], w[1], w[2]);
+        let (mut aa0, mut aa1, mut aa2) = (alpha_a[0], alpha_a[1], alpha_a[2]);
+        let (mut ab0, mut ab1, mut ab2) = (alpha_b[0], alpha_b[1], alpha_b[2]);
+        let (mut r, mut h, mut e) = (rows as u32, hidden as u32, eps);
+        let mut args = [
+            arg(&mut poa), arg(&mut pob), arg(&mut ps), arg(&mut pu), arg(&mut pu2),
+            arg(&mut g0), arg(&mut g1), arg(&mut g2),
+            arg(&mut w0), arg(&mut w1), arg(&mut w2),
+            arg(&mut aa0), arg(&mut aa1), arg(&mut aa2), arg(&mut pnwa),
+            arg(&mut ab0), arg(&mut ab1), arg(&mut ab2), arg(&mut pnwb),
+            arg(&mut r), arg(&mut h), arg(&mut e),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_write_read_dual_rmsnorm_bf16s,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_write_read_dual_rmsnorm_bf16s",
+        )
+    }
+
+    fn supports_lmhead_q4_cert(&self) -> bool {
+        self.kernels.lmhead_q4_pack.is_some()
+            && self.kernels.lmhead_q4_init.is_some()
+            && self.kernels.lmhead_q4_screen_r1.is_some()
+            && self.kernels.lmhead_q4_screen_r4.is_some()
+            && self.kernels.lmhead_q4_screen_r8.is_some()
+            && self.kernels.lmhead_q4_screen_r16.is_some()
+            && self.kernels.lmhead_fp8_rescore_top1.is_some()
+            && self.kernels.lmhead_q4_draft_argmax.is_some()
+            && self.kernels.lmhead_q4_collect_cands.is_some()
+            && self.kernels.lmhead_fp8_rescore_cands.is_some()
+            && self.kernels.lmhead_fp8_rescore_overflow_batch.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q4_cert_pack(
+        &self,
+        q4_w: DeviceBuf,
+        q4_meta: DeviceBuf,
+        q4_row_norms: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if n_rows == 0 || k_cols < 128 || k_cols % 128 != 0 {
+            return Err(SmallTideError::Backend {
+                backend: "cuda",
+                message: format!(
+                    "lmhead_q4_cert_pack requires k_cols >= 128 and k_cols % 128 == 0 (got n_rows={n_rows}, k_cols={k_cols})"
+                ),
+            });
+        }
+        let (mut pq, mut pm, mut prn, mut pw, mut ps) = (
+            self.dev_ptr(q4_w)?,
+            self.dev_ptr(q4_meta)?,
+            self.dev_ptr(q4_row_norms)?,
+            self.dev_ptr(w_fp8)?,
+            self.dev_ptr(row_scales)?,
+        );
+        let (mut nr, mut kc) = (n_rows as u32, k_cols as u32);
+        let mut args = [
+            arg(&mut pq),
+            arg(&mut pm),
+            arg(&mut prn),
+            arg(&mut pw),
+            arg(&mut ps),
+            arg(&mut nr),
+            arg(&mut kc),
+        ];
+        self.launch(
+            self.kernels.lmhead_q4_pack,
+            (n_rows.div_ceil(8) as u32, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "lmhead_q4_pack",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q4_cert_rows(
+        &self,
+        logits_out: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        q4_w: DeviceBuf,
+        q4_meta: DeviceBuf,
+        q4_row_norms: DeviceBuf,
+        cand_ids: DeviceBuf,
+        cand_count: DeviceBuf,
+        best_lb_bits: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        max_cand: usize,
+        margin: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > 16 || k_cols < 128 || k_cols % 128 != 0 || k_cols > 8192 || max_cand == 0 {
+            return Err(SmallTideError::Backend {
+                backend: "cuda",
+                message: format!(
+                    "lmhead_q4_cert_rows unsupported dims: rows={rows}, n_rows={n_rows}, k_cols={k_cols}, max_cand={max_cand}"
+                ),
+            });
+        }
+        let (mut pl, mut px, mut pw, mut ps) = (
+            self.dev_ptr(logits_out)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(w_fp8)?,
+            self.dev_ptr(row_scales)?,
+        );
+        let (mut pq, mut pm, mut prn, mut pc, mut pcnt, mut pblb) = (
+            self.dev_ptr(q4_w)?,
+            self.dev_ptr(q4_meta)?,
+            self.dev_ptr(q4_row_norms)?,
+            self.dev_ptr(cand_ids)?,
+            self.dev_ptr(cand_count)?,
+            self.dev_ptr(best_lb_bits)?,
+        );
+        let (mut mr, mut nr, mut kc, mut mc, mut mg) = (
+            rows as u32,
+            n_rows as u32,
+            k_cols as u32,
+            max_cand as u32,
+            margin,
+        );
+
+        // Step 0: Reset best_q4_packed & cand_count, pre-convert x->bf16, compute block-64 sums & row L2 norms.
+        let mut args0 = [arg(&mut pblb), arg(&mut pcnt), arg(&mut px), arg(&mut mr), arg(&mut kc)];
+        self.launch(
+            self.kernels.lmhead_q4_init,
+            (1, mr, 1),
+            256,
+            &mut args0,
+            stream,
+            "lmhead_q4_init",
+        )?;
+
+        // Step 1: Tensor Core Q4 block-64 Cauchy-Schwarz screener (0 SMEM, 3-ahead L2::evict_first).
+        let (screen_fn, screen_name) = if rows == 1 {
+            (self.kernels.lmhead_q4_screen_r1, "lmhead_q4_screen_r1")
+        } else if rows <= 4 {
+            (self.kernels.lmhead_q4_screen_r4, "lmhead_q4_screen_r4")
+        } else if rows <= 8 {
+            (self.kernels.lmhead_q4_screen_r8, "lmhead_q4_screen_r8")
+        } else {
+            (self.kernels.lmhead_q4_screen_r16, "lmhead_q4_screen_r16")
+        };
+        let screen_grid_x = (n_rows.div_ceil(32) as u32).min(2048).max(1);
+        let mut args1 = [
+            arg(&mut pl),
+            arg(&mut pblb),
+            arg(&mut pq),
+            arg(&mut pm),
+            arg(&mut prn),
+            arg(&mut mr),
+            arg(&mut nr),
+            arg(&mut kc),
+        ];
+        self.launch(
+            screen_fn,
+            (screen_grid_x, 1, 1),
+            128,
+            &mut args1,
+            stream,
+            screen_name,
+        )?;
+
+        // Step 1b: Exact FP8 rescore of ONLY the single winning argmax_q4[r] row per verify row (`< 5 us`).
+        let mut args1b = [
+            arg(&mut pblb),
+            arg(&mut px),
+            arg(&mut pw),
+            arg(&mut ps),
+            arg(&mut nr),
+            arg(&mut kc),
+        ];
+        self.launch(
+            self.kernels.lmhead_fp8_rescore_top1,
+            (mr, 1, 1),
+            256,
+            &mut args1b,
+            stream,
+            "lmhead_fp8_rescore_top1",
+        )?;
+
+        // Step 2: Collect surviving candidate IDs & mask rejected logits to -INFINITY.
+        let mut args2 = [
+            arg(&mut pl),
+            arg(&mut pc),
+            arg(&mut pcnt),
+            arg(&mut pblb),
+            arg(&mut nr),
+            arg(&mut mc),
+            arg(&mut mg),
+        ];
+        self.launch(
+            self.kernels.lmhead_q4_collect_cands,
+            (n_rows.div_ceil(1024) as u32, mr, 1),
+            256,
+            &mut args2,
+            stream,
+            "lmhead_q4_collect_cands",
+        )?;
+
+        // Step 3: Exact FP8 rescore on surviving non-overflowing candidates.
+        let rescore_grid_x = if rows >= 8 { 32u32 } else { 64u32 };
+        let mut args3 = [
+            arg(&mut pl),
+            arg(&mut px),
+            arg(&mut pw),
+            arg(&mut ps),
+            arg(&mut pc),
+            arg(&mut pcnt),
+            arg(&mut nr),
+            arg(&mut kc),
+            arg(&mut mc),
+        ];
+        self.launch(
+            self.kernels.lmhead_fp8_rescore_cands,
+            (rescore_grid_x, mr, 1),
+            128,
+            &mut args3,
+            stream,
+            "lmhead_fp8_rescore_cands",
+        )?;
+
+        // Step 3b (Wave 20F-1/F-2): Single-pass batched exact FP8 rescore for any overflowing rows.
+        // Instant return (~2 us) when no row overflows; 1 wave across SMs avoids 2-wave SMEM launch overhead.
+        let ov_grid_x = (self.summary.sm_count as u32)
+            .max(1)
+            .min((n_rows.div_ceil(4) as u32).max(1));
+        let mut args3b = [
+            arg(&mut pl),
+            arg(&mut px),
+            arg(&mut pw),
+            arg(&mut ps),
+            arg(&mut pcnt),
+            arg(&mut mr),
+            arg(&mut nr),
+            arg(&mut kc),
+            arg(&mut mc),
+        ];
+        self.launch(
+            self.kernels.lmhead_fp8_rescore_overflow_batch,
+            (ov_grid_x, 1, 1),
+            128,
+            &mut args3b,
+            stream,
+            "lmhead_fp8_rescore_overflow_batch",
+        )
+    }
+
+    fn supports_lmhead_q4_cert_bf16(&self) -> bool {
+        self.kernels.lmhead_q4_pack_bf16.is_some()
+            && self.kernels.lmhead_q4_init.is_some()
+            && self.kernels.lmhead_q4_screen_r1.is_some()
+            && self.kernels.lmhead_q4_screen_r4.is_some()
+            && self.kernels.lmhead_q4_screen_r8.is_some()
+            && self.kernels.lmhead_q4_screen_r16.is_some()
+            && self.kernels.lmhead_bf16_rescore_top1.is_some()
+            && self.kernels.lmhead_q4_draft_argmax.is_some()
+            && self.kernels.lmhead_q4_collect_cands.is_some()
+            && self.kernels.lmhead_bf16_rescore_cands.is_some()
+            && self.kernels.lmhead_bf16_rescore_overflow_batch.is_some()
+    }
+
+    fn supports_bf16_pico12(&self) -> bool {
+        self.kernels.bf16_pico12_hist.is_some()
+            && self.kernels.bf16_pico12_row_classify_hist.is_some()
+            && self.kernels.bf16_pico12_count_tile_outliers.is_some()
+            && self.kernels.bf16_pico12_pack.is_some()
+            && self.kernels.gemv_multi_bf16_pico12_wmma_n16_sk.is_some()
+            && self.kernels.gemv_multi_bf16_pico12_wmma_n16_sk_r16.is_some()
+    }
+
+    fn bf16_pico12_hist(
+        &self,
+        hist256: DeviceBuf,
+        w_bf16: DeviceBuf,
+        n_elems: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if n_elems == 0 {
+            return Ok(());
+        }
+        let (mut ph, mut pw, mut ne) = (
+            self.dev_ptr(hist256)?,
+            self.dev_ptr(w_bf16)?,
+            n_elems as u32,
+        );
+        let grid = (n_elems.div_ceil(8 * 256) as u32).clamp(1, 512);
+        let mut args = [arg(&mut ph), arg(&mut pw), arg(&mut ne)];
+        self.launch(
+            self.kernels.bf16_pico12_hist,
+            (grid, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "bf16_pico12_hist",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bf16_pico12_row_classify_hist(
+        &self,
+        hist512: DeviceBuf,
+        row_pal_bits: DeviceBuf,
+        w_bf16: DeviceBuf,
+        n_rows: usize,
+        k_cols: usize,
+        exp_thresh: u32,
+        stream: Stream,
+    ) -> Result<()> {
+        if n_rows == 0 || k_cols == 0 {
+            return Ok(());
+        }
+        let (mut ph, mut pp, mut pw) = (
+            self.dev_ptr(hist512)?,
+            self.dev_ptr(row_pal_bits)?,
+            self.dev_ptr(w_bf16)?,
+        );
+        let (mut nr, mut kc, mut et) = (n_rows as u32, k_cols as u32, exp_thresh);
+        let mut args = [
+            arg(&mut ph),
+            arg(&mut pp),
+            arg(&mut pw),
+            arg(&mut nr),
+            arg(&mut kc),
+            arg(&mut et),
+        ];
+        self.launch(
+            self.kernels.bf16_pico12_row_classify_hist,
+            (n_rows as u32, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "bf16_pico12_row_classify_hist",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bf16_pico12_count_tile_outliers(
+        &self,
+        tile_cnt: DeviceBuf,
+        row_pal_bits: Option<DeviceBuf>,
+        exp_to_nib0: &[u8; 256],
+        exp_to_nib1: &[u8; 256],
+        w_bf16: DeviceBuf,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if n_rows == 0 || k_cols == 0 {
+            return Ok(());
+        }
+        if n_rows % 16 != 0 || k_cols % 32 != 0 {
+            return Err(SmallTideError::Backend {
+                backend: "cuda",
+                message: format!(
+                    "bf16_pico12_count_tile_outliers requires n_rows % 16 == 0 and k_cols % 32 == 0 (got {n_rows}x{k_cols})"
+                ),
+            });
+        }
+        #[repr(C)]
+        struct ExpMapC {
+            map: [u8; 256],
+        }
+        let (mut ptc, mut pp, mut pw) = (
+            self.dev_ptr(tile_cnt)?,
+            self.opt_dev_ptr(row_pal_bits)?,
+            self.dev_ptr(w_bf16)?,
+        );
+        let mut emap0 = ExpMapC { map: *exp_to_nib0 };
+        let mut emap1 = ExpMapC { map: *exp_to_nib1 };
+        let (mut nr, mut kc) = (n_rows as u32, k_cols as u32);
+        let n_tiles = (n_rows / 16) as u32;
+        let mut args = [
+            arg(&mut ptc),
+            arg(&mut pp),
+            arg(&mut emap0),
+            arg(&mut emap1),
+            arg(&mut pw),
+            arg(&mut nr),
+            arg(&mut kc),
+        ];
+        self.launch(
+            self.kernels.bf16_pico12_count_tile_outliers,
+            (n_tiles, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "bf16_pico12_count_tile_outliers",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bf16_pico12_pack(
+        &self,
+        lo_bytes: DeviceBuf,
+        hi_nibs: DeviceBuf,
+        row_pal_bits: Option<DeviceBuf>,
+        tile_off: Option<DeviceBuf>,
+        out_rc: Option<DeviceBuf>,
+        out_val: Option<DeviceBuf>,
+        exp_to_nib0: &[u8; 256],
+        exp_to_nib1: &[u8; 256],
+        w_bf16: DeviceBuf,
+        n_rows: usize,
+        k_cols: usize,
+        max_outliers: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if n_rows == 0 || k_cols == 0 {
+            return Ok(());
+        }
+        if n_rows % 16 != 0 || k_cols % 32 != 0 {
+            return Err(SmallTideError::Backend {
+                backend: "cuda",
+                message: format!(
+                    "bf16_pico12_pack requires n_rows % 16 == 0 and k_cols % 32 == 0 (got {n_rows}x{k_cols})"
+                ),
+            });
+        }
+        #[repr(C)]
+        struct ExpMapC {
+            map: [u8; 256],
+        }
+        let (mut plo, mut phi, mut pp, mut ptoff, mut porc, mut pov, mut pw) = (
+            self.dev_ptr(lo_bytes)?,
+            self.dev_ptr(hi_nibs)?,
+            self.opt_dev_ptr(row_pal_bits)?,
+            self.opt_dev_ptr(tile_off)?,
+            self.opt_dev_ptr(out_rc)?,
+            self.opt_dev_ptr(out_val)?,
+            self.dev_ptr(w_bf16)?,
+        );
+        let mut emap0 = ExpMapC { map: *exp_to_nib0 };
+        let mut emap1 = ExpMapC { map: *exp_to_nib1 };
+        let (mut nr, mut kc, mut mo) = (n_rows as u32, k_cols as u32, max_outliers as u32);
+        let n_tiles = (n_rows / 16) as u32;
+        let mut args = [
+            arg(&mut plo),
+            arg(&mut phi),
+            arg(&mut pp),
+            arg(&mut ptoff),
+            arg(&mut porc),
+            arg(&mut pov),
+            arg(&mut emap0),
+            arg(&mut emap1),
+            arg(&mut pw),
+            arg(&mut nr),
+            arg(&mut kc),
+            arg(&mut mo),
+        ];
+        self.launch(
+            self.kernels.bf16_pico12_pack,
+            (n_tiles, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "bf16_pico12_pack",
+        )
+    }
+
+    fn gemv_multi_bf16_pico12_rows(
+        &self,
+        segs: &[Bf16Pico12Segment],
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if segs.is_empty() || rows == 0 {
+            return Ok(());
+        }
+        if rows > 16 {
+            return Err(SmallTideError::Backend {
+                backend: "cuda",
+                message: format!("gemv_multi_bf16_pico12_rows: rows={rows} > 16"),
+            });
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SegC {
+            lo_bytes: CuDevicePtr,
+            hi_nibs: CuDevicePtr,
+            row_pal_bits: CuDevicePtr,
+            tile_off: CuDevicePtr,
+            out_rc: CuDevicePtr,
+            out_val: CuDevicePtr,
+            x: CuDevicePtr,
+            y: CuDevicePtr,
+            lut0: u32,
+            lut1: u32,
+            lut2: u32,
+            lut3: u32,
+            lut1_0: u32,
+            lut1_1: u32,
+            lut1_2: u32,
+            lut1_3: u32,
+            n_rows: u32,
+            k_cols: u32,
+            row_start: u32,
+            _pad: u32,
+        }
+        #[repr(C)]
+        struct ArgsC {
+            seg: [SegC; 8],
+            n_seg: u32,
+            total_rows: u32,
+        }
+        let empty = SegC {
+            lo_bytes: 0,
+            hi_nibs: 0,
+            row_pal_bits: 0,
+            tile_off: 0,
+            out_rc: 0,
+            out_val: 0,
+            x: 0,
+            y: 0,
+            lut0: 0,
+            lut1: 0,
+            lut2: 0,
+            lut3: 0,
+            lut1_0: 0,
+            lut1_1: 0,
+            lut1_2: 0,
+            lut1_3: 0,
+            n_rows: 0,
+            k_cols: 0,
+            row_start: u32::MAX,
+            _pad: 0,
+        };
+        let _sm = self.summary.sm_count.max(1) as u32;
+        let use_l2s = env_cached("SMALLTIDE_PICO12_L2S").map_or(true, |v| v.trim() != "0");
+        let kw_override = env_cached("SMALLTIDE_PICO12_KW")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&k| (1..=8).contains(&k));
+        let mut mr = rows as u32;
+        for chunk in segs.chunks(8) {
+            let mut a = ArgsC {
+                seg: [empty; 8],
+                n_seg: chunk.len() as u32,
+                total_rows: 0,
+            };
+            let mut min_k = u32::MAX;
+            for (i, sg) in chunk.iter().enumerate() {
+                if sg.n_rows % 16 != 0 || sg.k_cols % 32 != 0 {
+                    return Err(SmallTideError::Backend {
+                        backend: "cuda",
+                        message: format!(
+                            "gemv_multi_bf16_pico12_rows requires n_rows % 16 == 0 and k_cols % 32 == 0 (got {}x{})",
+                            sg.n_rows, sg.k_cols
+                        ),
+                    });
+                }
+                let px = self.dev_ptr(sg.x)?;
+                let py = self.dev_ptr(sg.y)?;
+                let l0 = &sg.exp_lut0;
+                let l1 = &sg.exp_lut1;
+                let (ptoff, porc, pov) = if sg.n_outliers > 0 {
+                    (
+                        self.opt_dev_ptr(sg.tile_off)?,
+                        self.opt_dev_ptr(sg.out_rc)?,
+                        self.opt_dev_ptr(sg.out_val)?,
+                    )
+                } else {
+                    (0, 0, 0)
+                };
+                a.seg[i] = SegC {
+                    lo_bytes: self.dev_ptr(sg.lo_bytes)?,
+                    hi_nibs: self.dev_ptr(sg.hi_nibs)?,
+                    row_pal_bits: self.opt_dev_ptr(sg.row_pal_bits)?,
+                    tile_off: ptoff,
+                    out_rc: porc,
+                    out_val: pov,
+                    x: px,
+                    y: py,
+                    lut0: u32::from_le_bytes([l0[0], l0[1], l0[2], l0[3]]),
+                    lut1: u32::from_le_bytes([l0[4], l0[5], l0[6], l0[7]]),
+                    lut2: u32::from_le_bytes([l0[8], l0[9], l0[10], l0[11]]),
+                    lut3: u32::from_le_bytes([l0[12], l0[13], l0[14], 0u8]),
+                    lut1_0: u32::from_le_bytes([l1[0], l1[1], l1[2], l1[3]]),
+                    lut1_1: u32::from_le_bytes([l1[4], l1[5], l1[6], l1[7]]),
+                    lut1_2: u32::from_le_bytes([l1[8], l1[9], l1[10], l1[11]]),
+                    lut1_3: u32::from_le_bytes([l1[12], l1[13], l1[14], 0u8]),
+                    n_rows: sg.n_rows as u32,
+                    k_cols: sg.k_cols as u32,
+                    row_start: a.total_rows,
+                    _pad: 0,
+                };
+                a.total_rows += sg.n_rows as u32;
+                min_k = min_k.min(sg.k_cols as u32);
+            }
+            let n_tiles16 = a.total_rows.div_ceil(16);
+            let k_blks = if min_k % 128 == 0 {
+                min_k.div_ceil(128).clamp(1, 8)
+            } else {
+                min_k.div_ceil(64).clamp(1, 8)
+            };
+            let max_kw = k_blks;
+            let kw = kw_override.unwrap_or(8).min(max_kw);
+            let any_two_pal = chunk.iter().any(|s| s.row_pal_bits.is_some());
+            let (kfn, kname) = if any_two_pal {
+                if rows > 8 {
+                    (
+                        self.kernels.gemv_multi_bf16_pico12_2pal_wmma_n16_sk_l2s_r16
+                            .or(self.kernels.gemv_multi_bf16_pico12_wmma_n16_sk_l2s_r16),
+                        "gemv_multi_bf16_pico12_2pal_wmma_n16_sk_l2s_r16",
+                    )
+                } else {
+                    (
+                        self.kernels.gemv_multi_bf16_pico12_2pal_wmma_n16_sk_l2s
+                            .or(self.kernels.gemv_multi_bf16_pico12_wmma_n16_sk_l2s),
+                        "gemv_multi_bf16_pico12_2pal_wmma_n16_sk_l2s",
+                    )
+                }
+            } else {
+                match (rows > 8, use_l2s) {
+                    (true, true) => (
+                        self.kernels.gemv_multi_bf16_pico12_wmma_n16_sk_l2s_r16
+                            .or(self.kernels.gemv_multi_bf16_pico12_wmma_n16_sk_r16),
+                        "gemv_multi_bf16_pico12_wmma_n16_sk_l2s_r16",
+                    ),
+                    (true, false) => (
+                        self.kernels.gemv_multi_bf16_pico12_wmma_n16_sk_r16,
+                        "gemv_multi_bf16_pico12_wmma_n16_sk_r16",
+                    ),
+                    (false, true) => (
+                        self.kernels.gemv_multi_bf16_pico12_wmma_n16_sk_l2s
+                            .or(self.kernels.gemv_multi_bf16_pico12_wmma_n16_sk),
+                        "gemv_multi_bf16_pico12_wmma_n16_sk_l2s",
+                    ),
+                    (false, false) => (
+                        self.kernels.gemv_multi_bf16_pico12_wmma_n16_sk,
+                        "gemv_multi_bf16_pico12_wmma_n16_sk",
+                    ),
+                }
+            };
+            let mut args = [arg(&mut a), arg(&mut mr)];
+            self.launch(kfn, (n_tiles16, 1, 1), kw * 32, &mut args, stream, kname)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q4_cert_pack_bf16(
+        &self,
+        q4_w: DeviceBuf,
+        q4_meta: DeviceBuf,
+        q4_row_norms: DeviceBuf,
+        w_bf16: DeviceBuf,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if n_rows == 0 || k_cols < 128 || k_cols % 128 != 0 {
+            return Err(SmallTideError::Backend {
+                backend: "cuda",
+                message: format!(
+                    "lmhead_q4_cert_pack_bf16 requires k_cols >= 128 and k_cols % 128 == 0 (got n_rows={n_rows}, k_cols={k_cols})"
+                ),
+            });
+        }
+        let (mut pq, mut pm, mut prn, mut pw) = (
+            self.dev_ptr(q4_w)?,
+            self.dev_ptr(q4_meta)?,
+            self.dev_ptr(q4_row_norms)?,
+            self.dev_ptr(w_bf16)?,
+        );
+        let (mut nr, mut kc) = (n_rows as u32, k_cols as u32);
+        let mut args = [
+            arg(&mut pq),
+            arg(&mut pm),
+            arg(&mut prn),
+            arg(&mut pw),
+            arg(&mut nr),
+            arg(&mut kc),
+        ];
+        self.launch(
+            self.kernels.lmhead_q4_pack_bf16,
+            (n_rows.div_ceil(8) as u32, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "lmhead_q4_pack_bf16",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q4_cert_rows_bf16(
+        &self,
+        logits_out: DeviceBuf,
+        x: DeviceBuf,
+        w_bf16: DeviceBuf,
+        q4_w: DeviceBuf,
+        q4_meta: DeviceBuf,
+        q4_row_norms: DeviceBuf,
+        cand_ids: DeviceBuf,
+        cand_count: DeviceBuf,
+        best_lb_bits: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        max_cand: usize,
+        margin: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > 16 || k_cols < 128 || k_cols % 128 != 0 || k_cols > 8192 || max_cand == 0 {
+            return Err(SmallTideError::Backend {
+                backend: "cuda",
+                message: format!(
+                    "lmhead_q4_cert_rows_bf16 unsupported dims: rows={rows}, n_rows={n_rows}, k_cols={k_cols}, max_cand={max_cand}"
+                ),
+            });
+        }
+        let (mut pl, mut px, mut pw) = (
+            self.dev_ptr(logits_out)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(w_bf16)?,
+        );
+        let (mut pq, mut pm, mut prn, mut pc, mut pcnt, mut pblb) = (
+            self.dev_ptr(q4_w)?,
+            self.dev_ptr(q4_meta)?,
+            self.dev_ptr(q4_row_norms)?,
+            self.dev_ptr(cand_ids)?,
+            self.dev_ptr(cand_count)?,
+            self.dev_ptr(best_lb_bits)?,
+        );
+        let (mut mr, mut nr, mut kc, mut mc, mut mg) = (
+            rows as u32,
+            n_rows as u32,
+            k_cols as u32,
+            max_cand as u32,
+            margin,
+        );
+
+        let mut args0 = [arg(&mut pblb), arg(&mut pcnt), arg(&mut px), arg(&mut mr), arg(&mut kc)];
+        self.launch(
+            self.kernels.lmhead_q4_init,
+            (1, mr, 1),
+            256,
+            &mut args0,
+            stream,
+            "lmhead_q4_init",
+        )?;
+
+        let (screen_fn, screen_name) = if rows == 1 {
+            (self.kernels.lmhead_q4_screen_r1, "lmhead_q4_screen_r1")
+        } else if rows <= 4 {
+            (self.kernels.lmhead_q4_screen_r4, "lmhead_q4_screen_r4")
+        } else if rows <= 8 {
+            (self.kernels.lmhead_q4_screen_r8, "lmhead_q4_screen_r8")
+        } else {
+            (self.kernels.lmhead_q4_screen_r16, "lmhead_q4_screen_r16")
+        };
+        let screen_grid_x = (n_rows.div_ceil(32) as u32).min(2048).max(1);
+        let mut args1 = [
+            arg(&mut pl),
+            arg(&mut pblb),
+            arg(&mut pq),
+            arg(&mut pm),
+            arg(&mut prn),
+            arg(&mut mr),
+            arg(&mut nr),
+            arg(&mut kc),
+        ];
+        self.launch(
+            screen_fn,
+            (screen_grid_x, 1, 1),
+            128,
+            &mut args1,
+            stream,
+            screen_name,
+        )?;
+
+        let mut args1b = [
+            arg(&mut pblb),
+            arg(&mut px),
+            arg(&mut pw),
+            arg(&mut nr),
+            arg(&mut kc),
+        ];
+        self.launch(
+            self.kernels.lmhead_bf16_rescore_top1,
+            (mr, 1, 1),
+            256,
+            &mut args1b,
+            stream,
+            "lmhead_bf16_rescore_top1",
+        )?;
+
+        let mut args2 = [
+            arg(&mut pl),
+            arg(&mut pc),
+            arg(&mut pcnt),
+            arg(&mut pblb),
+            arg(&mut nr),
+            arg(&mut mc),
+            arg(&mut mg),
+        ];
+        self.launch(
+            self.kernels.lmhead_q4_collect_cands,
+            (n_rows.div_ceil(1024) as u32, mr, 1),
+            256,
+            &mut args2,
+            stream,
+            "lmhead_q4_collect_cands",
+        )?;
+
+        let rescore_grid_x = if rows >= 8 { 32u32 } else { 64u32 };
+        let mut args3 = [
+            arg(&mut pl),
+            arg(&mut px),
+            arg(&mut pw),
+            arg(&mut pc),
+            arg(&mut pcnt),
+            arg(&mut nr),
+            arg(&mut kc),
+            arg(&mut mc),
+        ];
+        self.launch(
+            self.kernels.lmhead_bf16_rescore_cands,
+            (rescore_grid_x, mr, 1),
+            128,
+            &mut args3,
+            stream,
+            "lmhead_bf16_rescore_cands",
+        )?;
+
+        // Step 3b (Wave 20F-1): Single-pass batched exact BF16 rescore for any overflowing rows.
+        // Instant return (~2 us) when no row overflows; reads `w_bf16` ONCE even if 1..16 rows overflow.
+        let ov_grid_x = (self.summary.sm_count as u32)
+            .max(1)
+            .min((n_rows.div_ceil(4) as u32).max(1));
+        let mut args3b = [
+            arg(&mut pl),
+            arg(&mut px),
+            arg(&mut pw),
+            arg(&mut pcnt),
+            arg(&mut mr),
+            arg(&mut nr),
+            arg(&mut kc),
+            arg(&mut mc),
+        ];
+        self.launch(
+            self.kernels.lmhead_bf16_rescore_overflow_batch,
+            (ov_grid_x, 1, 1),
+            128,
+            &mut args3b,
+            stream,
+            "lmhead_bf16_rescore_overflow_batch",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q4_draft_argmax(
+        &self,
+        out_ids: DeviceBuf,
+        x: DeviceBuf,
+        q4_w: DeviceBuf,
+        q4_meta: DeviceBuf,
+        best_lb_bits: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > 8 || k_cols < 128 || k_cols % 128 != 0 || k_cols > 8192 || n_rows == 0 {
+            return Err(SmallTideError::Backend {
+                backend: "cuda",
+                message: format!(
+                    "lmhead_q4_draft_argmax unsupported dims: rows={rows}, n_rows={n_rows}, k_cols={k_cols}"
+                ),
+            });
+        }
+        let (mut po, mut px, mut pq, mut pm, mut pblb) = (
+            self.dev_ptr(out_ids)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(q4_w)?,
+            self.dev_ptr(q4_meta)?,
+            self.dev_ptr(best_lb_bits)?,
+        );
+        let (mut mr, mut nr, mut kc) = (rows as u32, n_rows as u32, k_cols as u32);
+        let mut args0 = [arg(&mut pblb), arg(&mut po), arg(&mut px), arg(&mut mr), arg(&mut kc)];
+        self.launch(
+            self.kernels.lmhead_q4_init,
+            (1, mr, 1),
+            256,
+            &mut args0,
+            stream,
+            "lmhead_q4_init",
+        )?;
+        let grid_x = (n_rows.div_ceil(32) as u32).min(2048).max(1);
+        let mut args1 = [
+            arg(&mut po),
+            arg(&mut pblb),
+            arg(&mut pq),
+            arg(&mut pm),
+            arg(&mut mr),
+            arg(&mut nr),
+            arg(&mut kc),
+        ];
+        self.launch(
+            self.kernels.lmhead_q4_draft_argmax,
+            (grid_x, 1, 1),
+            128,
+            &mut args1,
+            stream,
+            "lmhead_q4_draft_argmax",
+        )
+    }
+
+    fn supports_nemochonk_fused_rms_quant(&self) -> bool {
+        let fp8_e4m3_hw = self.summary.cc_major >= 9
+            || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+        fp8_e4m3_hw
+            && self.kernels.nemochonk_wide_write_read_rmsnorm_quant_bf16s.is_some()
+            && self.kernels.nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s.is_some()
+            && self.kernels.gemm_fp8_e4m3_staged.is_some()
+            && self.kernels.gemm_bf16_staged.is_some()
+            && env_cached("SMALLTIDE_GEMM_NO_X16").is_none()
+            && env_cached("SMALLTIDE_GEMM_SCALAR").is_none()
+            && env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+            && env_cached("SMALLTIDE_GEMM_FP8_E4M3").map_or(true, |v| v.trim() != "0")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_rmsnorm_quant_bf16s(
+        &self,
+        out_f32: Option<DeviceBuf>,
+        out_fp8: Option<(DeviceBuf, DeviceBuf)>,
+        out_bf16: Option<DeviceBuf>,
+        streams_bf16: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha: [f32; 3],
+        norm_w: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut pof, mut po8, mut po8s, mut po16) = (
+            self.opt_dev_ptr(out_f32)?,
+            self.opt_dev_ptr(out_fp8.map(|x| x.0))?,
+            self.opt_dev_ptr(out_fp8.map(|x| x.1))?,
+            self.opt_dev_ptr(out_bf16)?,
+        );
+        let (mut ps, mut pu, mut pu2, mut pnw) = (
+            self.dev_ptr(streams_bf16)?,
+            self.dev_ptr(update)?,
+            self.opt_dev_ptr(add_update2)?,
+            self.dev_ptr(norm_w)?,
+        );
+        let (mut g0, mut g1, mut g2, mut w0, mut w1, mut w2) = (gamma[0], gamma[1], gamma[2], w[0], w[1], w[2]);
+        let (mut a0, mut a1, mut a2) = (alpha[0], alpha[1], alpha[2]);
+        let (mut r, mut h, mut e) = (rows as u32, hidden as u32, eps);
+        let mut args = [
+            arg(&mut pof), arg(&mut po8), arg(&mut po8s), arg(&mut po16),
+            arg(&mut ps), arg(&mut pu), arg(&mut pu2),
+            arg(&mut g0), arg(&mut g1), arg(&mut g2),
+            arg(&mut w0), arg(&mut w1), arg(&mut w2),
+            arg(&mut a0), arg(&mut a1), arg(&mut a2),
+            arg(&mut pnw), arg(&mut r), arg(&mut h), arg(&mut e),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_write_read_rmsnorm_quant_bf16s,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_write_read_rmsnorm_quant_bf16s",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s(
+        &self,
+        out_a_f32: Option<DeviceBuf>,
+        out_a_fp8: Option<(DeviceBuf, DeviceBuf)>,
+        out_a_bf16: Option<DeviceBuf>,
+        out_b_f32: Option<DeviceBuf>,
+        out_b_fp8: Option<(DeviceBuf, DeviceBuf)>,
+        out_b_bf16: Option<DeviceBuf>,
+        streams_bf16: DeviceBuf,
+        update: DeviceBuf,
+        add_update2: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha_a: [f32; 3],
+        norm_w_a: DeviceBuf,
+        alpha_b: [f32; 3],
+        norm_w_b: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut poaf, mut poa8, mut poa8s, mut poa16) = (
+            self.opt_dev_ptr(out_a_f32)?,
+            self.opt_dev_ptr(out_a_fp8.map(|x| x.0))?,
+            self.opt_dev_ptr(out_a_fp8.map(|x| x.1))?,
+            self.opt_dev_ptr(out_a_bf16)?,
+        );
+        let (mut pobf, mut pob8, mut pob8s, mut pob16) = (
+            self.opt_dev_ptr(out_b_f32)?,
+            self.opt_dev_ptr(out_b_fp8.map(|x| x.0))?,
+            self.opt_dev_ptr(out_b_fp8.map(|x| x.1))?,
+            self.opt_dev_ptr(out_b_bf16)?,
+        );
+        let (mut ps, mut pu, mut pu2, mut pnwa, mut pnwb) = (
+            self.dev_ptr(streams_bf16)?,
+            self.dev_ptr(update)?,
+            self.opt_dev_ptr(add_update2)?,
+            self.dev_ptr(norm_w_a)?,
+            self.dev_ptr(norm_w_b)?,
+        );
+        let (mut g0, mut g1, mut g2, mut w0, mut w1, mut w2) = (gamma[0], gamma[1], gamma[2], w[0], w[1], w[2]);
+        let (mut aa0, mut aa1, mut aa2) = (alpha_a[0], alpha_a[1], alpha_a[2]);
+        let (mut ab0, mut ab1, mut ab2) = (alpha_b[0], alpha_b[1], alpha_b[2]);
+        let (mut r, mut h, mut e) = (rows as u32, hidden as u32, eps);
+        let mut args = [
+            arg(&mut poaf), arg(&mut poa8), arg(&mut poa8s), arg(&mut poa16),
+            arg(&mut pobf), arg(&mut pob8), arg(&mut pob8s), arg(&mut pob16),
+            arg(&mut ps), arg(&mut pu), arg(&mut pu2),
+            arg(&mut g0), arg(&mut g1), arg(&mut g2),
+            arg(&mut w0), arg(&mut w1), arg(&mut w2),
+            arg(&mut aa0), arg(&mut aa1), arg(&mut aa2), arg(&mut pnwa),
+            arg(&mut ab0), arg(&mut ab1), arg(&mut ab2), arg(&mut pnwb),
+            arg(&mut r), arg(&mut h), arg(&mut e),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s",
+        )
+    }
+
+    fn supports_nemochonk_subout_bf16(&self) -> bool {
+        let fp8_e4m3_hw = self.summary.cc_major >= 9
+            || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+        fp8_e4m3_hw
+            && self.kernels.nemochonk_wide_write_read_rmsnorm_quant_bf16s_ubf16.is_some()
+            && self.kernels.nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s_ubf16.is_some()
+            && self.kernels.gemm_fp8_e4m3_staged_bf16.is_some()
+            && env_cached("SMALLTIDE_GEMM_NO_X16").is_none()
+            && env_cached("SMALLTIDE_GEMM_SCALAR").is_none()
+            && env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+            && env_cached("SMALLTIDE_GEMM_FP8_E4M3").map_or(true, |v| v.trim() != "0")
+    }
+
+    fn supports_nemochonk_fused_w1_relu2_bf16(&self) -> bool {
+        let fp8_e4m3_hw = self.summary.cc_major >= 9
+            || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+        fp8_e4m3_hw
+            && self.kernels.gemm_fp8_e4m3_3s_clamped_relu2_bf16.is_some()
+            && self.kernels.bf16_to_fp8_rows.is_some()
+            && env_cached("SMALLTIDE_GEMM_NO_X16").is_none()
+            && env_cached("SMALLTIDE_GEMM_SCALAR").is_none()
+            && env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+            && env_cached("SMALLTIDE_GEMM_FP8_E4M3").map_or(true, |v| v.trim() != "0")
+            && match env_cached("SMALLTIDE_GEMM_FP8_3S").map(str::trim) {
+                Some("1") => true,
+                Some("0") => false,
+                _ => self.summary.cc_major >= 12,
+            }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_rmsnorm_quant_bf16s_ubf16(
+        &self,
+        out_f32: Option<DeviceBuf>,
+        out_fp8: Option<(DeviceBuf, DeviceBuf)>,
+        out_bf16: Option<DeviceBuf>,
+        streams_bf16: DeviceBuf,
+        update_bf16: DeviceBuf,
+        add_update2_bf16: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha: [f32; 3],
+        norm_w: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut pof, mut po8, mut po8s, mut po16) = (
+            self.opt_dev_ptr(out_f32)?,
+            self.opt_dev_ptr(out_fp8.map(|x| x.0))?,
+            self.opt_dev_ptr(out_fp8.map(|x| x.1))?,
+            self.opt_dev_ptr(out_bf16)?,
+        );
+        let (mut ps, mut pu, mut pu2, mut pnw) = (
+            self.dev_ptr(streams_bf16)?,
+            self.dev_ptr(update_bf16)?,
+            self.opt_dev_ptr(add_update2_bf16)?,
+            self.dev_ptr(norm_w)?,
+        );
+        let (mut g0, mut g1, mut g2, mut w0, mut w1, mut w2) = (gamma[0], gamma[1], gamma[2], w[0], w[1], w[2]);
+        let (mut a0, mut a1, mut a2) = (alpha[0], alpha[1], alpha[2]);
+        let (mut r, mut h, mut e) = (rows as u32, hidden as u32, eps);
+        let mut args = [
+            arg(&mut pof), arg(&mut po8), arg(&mut po8s), arg(&mut po16),
+            arg(&mut ps), arg(&mut pu), arg(&mut pu2),
+            arg(&mut g0), arg(&mut g1), arg(&mut g2),
+            arg(&mut w0), arg(&mut w1), arg(&mut w2),
+            arg(&mut a0), arg(&mut a1), arg(&mut a2),
+            arg(&mut pnw), arg(&mut r), arg(&mut h), arg(&mut e),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_write_read_rmsnorm_quant_bf16s_ubf16,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_write_read_rmsnorm_quant_bf16s_ubf16",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s_ubf16(
+        &self,
+        out_a_f32: Option<DeviceBuf>,
+        out_a_fp8: Option<(DeviceBuf, DeviceBuf)>,
+        out_a_bf16: Option<DeviceBuf>,
+        out_b_f32: Option<DeviceBuf>,
+        out_b_fp8: Option<(DeviceBuf, DeviceBuf)>,
+        out_b_bf16: Option<DeviceBuf>,
+        streams_bf16: DeviceBuf,
+        update_bf16: DeviceBuf,
+        add_update2_bf16: Option<DeviceBuf>,
+        gamma: [f32; 3],
+        w: [f32; 3],
+        alpha_a: [f32; 3],
+        norm_w_a: DeviceBuf,
+        alpha_b: [f32; 3],
+        norm_w_b: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut poaf, mut poa8, mut poa8s, mut poa16) = (
+            self.opt_dev_ptr(out_a_f32)?,
+            self.opt_dev_ptr(out_a_fp8.map(|x| x.0))?,
+            self.opt_dev_ptr(out_a_fp8.map(|x| x.1))?,
+            self.opt_dev_ptr(out_a_bf16)?,
+        );
+        let (mut pobf, mut pob8, mut pob8s, mut pob16) = (
+            self.opt_dev_ptr(out_b_f32)?,
+            self.opt_dev_ptr(out_b_fp8.map(|x| x.0))?,
+            self.opt_dev_ptr(out_b_fp8.map(|x| x.1))?,
+            self.opt_dev_ptr(out_b_bf16)?,
+        );
+        let (mut ps, mut pu, mut pu2, mut pnwa, mut pnwb) = (
+            self.dev_ptr(streams_bf16)?,
+            self.dev_ptr(update_bf16)?,
+            self.opt_dev_ptr(add_update2_bf16)?,
+            self.dev_ptr(norm_w_a)?,
+            self.dev_ptr(norm_w_b)?,
+        );
+        let (mut g0, mut g1, mut g2, mut w0, mut w1, mut w2) = (gamma[0], gamma[1], gamma[2], w[0], w[1], w[2]);
+        let (mut aa0, mut aa1, mut aa2) = (alpha_a[0], alpha_a[1], alpha_a[2]);
+        let (mut ab0, mut ab1, mut ab2) = (alpha_b[0], alpha_b[1], alpha_b[2]);
+        let (mut r, mut h, mut e) = (rows as u32, hidden as u32, eps);
+        let mut args = [
+            arg(&mut poaf), arg(&mut poa8), arg(&mut poa8s), arg(&mut poa16),
+            arg(&mut pobf), arg(&mut pob8), arg(&mut pob8s), arg(&mut pob16),
+            arg(&mut ps), arg(&mut pu), arg(&mut pu2),
+            arg(&mut g0), arg(&mut g1), arg(&mut g2),
+            arg(&mut w0), arg(&mut w1), arg(&mut w2),
+            arg(&mut aa0), arg(&mut aa1), arg(&mut aa2), arg(&mut pnwa),
+            arg(&mut ab0), arg(&mut ab1), arg(&mut ab2), arg(&mut pnwb),
+            arg(&mut r), arg(&mut h), arg(&mut e),
+        ];
+        self.launch(
+            self.kernels.nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s_ubf16,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s_ubf16",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_clamped_relu2(
+        &self,
+        out: DeviceBuf,
+        x: DeviceBuf,
+        n: usize,
+        clamp_scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let (mut po, mut px) = (self.dev_ptr(out)?, self.dev_ptr(x)?);
+        let (mut nn, mut cs) = (n as u32, clamp_scale);
+        let mut args = [arg(&mut po), arg(&mut px), arg(&mut nn), arg(&mut cs)];
+        self.launch(
+            self.kernels.nemochonk_clamped_relu2_f32,
+            (n.div_ceil(1024) as u32, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_clamped_relu2_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_recurrent(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        qkv_conv: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || num_heads == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pso, mut psi, mut pqkv, mut par, mut pbr, mut pal, mut pdb) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(state_out)?,
+            self.dev_ptr(state_in)?,
+            self.dev_ptr(qkv_conv)?,
+            self.dev_ptr(a_raw)?,
+            self.dev_ptr(b_raw)?,
+            self.dev_ptr(a_log)?,
+            self.dev_ptr(dt_bias)?,
+        );
+        let (mut nh, mut np, mut dlb, mut r) = (
+            num_heads as u32,
+            num_householder as u32,
+            decay_lower_bound,
+            rows as u32,
+        );
+        let mut args = [
+            arg(&mut po), arg(&mut pso), arg(&mut psi), arg(&mut pqkv),
+            arg(&mut par), arg(&mut pbr), arg(&mut pal), arg(&mut pdb),
+            arg(&mut nh), arg(&mut np), arg(&mut dlb), arg(&mut r),
+        ];
+        let (kernel, grid, block, name) = if rows > 16 && num_heads == 24 && num_householder == 3 {
+            (self.kernels.nemochonk_gdp_prefill_f32, (nh, 4, 1), 128, "nemochonk_gdp_prefill_f32")
+        } else {
+            (self.kernels.nemochonk_gdp_recurrent_f32, (nh, 8, 1), 64, "nemochonk_gdp_recurrent_f32")
+        };
+        self.launch(kernel, grid, block, &mut args, stream, name)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_recurrent_batch(
+        &self,
+        out: DeviceBuf,
+        states: &[DeviceBuf],
+        qkv_conv: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if states.is_empty() || num_heads == 0 {
+            return Ok(());
+        }
+        if states.len() == 1 || states.len() > 8 || self.kernels.nemochonk_gdp_recurrent_batch_f32.is_none() {
+            let qkv_dim = num_heads * 128 + num_heads * num_householder * (128 + 64);
+            let out_dim = num_heads * 64;
+            let b_dim = num_heads * num_householder;
+            for (b, &st) in states.iter().enumerate() {
+                self.nemochonk_gdp_recurrent(
+                    out.slice(b * out_dim * 4, out_dim * 4),
+                    st,
+                    st,
+                    qkv_conv.slice(b * qkv_dim * 4, qkv_dim * 4),
+                    a_raw.slice(b * num_heads * 4, num_heads * 4),
+                    b_raw.slice(b * b_dim * 4, b_dim * 4),
+                    a_log,
+                    dt_bias,
+                    num_heads,
+                    num_householder,
+                    decay_lower_bound,
+                    1,
+                    stream,
+                )?;
+            }
+            return Ok(());
+        }
+        #[repr(C)]
+        struct NcPtrBatch8C {
+            ptr: [CuDevicePtr; 8],
+        }
+        let mut st_batch = NcPtrBatch8C { ptr: [0; 8] };
+        for (b, &st) in states.iter().enumerate() {
+            st_batch.ptr[b] = self.dev_ptr(st)?;
+        }
+        let (mut po, mut pqkv, mut par, mut pbr, mut pal, mut pdb) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(qkv_conv)?,
+            self.dev_ptr(a_raw)?,
+            self.dev_ptr(b_raw)?,
+            self.dev_ptr(a_log)?,
+            self.dev_ptr(dt_bias)?,
+        );
+        let (mut nh, mut np, mut dlb, mut bs) = (
+            num_heads as u32,
+            num_householder as u32,
+            decay_lower_bound,
+            states.len() as u32,
+        );
+        let mut args = [
+            arg(&mut po), arg(&mut st_batch), arg(&mut pqkv),
+            arg(&mut par), arg(&mut pbr), arg(&mut pal), arg(&mut pdb),
+            arg(&mut nh), arg(&mut np), arg(&mut dlb), arg(&mut bs),
+        ];
+        self.launch(
+            self.kernels.nemochonk_gdp_recurrent_batch_f32,
+            (nh, 8, bs),
+            64,
+            &mut args,
+            stream,
+            "nemochonk_gdp_recurrent_batch_f32",
+        )
+    }
+
+    fn supports_nemochonk_gdp_conv_fused(&self) -> bool {
+        let default_fused = self.summary.sm_count <= 64;
+        let gdp_fused =
+            env_cached("SMALLTIDE_NC_GDP_FUSED").map_or(default_fused, |v| v.trim() != "0");
+        self.kernels.nemochonk_gdp_conv_fused_bf16_v32.is_some()
+            && self.kernels.qwen4_gdn_conv1d_state_from_bf16.is_some()
+            && env_cached("SMALLTIDE_NC_GDP_SCALAR").is_none()
+            && gdp_fused
+            && env_cached("SMALLTIDE_NC_GDP_CONV_FUSED").map_or(true, |v| v.trim() != "0")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_conv_prefill_bf16(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        conv_state_out: DeviceBuf,
+        conv_state_in: DeviceBuf,
+        qkv_bf16: DeviceBuf,
+        conv_weight: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        num_heads: usize,
+        num_householder: usize,
+        conv_kernel: usize,
+        decay_lower_bound: f32,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<bool> {
+        if !self.supports_nemochonk_gdp_conv_fused()
+            || num_heads != 24
+            || num_householder != 3
+            || conv_kernel != 4
+        {
+            return Ok(false);
+        }
+        self.launch_nemochonk_gdp_conv_fused_bf16(
+            out,
+            state_out,
+            state_in,
+            conv_state_out,
+            conv_state_in,
+            qkv_bf16,
+            conv_weight,
+            a_raw,
+            b_raw,
+            a_log,
+            dt_bias,
+            decay_lower_bound,
+            rows,
+            stream,
+        )
+    }
+
+    fn supports_gdp_qkv_bf16(&self) -> bool {
+        let fp8_e4m3_hw = self.summary.cc_major >= 9
+            || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+        fp8_e4m3_hw
+            && self.kernels.f32_to_fp8_rows.is_some()
+            && self.kernels.gemm_fp8_e4m3_staged.is_some()
+            && self.kernels.gemm_fp8_e4m3_staged_bf16.is_some()
+            && self.kernels.qwen4_gdn_conv1d_silu_prefill_bf16.is_some()
+            && self.kernels.qwen4_gdn_conv1d_state_from_bf16.is_some()
+            && self.kernels.nemochonk_gdp_chunk_wy_bf16.is_some()
+            && self.kernels.nemochonk_gdp_chunk_recur_f32.is_some()
+            && env_cached("SMALLTIDE_GEMM_NO_X16").is_none()
+            && env_cached("SMALLTIDE_GEMM_SCALAR").is_none()
+            && env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+            && env_cached("SMALLTIDE_GEMM_FP8_E4M3").map_or(true, |v| v.trim() != "0")
+            && env_cached("SMALLTIDE_NC_GDP_SCALAR").is_none()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_prefill_wy_bf16(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        qkv_conv_bf16: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        wy_scratch: DeviceBuf,
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<bool> {
+        self.nemochonk_gdp_prefill_wy_impl(
+            out, state_out, state_in, qkv_conv_bf16, a_raw, b_raw, a_log, dt_bias,
+            wy_scratch, num_heads, num_householder, decay_lower_bound, rows, true, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_prefill_wy(
+        &self,
+        out: DeviceBuf,
+        state_out: DeviceBuf,
+        state_in: DeviceBuf,
+        qkv_conv: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        wy_scratch: DeviceBuf,
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        let _ = self.nemochonk_gdp_prefill_wy_impl(
+            out, state_out, state_in, qkv_conv, a_raw, b_raw, a_log, dt_bias,
+            wy_scratch, num_heads, num_householder, decay_lower_bound, rows, false, stream,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_recurrent_rollback_batch(
+        &self,
+        layers: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)],
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || layers.is_empty() || num_heads == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct GdpRollbackArgsC {
+            state: [CuDevicePtr; 32],
+            qkv: [CuDevicePtr; 32],
+            a_raw: [CuDevicePtr; 32],
+            b_raw: [CuDevicePtr; 32],
+            a_log: [CuDevicePtr; 32],
+            dt_bias: [CuDevicePtr; 32],
+            n_layers: u32,
+            _pad: u32,
+        }
+        for chunk in layers.chunks(32) {
+            let mut a = GdpRollbackArgsC {
+                state: [0; 32],
+                qkv: [0; 32],
+                a_raw: [0; 32],
+                b_raw: [0; 32],
+                a_log: [0; 32],
+                dt_bias: [0; 32],
+                n_layers: chunk.len() as u32,
+                _pad: 0,
+            };
+            for (i, &(st, qkv, ar, br, al, db)) in chunk.iter().enumerate() {
+                a.state[i] = self.dev_ptr(st)?;
+                a.qkv[i] = self.dev_ptr(qkv)?;
+                a.a_raw[i] = self.dev_ptr(ar)?;
+                a.b_raw[i] = self.dev_ptr(br)?;
+                a.a_log[i] = self.dev_ptr(al)?;
+                a.dt_bias[i] = self.dev_ptr(db)?;
+            }
+            let (mut nh, mut np, mut dlb, mut r) = (
+                num_heads as u32,
+                num_householder as u32,
+                decay_lower_bound,
+                rows as u32,
+            );
+            let nl = a.n_layers;
+            let mut args = [arg(&mut a), arg(&mut nh), arg(&mut np), arg(&mut dlb), arg(&mut r)];
+            self.launch(
+                self.kernels.nemochonk_gdp_recurrent_rollback_batch_f32,
+                (nh, 4, nl),
+                128,
+                &mut args,
+                stream,
+                "nemochonk_gdp_recurrent_rollback_batch_f32",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_recurrent_rollback_multi(
+        &self,
+        shared_weights: &[(DeviceBuf, DeviceBuf)],
+        lanes: &[(&[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)], usize)],
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if lanes.is_empty() || shared_weights.is_empty() || num_heads == 0 {
+            return Ok(());
+        }
+        if lanes.len() == 1 || self.kernels.nemochonk_gdp_recurrent_rollback_batch_multi_f32.is_none() {
+            let mut combined = Vec::with_capacity(shared_weights.len());
+            for &(per_layer, rows) in lanes {
+                if rows == 0 {
+                    continue;
+                }
+                combined.clear();
+                for (&(st, qkv, ar, br), &(al, db)) in per_layer.iter().zip(shared_weights.iter()) {
+                    combined.push((st, qkv, ar, br, al, db));
+                }
+                self.nemochonk_gdp_recurrent_rollback_batch(
+                    &combined,
+                    num_heads,
+                    num_householder,
+                    decay_lower_bound,
+                    rows,
+                    stream,
+                )?;
+            }
+            return Ok(());
+        }
+        #[repr(C)]
+        struct GdpRollbackMultiArgsC {
+            a_log: [CuDevicePtr; 32],
+            dt_bias: [CuDevicePtr; 32],
+            state: [[CuDevicePtr; 32]; 8],
+            qkv: [[CuDevicePtr; 32]; 8],
+            a_raw: [[CuDevicePtr; 32]; 8],
+            b_raw: [[CuDevicePtr; 32]; 8],
+            rows: [u32; 8],
+            n_layers: u32,
+            n_lanes: u32,
+        }
+        let n_layers = shared_weights.len();
+        for l_off in (0..n_layers).step_by(32) {
+            let l_end = (l_off + 32).min(n_layers);
+            let nl = l_end - l_off;
+            for lane_chunk in lanes.chunks(8) {
+                let mut a = GdpRollbackMultiArgsC {
+                    a_log: [0; 32],
+                    dt_bias: [0; 32],
+                    state: [[0; 32]; 8],
+                    qkv: [[0; 32]; 8],
+                    a_raw: [[0; 32]; 8],
+                    b_raw: [[0; 32]; 8],
+                    rows: [0; 8],
+                    n_layers: nl as u32,
+                    n_lanes: lane_chunk.len() as u32,
+                };
+                for (li, &(al, db)) in shared_weights[l_off..l_end].iter().enumerate() {
+                    a.a_log[li] = self.dev_ptr(al)?;
+                    a.dt_bias[li] = self.dev_ptr(db)?;
+                }
+                for (ln_i, &(per_layer, rows)) in lane_chunk.iter().enumerate() {
+                    a.rows[ln_i] = rows as u32;
+                    for (li, &(st, qkv, ar, br)) in per_layer[l_off..l_end].iter().enumerate() {
+                        a.state[ln_i][li] = self.dev_ptr(st)?;
+                        a.qkv[ln_i][li] = self.dev_ptr(qkv)?;
+                        a.a_raw[ln_i][li] = self.dev_ptr(ar)?;
+                        a.b_raw[ln_i][li] = self.dev_ptr(br)?;
+                    }
+                }
+                let (mut nh, mut np, mut dlb) = (
+                    num_heads as u32,
+                    num_householder as u32,
+                    decay_lower_bound,
+                );
+                let grid_y = 4u32 * (lane_chunk.len() as u32);
+                let mut args = [arg(&mut a), arg(&mut nh), arg(&mut np), arg(&mut dlb)];
+                self.launch(
+                    self.kernels.nemochonk_gdp_recurrent_rollback_batch_multi_f32,
+                    (nh, grid_y, nl as u32),
+                    128,
+                    &mut args,
+                    stream,
+                    "nemochonk_gdp_recurrent_rollback_batch_multi_f32",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_rmsnorm_gated(
+        &self,
+        out: DeviceBuf,
+        o_in: DeviceBuf,
+        z_gate: DeviceBuf,
+        weight: DeviceBuf,
+        num_heads: usize,
+        head_dim: usize,
+        rows: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || num_heads == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        let (mut po, mut poi, mut pz, mut pw) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(o_in)?,
+            self.dev_ptr(z_gate)?,
+            self.dev_ptr(weight)?,
+        );
+        let (mut nh, mut hd, mut r, mut ep) = (num_heads as u32, head_dim as u32, rows as u32, eps);
+        let mut args = [arg(&mut po), arg(&mut poi), arg(&mut pz), arg(&mut pw), arg(&mut nh), arg(&mut hd), arg(&mut r), arg(&mut ep)];
+        let gx = ((rows * num_heads).div_ceil(4) as u32).max(1);
+        self.launch(
+            self.kernels.nemochonk_gdp_rmsnorm_gated_f32,
+            (gx, 1, 1),
+            128,
+            &mut args,
+            stream,
+            "nemochonk_gdp_rmsnorm_gated_f32",
+        )
+    }
+
+    fn supports_nemochonk_norm_fp8(&self) -> bool {
+        let fp8_e4m3_hw = self.summary.cc_major >= 9
+            || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+        fp8_e4m3_hw
+            && self.kernels.nemochonk_gdp_rmsnorm_gated_fp8.is_some()
+            && self.kernels.nemochonk_layernorm_fp8.is_some()
+            && self.kernels.nemochonk_moe_reduce_norm_f32tmp_fp8.is_some()
+            && self.kernels.gemm_fp8_e4m3_staged.is_some()
+            && env_cached("SMALLTIDE_GEMM_NO_X16").is_none()
+            && env_cached("SMALLTIDE_GEMM_SCALAR").is_none()
+            && env_cached("SMALLTIDE_GEMM_STAGED").map_or(true, |v| v.trim() != "0")
+            && env_cached("SMALLTIDE_GEMM_FP8_E4M3").map_or(true, |v| v.trim() != "0")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_rmsnorm_gated_fp8(
+        &self,
+        out_fp8: DeviceBuf,
+        out_fp8_scale: DeviceBuf,
+        o_in: DeviceBuf,
+        z_gate: DeviceBuf,
+        weight: DeviceBuf,
+        num_heads: usize,
+        head_dim: usize,
+        rows: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || num_heads == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        let (mut po, mut psc, mut poi, mut pz, mut pw) = (
+            self.dev_ptr(out_fp8)?,
+            self.dev_ptr(out_fp8_scale)?,
+            self.dev_ptr(o_in)?,
+            self.dev_ptr(z_gate)?,
+            self.dev_ptr(weight)?,
+        );
+        let (mut nh, mut hd, mut r, mut ep) = (num_heads as u32, head_dim as u32, rows as u32, eps);
+        let mut args = [
+            arg(&mut po), arg(&mut psc), arg(&mut poi), arg(&mut pz), arg(&mut pw),
+            arg(&mut nh), arg(&mut hd), arg(&mut r), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_gdp_rmsnorm_gated_fp8,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_gdp_rmsnorm_gated_fp8",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_layernorm(
+        &self,
+        out: DeviceBuf,
+        x: DeviceBuf,
+        weight: DeviceBuf,
+        bias: DeviceBuf,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let (mut po, mut px, mut pw, mut pb) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(weight)?,
+            self.dev_ptr(bias)?,
+        );
+        let (mut r, mut d, mut ep) = (rows as u32, dim as u32, eps);
+        let mut args = [arg(&mut po), arg(&mut px), arg(&mut pw), arg(&mut pb), arg(&mut r), arg(&mut d), arg(&mut ep)];
+        if dim <= 128 {
+            self.launch(
+                self.kernels.nemochonk_layernorm_warp_f32,
+                (rows.div_ceil(4) as u32, 1, 1),
+                128,
+                &mut args,
+                stream,
+                "nemochonk_layernorm_warp_f32",
+            )
+        } else {
+            self.launch(
+                self.kernels.nemochonk_layernorm_f32,
+                (r, 1, 1),
+                256,
+                &mut args,
+                stream,
+                "nemochonk_layernorm_f32",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_layernorm_fp8(
+        &self,
+        out_fp8: DeviceBuf,
+        out_fp8_scale: DeviceBuf,
+        x: DeviceBuf,
+        weight: DeviceBuf,
+        bias: DeviceBuf,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let (mut po, mut psc, mut px, mut pw, mut pb) = (
+            self.dev_ptr(out_fp8)?,
+            self.dev_ptr(out_fp8_scale)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(weight)?,
+            self.dev_ptr(bias)?,
+        );
+        let (mut r, mut d, mut ep) = (rows as u32, dim as u32, eps);
+        let mut args = [
+            arg(&mut po), arg(&mut psc), arg(&mut px), arg(&mut pw), arg(&mut pb),
+            arg(&mut r), arg(&mut d), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_layernorm_fp8,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_layernorm_fp8",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_kv_store(
+        &self,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        v_cache: DeviceBuf,
+        v_scales: DeviceBuf,
+        ik_cache: DeviceBuf,
+        k_in: DeviceBuf,
+        v_in: DeviceBuf,
+        ik_raw: DeviceBuf,
+        k_ln_w: DeviceBuf,
+        k_ln_b: DeviceBuf,
+        page_table: DeviceBuf,
+        pos0: usize,
+        rows: usize,
+        ln_eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pkc, mut pks, mut pvc, mut pvs, mut pikc) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(v_scales)?,
+            self.dev_ptr(ik_cache)?,
+        );
+        let (mut pki, mut pvi, mut pikr, mut plw, mut plb, mut ppt) = (
+            self.dev_ptr(k_in)?,
+            self.dev_ptr(v_in)?,
+            self.dev_ptr(ik_raw)?,
+            self.dev_ptr(k_ln_w)?,
+            self.dev_ptr(k_ln_b)?,
+            self.dev_ptr(page_table)?,
+        );
+        let (mut p0, mut r, mut ep) = (pos0 as u32, rows as u32, ln_eps);
+        let mut args = [
+            arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs), arg(&mut pikc),
+            arg(&mut pki), arg(&mut pvi), arg(&mut pikr), arg(&mut plw), arg(&mut plb), arg(&mut ppt),
+            arg(&mut p0), arg(&mut r), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_dsa_kv_store_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_dsa_kv_store_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_indexer_topk(
+        &self,
+        scores_scratch: DeviceBuf,
+        topk_indices_out: DeviceBuf,
+        q_idx: DeviceBuf,
+        w_idx_raw: DeviceBuf,
+        ik_cache: DeviceBuf,
+        page_table: DeviceBuf,
+        pos0: usize,
+        rows: usize,
+        score_stride: usize,
+        topk: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || topk == 0 || pos0 + rows <= topk {
+            return Ok(());
+        }
+        let (mut psc, mut ptk, mut pq, mut pw, mut pik, mut ppt) = (
+            self.dev_ptr(scores_scratch)?,
+            self.dev_ptr(topk_indices_out)?,
+            self.dev_ptr(q_idx)?,
+            self.dev_ptr(w_idx_raw)?,
+            self.dev_ptr(ik_cache)?,
+            self.dev_ptr(page_table)?,
+        );
+        let (mut p0, mut r, mut ss, mut tk) = (pos0 as u32, rows as u32, score_stride as u32, topk as u32);
+        // Wave 17A: Strict FP16 `ik_cache` 64-row CTA + ordered BF16 `u16` scores + 2-pass radix topk.
+        // Kill-switch: `SMALLTIDE_DSA_IDX_FP16_64R=0`.
+        let use_fp16_64r = rows >= 32
+            && self.kernels.nemochonk_dsa_indexer_score_mma_fp16_bf16sc.is_some()
+            && self.kernels.nemochonk_dsa_indexer_topk_1024_u16.is_some()
+            && !matches!(std::env::var("SMALLTIDE_DSA_IDX_FP16_64R").as_deref(), Ok("0"));
+        let mut sargs = [
+            arg(&mut psc), arg(&mut pq), arg(&mut pw), arg(&mut pik), arg(&mut ppt),
+            arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk),
+        ];
+        if use_fp16_64r {
+            let grid = ((pos0 + rows).div_ceil(128) as u32, r.div_ceil(64), 1);
+            self.launch(
+                self.kernels.nemochonk_dsa_indexer_score_mma_fp16_bf16sc,
+                grid,
+                256,
+                &mut sargs,
+                stream,
+                "nemochonk_dsa_indexer_score_mma_fp16_bf16sc",
+            )?;
+            let mut targs = [arg(&mut ptk), arg(&mut psc), arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk)];
+            return self.launch(
+                self.kernels.nemochonk_dsa_indexer_topk_1024_u16,
+                (r, 1, 1),
+                1024,
+                &mut targs,
+                stream,
+                "nemochonk_dsa_indexer_topk_1024_u16",
+            );
+        }
+        // All default CUDA targets support m16n8k16. Keep the scalar path for
+        // decode, small speculative batches and modules without the tiled kernel.
+        let (score, grid, name) = match self.kernels.nemochonk_dsa_indexer_score_mma_f32 {
+            Some(f) if rows >= 8 => (
+                Some(f),
+                ((pos0 + rows).div_ceil(128) as u32, r.div_ceil(8), 1),
+                "nemochonk_dsa_indexer_score_mma_f32",
+            ),
+            _ => (
+                self.kernels.nemochonk_dsa_indexer_score_f32,
+                ((pos0 + rows).div_ceil(32) as u32, r, 1),
+                "nemochonk_dsa_indexer_score_f32",
+            ),
+        };
+        self.launch(score, grid, 256, &mut sargs, stream, name)?;
+        let mut targs = [arg(&mut ptk), arg(&mut psc), arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk)];
+        // Older external modules use a single histogram with a fixed 256-thread launch.
+        let (select, threads) = match self.kernels.nemochonk_dsa_indexer_topk_1024_f32 {
+            Some(f) => (Some(f), 1024),
+            None => (self.kernels.nemochonk_dsa_indexer_topk_f32, 256),
+        };
+        self.launch(select, (r, 1, 1), threads, &mut targs, stream, "nemochonk_dsa_indexer_topk_f32")
+    }
+
+    fn supports_nemochonk_fp8_ik(&self) -> bool {
+        let fp8_e4m3_hw = self.summary.cc_major >= 9
+            || (self.summary.cc_major == 8 && self.summary.cc_minor >= 9);
+        fp8_e4m3_hw
+            && self.kernels.nemochonk_dsa_kv_store_fp8_f32.is_some()
+            && self.kernels.nemochonk_dsa_indexer_score_fp8_u16.is_some()
+            && self.kernels.nemochonk_dsa_indexer_score_mma_fp8_bf16sc.is_some()
+            && self.kernels.nemochonk_dsa_indexer_topk_1024_u16.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_kv_store_fp8(
+        &self,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        v_cache: DeviceBuf,
+        v_scales: DeviceBuf,
+        ik_cache: DeviceBuf,
+        ik_scales: DeviceBuf,
+        k_in: DeviceBuf,
+        v_in: DeviceBuf,
+        ik_raw: DeviceBuf,
+        k_ln_w: DeviceBuf,
+        k_ln_b: DeviceBuf,
+        page_table: DeviceBuf,
+        pos0: usize,
+        rows: usize,
+        ln_eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pkc, mut pks, mut pvc, mut pvs, mut pikc, mut piks) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(v_scales)?,
+            self.dev_ptr(ik_cache)?,
+            self.dev_ptr(ik_scales)?,
+        );
+        let (mut pki, mut pvi, mut pikr, mut plw, mut plb, mut ppt) = (
+            self.dev_ptr(k_in)?,
+            self.dev_ptr(v_in)?,
+            self.dev_ptr(ik_raw)?,
+            self.dev_ptr(k_ln_w)?,
+            self.dev_ptr(k_ln_b)?,
+            self.dev_ptr(page_table)?,
+        );
+        let (mut p0, mut r, mut ep) = (pos0 as u32, rows as u32, ln_eps);
+        let mut args = [
+            arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs),
+            arg(&mut pikc), arg(&mut piks),
+            arg(&mut pki), arg(&mut pvi), arg(&mut pikr), arg(&mut plw), arg(&mut plb), arg(&mut ppt),
+            arg(&mut p0), arg(&mut r), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_dsa_kv_store_fp8_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_dsa_kv_store_fp8_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_indexer_topk_fp8(
+        &self,
+        scores_scratch: DeviceBuf,
+        topk_indices_out: DeviceBuf,
+        q_idx: DeviceBuf,
+        w_idx_raw: DeviceBuf,
+        ik_cache: DeviceBuf,
+        ik_scales: DeviceBuf,
+        page_table: DeviceBuf,
+        pos0: usize,
+        rows: usize,
+        score_stride: usize,
+        topk: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || topk == 0 || pos0 + rows <= topk {
+            return Ok(());
+        }
+        let (mut psc, mut ptk, mut pq, mut pw, mut pik, mut piks, mut ppt) = (
+            self.dev_ptr(scores_scratch)?,
+            self.dev_ptr(topk_indices_out)?,
+            self.dev_ptr(q_idx)?,
+            self.dev_ptr(w_idx_raw)?,
+            self.dev_ptr(ik_cache)?,
+            self.dev_ptr(ik_scales)?,
+            self.dev_ptr(page_table)?,
+        );
+        let (mut p0, mut r, mut ss, mut tk) = (pos0 as u32, rows as u32, score_stride as u32, topk as u32);
+        let mut sargs = [
+            arg(&mut psc), arg(&mut pq), arg(&mut pw), arg(&mut pik), arg(&mut piks), arg(&mut ppt),
+            arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk),
+        ];
+        let (score, grid, name) = match self.kernels.nemochonk_dsa_indexer_score_mma_fp8_bf16sc {
+            Some(f) if rows >= 8 => (
+                Some(f),
+                ((pos0 + rows).div_ceil(128) as u32, r.div_ceil(64), 1),
+                "nemochonk_dsa_indexer_score_mma_fp8_bf16sc",
+            ),
+            _ => (
+                self.kernels.nemochonk_dsa_indexer_score_fp8_u16,
+                ((pos0 + rows).div_ceil(32) as u32, r, 1),
+                "nemochonk_dsa_indexer_score_fp8_u16",
+            ),
+        };
+        self.launch(score, grid, 256, &mut sargs, stream, name)?;
+        let mut targs = [arg(&mut ptk), arg(&mut psc), arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk)];
+        self.launch(
+            self.kernels.nemochonk_dsa_indexer_topk_1024_u16,
+            (r, 1, 1),
+            1024,
+            &mut targs,
+            stream,
+            "nemochonk_dsa_indexer_topk_1024_u16",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_mqa_attn(
+        &self,
+        out: DeviceBuf,
+        part_o: DeviceBuf,
+        part_m: DeviceBuf,
+        part_l: DeviceBuf,
+        q: DeviceBuf,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        v_cache: DeviceBuf,
+        v_scales: DeviceBuf,
+        page_table: DeviceBuf,
+        topk_indices: Option<DeviceBuf>,
+        n_q_heads: usize,
+        pos0: usize,
+        rows: usize,
+        topk: usize,
+        num_splits: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || n_q_heads == 0 {
+            return Ok(());
+        }
+        let mut ns = num_splits.clamp(1, 128) as u32;
+        let (mut pout, mut ppo, mut ppm, mut ppl, mut pq) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(part_o)?,
+            self.dev_ptr(part_m)?,
+            self.dev_ptr(part_l)?,
+            self.dev_ptr(q)?,
+        );
+        let (mut pkc, mut pks, mut pvc, mut pvs, mut ppt, mut ptk) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(v_scales)?,
+            self.dev_ptr(page_table)?,
+            self.opt_dev_ptr(topk_indices)?,
+        );
+        let (mut nq, mut p0, mut r, mut tk) = (n_q_heads as u32, pos0 as u32, rows as u32, topk as u32);
+        // Wave 20B (B1): Fast FP8-KV prefill for real NemoChonk `n_q_heads == 16`!
+        // Kill-switch: `SMALLTIDE_DSA_MQA_FP8_H16=0`.
+        let use_fp8_h16 = ns == 1
+            && rows >= 256
+            && n_q_heads == 16
+            && self.kernels.nemochonk_dsa_mqa_attn_wmma_fp8_h16_dense_pair_f32.is_some()
+            && self.kernels.nemochonk_dsa_mqa_attn_wmma_fp8_h16_sparse_t32_f32.is_some()
+            && env_cached("SMALLTIDE_DSA_MQA_FP8_H16").map_or(true, |v| v.trim() != "0");
+        if use_fp8_h16 {
+            let dense_rows = if ptk == 0 || topk == 0 {
+                rows
+            } else if pos0 < topk {
+                (topk - pos0).min(rows)
+            } else {
+                0
+            };
+            if dense_rows > 0 {
+                let mut dp0 = pos0 as u32;
+                let mut dr = dense_rows as u32;
+                let mut dargs = [
+                    arg(&mut pout), arg(&mut pq),
+                    arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs),
+                    arg(&mut ppt), arg(&mut dp0), arg(&mut dr),
+                ];
+                self.launch(
+                    self.kernels.nemochonk_dsa_mqa_attn_wmma_fp8_h16_dense_pair_f32,
+                    (dr.div_ceil(2), 1, 1),
+                    256,
+                    &mut dargs,
+                    stream,
+                    "nemochonk_dsa_mqa_attn_wmma_fp8_h16_dense_pair_f32",
+                )?;
+            }
+            if dense_rows < rows {
+                let sp_rows = rows - dense_rows;
+                let mut spout = pout + (dense_rows * 16 * 256 * 4) as u64;
+                let mut spq = pq + (dense_rows * 16 * 256 * 4) as u64;
+                let mut spptk = ptk + (dense_rows * topk * 4) as u64;
+                let mut sp0 = (pos0 + dense_rows) as u32;
+                let mut sr = sp_rows as u32;
+                let mut spargs = [
+                    arg(&mut spout), arg(&mut spq),
+                    arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs),
+                    arg(&mut ppt), arg(&mut spptk),
+                    arg(&mut sp0), arg(&mut sr), arg(&mut tk),
+                ];
+                self.launch(
+                    self.kernels.nemochonk_dsa_mqa_attn_wmma_fp8_h16_sparse_t32_f32,
+                    (sr, 1, 1),
+                    128,
+                    &mut spargs,
+                    stream,
+                    "nemochonk_dsa_mqa_attn_wmma_fp8_h16_sparse_t32_f32",
+                )?;
+            }
+            return Ok(());
+        }
+        let mut args = [
+            arg(&mut pout), arg(&mut ppo), arg(&mut ppm), arg(&mut ppl), arg(&mut pq),
+            arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs), arg(&mut ppt), arg(&mut ptk),
+            arg(&mut nq), arg(&mut p0), arg(&mut r), arg(&mut tk), arg(&mut ns),
+        ];
+        let gy = (n_q_heads.div_ceil(16) as u32).max(1);
+        self.launch(
+            self.kernels.nemochonk_dsa_mqa_attn_wmma_f32,
+            (r, gy, ns),
+            128,
+            &mut args,
+            stream,
+            "nemochonk_dsa_mqa_attn_wmma_f32",
+        )?;
+        if ns > 1 {
+            let mut rargs = [
+                arg(&mut pout), arg(&mut ppo), arg(&mut ppm), arg(&mut ppl),
+                arg(&mut nq), arg(&mut r), arg(&mut ns),
+            ];
+            self.launch(
+                self.kernels.nemochonk_dsa_mqa_attn_reduce_f32,
+                (nq, r, 1),
+                64,
+                &mut rargs,
+                stream,
+                "nemochonk_dsa_mqa_attn_reduce_f32",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn supports_nemochonk_verify_batch_kernels(&self) -> bool {
+        self.kernels.nemochonk_gdn_conv1d_silu_verify_batch_f32.is_some()
+            && self.kernels.nemochonk_gdp_recurrent_verify_batch_f32.is_some()
+            && self.kernels.nemochonk_dsa_kv_store_fp8_verify_batch_f32.is_some()
+            && self.kernels.nemochonk_dsa_mqa_attn_wmma_verify_batch_f32.is_some()
+            && self.kernels.nemochonk_dsa_mqa_attn_reduce_verify_batch_f32.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdn_conv1d_silu_verify_batch(
+        &self,
+        lanes: &[(DeviceBuf, DeviceBuf, Option<DeviceBuf>, usize, usize)],
+        x: DeviceBuf,
+        weight: DeviceBuf,
+        dim: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if lanes.is_empty() || dim == 0 {
+            return Ok(());
+        }
+        if lanes.len() == 1
+            || lanes.len() > 8
+            || self.kernels.nemochonk_gdn_conv1d_silu_verify_batch_f32.is_none()
+        {
+            for &(out, state, hist, row_start, w_rows) in lanes {
+                self.qwen4_gdn_conv1d_silu(
+                    out,
+                    state,
+                    x.slice(row_start * dim * 4, w_rows * dim * 4),
+                    weight,
+                    hist,
+                    dim,
+                    w_rows,
+                    stream,
+                )?;
+            }
+            return Ok(());
+        }
+        #[repr(C)]
+        struct NcPtrBatch8 {
+            ptr: [CuDevicePtr; 8],
+        }
+        #[repr(C)]
+        struct NcU32Batch8 {
+            v: [u32; 8],
+        }
+        let mut outs = NcPtrBatch8 { ptr: [0; 8] };
+        let mut states = NcPtrBatch8 { ptr: [0; 8] };
+        let mut hists = NcPtrBatch8 { ptr: [0; 8] };
+        let mut row_starts = NcU32Batch8 { v: [0; 8] };
+        let mut w_rows = NcU32Batch8 { v: [0; 8] };
+        for (b, &(o, st, h, rs, wr)) in lanes.iter().enumerate() {
+            outs.ptr[b] = self.dev_ptr(o)?;
+            states.ptr[b] = self.dev_ptr(st)?;
+            hists.ptr[b] = self.opt_dev_ptr(h)?;
+            row_starts.v[b] = rs as u32;
+            w_rows.v[b] = wr as u32;
+        }
+        let (mut px, mut pw) = (self.dev_ptr(x)?, self.dev_ptr(weight)?);
+        let (mut d, mut bs) = (dim as u32, lanes.len() as u32);
+        let mut args = [
+            arg(&mut outs),
+            arg(&mut states),
+            arg(&mut hists),
+            arg(&mut px),
+            arg(&mut pw),
+            arg(&mut row_starts),
+            arg(&mut w_rows),
+            arg(&mut d),
+            arg(&mut bs),
+        ];
+        self.launch(
+            self.kernels.nemochonk_gdn_conv1d_silu_verify_batch_f32,
+            (d.div_ceil(256), bs, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_gdn_conv1d_silu_verify_batch_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_recurrent_verify_batch(
+        &self,
+        out: DeviceBuf,
+        lanes: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, usize, usize)],
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if lanes.is_empty() || num_heads == 0 {
+            return Ok(());
+        }
+        if lanes.len() == 1
+            || lanes.len() > 8
+            || self.kernels.nemochonk_gdp_recurrent_verify_batch_f32.is_none()
+        {
+            let out_dim = num_heads * 64;
+            for &(st_out, st_in, qkv, ar, br, row_start, w_rows) in lanes {
+                self.nemochonk_gdp_recurrent(
+                    out.slice(row_start * out_dim * 4, w_rows * out_dim * 4),
+                    st_out,
+                    st_in,
+                    qkv,
+                    ar,
+                    br,
+                    a_log,
+                    dt_bias,
+                    num_heads,
+                    num_householder,
+                    decay_lower_bound,
+                    w_rows,
+                    stream,
+                )?;
+            }
+            return Ok(());
+        }
+        #[repr(C)]
+        struct NcPtrBatch8 {
+            ptr: [CuDevicePtr; 8],
+        }
+        #[repr(C)]
+        struct NcU32Batch8 {
+            v: [u32; 8],
+        }
+        let mut states_out = NcPtrBatch8 { ptr: [0; 8] };
+        let mut states_in = NcPtrBatch8 { ptr: [0; 8] };
+        let mut qkv_convs = NcPtrBatch8 { ptr: [0; 8] };
+        let mut a_raws = NcPtrBatch8 { ptr: [0; 8] };
+        let mut b_raws = NcPtrBatch8 { ptr: [0; 8] };
+        let mut row_starts = NcU32Batch8 { v: [0; 8] };
+        let mut w_rows = NcU32Batch8 { v: [0; 8] };
+        for (b, &(so, si, qkv, ar, br, rs, wr)) in lanes.iter().enumerate() {
+            states_out.ptr[b] = self.dev_ptr(so)?;
+            states_in.ptr[b] = self.dev_ptr(si)?;
+            qkv_convs.ptr[b] = self.dev_ptr(qkv)?;
+            a_raws.ptr[b] = self.dev_ptr(ar)?;
+            b_raws.ptr[b] = self.dev_ptr(br)?;
+            row_starts.v[b] = rs as u32;
+            w_rows.v[b] = wr as u32;
+        }
+        let (mut pout, mut pal, mut pdb) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(a_log)?,
+            self.dev_ptr(dt_bias)?,
+        );
+        let (mut nh, mut np, mut dlb, mut bs) = (
+            num_heads as u32,
+            num_householder as u32,
+            decay_lower_bound,
+            lanes.len() as u32,
+        );
+        let mut args = [
+            arg(&mut pout),
+            arg(&mut states_out),
+            arg(&mut states_in),
+            arg(&mut qkv_convs),
+            arg(&mut a_raws),
+            arg(&mut b_raws),
+            arg(&mut pal),
+            arg(&mut pdb),
+            arg(&mut row_starts),
+            arg(&mut w_rows),
+            arg(&mut nh),
+            arg(&mut np),
+            arg(&mut dlb),
+            arg(&mut bs),
+        ];
+        self.launch(
+            self.kernels.nemochonk_gdp_recurrent_verify_batch_f32,
+            (nh, 8, bs),
+            64,
+            &mut args,
+            stream,
+            "nemochonk_gdp_recurrent_verify_batch_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_kv_store_fp8_verify_batch(
+        &self,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        v_cache: DeviceBuf,
+        v_scales: DeviceBuf,
+        ik_cache: DeviceBuf,
+        ik_scales: DeviceBuf,
+        k_in: DeviceBuf,
+        v_in: DeviceBuf,
+        ik_raw: DeviceBuf,
+        k_ln_w: DeviceBuf,
+        k_ln_b: DeviceBuf,
+        lanes: &[(DeviceBuf, usize, usize, usize)],
+        ln_eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if lanes.is_empty() {
+            return Ok(());
+        }
+        if lanes.len() == 1
+            || lanes.len() > 8
+            || self.kernels.nemochonk_dsa_kv_store_fp8_verify_batch_f32.is_none()
+        {
+            for &(pt, pos_start, row_start, w_rows) in lanes {
+                self.nemochonk_dsa_kv_store_fp8(
+                    k_cache,
+                    k_scales,
+                    v_cache,
+                    v_scales,
+                    ik_cache,
+                    ik_scales,
+                    k_in.slice(row_start * 256 * 4, w_rows * 256 * 4),
+                    v_in.slice(row_start * 256 * 4, w_rows * 256 * 4),
+                    ik_raw.slice(row_start * 128 * 4, w_rows * 128 * 4),
+                    k_ln_w,
+                    k_ln_b,
+                    pt,
+                    pos_start,
+                    w_rows,
+                    ln_eps,
+                    stream,
+                )?;
+            }
+            return Ok(());
+        }
+        #[repr(C)]
+        struct NcPtrBatch8 {
+            ptr: [CuDevicePtr; 8],
+        }
+        #[repr(C)]
+        struct NcU32Batch8 {
+            v: [u32; 8],
+        }
+        let mut page_tables = NcPtrBatch8 { ptr: [0; 8] };
+        let mut pos_starts = NcU32Batch8 { v: [0; 8] };
+        let mut row_starts = NcU32Batch8 { v: [0; 8] };
+        let mut w_rows = NcU32Batch8 { v: [0; 8] };
+        let mut max_wr = 0u32;
+        for (b, &(pt, ps, rs, wr)) in lanes.iter().enumerate() {
+            page_tables.ptr[b] = self.dev_ptr(pt)?;
+            pos_starts.v[b] = ps as u32;
+            row_starts.v[b] = rs as u32;
+            w_rows.v[b] = wr as u32;
+            max_wr = max_wr.max(wr as u32);
+        }
+        if max_wr == 0 {
+            return Ok(());
+        }
+        let (mut pkc, mut pks, mut pvc, mut pvs, mut pikc, mut piks) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(v_scales)?,
+            self.dev_ptr(ik_cache)?,
+            self.dev_ptr(ik_scales)?,
+        );
+        let (mut pki, mut pvi, mut pikr, mut plw, mut plb) = (
+            self.dev_ptr(k_in)?,
+            self.dev_ptr(v_in)?,
+            self.dev_ptr(ik_raw)?,
+            self.dev_ptr(k_ln_w)?,
+            self.dev_ptr(k_ln_b)?,
+        );
+        let (mut bs, mut ep) = (lanes.len() as u32, ln_eps);
+        let mut args = [
+            arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs),
+            arg(&mut pikc), arg(&mut piks),
+            arg(&mut pki), arg(&mut pvi), arg(&mut pikr), arg(&mut plw), arg(&mut plb),
+            arg(&mut page_tables), arg(&mut pos_starts), arg(&mut row_starts), arg(&mut w_rows),
+            arg(&mut max_wr), arg(&mut bs), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_dsa_kv_store_fp8_verify_batch_f32,
+            (max_wr, bs, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_dsa_kv_store_fp8_verify_batch_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_mqa_attn_verify_batch(
+        &self,
+        out: DeviceBuf,
+        part_o: DeviceBuf,
+        part_m: DeviceBuf,
+        part_l: DeviceBuf,
+        q: DeviceBuf,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        v_cache: DeviceBuf,
+        v_scales: DeviceBuf,
+        lanes: &[(DeviceBuf, Option<DeviceBuf>, usize, usize, usize, usize)],
+        n_q_heads: usize,
+        topk: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if lanes.is_empty() || n_q_heads == 0 {
+            return Ok(());
+        }
+        if lanes.len() == 1
+            || lanes.len() > 8
+            || self.kernels.nemochonk_dsa_mqa_attn_wmma_verify_batch_f32.is_none()
+            || self.kernels.nemochonk_dsa_mqa_attn_reduce_verify_batch_f32.is_none()
+        {
+            let q_stride = n_q_heads * 256 * 4;
+            for &(pt, tk, pos_start, row_start, w_rows, num_splits) in lanes {
+                self.nemochonk_dsa_mqa_attn(
+                    out.slice(row_start * q_stride, w_rows * q_stride),
+                    part_o,
+                    part_m,
+                    part_l,
+                    q.slice(row_start * q_stride, w_rows * q_stride),
+                    k_cache,
+                    k_scales,
+                    v_cache,
+                    v_scales,
+                    pt,
+                    tk,
+                    n_q_heads,
+                    pos_start,
+                    w_rows,
+                    topk,
+                    num_splits,
+                    stream,
+                )?;
+            }
+            return Ok(());
+        }
+        #[repr(C)]
+        struct NcPtrBatch8 {
+            ptr: [CuDevicePtr; 8],
+        }
+        #[repr(C)]
+        struct NcU32Batch8 {
+            v: [u32; 8],
+        }
+        let mut page_tables = NcPtrBatch8 { ptr: [0; 8] };
+        let mut topk_ptrs = NcPtrBatch8 { ptr: [0; 8] };
+        let mut pos_starts = NcU32Batch8 { v: [0; 8] };
+        let mut row_starts = NcU32Batch8 { v: [0; 8] };
+        let mut w_rows = NcU32Batch8 { v: [0; 8] };
+        let mut num_splits_arr = NcU32Batch8 { v: [0; 8] };
+        let mut max_wr = 0u32;
+        let mut max_sp = 1u32;
+        for (b, &(pt, tk, ps, rs, wr, ns)) in lanes.iter().enumerate() {
+            let nsc = ns.clamp(1, 128) as u32;
+            page_tables.ptr[b] = self.dev_ptr(pt)?;
+            topk_ptrs.ptr[b] = self.opt_dev_ptr(tk)?;
+            pos_starts.v[b] = ps as u32;
+            row_starts.v[b] = rs as u32;
+            w_rows.v[b] = wr as u32;
+            num_splits_arr.v[b] = nsc;
+            max_wr = max_wr.max(wr as u32);
+            max_sp = max_sp.max(nsc);
+        }
+        if max_wr == 0 {
+            return Ok(());
+        }
+        let (mut pout, mut ppo, mut ppm, mut ppl, mut pq) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(part_o)?,
+            self.dev_ptr(part_m)?,
+            self.dev_ptr(part_l)?,
+            self.dev_ptr(q)?,
+        );
+        let (mut pkc, mut pks, mut pvc, mut pvs) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(v_scales)?,
+        );
+        let (mut nq, mut tk_u, mut bs) = (
+            n_q_heads as u32,
+            topk as u32,
+            lanes.len() as u32,
+        );
+        let mut args = [
+            arg(&mut pout), arg(&mut ppo), arg(&mut ppm), arg(&mut ppl), arg(&mut pq),
+            arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs),
+            arg(&mut page_tables), arg(&mut topk_ptrs),
+            arg(&mut pos_starts), arg(&mut row_starts), arg(&mut w_rows), arg(&mut num_splits_arr),
+            arg(&mut nq), arg(&mut tk_u), arg(&mut max_wr), arg(&mut max_sp), arg(&mut bs),
+        ];
+        let gy = (n_q_heads.div_ceil(16) as u32).max(1);
+        self.launch(
+            self.kernels.nemochonk_dsa_mqa_attn_wmma_verify_batch_f32,
+            (max_wr, gy, bs * max_sp),
+            128,
+            &mut args,
+            stream,
+            "nemochonk_dsa_mqa_attn_wmma_verify_batch_f32",
+        )?;
+        if max_sp > 1 {
+            let mut rargs = [
+                arg(&mut pout), arg(&mut ppo), arg(&mut ppm), arg(&mut ppl),
+                arg(&mut row_starts), arg(&mut w_rows), arg(&mut num_splits_arr),
+                arg(&mut nq), arg(&mut max_wr), arg(&mut max_sp), arg(&mut bs),
+            ];
+            self.launch(
+                self.kernels.nemochonk_dsa_mqa_attn_reduce_verify_batch_f32,
+                (nq, max_wr, bs),
+                64,
+                &mut rargs,
+                stream,
+                "nemochonk_dsa_mqa_attn_reduce_verify_batch_f32",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn supports_nemochonk_kv_bf16(&self) -> bool {
+        self.kernels.nemochonk_dsa_kv_store_bf16_f32.is_some()
+            && self.kernels.nemochonk_dsa_kv_store_bf16_verify_batch_f32.is_some()
+            && self.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_f32.is_some()
+            && self.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_verify_batch_f32.is_some()
+            && self.kernels.nemochonk_dsa_mqa_attn_reduce_f32.is_some()
+            && self.kernels.nemochonk_dsa_mqa_attn_reduce_verify_batch_f32.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_kv_store_bf16(
+        &self,
+        k_cache: DeviceBuf,
+        v_cache: DeviceBuf,
+        ik_cache: DeviceBuf,
+        k_in: DeviceBuf,
+        v_in: DeviceBuf,
+        ik_raw: DeviceBuf,
+        k_ln_w: DeviceBuf,
+        k_ln_b: DeviceBuf,
+        page_table: DeviceBuf,
+        pos0: usize,
+        rows: usize,
+        ln_eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (mut pkc, mut pvc, mut pikc) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(ik_cache)?,
+        );
+        let (mut pki, mut pvi, mut pikr, mut plw, mut plb, mut ppt) = (
+            self.dev_ptr(k_in)?,
+            self.dev_ptr(v_in)?,
+            self.dev_ptr(ik_raw)?,
+            self.dev_ptr(k_ln_w)?,
+            self.dev_ptr(k_ln_b)?,
+            self.dev_ptr(page_table)?,
+        );
+        let (mut p0, mut r, mut ep) = (pos0 as u32, rows as u32, ln_eps);
+        let mut args = [
+            arg(&mut pkc), arg(&mut pvc), arg(&mut pikc),
+            arg(&mut pki), arg(&mut pvi), arg(&mut pikr),
+            arg(&mut plw), arg(&mut plb), arg(&mut ppt),
+            arg(&mut p0), arg(&mut r), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_dsa_kv_store_bf16_f32,
+            (r, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_dsa_kv_store_bf16_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_kv_store_bf16_verify_batch(
+        &self,
+        k_cache: DeviceBuf,
+        v_cache: DeviceBuf,
+        ik_cache: DeviceBuf,
+        k_in: DeviceBuf,
+        v_in: DeviceBuf,
+        ik_raw: DeviceBuf,
+        k_ln_w: DeviceBuf,
+        k_ln_b: DeviceBuf,
+        lanes: &[(DeviceBuf, usize, usize, usize)],
+        ln_eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if lanes.is_empty() {
+            return Ok(());
+        }
+        if lanes.len() == 1
+            || lanes.len() > 8
+            || self.kernels.nemochonk_dsa_kv_store_bf16_verify_batch_f32.is_none()
+        {
+            for &(pt, pos_start, row_start, w_rows) in lanes {
+                self.nemochonk_dsa_kv_store_bf16(
+                    k_cache,
+                    v_cache,
+                    ik_cache,
+                    k_in.slice(row_start * 256 * 4, w_rows * 256 * 4),
+                    v_in.slice(row_start * 256 * 4, w_rows * 256 * 4),
+                    ik_raw.slice(row_start * 128 * 4, w_rows * 128 * 4),
+                    k_ln_w,
+                    k_ln_b,
+                    pt,
+                    pos_start,
+                    w_rows,
+                    ln_eps,
+                    stream,
+                )?;
+            }
+            return Ok(());
+        }
+        #[repr(C)]
+        struct NcPtrBatch8 {
+            ptr: [CuDevicePtr; 8],
+        }
+        #[repr(C)]
+        struct NcU32Batch8 {
+            v: [u32; 8],
+        }
+        let mut page_tables = NcPtrBatch8 { ptr: [0; 8] };
+        let mut pos_starts = NcU32Batch8 { v: [0; 8] };
+        let mut row_starts = NcU32Batch8 { v: [0; 8] };
+        let mut w_rows = NcU32Batch8 { v: [0; 8] };
+        let mut max_wr = 0u32;
+        for (b, &(pt, ps, rs, wr)) in lanes.iter().enumerate() {
+            page_tables.ptr[b] = self.dev_ptr(pt)?;
+            pos_starts.v[b] = ps as u32;
+            row_starts.v[b] = rs as u32;
+            w_rows.v[b] = wr as u32;
+            max_wr = max_wr.max(wr as u32);
+        }
+        if max_wr == 0 {
+            return Ok(());
+        }
+        let (mut pkc, mut pvc, mut pikc) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(ik_cache)?,
+        );
+        let (mut pki, mut pvi, mut pikr, mut plw, mut plb) = (
+            self.dev_ptr(k_in)?,
+            self.dev_ptr(v_in)?,
+            self.dev_ptr(ik_raw)?,
+            self.dev_ptr(k_ln_w)?,
+            self.dev_ptr(k_ln_b)?,
+        );
+        let (mut bs, mut ep) = (lanes.len() as u32, ln_eps);
+        let mut args = [
+            arg(&mut pkc), arg(&mut pvc), arg(&mut pikc),
+            arg(&mut pki), arg(&mut pvi), arg(&mut pikr), arg(&mut plw), arg(&mut plb),
+            arg(&mut page_tables), arg(&mut pos_starts), arg(&mut row_starts), arg(&mut w_rows),
+            arg(&mut max_wr), arg(&mut bs), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_dsa_kv_store_bf16_verify_batch_f32,
+            (max_wr, bs, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_dsa_kv_store_bf16_verify_batch_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_mqa_attn_bf16(
+        &self,
+        out: DeviceBuf,
+        part_o: DeviceBuf,
+        part_m: DeviceBuf,
+        part_l: DeviceBuf,
+        q: DeviceBuf,
+        k_cache: DeviceBuf,
+        v_cache: DeviceBuf,
+        page_table: DeviceBuf,
+        topk_indices: Option<DeviceBuf>,
+        n_q_heads: usize,
+        pos0: usize,
+        rows: usize,
+        topk: usize,
+        num_splits: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || n_q_heads == 0 {
+            return Ok(());
+        }
+        let ns = num_splits.clamp(1, 128);
+        let (mut pout, mut ppo, mut ppm, mut ppl, mut pq) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(part_o)?,
+            self.dev_ptr(part_m)?,
+            self.dev_ptr(part_l)?,
+            self.dev_ptr(q)?,
+        );
+        let (mut pkc, mut pvc, mut ppt, mut ptk) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(page_table)?,
+            self.opt_dev_ptr(topk_indices)?,
+        );
+        let (mut nq, mut p0, mut r, mut tk, mut nsu) = (
+            n_q_heads as u32,
+            pos0 as u32,
+            rows as u32,
+            topk as u32,
+            ns as u32,
+        );
+        // Wave 17B-Fix: Fast BF16 prefill for real NemoChonk `n_q_heads == 16`!
+        // Kill-switch: `SMALLTIDE_DSA_MQA_BF16_H16=0`.
+        let use_h16 = ns == 1
+            && rows >= 32
+            && n_q_heads == 16
+            && self.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_h16_dense_pair_f32.is_some()
+            && self.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_h16_sparse_t32_f32.is_some()
+            && !matches!(std::env::var("SMALLTIDE_DSA_MQA_BF16_H16").as_deref(), Ok("0"));
+        if use_h16 {
+            let dense_rows = if ptk == 0 || topk == 0 {
+                rows
+            } else if pos0 < topk {
+                (topk - pos0).min(rows)
+            } else {
+                0
+            };
+            if dense_rows > 0 {
+                let mut dp0 = pos0 as u32;
+                let mut dr = dense_rows as u32;
+                let mut dargs = [
+                    arg(&mut pout), arg(&mut pq), arg(&mut pkc), arg(&mut pvc),
+                    arg(&mut ppt), arg(&mut dp0), arg(&mut dr),
+                ];
+                self.launch(
+                    self.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_h16_dense_pair_f32,
+                    (dr.div_ceil(2), 1, 1),
+                    256,
+                    &mut dargs,
+                    stream,
+                    "nemochonk_dsa_mqa_attn_wmma_bf16_h16_dense_pair_f32",
+                )?;
+            }
+            if dense_rows < rows {
+                let sp_rows = rows - dense_rows;
+                let mut spout = pout + (dense_rows * 16 * 256 * 4) as u64;
+                let mut spq = pq + (dense_rows * 16 * 256 * 4) as u64;
+                let mut spptk = ptk + (dense_rows * topk * 4) as u64;
+                let mut sp0 = (pos0 + dense_rows) as u32;
+                let mut sr = sp_rows as u32;
+                let mut spargs = [
+                    arg(&mut spout), arg(&mut spq), arg(&mut pkc), arg(&mut pvc),
+                    arg(&mut ppt), arg(&mut spptk),
+                    arg(&mut sp0), arg(&mut sr), arg(&mut tk),
+                ];
+                self.launch(
+                    self.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_h16_sparse_t32_f32,
+                    (sr, 1, 1),
+                    128,
+                    &mut spargs,
+                    stream,
+                    "nemochonk_dsa_mqa_attn_wmma_bf16_h16_sparse_t32_f32",
+                )?;
+            }
+            return Ok(());
+        }
+        // Wave 17B: 32 Q heads/CTA + 4-buffer cp.async double-buffered BF16 KV prefill kernel.
+        // Kill-switch: `SMALLTIDE_DSA_MQA_BF16_H32=0`.
+        let use_h32 = ns == 1
+            && rows >= 32
+            && n_q_heads % 32 == 0
+            && self.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_h32_prefill_f32.is_some()
+            && !matches!(std::env::var("SMALLTIDE_DSA_MQA_BF16_H32").as_deref(), Ok("0"));
+        if use_h32 {
+            let mut h32_args = [
+                arg(&mut pout), arg(&mut pq), arg(&mut pkc), arg(&mut pvc),
+                arg(&mut ppt), arg(&mut ptk),
+                arg(&mut nq), arg(&mut p0), arg(&mut r), arg(&mut tk),
+            ];
+            let gy32 = (n_q_heads / 32) as u32;
+            return self.launch(
+                self.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_h32_prefill_f32,
+                (r, gy32, 1),
+                256,
+                &mut h32_args,
+                stream,
+                "nemochonk_dsa_mqa_attn_wmma_bf16_h32_prefill_f32",
+            );
+        }
+        let mut args = [
+            arg(&mut pout), arg(&mut ppo), arg(&mut ppm), arg(&mut ppl), arg(&mut pq),
+            arg(&mut pkc), arg(&mut pvc), arg(&mut ppt), arg(&mut ptk),
+            arg(&mut nq), arg(&mut p0), arg(&mut r), arg(&mut tk), arg(&mut nsu),
+        ];
+        let gy = (n_q_heads.div_ceil(16) as u32).max(1);
+        self.launch(
+            self.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_f32,
+            (r, gy, nsu),
+            128,
+            &mut args,
+            stream,
+            "nemochonk_dsa_mqa_attn_wmma_bf16_f32",
+        )?;
+        if ns > 1 {
+            let mut rargs = [
+                arg(&mut pout), arg(&mut ppo), arg(&mut ppm), arg(&mut ppl),
+                arg(&mut nq), arg(&mut r), arg(&mut nsu),
+            ];
+            self.launch(
+                self.kernels.nemochonk_dsa_mqa_attn_reduce_f32,
+                (nq, r, 1),
+                64,
+                &mut rargs,
+                stream,
+                "nemochonk_dsa_mqa_attn_reduce_f32",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_mqa_attn_bf16_verify_batch(
+        &self,
+        out: DeviceBuf,
+        part_o: DeviceBuf,
+        part_m: DeviceBuf,
+        part_l: DeviceBuf,
+        q: DeviceBuf,
+        k_cache: DeviceBuf,
+        v_cache: DeviceBuf,
+        lanes: &[(DeviceBuf, Option<DeviceBuf>, usize, usize, usize, usize)],
+        n_q_heads: usize,
+        topk: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if lanes.is_empty() || n_q_heads == 0 {
+            return Ok(());
+        }
+        if lanes.len() == 1
+            || lanes.len() > 8
+            || self.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_verify_batch_f32.is_none()
+            || self.kernels.nemochonk_dsa_mqa_attn_reduce_verify_batch_f32.is_none()
+        {
+            let q_stride = n_q_heads * 256 * 4;
+            for &(pt, tk, pos_start, row_start, w_rows, num_splits) in lanes {
+                self.nemochonk_dsa_mqa_attn_bf16(
+                    out.slice(row_start * q_stride, w_rows * q_stride),
+                    part_o,
+                    part_m,
+                    part_l,
+                    q.slice(row_start * q_stride, w_rows * q_stride),
+                    k_cache,
+                    v_cache,
+                    pt,
+                    tk,
+                    n_q_heads,
+                    pos_start,
+                    w_rows,
+                    topk,
+                    num_splits,
+                    stream,
+                )?;
+            }
+            return Ok(());
+        }
+        #[repr(C)]
+        struct NcPtrBatch8 {
+            ptr: [CuDevicePtr; 8],
+        }
+        #[repr(C)]
+        struct NcU32Batch8 {
+            v: [u32; 8],
+        }
+        let mut page_tables = NcPtrBatch8 { ptr: [0; 8] };
+        let mut topk_ptrs = NcPtrBatch8 { ptr: [0; 8] };
+        let mut pos_starts = NcU32Batch8 { v: [0; 8] };
+        let mut row_starts = NcU32Batch8 { v: [0; 8] };
+        let mut w_rows = NcU32Batch8 { v: [0; 8] };
+        let mut num_splits_arr = NcU32Batch8 { v: [0; 8] };
+        let mut max_wr = 0u32;
+        let mut max_sp = 1u32;
+        for (b, &(pt, tk, ps, rs, wr, ns)) in lanes.iter().enumerate() {
+            let nsc = ns.clamp(1, 128) as u32;
+            page_tables.ptr[b] = self.dev_ptr(pt)?;
+            topk_ptrs.ptr[b] = self.opt_dev_ptr(tk)?;
+            pos_starts.v[b] = ps as u32;
+            row_starts.v[b] = rs as u32;
+            w_rows.v[b] = wr as u32;
+            num_splits_arr.v[b] = nsc;
+            max_wr = max_wr.max(wr as u32);
+            max_sp = max_sp.max(nsc);
+        }
+        if max_wr == 0 {
+            return Ok(());
+        }
+        let (mut pout, mut ppo, mut ppm, mut ppl, mut pq) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(part_o)?,
+            self.dev_ptr(part_m)?,
+            self.dev_ptr(part_l)?,
+            self.dev_ptr(q)?,
+        );
+        let (mut pkc, mut pvc) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(v_cache)?,
+        );
+        let (mut nq, mut tk_u, mut bs) = (
+            n_q_heads as u32,
+            topk as u32,
+            lanes.len() as u32,
+        );
+        let mut args = [
+            arg(&mut pout), arg(&mut ppo), arg(&mut ppm), arg(&mut ppl), arg(&mut pq),
+            arg(&mut pkc), arg(&mut pvc),
+            arg(&mut page_tables), arg(&mut topk_ptrs),
+            arg(&mut pos_starts), arg(&mut row_starts), arg(&mut w_rows), arg(&mut num_splits_arr),
+            arg(&mut nq), arg(&mut tk_u), arg(&mut max_wr), arg(&mut max_sp), arg(&mut bs),
+        ];
+        let gy = (n_q_heads.div_ceil(16) as u32).max(1);
+        self.launch(
+            self.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_verify_batch_f32,
+            (max_wr, gy, bs * max_sp),
+            128,
+            &mut args,
+            stream,
+            "nemochonk_dsa_mqa_attn_wmma_bf16_verify_batch_f32",
+        )?;
+        if max_sp > 1 {
+            let mut rargs = [
+                arg(&mut pout), arg(&mut ppo), arg(&mut ppm), arg(&mut ppl),
+                arg(&mut row_starts), arg(&mut w_rows), arg(&mut num_splits_arr),
+                arg(&mut nq), arg(&mut max_wr), arg(&mut max_sp), arg(&mut bs),
+            ];
+            self.launch(
+                self.kernels.nemochonk_dsa_mqa_attn_reduce_verify_batch_f32,
+                (nq, max_wr, bs),
+                64,
+                &mut rargs,
+                stream,
+                "nemochonk_dsa_mqa_attn_reduce_verify_batch_f32",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn supports_nemochonk_tree_mtp(&self) -> bool {
+        self.kernels.nemochonk_gdn_conv1d_silu_tree_f32.is_some()
+            && self.kernels.nemochonk_gdn_conv1d_commit_tree_f32.is_some()
+            && self.kernels.nemochonk_gdp_recurrent_tree_f32.is_some()
+            && self.kernels.nemochonk_gdp_recurrent_tree_commit_batch_f32.is_some()
+            && self.kernels.nemochonk_dsa_mqa_attn_wmma_tree_f32.is_some()
+            && self.kernels.nemochonk_dsa_mqa_attn_wmma_tree_bf16_f32.is_some()
+            && self.kernels.nemochonk_dsa_kv_compact_f32.is_some()
+            && self.kernels.nemochonk_dsa_kv_compact_bf16_f32.is_some()
+            && self.kernels.top2_row_f32.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdn_conv1d_silu_tree(
+        &self,
+        qkv_inout: DeviceBuf,
+        conv_state_in: DeviceBuf,
+        conv_state_out_a: Option<DeviceBuf>,
+        conv_hist_out: Option<DeviceBuf>,
+        conv_w: DeviceBuf,
+        conv_dim: usize,
+        m_rows: usize,
+        branch_split: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if m_rows == 0 || conv_dim == 0 {
+            return Ok(());
+        }
+        let (mut pqkv, mut psin, mut psout_a, mut phist, mut pw) = (
+            self.dev_ptr(qkv_inout)?,
+            self.dev_ptr(conv_state_in)?,
+            self.opt_dev_ptr(conv_state_out_a)?,
+            self.opt_dev_ptr(conv_hist_out)?,
+            self.dev_ptr(conv_w)?,
+        );
+        let (mut dim, mut mr, mut bs) = (conv_dim as u32, m_rows as u32, branch_split as u32);
+        let mut args = [
+            arg(&mut pqkv), arg(&mut psin), arg(&mut psout_a), arg(&mut phist),
+            arg(&mut pw), arg(&mut dim), arg(&mut mr), arg(&mut bs),
+        ];
+        self.launch(
+            self.kernels.nemochonk_gdn_conv1d_silu_tree_f32,
+            (dim.div_ceil(256), 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_gdn_conv1d_silu_tree_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdn_conv1d_commit_tree(
+        &self,
+        conv_state_out: DeviceBuf,
+        conv_hist: DeviceBuf,
+        conv_dim: usize,
+        win_branch: usize,
+        acc_drafts: usize,
+        branch_split: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if conv_dim == 0 {
+            return Ok(());
+        }
+        let (mut pout, mut phist) = (self.dev_ptr(conv_state_out)?, self.dev_ptr(conv_hist)?);
+        let (mut dim, mut wb, mut ad, mut bs) = (
+            conv_dim as u32,
+            win_branch as u32,
+            acc_drafts as u32,
+            branch_split as u32,
+        );
+        let mut args = [
+            arg(&mut pout), arg(&mut phist), arg(&mut dim),
+            arg(&mut wb), arg(&mut ad), arg(&mut bs),
+        ];
+        self.launch(
+            self.kernels.nemochonk_gdn_conv1d_commit_tree_f32,
+            (dim.div_ceil(256), 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_gdn_conv1d_commit_tree_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_recurrent_tree(
+        &self,
+        out: DeviceBuf,
+        state_in: DeviceBuf,
+        state_anchor_out: DeviceBuf,
+        state_out_a: Option<DeviceBuf>,
+        qkv: DeviceBuf,
+        a_in: DeviceBuf,
+        b_in: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        verify_qkv: Option<DeviceBuf>,
+        verify_a: Option<DeviceBuf>,
+        verify_b: Option<DeviceBuf>,
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        m_rows: usize,
+        branch_split: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if m_rows == 0 || num_heads == 0 {
+            return Ok(());
+        }
+        let (mut pout, mut psin, mut panc, mut psout_a) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(state_in)?,
+            self.dev_ptr(state_anchor_out)?,
+            self.opt_dev_ptr(state_out_a)?,
+        );
+        let (mut pqkv, mut pa, mut pb, mut palog, mut pdt) = (
+            self.dev_ptr(qkv)?,
+            self.dev_ptr(a_in)?,
+            self.dev_ptr(b_in)?,
+            self.dev_ptr(a_log)?,
+            self.dev_ptr(dt_bias)?,
+        );
+        let (mut pvqkv, mut pva, mut pvb) = (
+            self.opt_dev_ptr(verify_qkv)?,
+            self.opt_dev_ptr(verify_a)?,
+            self.opt_dev_ptr(verify_b)?,
+        );
+        let (mut nh, mut np, mut dlb, mut mr, mut bs) = (
+            num_heads as u32,
+            num_householder as u32,
+            decay_lower_bound,
+            m_rows as u32,
+            branch_split as u32,
+        );
+        let mut args = [
+            arg(&mut pout), arg(&mut psin), arg(&mut panc), arg(&mut psout_a),
+            arg(&mut pqkv), arg(&mut pa), arg(&mut pb), arg(&mut palog), arg(&mut pdt),
+            arg(&mut pvqkv), arg(&mut pva), arg(&mut pvb),
+            arg(&mut nh), arg(&mut np), arg(&mut dlb), arg(&mut mr), arg(&mut bs),
+        ];
+        self.launch(
+            self.kernels.nemochonk_gdp_recurrent_tree_f32,
+            (nh, 8, 1),
+            64,
+            &mut args,
+            stream,
+            "nemochonk_gdp_recurrent_tree_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_recurrent_tree_commit_batch(
+        &self,
+        layers: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)],
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        start_row: usize,
+        n_steps: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if layers.is_empty() || num_heads == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct GdpTreeCommitArgsC {
+            state_anchor: [CuDevicePtr; 32],
+            state_dst: [CuDevicePtr; 32],
+            qkv: [CuDevicePtr; 32],
+            a_raw: [CuDevicePtr; 32],
+            b_raw: [CuDevicePtr; 32],
+            a_log: [CuDevicePtr; 32],
+            dt_bias: [CuDevicePtr; 32],
+            n_layers: u32,
+            _pad: u32,
+        }
+        for chunk in layers.chunks(32) {
+            let mut a = GdpTreeCommitArgsC {
+                state_anchor: [0; 32],
+                state_dst: [0; 32],
+                qkv: [0; 32],
+                a_raw: [0; 32],
+                b_raw: [0; 32],
+                a_log: [0; 32],
+                dt_bias: [0; 32],
+                n_layers: chunk.len() as u32,
+                _pad: 0,
+            };
+            for (i, &(sa, sd, qkv, ar, br, al, db)) in chunk.iter().enumerate() {
+                a.state_anchor[i] = self.dev_ptr(sa)?;
+                a.state_dst[i] = self.dev_ptr(sd)?;
+                a.qkv[i] = self.dev_ptr(qkv)?;
+                a.a_raw[i] = self.dev_ptr(ar)?;
+                a.b_raw[i] = self.dev_ptr(br)?;
+                a.a_log[i] = self.dev_ptr(al)?;
+                a.dt_bias[i] = self.dev_ptr(db)?;
+            }
+            let (mut nh, mut np, mut dlb, mut sr, mut ns) = (
+                num_heads as u32,
+                num_householder as u32,
+                decay_lower_bound,
+                start_row as u32,
+                n_steps as u32,
+            );
+            let nl = a.n_layers;
+            let mut args = [
+                arg(&mut a), arg(&mut nh), arg(&mut np), arg(&mut dlb), arg(&mut sr), arg(&mut ns),
+            ];
+            self.launch(
+                self.kernels.nemochonk_gdp_recurrent_tree_commit_batch_f32,
+                (nh, 4, nl),
+                128,
+                &mut args,
+                stream,
+                "nemochonk_gdp_recurrent_tree_commit_batch_f32",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_mqa_attn_tree(
+        &self,
+        out: DeviceBuf,
+        part_o: DeviceBuf,
+        part_m: DeviceBuf,
+        part_l: DeviceBuf,
+        q: DeviceBuf,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        v_cache: DeviceBuf,
+        v_scales: DeviceBuf,
+        page_table: DeviceBuf,
+        topk_indices: Option<DeviceBuf>,
+        n_q_heads: usize,
+        pos0: usize,
+        rows: usize,
+        topk: usize,
+        num_splits: usize,
+        tree_mask_packed: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || n_q_heads == 0 {
+            return Ok(());
+        }
+        let mut ns = num_splits.clamp(1, 128) as u32;
+        let (mut pout, mut ppo, mut ppm, mut ppl, mut pq) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(part_o)?,
+            self.dev_ptr(part_m)?,
+            self.dev_ptr(part_l)?,
+            self.dev_ptr(q)?,
+        );
+        let (mut pkc, mut pks, mut pvc, mut pvs, mut ppt, mut ptk) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(v_scales)?,
+            self.dev_ptr(page_table)?,
+            self.opt_dev_ptr(topk_indices)?,
+        );
+        let (mut nq, mut p0, mut r, mut tk) = (n_q_heads as u32, pos0 as u32, rows as u32, topk as u32);
+        let mut mask = tree_mask_packed;
+        let mut args = [
+            arg(&mut pout), arg(&mut ppo), arg(&mut ppm), arg(&mut ppl), arg(&mut pq),
+            arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs), arg(&mut ppt), arg(&mut ptk),
+            arg(&mut nq), arg(&mut p0), arg(&mut r), arg(&mut tk), arg(&mut ns), arg(&mut mask),
+        ];
+        let gy = (n_q_heads.div_ceil(16) as u32).max(1);
+        self.launch(
+            self.kernels.nemochonk_dsa_mqa_attn_wmma_tree_f32,
+            (r, gy, ns),
+            128,
+            &mut args,
+            stream,
+            "nemochonk_dsa_mqa_attn_wmma_tree_f32",
+        )?;
+        if ns > 1 {
+            let mut rargs = [
+                arg(&mut pout), arg(&mut ppo), arg(&mut ppm), arg(&mut ppl),
+                arg(&mut nq), arg(&mut r), arg(&mut ns),
+            ];
+            self.launch(
+                self.kernels.nemochonk_dsa_mqa_attn_reduce_f32,
+                (nq, r, 1),
+                64,
+                &mut rargs,
+                stream,
+                "nemochonk_dsa_mqa_attn_reduce_f32",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_mqa_attn_bf16_tree(
+        &self,
+        out: DeviceBuf,
+        part_o: DeviceBuf,
+        part_m: DeviceBuf,
+        part_l: DeviceBuf,
+        q: DeviceBuf,
+        k_cache: DeviceBuf,
+        v_cache: DeviceBuf,
+        page_table: DeviceBuf,
+        topk_indices: Option<DeviceBuf>,
+        n_q_heads: usize,
+        pos0: usize,
+        rows: usize,
+        topk: usize,
+        num_splits: usize,
+        tree_mask_packed: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || n_q_heads == 0 {
+            return Ok(());
+        }
+        let mut ns = num_splits.clamp(1, 128) as u32;
+        let (mut pout, mut ppo, mut ppm, mut ppl, mut pq) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(part_o)?,
+            self.dev_ptr(part_m)?,
+            self.dev_ptr(part_l)?,
+            self.dev_ptr(q)?,
+        );
+        let (mut pkc, mut pvc, mut ppt, mut ptk) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(page_table)?,
+            self.opt_dev_ptr(topk_indices)?,
+        );
+        let (mut nq, mut p0, mut r, mut tk) = (n_q_heads as u32, pos0 as u32, rows as u32, topk as u32);
+        let mut mask = tree_mask_packed;
+        let mut args = [
+            arg(&mut pout), arg(&mut ppo), arg(&mut ppm), arg(&mut ppl), arg(&mut pq),
+            arg(&mut pkc), arg(&mut pvc), arg(&mut ppt), arg(&mut ptk),
+            arg(&mut nq), arg(&mut p0), arg(&mut r), arg(&mut tk), arg(&mut ns), arg(&mut mask),
+        ];
+        let gy = (n_q_heads.div_ceil(16) as u32).max(1);
+        self.launch(
+            self.kernels.nemochonk_dsa_mqa_attn_wmma_tree_bf16_f32,
+            (r, gy, ns),
+            128,
+            &mut args,
+            stream,
+            "nemochonk_dsa_mqa_attn_wmma_tree_bf16_f32",
+        )?;
+        if ns > 1 {
+            let mut rargs = [
+                arg(&mut pout), arg(&mut ppo), arg(&mut ppm), arg(&mut ppl),
+                arg(&mut nq), arg(&mut r), arg(&mut ns),
+            ];
+            self.launch(
+                self.kernels.nemochonk_dsa_mqa_attn_reduce_f32,
+                (nq, r, 1),
+                64,
+                &mut rargs,
+                stream,
+                "nemochonk_dsa_mqa_attn_reduce_f32",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_kv_compact_fp8(
+        &self,
+        k_cache: DeviceBuf,
+        k_scales: DeviceBuf,
+        v_cache: DeviceBuf,
+        v_scales: DeviceBuf,
+        ik_cache: Option<DeviceBuf>,
+        ik_scales: Option<DeviceBuf>,
+        page_table: DeviceBuf,
+        pos0: usize,
+        branch_split: usize,
+        n_copy: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if n_copy == 0 || branch_split <= 1 {
+            return Ok(());
+        }
+        let (mut pkc, mut pks, mut pvc, mut pvs, mut pik, mut piks, mut ppt) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(k_scales)?,
+            self.dev_ptr(v_cache)?,
+            self.dev_ptr(v_scales)?,
+            self.opt_dev_ptr(ik_cache)?,
+            self.opt_dev_ptr(ik_scales)?,
+            self.dev_ptr(page_table)?,
+        );
+        let (mut p0, mut bs, mut nc) = (pos0 as u32, branch_split as u32, n_copy as u32);
+        let mut args = [
+            arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs),
+            arg(&mut pik), arg(&mut piks), arg(&mut ppt),
+            arg(&mut p0), arg(&mut bs), arg(&mut nc),
+        ];
+        self.launch(
+            self.kernels.nemochonk_dsa_kv_compact_f32,
+            (1, 1, 1),
+            64,
+            &mut args,
+            stream,
+            "nemochonk_dsa_kv_compact_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_dsa_kv_compact_bf16(
+        &self,
+        k_cache: DeviceBuf,
+        v_cache: DeviceBuf,
+        ik_cache: Option<DeviceBuf>,
+        page_table: DeviceBuf,
+        pos0: usize,
+        branch_split: usize,
+        n_copy: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if n_copy == 0 || branch_split <= 1 {
+            return Ok(());
+        }
+        let (mut pkc, mut pvc, mut pik, mut ppt) = (
+            self.dev_ptr(k_cache)?,
+            self.dev_ptr(v_cache)?,
+            self.opt_dev_ptr(ik_cache)?,
+            self.dev_ptr(page_table)?,
+        );
+        let (mut p0, mut bs, mut nc) = (pos0 as u32, branch_split as u32, n_copy as u32);
+        let mut args = [
+            arg(&mut pkc), arg(&mut pvc), arg(&mut pik), arg(&mut ppt),
+            arg(&mut p0), arg(&mut bs), arg(&mut nc),
+        ];
+        self.launch(
+            self.kernels.nemochonk_dsa_kv_compact_bf16_f32,
+            (1, 1, 1),
+            128,
+            &mut args,
+            stream,
+            "nemochonk_dsa_kv_compact_bf16_f32",
+        )
+    }
+
+    fn top2_row_f32(
+        &self,
+        out_ids: DeviceBuf,
+        logits: DeviceBuf,
+        vocab: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if vocab == 0 {
+            return Ok(());
+        }
+        let (mut pout, mut plog) = (self.dev_ptr(out_ids)?, self.dev_ptr(logits)?);
+        let mut v = vocab as u32;
+        let mut args = [arg(&mut pout), arg(&mut plog), arg(&mut v)];
+        self.launch(
+            self.kernels.top2_row_f32,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "top2_row_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_router_topk10(
+        &self,
+        route: DeviceBuf,
+        logits: DeviceBuf,
+        router_biases: DeviceBuf,
+        routed_scale: f32,
+        bias_in_logit_space: bool,
+        num_experts: usize,
+        rows: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if num_experts < 10 || num_experts > 1024 {
+            return Err(SmallTideError::Unsupported(format!(
+                "nemochonk_router_topk10: unsupported num_experts={num_experts}"
+            )));
+        }
+        let (mut pr, mut pl, mut pb) = (
+            self.dev_ptr(route)?,
+            self.dev_ptr(logits)?,
+            self.dev_ptr(router_biases)?,
+        );
+        let (mut rs, mut bl, mut ne, mut r) = (
+            routed_scale,
+            u32::from(bias_in_logit_space),
+            num_experts as u32,
+            rows as u32,
+        );
+        let mut args = [arg(&mut pr), arg(&mut pl), arg(&mut pb), arg(&mut rs), arg(&mut bl), arg(&mut ne), arg(&mut r)];
+        self.launch(
+            self.kernels.nemochonk_router_topk10_f32,
+            (rows.div_ceil(4) as u32, 1, 1),
+            128,
+            &mut args,
+            stream,
+            "nemochonk_router_topk10_f32",
+        )
+    }
+
+    fn pinned_device_address(&self, buf: PinnedBuf) -> Option<u64> {
+        self.bind();
+        let (ptr, _) = self.pinned_ptr(buf).ok()?;
+        let mut addr = 0;
+        let code = unsafe {
+            (self.rt.cu_mem_host_get_device_pointer)(&mut addr, ptr.cast(), 0)
+        };
+        (code == 0 && addr != 0).then_some(addr)
+    }
+
+    fn nemochonk_plan_rescue(&self, p: smalltide_core::backend::NemoChonkRescue, stream: Stream) -> Result<()> {
+        if !(1..=8).contains(&p.rows) || p.percent > 100 || p.slab_bytes == 0
+            || p.slab_bytes % 16 != 0 || p.host_slabs.size_bytes < 512 * 8
+            || p.resident.size_bytes < 512 * 4 || p.merged.size_bytes < 512 * 4
+            || p.plan.size_bytes < 81 * 8 || p.route.size_bytes < p.rows * 80
+        {
+            return Err(SmallTideError::Unsupported("invalid NemoChonk rescue geometry".into()));
+        }
+        let (mut merged, mut plan, mut route) = (
+            self.dev_ptr(p.merged)?, self.dev_ptr(p.plan)?, self.dev_ptr(p.route)?,
+        );
+        let (mut resident, mut slabs) = (self.dev_ptr(p.resident)?, self.dev_ptr(p.host_slabs)?);
+        let (mut rows, mut first, mut cap, mut pct) = (
+            p.rows as u32, p.first_slot as u32, (p.ring.size_bytes / p.slab_bytes) as u32, p.percent,
+        );
+        let mut args = [
+            arg(&mut merged), arg(&mut plan), arg(&mut route), arg(&mut resident), arg(&mut slabs),
+            arg(&mut rows), arg(&mut first), arg(&mut cap), arg(&mut pct),
+        ];
+        self.launch(self.kernels.nemochonk_plan_rescue, (1, 1, 1), 512, &mut args, stream, "nemochonk_plan_rescue")
+    }
+
+    fn nemochonk_stage_rescue(&self, p: smalltide_core::backend::NemoChonkRescue, stream: Stream) -> Result<()> {
+        let (mut dst, mut plan) = (self.dev_ptr(p.ring)?, self.dev_ptr(p.plan)?);
+        let mut vecs = (p.slab_bytes / 16) as u32;
+        let mut args = [arg(&mut dst), arg(&mut plan), arg(&mut vecs)];
+        self.launch(self.kernels.nemochonk_stage_rescue, (64, 1, 1), 256, &mut args, stream, "nemochonk_stage_rescue")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_doorbell_publish(
+        &self,
+        mapped_ring: DeviceBuf,
+        d_mc_vram: Option<DeviceBuf>,
+        route: DeviceBuf,
+        slot_table: DeviceBuf,
+        z_in: DeviceBuf,
+        layer: usize,
+        rows: usize,
+        hidden: usize,
+        step_seq: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || rows > 8 || hidden > 2048 || hidden % 16 != 0 {
+            return Err(SmallTideError::Unsupported(format!(
+                "nemochonk_doorbell_publish unavailable (rows={rows}, hidden={hidden})"
+            )));
+        }
+        let (mut pm, mut pmc, mut pr, mut ps, mut pz) = (
+            self.dev_ptr(mapped_ring)?,
+            self.opt_dev_ptr(d_mc_vram)?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(slot_table)?,
+            self.dev_ptr(z_in)?,
+        );
+        let (mut lay, mut nr, mut h, mut sq) = (layer as u32, rows as u32, hidden as u32, step_seq);
+        let mut args = [
+            arg(&mut pm), arg(&mut pmc), arg(&mut pr), arg(&mut ps), arg(&mut pz),
+            arg(&mut lay), arg(&mut nr), arg(&mut h), arg(&mut sq),
+        ];
+        self.launch(
+            self.kernels.nemochonk_doorbell_publish_f32,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_doorbell_publish_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_doorbell_wait_scatter(
+        &self,
+        moe_tmp: DeviceBuf,
+        mapped_ring: DeviceBuf,
+        d_mc_vram: Option<DeviceBuf>,
+        layer: usize,
+        hidden: usize,
+        step_seq: u64,
+        stream: Stream,
+    ) -> Result<()> {
+        if hidden > 2048 || hidden % 4 != 0 {
+            return Err(SmallTideError::Unsupported(format!(
+                "nemochonk_doorbell_wait_scatter unavailable (hidden={hidden})"
+            )));
+        }
+        let (mut pt, mut pm, mut pmc) = (
+            self.dev_ptr(moe_tmp)?,
+            self.dev_ptr(mapped_ring)?,
+            self.opt_dev_ptr(d_mc_vram)?,
+        );
+        let (mut lay, mut h, mut sq) = (layer as u32, hidden as u32, step_seq);
+        let mut args = [arg(&mut pt), arg(&mut pm), arg(&mut pmc), arg(&mut lay), arg(&mut h), arg(&mut sq)];
+        self.launch(
+            self.kernels.nemochonk_doorbell_wait_scatter_f32,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_doorbell_wait_scatter_f32",
+        )
+    }
+
+    fn supports_nemochonk_direct_pcie_decode(&self) -> bool {
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_moe_mxfp4_grouped(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        self.nemochonk_moe_mxfp4_grouped_direct(
+            mid, tmp, z_in, xscratch, route, slot_table, pool, desc, None, None, rows, params, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_moe_mxfp4_grouped_direct(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        host_slabs: Option<DeviceBuf>,
+        hit_counts: Option<DeviceBuf>,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || params.top_k == 0 {
+            return Ok(());
+        }
+        if params.hidden_size % 32 != 0 || params.intermediate_size % 32 != 0 {
+            return Err(SmallTideError::Unsupported(format!(
+                "nemochonk_moe_mxfp4_grouped requires H & I multiples of 32 (H={}, I={})",
+                params.hidden_size, params.intermediate_size
+            )));
+        }
+        let total_pairs = rows * params.top_k;
+        let pairs_bytes = total_pairs * 4;
+        if desc.size_bytes < pairs_bytes + 16 {
+            return Err(SmallTideError::Backend {
+                backend: "cuda",
+                message: format!("nemochonk_moe_mxfp4_grouped: desc {}B too small for {total_pairs} pairs", desc.size_bytes),
+            });
+        }
+        let use_direct = host_slabs.is_some();
+        let p128_enabled = match env_cached("SMALLTIDE_MOE_PREFILL_P128").map(str::trim) {
+            Some("1") => true,
+            Some("0") => false,
+            _ => self.summary.sm_count > 64,
+        };
+        let use_p128_mxf8 = !use_direct
+            && p128_enabled
+            && rows >= 64
+            && self.kernels.nemochonk_moe_group_512_p128_mxf8.is_some()
+            && self.kernels.nemochonk_moe_w1_mxfp4_p128_mxf8.is_some()
+            && self.kernels.nemochonk_moe_w2_mxfp4_p128_mxf8.is_some()
+            && self.kernels.nemochonk_moe_w2_mxfp4_p128_mxf8_bf16tmp.is_some()
+            && env_cached("SMALLTIDE_NC_MOE_MXF8").map_or(true, |v| v.trim() != "0");
+        let w4a4_enabled = env_cached("SMALLTIDE_NC_MOE_W2_W4A4").map_or(true, |v| v.trim() != "0");
+        let p64_min_rows = if w4a4_enabled { 256 } else { 1024 };
+        let use_p64 = !use_direct
+            && !use_p128_mxf8
+            && rows >= p64_min_rows
+            && self.kernels.nemochonk_moe_group_512_p64.is_some()
+            && self.kernels.nemochonk_moe_w1_mxfp4_p64.is_some()
+            && self.kernels.nemochonk_moe_w2_mxfp4_p64.is_some()
+            && env_cached("SMALLTIDE_NC_MOE_P64").map_or(true, |v| v.trim() != "0");
+        let use_p64_mxf8 = use_p64
+            && self.kernels.nemochonk_moe_group_512_p64_mxf8.is_some()
+            && self.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8.is_some()
+            && self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf8.is_some()
+            && env_cached("SMALLTIDE_NC_MOE_MXF8").map_or(true, |v| v.trim() != "0");
+        let use_mxf8 = use_p128_mxf8 || use_p64_mxf8;
+        let use_p32 = !use_direct
+            && !use_p128_mxf8
+            && !use_p64
+            && rows >= 128
+            && self.kernels.nemochonk_moe_group_512_p32.is_some()
+            && self.kernels.nemochonk_moe_w1_mxfp4_p32.is_some()
+            && env_cached("SMALLTIDE_NC_MOE_P32").map_or(true, |v| v.trim() != "0");
+        let avail_work = (desc.size_bytes - pairs_bytes) / 16;
+        let worst_work = if use_p128_mxf8 {
+            total_pairs.min(total_pairs / 128 + 512).max(1)
+        } else if use_p64 {
+            total_pairs.min(total_pairs / 64 + 512).max(1)
+        } else if use_p32 {
+            total_pairs.min(total_pairs / 32 + 512).max(1)
+        } else {
+            total_pairs.min(total_pairs / 16 + 512).max(1)
+        };
+        let max_work = worst_work.min(avail_work).max(1);
+        let n_launch_work = max_work as u32;
+        let pairs_off_bytes = max_work * 16;
+        let (mut pdesc, mut proute, mut pslot, mut px16, mut pzin) = (
+            self.dev_ptr(desc)?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(slot_table)?,
+            self.dev_ptr(xscratch)?,
+            self.dev_ptr(z_in)?,
+        );
+        let (mut r, mut h, mut tk, mut po_u32, mut mw, mut nlw) = (
+            rows as u32,
+            params.hidden_size as u32,
+            params.top_k as u32,
+            (pairs_off_bytes / 4) as u32,
+            max_work as u32,
+            n_launch_work,
+        );
+        let n_elems = rows * params.hidden_size;
+        let extra_blocks = if use_mxf8 {
+            ((n_elems >> 5).div_ceil(16) as u32).min(1024).max(1)
+        } else if n_elems > 12288 {
+            n_elems.div_ceil(2048) as u32
+        } else {
+            0
+        };
+        let mut phost = self.opt_dev_ptr(host_slabs)?;
+        let mut phits = self.opt_dev_ptr(hit_counts)?;
+        if use_mxf8 || use_p64 || use_p32 {
+            let mut gargs = [
+                arg(&mut pdesc), arg(&mut proute), arg(&mut pslot), arg(&mut px16), arg(&mut pzin),
+                arg(&mut r), arg(&mut h), arg(&mut tk), arg(&mut po_u32), arg(&mut mw), arg(&mut nlw),
+            ];
+            let (grp_fn, grp_name) = if use_p128_mxf8 {
+                (self.kernels.nemochonk_moe_group_512_p128_mxf8, "nemochonk_moe_group_512_p128_mxf8")
+            } else if use_p64_mxf8 {
+                (self.kernels.nemochonk_moe_group_512_p64_mxf8, "nemochonk_moe_group_512_p64_mxf8")
+            } else if use_p64 {
+                (self.kernels.nemochonk_moe_group_512_p64, "nemochonk_moe_group_512_p64")
+            } else {
+                (self.kernels.nemochonk_moe_group_512_p32, "nemochonk_moe_group_512_p32")
+            };
+            self.launch(
+                grp_fn,
+                (1 + extra_blocks, 1, 1),
+                512,
+                &mut gargs,
+                stream,
+                grp_name,
+            )?;
+        } else {
+            let mut gargs = [
+                arg(&mut pdesc), arg(&mut proute), arg(&mut pslot), arg(&mut px16), arg(&mut pzin),
+                arg(&mut r), arg(&mut h), arg(&mut tk), arg(&mut po_u32), arg(&mut mw), arg(&mut nlw),
+                arg(&mut phost), arg(&mut phits),
+            ];
+            self.launch(
+                self.kernels.nemochonk_moe_group_512,
+                (1 + extra_blocks, 1, 1),
+                512,
+                &mut gargs,
+                stream,
+                "nemochonk_moe_group_512",
+            )?;
+        }
+
+        let (mut pmid, mut ptmp, mut ppool) = (
+            self.dev_ptr(mid)?,
+            self.dev_ptr(tmp)?,
+            self.dev_ptr(pool)?,
+        );
+        let mut ppairs = pdesc + pairs_off_bytes as u64;
+        let (mut stride, mut inter) = (params.expert_stride_bytes as u64, params.intermediate_size as u32);
+        if use_mxf8 {
+            let mut x_sc_off = (rows * params.hidden_size) as u64;
+            let use_tmp_bf16 = self.nemochonk_moe_tmp_bf16_active(rows);
+            let use_w4a4 = (params.intermediate_size & 63) == 0
+                && if use_p128_mxf8 {
+                    self.kernels.nemochonk_moe_w1_mxfp4_p128_mxf8_mid4.is_some()
+                        && self.kernels.nemochonk_moe_w2_mxfp4_p128_mxf4.is_some()
+                        && (!use_tmp_bf16 || self.kernels.nemochonk_moe_w2_mxfp4_p128_mxf4_bf16tmp.is_some())
+                } else {
+                    self.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8_mid4.is_some()
+                        && self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4.is_some()
+                        && (!use_tmp_bf16 || self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4_bf16tmp.is_some())
+                }
+                && env_cached("SMALLTIDE_NC_MOE_W2_W4A4").map_or(true, |v| v.trim() != "0");
+            if use_w4a4 {
+                let mut mid_sc_off = (((total_pairs * (params.intermediate_size / 2)) + 255) & !255) as u64;
+                let mut w1args = [
+                    arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                    arg(&mut stride), arg(&mut x_sc_off), arg(&mut mid_sc_off), arg(&mut h), arg(&mut inter), arg(&mut tk),
+                ];
+                let (w1_fn, w1_name, w1_grid) = if use_p128_mxf8 {
+                    (
+                        self.kernels.nemochonk_moe_w1_mxfp4_p128_mxf8_mid4,
+                        "nemochonk_moe_w1_mxfp4_p128_mxf8_mid4",
+                        (inter.div_ceil(128), n_launch_work, 1),
+                    )
+                } else {
+                    (
+                        self.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8_mid4,
+                        "nemochonk_moe_w1_mxfp4_p64_mxf8_mid4",
+                        (n_launch_work, inter.div_ceil(128), 1),
+                    )
+                };
+                self.launch(
+                    w1_fn,
+                    w1_grid,
+                    256,
+                    &mut w1args,
+                    stream,
+                    w1_name,
+                )?;
+                let mut w2args = [
+                    arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                    arg(&mut stride), arg(&mut mid_sc_off), arg(&mut h), arg(&mut inter), arg(&mut tk),
+                ];
+                let (w2_fn, w2_name, n_tile) = if use_p128_mxf8 {
+                    if use_tmp_bf16 {
+                        (self.kernels.nemochonk_moe_w2_mxfp4_p128_mxf4_bf16tmp, "nemochonk_moe_w2_mxfp4_p128_mxf4_bf16tmp", 128u32)
+                    } else {
+                        (self.kernels.nemochonk_moe_w2_mxfp4_p128_mxf4, "nemochonk_moe_w2_mxfp4_p128_mxf4", 128u32)
+                    }
+                } else {
+                    let want_n384 = env_cached("SMALLTIDE_NC_MOE_W2_W4A4_NTILE").map_or(false, |v| v.trim() == "384");
+                    let use_n384 = want_n384
+                        && self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4_n384.is_some()
+                        && (!use_tmp_bf16 || self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4_n384_bf16tmp.is_some());
+                    match (use_n384, use_tmp_bf16) {
+                        (true, true) => (
+                            self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4_n384_bf16tmp,
+                            "nemochonk_moe_w2_mxfp4_p64_mxf4_n384_bf16tmp",
+                            384u32,
+                        ),
+                        (true, false) => (
+                            self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4_n384,
+                            "nemochonk_moe_w2_mxfp4_p64_mxf4_n384",
+                            384u32,
+                        ),
+                        (false, true) => (
+                            self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4_bf16tmp,
+                            "nemochonk_moe_w2_mxfp4_p64_mxf4_bf16tmp",
+                            256u32,
+                        ),
+                        (false, false) => (
+                            self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4,
+                            "nemochonk_moe_w2_mxfp4_p64_mxf4",
+                            256u32,
+                        ),
+                    }
+                };
+                return self.launch(
+                    w2_fn,
+                    (h.div_ceil(n_tile), n_launch_work, 1),
+                    256,
+                    &mut w2args,
+                    stream,
+                    w2_name,
+                );
+            }
+            let mut mid_sc_off = (total_pairs * params.intermediate_size) as u64;
+            let mut w1args = [
+                arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut stride), arg(&mut x_sc_off), arg(&mut mid_sc_off), arg(&mut h), arg(&mut inter), arg(&mut tk),
+            ];
+            let (w1_fn, w1_name, w1_grid) = if use_p128_mxf8 {
+                (
+                    self.kernels.nemochonk_moe_w1_mxfp4_p128_mxf8,
+                    "nemochonk_moe_w1_mxfp4_p128_mxf8",
+                    (inter.div_ceil(128), n_launch_work, 1),
+                )
+            } else {
+                (
+                    self.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8,
+                    "nemochonk_moe_w1_mxfp4_p64_mxf8",
+                    (n_launch_work, inter.div_ceil(128), 1),
+                )
+            };
+            self.launch(
+                w1_fn,
+                w1_grid,
+                256,
+                &mut w1args,
+                stream,
+                w1_name,
+            )?;
+            let mut w2args = [
+                arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut stride), arg(&mut mid_sc_off), arg(&mut h), arg(&mut inter), arg(&mut tk),
+            ];
+            let (w2_fn, w2_name, n_tile) = match (use_p128_mxf8, use_tmp_bf16) {
+                (true, true) => (self.kernels.nemochonk_moe_w2_mxfp4_p128_mxf8_bf16tmp, "nemochonk_moe_w2_mxfp4_p128_mxf8_bf16tmp", 128u32),
+                (true, false) => (self.kernels.nemochonk_moe_w2_mxfp4_p128_mxf8, "nemochonk_moe_w2_mxfp4_p128_mxf8", 128u32),
+                (false, true) => (self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf8_bf16tmp, "nemochonk_moe_w2_mxfp4_p64_mxf8_bf16tmp", 256u32),
+                (false, false) => (self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf8, "nemochonk_moe_w2_mxfp4_p64_mxf8", 256u32),
+            };
+            return self.launch(
+                w2_fn,
+                (h.div_ceil(n_tile), n_launch_work, 1),
+                256,
+                &mut w2args,
+                stream,
+                w2_name,
+            );
+        }
+        if use_p64 || use_p32 {
+            let mut w1args = [
+                arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk),
+            ];
+            let (w1_fn, w1_name) = if use_p64 {
+                (self.kernels.nemochonk_moe_w1_mxfp4_p64, "nemochonk_moe_w1_mxfp4_p64")
+            } else {
+                (self.kernels.nemochonk_moe_w1_mxfp4_p32, "nemochonk_moe_w1_mxfp4_p32")
+            };
+            self.launch(
+                w1_fn,
+                (n_launch_work, inter.div_ceil(64), 1),
+                128,
+                &mut w1args,
+                stream,
+                w1_name,
+            )?;
+        } else {
+            let mut w1args = [
+                arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk), arg(&mut phost),
+            ];
+            self.launch(
+                self.kernels.nemochonk_moe_w1_mxfp4_grouped,
+                (n_launch_work, inter.div_ceil(64), 1),
+                128,
+                &mut w1args,
+                stream,
+                "nemochonk_moe_w1_mxfp4_grouped",
+            )?;
+        }
+
+        let mut w2args = [
+            arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+            arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk),
+        ];
+        if use_p64 {
+            return self.launch(
+                self.kernels.nemochonk_moe_w2_mxfp4_p64,
+                (n_launch_work, h.div_ceil(256), 1),
+                256,
+                &mut w2args,
+                stream,
+                "nemochonk_moe_w2_mxfp4_p64",
+            );
+        }
+        if use_p32 && self.kernels.nemochonk_moe_w2_mxfp4_p32.is_some() {
+            return self.launch(
+                self.kernels.nemochonk_moe_w2_mxfp4_p32,
+                (n_launch_work, h.div_ceil(256), 1),
+                256,
+                &mut w2args,
+                stream,
+                "nemochonk_moe_w2_mxfp4_p32",
+            );
+        }
+        if rows >= 128 && !use_direct {
+            return self.launch(
+                self.kernels.nemochonk_moe_w2_mxfp4_prefill,
+                (n_launch_work * 4, h.div_ceil(64), 1),
+                256,
+                &mut w2args,
+                stream,
+                "nemochonk_moe_w2_mxfp4_prefill",
+            );
+        }
+        let mut w2args_d = [
+            arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+            arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk), arg(&mut phost),
+        ];
+        self.launch(
+            self.kernels.nemochonk_moe_w2_mxfp4_grouped,
+            (n_launch_work, h.div_ceil(64), 1),
+            256,
+            &mut w2args_d,
+            stream,
+            "nemochonk_moe_w2_mxfp4_grouped",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_router_moe_mxfp4_grouped(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        router_logits: DeviceBuf,
+        router_biases: DeviceBuf,
+        routed_scale: f32,
+        bias_in_logit_space: bool,
+        num_experts: usize,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        self.nemochonk_router_moe_mxfp4_grouped_direct(
+            mid, tmp, z_in, xscratch, route, router_logits, router_biases,
+            routed_scale, bias_in_logit_space, num_experts, slot_table, pool, desc,
+            None, None, rows, params, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_router_moe_mxfp4_grouped_direct(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        z_in: DeviceBuf,
+        xscratch: DeviceBuf,
+        route: DeviceBuf,
+        router_logits: DeviceBuf,
+        router_biases: DeviceBuf,
+        routed_scale: f32,
+        bias_in_logit_space: bool,
+        num_experts: usize,
+        slot_table: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        host_slabs: Option<DeviceBuf>,
+        hit_counts: Option<DeviceBuf>,
+        rows: usize,
+        params: MoeDispatchParams,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || params.top_k == 0 {
+            return Ok(());
+        }
+        if rows > 16
+            || num_experts != 512
+            || params.top_k != 10
+            || self.kernels.nemochonk_router_topk10_group_512_f32.is_none()
+        {
+            self.nemochonk_router_topk10(
+                route,
+                router_logits,
+                router_biases,
+                routed_scale,
+                bias_in_logit_space,
+                num_experts,
+                rows,
+                stream,
+            )?;
+            return self.nemochonk_moe_mxfp4_grouped_direct(
+                mid, tmp, z_in, xscratch, route, slot_table, pool, desc,
+                host_slabs, hit_counts, rows, params, stream,
+            );
+        }
+        if params.hidden_size % 32 != 0 || params.intermediate_size % 32 != 0 {
+            return Err(SmallTideError::Unsupported(format!(
+                "nemochonk_router_moe_mxfp4_grouped requires H & I multiples of 32 (H={}, I={})",
+                params.hidden_size, params.intermediate_size
+            )));
+        }
+        let total_pairs = rows * params.top_k;
+        let pairs_bytes = total_pairs * 4;
+        if desc.size_bytes < pairs_bytes + 16 {
+            return Err(SmallTideError::Backend {
+                backend: "cuda",
+                message: format!("nemochonk_router_moe_mxfp4_grouped: desc {}B too small for {total_pairs} pairs", desc.size_bytes),
+            });
+        }
+        let avail_work = (desc.size_bytes - pairs_bytes) / 16;
+        let worst_work = total_pairs.min(total_pairs / 16 + 512).max(1);
+        let max_work = worst_work.min(avail_work).max(1);
+        let n_launch_work = max_work as u32;
+        let pairs_off_bytes = max_work * 16;
+
+        let (mut pdesc, mut proute, mut px16, mut plogits, mut pbiases, mut pslot, mut pzin) = (
+            self.dev_ptr(desc)?,
+            self.dev_ptr(route)?,
+            self.dev_ptr(xscratch)?,
+            self.dev_ptr(router_logits)?,
+            self.dev_ptr(router_biases)?,
+            self.dev_ptr(slot_table)?,
+            self.dev_ptr(z_in)?,
+        );
+        let (mut sc_f, mut bls, mut r, mut h, mut po_u32, mut mw, mut nlw) = (
+            routed_scale,
+            u32::from(bias_in_logit_space),
+            rows as u32,
+            params.hidden_size as u32,
+            (pairs_off_bytes / 4) as u32,
+            max_work as u32,
+            n_launch_work,
+        );
+        let mut phost = self.opt_dev_ptr(host_slabs)?;
+        let mut phits = self.opt_dev_ptr(hit_counts)?;
+        let mut gargs = [
+            arg(&mut pdesc), arg(&mut proute), arg(&mut px16), arg(&mut plogits),
+            arg(&mut pbiases), arg(&mut pslot), arg(&mut pzin),
+            arg(&mut sc_f), arg(&mut bls), arg(&mut r), arg(&mut h),
+            arg(&mut po_u32), arg(&mut mw), arg(&mut nlw),
+            arg(&mut phost), arg(&mut phits),
+        ];
+        self.launch(
+            self.kernels.nemochonk_router_topk10_group_512_f32,
+            (1, 1, 1),
+            512,
+            &mut gargs,
+            stream,
+            "nemochonk_router_topk10_group_512_f32",
+        )?;
+
+        let (mut pmid, mut ptmp, mut ppool) = (
+            self.dev_ptr(mid)?,
+            self.dev_ptr(tmp)?,
+            self.dev_ptr(pool)?,
+        );
+        let mut ppairs = pdesc + pairs_off_bytes as u64;
+        let (mut stride, mut inter, mut tk) = (
+            params.expert_stride_bytes as u64,
+            params.intermediate_size as u32,
+            params.top_k as u32,
+        );
+        let bm_off = (pairs_off_bytes + pairs_bytes).next_multiple_of(64);
+        let use_bm = rows <= 16
+            && params.intermediate_size == 4096
+            && desc.size_bytes >= bm_off + max_work * 512
+            && self.kernels.nemochonk_moe_w1_mxfp4_grouped_bm.is_some()
+            && self.kernels.nemochonk_moe_w2_mxfp4_grouped_bm.is_some()
+            && env_cached("SMALLTIDE_MOE_W2_BM").map_or(true, |v| v.trim() != "0");
+        if use_bm {
+            let mut pbm = pdesc + bm_off as u64;
+            let mut eps = sparse_w2_eps();
+            let mut w1args = [
+                arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut pbm), arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk), arg(&mut eps),
+                arg(&mut phost),
+            ];
+            self.launch(
+                self.kernels.nemochonk_moe_w1_mxfp4_grouped_bm,
+                (n_launch_work, inter.div_ceil(64), 1),
+                128,
+                &mut w1args,
+                stream,
+                "nemochonk_moe_w1_mxfp4_grouped_bm",
+            )?;
+            let mut w2args = [
+                arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+                arg(&mut pbm), arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk),
+                arg(&mut phost),
+            ];
+            let bm_tile = env_cached("SMALLTIDE_MOE_W2_BM_TILE")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(128);
+            let (w2_fn, w2_name, w2_gy) = if bm_tile == 256
+                && self.kernels.nemochonk_moe_w2_mxfp4_grouped_bm256.is_some()
+            {
+                (
+                    self.kernels.nemochonk_moe_w2_mxfp4_grouped_bm256,
+                    "nemochonk_moe_w2_mxfp4_grouped_bm256",
+                    h.div_ceil(256),
+                )
+            } else if bm_tile == 128
+                && self.kernels.nemochonk_moe_w2_mxfp4_grouped_bm128.is_some()
+            {
+                (
+                    self.kernels.nemochonk_moe_w2_mxfp4_grouped_bm128,
+                    "nemochonk_moe_w2_mxfp4_grouped_bm128",
+                    h.div_ceil(128),
+                )
+            } else {
+                (
+                    self.kernels.nemochonk_moe_w2_mxfp4_grouped_bm,
+                    "nemochonk_moe_w2_mxfp4_grouped_bm",
+                    h.div_ceil(64),
+                )
+            };
+            return self.launch(
+                w2_fn,
+                (n_launch_work, w2_gy, 1),
+                256,
+                &mut w2args,
+                stream,
+                w2_name,
+            );
+        }
+        let mut w1args = [
+            arg(&mut pmid), arg(&mut px16), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+            arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk), arg(&mut phost),
+        ];
+        self.launch(
+            self.kernels.nemochonk_moe_w1_mxfp4_grouped,
+            (n_launch_work, inter.div_ceil(64), 1),
+            128,
+            &mut w1args,
+            stream,
+            "nemochonk_moe_w1_mxfp4_grouped",
+        )?;
+
+        let mut w2args = [
+            arg(&mut ptmp), arg(&mut pmid), arg(&mut ppool), arg(&mut pdesc), arg(&mut ppairs),
+            arg(&mut stride), arg(&mut h), arg(&mut inter), arg(&mut tk), arg(&mut phost),
+        ];
+        self.launch(
+            self.kernels.nemochonk_moe_w2_mxfp4_grouped,
+            (n_launch_work, h.div_ceil(64), 1),
+            256,
+            &mut w2args,
+            stream,
+            "nemochonk_moe_w2_mxfp4_grouped",
+        )
+    }
+
+    fn nemochonk_moe_tmp_bf16_active(&self, rows: usize) -> bool {
+        let w4a4_enabled = env_cached("SMALLTIDE_NC_MOE_W2_W4A4").map_or(true, |v| v.trim() != "0");
+        let p64_min_rows = if w4a4_enabled { 256 } else { 1024 };
+        rows >= p64_min_rows
+            && self.kernels.nemochonk_moe_group_512_p64.is_some()
+            && self.kernels.nemochonk_moe_w1_mxfp4_p64.is_some()
+            && self.kernels.nemochonk_moe_w2_mxfp4_p64.is_some()
+            && self.kernels.nemochonk_moe_group_512_p64_mxf8.is_some()
+            && self.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8.is_some()
+            && self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf8.is_some()
+            && self.kernels.nemochonk_moe_w2_mxfp4_p64_mxf8_bf16tmp.is_some()
+            && self.kernels.nemochonk_moe_reduce_norm_bf16tmp_f32.is_some()
+            && env_cached("SMALLTIDE_NC_MOE_P64").map_or(true, |v| v.trim() != "0")
+            && env_cached("SMALLTIDE_NC_MOE_MXF8").map_or(true, |v| v.trim() != "0")
+            && env_cached("SMALLTIDE_NC_MOE_TMP_BF16").map_or(true, |v| v.trim() != "0")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_moe_reduce_norm(
+        &self,
+        out: DeviceBuf,
+        tmp: DeviceBuf,
+        route: DeviceBuf,
+        renorm_slot_table: Option<DeviceBuf>,
+        norm_w: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        top_k: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pt, mut pr, mut prst, mut pnw) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(tmp)?,
+            self.dev_ptr(route)?,
+            self.opt_dev_ptr(renorm_slot_table)?,
+            self.dev_ptr(norm_w)?,
+        );
+        let (mut r, mut h, mut tk, mut ep) = (rows as u32, hidden as u32, top_k as u32, eps);
+        let mut args = [
+            arg(&mut po), arg(&mut pt), arg(&mut pr), arg(&mut prst), arg(&mut pnw),
+            arg(&mut r), arg(&mut h), arg(&mut tk), arg(&mut ep),
+        ];
+        let (kfn, kname) = if self.nemochonk_moe_tmp_bf16_active(rows) {
+            (self.kernels.nemochonk_moe_reduce_norm_bf16tmp_f32, "nemochonk_moe_reduce_norm_bf16tmp_f32")
+        } else {
+            (self.kernels.nemochonk_moe_reduce_norm_f32, "nemochonk_moe_reduce_norm_f32")
+        };
+        self.launch(kfn, (r, 1, 1), 256, &mut args, stream, kname)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_moe_reduce_norm_fp8(
+        &self,
+        out_fp8: DeviceBuf,
+        out_fp8_scale: DeviceBuf,
+        tmp: DeviceBuf,
+        route: DeviceBuf,
+        renorm_slot_table: Option<DeviceBuf>,
+        norm_w: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        top_k: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut po, mut psc, mut pt, mut pr, mut prst, mut pnw) = (
+            self.dev_ptr(out_fp8)?,
+            self.dev_ptr(out_fp8_scale)?,
+            self.dev_ptr(tmp)?,
+            self.dev_ptr(route)?,
+            self.opt_dev_ptr(renorm_slot_table)?,
+            self.dev_ptr(norm_w)?,
+        );
+        let (mut r, mut h, mut tk, mut ep) = (rows as u32, hidden as u32, top_k as u32, eps);
+        let mut args = [
+            arg(&mut po), arg(&mut psc), arg(&mut pt), arg(&mut pr), arg(&mut prst), arg(&mut pnw),
+            arg(&mut r), arg(&mut h), arg(&mut tk), arg(&mut ep),
+        ];
+        let use_bf16 = self.nemochonk_moe_tmp_bf16_active(rows)
+            && self.kernels.nemochonk_moe_reduce_norm_bf16tmp_fp8.is_some();
+        let (kfn, kname) = if use_bf16 {
+            (self.kernels.nemochonk_moe_reduce_norm_bf16tmp_fp8, "nemochonk_moe_reduce_norm_bf16tmp_fp8")
+        } else {
+            (self.kernels.nemochonk_moe_reduce_norm_f32tmp_fp8, "nemochonk_moe_reduce_norm_f32tmp_fp8")
+        };
+        self.launch(kfn, (r, 1, 1), 256, &mut args, stream, kname)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_mtp_input_norm_cat(
+        &self,
+        out_cat: DeviceBuf,
+        emb_in: DeviceBuf,
+        h_in: DeviceBuf,
+        norm_e_w: DeviceBuf,
+        norm_h_w: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut poc, mut pe, mut ph, mut pnew, mut pnhw) = (
+            self.dev_ptr(out_cat)?,
+            self.dev_ptr(emb_in)?,
+            self.dev_ptr(h_in)?,
+            self.dev_ptr(norm_e_w)?,
+            self.dev_ptr(norm_h_w)?,
+        );
+        let (mut r, mut h, mut ep) = (rows as u32, hidden as u32, eps);
+        let mut args = [
+            arg(&mut poc), arg(&mut pe), arg(&mut ph), arg(&mut pnew), arg(&mut pnhw),
+            arg(&mut r), arg(&mut h), arg(&mut ep),
+        ];
+        self.launch(
+            self.kernels.nemochonk_mtp_input_norm_cat_f32,
+            (2, r, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_mtp_input_norm_cat_f32",
+        )
+    }
+
+    fn supports_nemochonk_zero_sync_draft(&self) -> bool {
+        self.kernels.nemochonk_embed_from_dev_id_bf16.is_some()
+            && self.kernels.nemochonk_sample_filtered_topp_minp.is_some()
+            && env_cached("SMALLTIDE_ZERO_SYNC_DRAFT").map_or(true, |v| v.trim() != "0")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_embed_from_dev_id_bf16(
+        &self,
+        out: DeviceBuf,
+        emb_bf16: DeviceBuf,
+        token_ids: DeviceBuf,
+        count: usize,
+        hidden: usize,
+        vocab_cap: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if count == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let (mut po, mut pe, mut pt) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(emb_bf16)?,
+            self.dev_ptr(token_ids)?,
+        );
+        let (mut c, mut h, mut vc) = (count as u32, hidden as u32, vocab_cap as u32);
+        let mut args = [arg(&mut po), arg(&mut pe), arg(&mut pt), arg(&mut c), arg(&mut h), arg(&mut vc)];
+        self.launch(
+            self.kernels.nemochonk_embed_from_dev_id_bf16,
+            (c, hidden.div_ceil(1024) as u32, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_embed_from_dev_id_bf16",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_sample_filtered_topp_minp(
+        &self,
+        out_token: DeviceBuf,
+        out_q_slot: DeviceBuf,
+        in_cnt: DeviceBuf,
+        in_ids: DeviceBuf,
+        in_vals: DeviceBuf,
+        logits_fallback: DeviceBuf,
+        vocab: usize,
+        cap: usize,
+        inv_t: f32,
+        top_p: f32,
+        top_k: usize,
+        min_p: f32,
+        uniform_u: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        let (mut pt, mut pq, mut pc, mut pi, mut pv, mut pl) = (
+            self.dev_ptr(out_token)?,
+            self.dev_ptr(out_q_slot)?,
+            self.dev_ptr(in_cnt)?,
+            self.dev_ptr(in_ids)?,
+            self.dev_ptr(in_vals)?,
+            self.dev_ptr(logits_fallback)?,
+        );
+        let (mut vv, mut cc, mut it, mut tp, mut tk, mut mp, mut uu) = (
+            vocab as u32,
+            cap as u32,
+            inv_t,
+            top_p,
+            top_k as u32,
+            min_p,
+            uniform_u,
+        );
+        let mut args = [
+            arg(&mut pt), arg(&mut pq), arg(&mut pc), arg(&mut pi), arg(&mut pv), arg(&mut pl),
+            arg(&mut vv), arg(&mut cc), arg(&mut it), arg(&mut tp), arg(&mut tk), arg(&mut mp), arg(&mut uu),
+        ];
+        self.launch(
+            self.kernels.nemochonk_sample_filtered_topp_minp,
+            (1, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "nemochonk_sample_filtered_topp_minp",
+        )
     }
 }
 
@@ -9416,12 +17690,407 @@ impl CudaBackend {
     }
 }
 
+/// Parses Linux `/proc/meminfo`'s `MemAvailable:` entry in bytes.
+#[allow(dead_code)]
+fn parse_proc_meminfo_available(txt: &str) -> Option<usize> {
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                return usize::try_from(kb.saturating_mul(1024)).ok();
+            }
+        }
+    }
+    None
+}
+
+/// Adjusts `cuMemGetInfo` free bytes with Linux `MemAvailable` on unified-memory GPUs.
+#[allow(dead_code)]
+fn adjust_unified_free_vram(
+    cu_free: usize,
+    total_vram: usize,
+    mem_available: Option<usize>,
+    is_unified: bool,
+) -> usize {
+    if !is_unified {
+        return cu_free;
+    }
+    match mem_available {
+        Some(avail) => cu_free.max(avail).min(total_vram),
+        None => cu_free,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CudaBackend, EXPECTED_KERNEL_NAMES};
+    use super::{
+        adjust_unified_free_vram, parse_proc_meminfo_available, CudaBackend, EXPECTED_KERNEL_NAMES,
+    };
+
+    #[test]
+    fn unified_memory_free_vram_includes_linux_page_cache() {
+        let meminfo = "MemTotal:       127612340 kB\nMemFree:         8192000 kB\nMemAvailable:   92160000 kB\nBuffers:         1024000 kB\n";
+        let avail = parse_proc_meminfo_available(meminfo);
+        assert_eq!(avail, Some(92_160_000usize * 1024));
+        let total = 121usize * 1024 * 1024 * 1024;
+        let cu_free = 8usize * 1024 * 1024 * 1024;
+        // Unified GPU (GB10): incorporates MemAvailable clamped to total_vram
+        let eff = adjust_unified_free_vram(cu_free, total, avail, true);
+        assert_eq!(eff, 92_160_000usize * 1024);
+        // Clamped when MemAvailable exceeds device total_vram
+        assert_eq!(adjust_unified_free_vram(cu_free, 64usize << 30, avail, true), 64usize << 30);
+        // Discrete GPU: untouched
+        assert_eq!(adjust_unified_free_vram(cu_free, total, avail, false), cu_free);
+    }
     use crate::ffi::EMBEDDED_CUBINS;
     use smalltide_backend_cpu::exl3::{exl3_4bpw_linear_cpu, f32_to_f16_rne, Exl3Codebook};
     use smalltide_core::{ComputeBackend, QueueKind};
+
+    #[test]
+    fn nemochonk_w1_mid4_and_w2_mxf4_match_cpu_reference() {
+        use super::{arg, CuFunction, DeviceBuf};
+        let Ok(b) = CudaBackend::new(0) else {
+            return; // No CUDA GPU
+        };
+        if b.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8_mid4.is_none()
+            || b.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4.is_none()
+        {
+            return; // Non-sm_120 build without mxf4 kernels
+        }
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ExpertSlabHdr {
+            w13_outer_scale: f32,
+            w2_outer_scale: f32,
+            w13_weight_offset: u32,
+            w13_scale_offset: u32,
+            w2_weight_offset: u32,
+            w2_scale_offset: u32,
+            dtype_tag: u32,
+            _reserved: [u32; 9],
+        }
+        fn align_up(v: usize, a: usize) -> usize { (v + a - 1) & !(a - 1) }
+        fn e2m1_decode(nib: u8) -> f32 {
+            let mag = match nib & 7 {
+                0 => 0.0, 1 => 0.5, 2 => 1.0, 3 => 1.5,
+                4 => 2.0, 5 => 3.0, 6 => 4.0, _ => 6.0,
+            };
+            if (nib & 8) != 0 { -mag } else { mag }
+        }
+        fn e4m3_decode(byte: u8) -> f32 {
+            let sign = if (byte & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+            let exp = ((byte >> 3) & 0x0F) as i32;
+            let mant = (byte & 0x07) as f32;
+            if exp == 0 {
+                sign * (mant / 8.0) * 2.0f32.powi(-6)
+            } else {
+                sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7)
+            }
+        }
+        fn ue8m0_decode(code: u8) -> f32 {
+            f32::from_bits((code as u32) << 23)
+        }
+        fn bf16_to_f32(v: u16) -> f32 {
+            f32::from_bits((v as u32) << 16)
+        }
+        fn cmp(label: &str, got: &[f32], want: &[f32]) -> (f32, f64) {
+            assert_eq!(got.len(), want.len());
+            let mut max_d = 0.0f32;
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&g, &w) in got.iter().zip(want.iter()) {
+                assert!(g.is_finite(), "{label}: non-finite {g}");
+                max_d = max_d.max((g - w).abs());
+                dot += g as f64 * w as f64;
+                na += g as f64 * g as f64;
+                nb += w as f64 * w as f64;
+            }
+            let cos = if na == 0.0 && nb == 0.0 { 1.0 } else { dot / (na.sqrt() * nb.sqrt()) };
+            eprintln!("[w4a4-test] {label:48} max_diff={max_d:.4e} cos={cos:.9}");
+            (max_d, cos)
+        }
+
+        let hidden = 768usize;
+        let inter = 256usize;
+        let np_cases = [5usize, 17, 49, 64];
+        let total_pairs = 64usize;
+        let w1_w_off = 64usize;
+        let w1_w_bytes = inter * hidden / 2;
+        let w1_s_off = align_up(w1_w_off + w1_w_bytes, 64);
+        let w1_s_bytes = inter * hidden / 32;
+        let w2_w_off = align_up(w1_s_off + w1_s_bytes, 64);
+        let w2_w_bytes = hidden * inter / 2;
+        let w2_s_off = align_up(w2_w_off + w2_w_bytes, 64);
+        let w2_s_bytes = hidden * inter / 32;
+        let stride = align_up(w2_s_off + w2_s_bytes, 4096);
+
+        let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u8 = || -> u8 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng >> 32) ^ (rng >> 48)) as u8
+        };
+
+        let mut w1_q = vec![0u8; w1_w_bytes];
+        let mut w1_s = vec![0u8; w1_s_bytes];
+        let mut w2_q_rm = vec![0u8; w2_w_bytes];
+        let mut w2_s_rm = vec![0u8; w2_s_bytes];
+        for v in &mut w1_q { *v = next_u8(); }
+        for v in &mut w2_q_rm { *v = next_u8(); }
+        // Adversarial distinct UE8M0 exponents across rows, cols, AND both k-halves!
+        for r in 0..inter {
+            for blk in 0..(hidden / 32) {
+                w1_s[r * (hidden / 32) + blk] = 122 + ((r * 3 + blk * 5) % 7) as u8;
+            }
+        }
+        for n in 0..hidden {
+            for blk in 0..(inter / 32) {
+                w2_s_rm[n * (inter / 32) + blk] = 120 + ((n * 5 + blk * 3 + if (blk & 1) == 1 { 2 } else { 0 }) % 8) as u8;
+            }
+        }
+
+        // Build v1 neuron-major w2
+        let mut w2_q_nm = vec![0u8; w2_w_bytes];
+        let mut w2_s_nm = vec![0u8; w2_s_bytes];
+        for n in 0..hidden {
+            for k in 0..inter {
+                let b_rm = w2_q_rm[n * (inter / 2) + (k >> 1)];
+                let nib = if (k & 1) == 0 { b_rm & 0xF } else { b_rm >> 4 };
+                let dst = &mut w2_q_nm[k * (hidden / 2) + (n >> 1)];
+                if (n & 1) == 0 { *dst = (*dst & 0xF0) | nib; } else { *dst = (*dst & 0x0F) | (nib << 4); }
+            }
+            for blk in 0..(inter / 32) {
+                w2_s_nm[blk * hidden + n] = w2_s_rm[n * (inter / 32) + blk];
+            }
+        }
+
+        let make_slab = |v1: bool| -> Vec<u8> {
+            let mut slab = vec![0u8; stride];
+            let mut hdr = ExpertSlabHdr {
+                w13_outer_scale: 1.0,
+                w2_outer_scale: 1.0,
+                w13_weight_offset: w1_w_off as u32,
+                w13_scale_offset: w1_s_off as u32,
+                w2_weight_offset: w2_w_off as u32,
+                w2_scale_offset: w2_s_off as u32,
+                dtype_tag: 4,
+                _reserved: [0; 9],
+            };
+            if v1 { hdr._reserved[0] = 1; }
+            unsafe {
+                let hb = std::slice::from_raw_parts(&hdr as *const _ as *const u8, 64);
+                slab[..64].copy_from_slice(hb);
+            }
+            slab[w1_w_off..w1_w_off + w1_w_bytes].copy_from_slice(&w1_q);
+            slab[w1_s_off..w1_s_off + w1_s_bytes].copy_from_slice(&w1_s);
+            if v1 {
+                slab[w2_w_off..w2_w_off + w2_w_bytes].copy_from_slice(&w2_q_nm);
+                slab[w2_s_off..w2_s_off + w2_s_bytes].copy_from_slice(&w2_s_nm);
+            } else {
+                slab[w2_w_off..w2_w_off + w2_w_bytes].copy_from_slice(&w2_q_rm);
+                slab[w2_s_off..w2_s_off + w2_s_bytes].copy_from_slice(&w2_s_rm);
+            }
+            slab
+        };
+
+        // Random valid MXFP8 inputs (exponent bytes kept modest so no NaN/Inf)
+        let mut x8 = vec![0u8; total_pairs * hidden];
+        let mut x_sc = vec![0u8; total_pairs * (hidden / 32)];
+        for v in &mut x8 {
+            let s = next_u8() & 0x80;
+            let e = 2u8 + (next_u8() % 6);
+            let m = next_u8() & 0x7;
+            *v = s | (e << 3) | m;
+        }
+        for (i, v) in x_sc.iter_mut().enumerate() {
+            *v = 123 + ((i * 7) % 6) as u8;
+        }
+
+        let d_slab_v0 = b.alloc_device(stride).unwrap();
+        let d_slab_v1 = b.alloc_device(stride).unwrap();
+        let x_sc_off = (total_pairs * hidden) as u64;
+        let d_x = b.alloc_device(x8.len() + x_sc.len()).unwrap();
+        let mid_sc_off = (((total_pairs * (inter / 2)) + 255) & !255) as u64;
+        let mid_bytes = mid_sc_off as usize + total_pairs * (inter / 32);
+        let d_mid = b.alloc_device(mid_bytes).unwrap();
+        let d_tmp = b.alloc_device(total_pairs * hidden * 4).unwrap();
+        let d_work = b.alloc_device(16).unwrap();
+        let d_pairs = b.alloc_device(total_pairs * 4).unwrap();
+
+        let upload = |dst: DeviceBuf, data: &[u8]| {
+            let p = b.alloc_pinned(data.len()).unwrap();
+            unsafe { b.pinned_as_mut_slice(p).unwrap()[..data.len()].copy_from_slice(data); }
+            b.memcpy_h2d_async(dst, 0, p, 0, data.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+        };
+        upload(d_slab_v0, &make_slab(false));
+        upload(d_slab_v1, &make_slab(true));
+        let mut x_buf = Vec::with_capacity(x8.len() + x_sc.len());
+        x_buf.extend_from_slice(&x8);
+        x_buf.extend_from_slice(&x_sc);
+        upload(d_x, &x_buf);
+
+        let pairs_h: Vec<u32> = (0..total_pairs as u32).collect();
+        upload(d_pairs, unsafe {
+            std::slice::from_raw_parts(pairs_h.as_ptr() as *const u8, pairs_h.len() * 4)
+        });
+
+        // Pre-dequantize w1 & w2 on CPU once
+        let mut w1_f = vec![0.0f32; inter * hidden];
+        for n in 0..inter {
+            for k in 0..hidden {
+                let b_q = w1_q[n * (hidden / 2) + (k >> 1)];
+                let nib = if (k & 1) == 0 { b_q & 0xF } else { b_q >> 4 };
+                w1_f[n * hidden + k] = e2m1_decode(nib) * ue8m0_decode(w1_s[n * (hidden / 32) + (k >> 5)]);
+            }
+        }
+        let mut w2_f = vec![0.0f32; hidden * inter];
+        for n in 0..hidden {
+            for k in 0..inter {
+                let b_q = w2_q_rm[n * (inter / 2) + (k >> 1)];
+                let nib = if (k & 1) == 0 { b_q & 0xF } else { b_q >> 4 };
+                w2_f[n * inter + k] = e2m1_decode(nib) * ue8m0_decode(w2_s_rm[n * (inter / 32) + (k >> 5)]);
+            }
+        }
+
+        let (mut pmid, mut px, mut pwork, mut ppairs, mut ptmp) = (
+            b.dev_ptr(d_mid).unwrap(),
+            b.dev_ptr(d_x).unwrap(),
+            b.dev_ptr(d_work).unwrap(),
+            b.dev_ptr(d_pairs).unwrap(),
+            b.dev_ptr(d_tmp).unwrap(),
+        );
+        let (pslab0, mut pslab1) = (b.dev_ptr(d_slab_v0).unwrap(), b.dev_ptr(d_slab_v1).unwrap());
+
+        for &np in &np_cases {
+            let work_h: [u32; 4] = [0, 0, np as u32, 0];
+            upload(d_work, unsafe { std::slice::from_raw_parts(work_h.as_ptr() as *const u8, 16) });
+
+            let mut stride_u64 = stride as u64;
+            let mut xsc_u64 = x_sc_off;
+            let mut msc_u64 = mid_sc_off;
+            let mut k_w1 = hidden as u32;
+            let mut n_w1 = inter as u32;
+            let mut tk = 1u32;
+            let mut w1args = [
+                arg(&mut pmid), arg(&mut px), arg(&mut pslab1), arg(&mut pwork), arg(&mut ppairs),
+                arg(&mut stride_u64), arg(&mut xsc_u64), arg(&mut msc_u64),
+                arg(&mut k_w1), arg(&mut n_w1), arg(&mut tk),
+            ];
+            b.launch(
+                b.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8_mid4,
+                (1, n_w1.div_ceil(128), 1),
+                256,
+                &mut w1args,
+                stream,
+                "nemochonk_moe_w1_mxfp4_p64_mxf8_mid4",
+            ).unwrap();
+            b.sync_stream(stream).unwrap();
+
+            let mut mid_h = vec![0u8; mid_bytes];
+            b.memcpy_d2h_sync(&mut mid_h, d_mid, 0, stream).unwrap();
+            let mid4_h = &mid_h[..np * (inter / 2)];
+            let midsc_h = &mid_h[mid_sc_off as usize..mid_sc_off as usize + np * (inter / 32)];
+
+            // Check existing w1_mxf8 on exact same input + verify exact w1_mid4 parity vs CPU FP32 reference!
+            let mut mid_gpu_f = vec![0.0f32; np * inter];
+            let mut mid_cpu_f = vec![0.0f32; np * inter];
+            for p in 0..np {
+                let mut row_ref = vec![0.0f32; inter];
+                for n in 0..inter {
+                    let mut acc = 0.0f32;
+                    for k in 0..hidden {
+                        let xv = e4m3_decode(x8[p * hidden + k]) * ue8m0_decode(x_sc[p * (hidden / 32) + (k >> 5)]);
+                        acc += xv * w1_f[n * hidden + k];
+                    }
+                    let y = if acc <= 0.0 { 0.0 } else { let c = 16.0 * (acc / 16.0).tanh(); c * c };
+                    row_ref[n] = y;
+                }
+                for blk in 0..(inter / 32) {
+                    let vals = &row_ref[blk * 32..(blk + 1) * 32];
+                    let bmax = vals.iter().copied().fold(0.0f32, f32::max);
+                    let (sc_code, inv_sc) = if bmax <= 1e-30 {
+                        (127u8, 0.0f32)
+                    } else {
+                        let need = bmax * (1.0f32 / 6.0f32);
+                        let bits = need.to_bits();
+                        let mut exp_u = (bits >> 23) & 0xFF;
+                        if (bits & 0x7F_FFFF) != 0 { exp_u += 1; }
+                        exp_u = exp_u.clamp(1, 254);
+                        (exp_u as u8, f32::from_bits((254 - exp_u) << 23))
+                    };
+                    let sc = ue8m0_decode(sc_code);
+                    for j in 0..32 {
+                        let k = blk * 32 + j;
+                        let a = vals[j] * inv_sc;
+                        let code = (a > 0.25) as u8 + (a >= 0.75) as u8 + (a > 1.25) as u8
+                            + (a >= 1.75) as u8 + (a > 2.5) as u8 + (a >= 3.5) as u8 + (a > 5.0) as u8;
+                        mid_cpu_f[p * inter + k] = e2m1_decode(code) * sc;
+                        let gb = mid4_h[p * (inter / 2) + (k >> 1)];
+                        let gnib = if (k & 1) == 0 { gb & 0xF } else { gb >> 4 };
+                        assert!(gnib < 8, "w1_mid4 must produce non-negative E2M1 code (got {gnib})");
+                        let gsc = midsc_h[p * (inter / 32) + blk];
+                        mid_gpu_f[p * inter + k] = e2m1_decode(gnib) * ue8m0_decode(gsc);
+                    }
+                }
+            }
+            let (md_w1, cos_w1) = cmp(&format!("w1_mid4_vs_cpuq(np={np})"), &mid_gpu_f, &mid_cpu_f);
+            assert!(md_w1 == 0.0 && cos_w1 > 0.9999999, "w1_mid4 parity failed: md={md_w1} cos={cos_w1}");
+
+            // Exact CPU reference for w2_mxf4 = dequant(mid4_gpu) @ dequant(w2)^T
+            let mut w2_ref = vec![0.0f32; np * hidden];
+            for p in 0..np {
+                for n in 0..hidden {
+                    let mut acc = 0.0f32;
+                    for k in 0..inter {
+                        acc += mid_gpu_f[p * inter + k] * w2_f[n * inter + k];
+                    }
+                    w2_ref[p * hidden + n] = acc;
+                }
+            }
+
+            let mut h_u32 = hidden as u32;
+            let mut i_u32 = inter as u32;
+            let variants: [(&str, Option<CuFunction>, u32, bool); 4] = [
+                ("n256_f32", b.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4, 256, false),
+                ("n256_bf16", b.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4_bf16tmp, 256, true),
+                ("n384_f32", b.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4_n384, 384, false),
+                ("n384_bf16", b.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4_n384_bf16tmp, 384, true),
+            ];
+            for (vlabel, kfn, ntile, is_bf16) in variants {
+                for (mlabel, pslab) in [("v1_nm", pslab1), ("v0_rm", pslab0)] {
+                    let mut ps = pslab;
+                    let mut w2args = [
+                        arg(&mut ptmp), arg(&mut pmid), arg(&mut ps), arg(&mut pwork), arg(&mut ppairs),
+                        arg(&mut stride_u64), arg(&mut msc_u64),
+                        arg(&mut h_u32), arg(&mut i_u32), arg(&mut tk),
+                    ];
+                    b.launch(kfn, (h_u32.div_ceil(ntile), 1, 1), 256, &mut w2args, stream, vlabel).unwrap();
+                    b.sync_stream(stream).unwrap();
+                    let got: Vec<f32> = if is_bf16 {
+                        let mut raw = vec![0u8; np * hidden * 2];
+                        b.memcpy_d2h_sync(&mut raw, d_tmp, 0, stream).unwrap();
+                        raw.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect()
+                    } else {
+                        let mut raw = vec![0u8; np * hidden * 4];
+                        b.memcpy_d2h_sync(&mut raw, d_tmp, 0, stream).unwrap();
+                        raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+                    };
+                    let (md, cos) = cmp(&format!("w2_mxf4[{vlabel},{mlabel},np={np}]"), &got, &w2_ref);
+                    if is_bf16 {
+                        assert!(cos > 0.9999, "w2_mxf4 bf16 mismatch {vlabel}/{mlabel}/np={np}: md={md} cos={cos}");
+                    } else {
+                        assert!(md < 1e-3 && cos > 0.999999, "w2_mxf4 f32 mismatch {vlabel}/{mlabel}/np={np}: md={md} cos={cos}");
+                    }
+                }
+            }
+        }
+
+        for buf in [d_slab_v0, d_slab_v1, d_x, d_mid, d_tmp, d_work, d_pairs] {
+            b.free_device(buf).unwrap();
+        }
+        b.destroy_stream(stream).unwrap();
+    }
 
     #[test]
     fn embedded_sm120_cubin_contains_all_expected_kernel_symbols() {
@@ -11214,6 +19883,7683 @@ mod tests {
         b.free_pinned(p_up).unwrap();
         b.destroy_event(ev).unwrap();
         b.destroy_stream(copy_stream).unwrap();
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn lmhead_q4_cert_matches_fp8_exact() {
+        let b = match CudaBackend::new_auto() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping CUDA Q4-cert lm_head test: {e}");
+                return;
+            }
+        };
+        assert!(b.supports_lmhead_q4_cert(), "Q4-cert kernels missing");
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+        let vocab = 262_144usize;
+        let k_cols = 3_072usize;
+        let max_rows = 16usize;
+        let max_cand = 8_192usize;
+
+        // Deterministic PRNG helper (xorshift64).
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        // Construct realistic normal-ish FP8 E4M3 weights (scaled small per row) + adversarial rows.
+        // We pick FP8 codes in normal range [-16, +16] (roughly Gaussian-ish spread) with varying row scales.
+        let mut h_w = vec![0u8; vocab * k_cols];
+        let mut h_sc = vec![0.0f32; vocab];
+        let fp8_lut: [u8; 32] = [
+            0x00, 0x08, 0x10, 0x18, 0x20, 0x24, 0x28, 0x2C,
+            0x30, 0x32, 0x34, 0x36, 0x38, 0x3A, 0x3C, 0x3E,
+            0x80, 0x88, 0x90, 0x98, 0xA0, 0xA4, 0xA8, 0xAC,
+            0xB0, 0xB2, 0xB4, 0xB6, 0xB8, 0xBA, 0xBC, 0xBE,
+        ];
+        for v in 0..vocab {
+            let mut s = next_u64();
+            let base = v * k_cols;
+            for k in (0..k_cols).step_by(8) {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                for j in 0..8 {
+                    h_w[base + k + j] = fp8_lut[((s >> (j * 5)) & 31) as usize];
+                }
+            }
+            h_sc[v] = 0.008 + ((next_u64() & 0xFF) as f32) * (0.012 / 255.0);
+        }
+
+        // Row 0..15 activations: mix of realistic peaked, near-tie adversarial, and constant-row test.
+        let mut h_x = vec![0.0f32; max_rows * k_cols];
+        for r in 0..max_rows {
+            for k in 0..k_cols {
+                let u = ((next_u64() >> 40) as f32) * (1.0 / (1u64 << 24) as f32) - 0.5;
+                h_x[r * k_cols + k] = u * 0.4;
+            }
+        }
+        // Inject peaked winners for every row + near-tie pair differing by ~1e-4 on rows 1 & 3!
+        let fp8_val_1 = 0x38u8; // +1.0 in FP8 E4M3
+        let fp8_val_2 = 0x40u8; // +2.0 in FP8 E4M3
+        for r in 0..max_rows {
+            let win = 1000 + r * 13_337;
+            // Make row `r` strongly aligned with `win` on columns [r*64 .. r*64+64].
+            for k in 0..k_cols {
+                h_w[win * k_cols + k] = 0x00;
+            }
+            for k in (r * 64)..(r * 64 + 64) {
+                h_w[win * k_cols + k] = fp8_val_2;
+                h_x[r * k_cols + k] = 1.5;
+            }
+            h_sc[win] = 0.1;
+            // Near-tie partner for rows 1 & 3 differing by ~1e-4!
+            if r == 1 || r == 3 {
+                let tie = win + 77;
+                for k in 0..k_cols {
+                    h_w[tie * k_cols + k] = h_w[win * k_cols + k];
+                }
+                h_sc[tie] = h_sc[win] - 5.0e-7; // logit diff ~= 5e-7 * 192 ~= 9.6e-5!
+            }
+            // Runner-up inside min_p=0.005 margin (~2.5 logit below peak).
+            let ru = win + 123;
+            for k in 0..k_cols {
+                h_w[ru * k_cols + k] = 0x00;
+            }
+            for k in (r * 64)..(r * 64 + 64) {
+                h_w[ru * k_cols + k] = fp8_val_1;
+            }
+            h_sc[ru] = 0.174; // ~16.7 vs ~19.2 -> diff ~2.5 < 5.30
+        }
+        // Inject a constant row (scale_b = 0 test!) at v = 250_000.
+        for k in 0..k_cols {
+            h_w[250_000 * k_cols + k] = fp8_val_1;
+        }
+        h_sc[250_000] = 0.005;
+
+        let d_w = b.alloc_device(h_w.len()).unwrap();
+        let d_sc = b.alloc_device(h_sc.len() * 4).unwrap();
+        let d_x = b.alloc_device(h_x.len() * 4).unwrap();
+        let d_logits_ref = b.alloc_device(max_rows * vocab * 4).unwrap();
+        let d_logits_got = b.alloc_device(max_rows * vocab * 4).unwrap();
+        let d_q4_w = b.alloc_device(vocab * (k_cols / 2)).unwrap();
+        let d_q4_meta = b.alloc_device(vocab * (k_cols / 64) * 4).unwrap();
+        let d_q4_row_norms = b.alloc_device(vocab * 8).unwrap();
+        let d_cand_ids = b.alloc_device(max_rows * max_cand * 4).unwrap();
+        let d_cand_count = b.alloc_device(max_rows * 4).unwrap();
+        let d_best_lb = b.alloc_device(256 + max_rows * 64 * 16 + max_rows * 8192 * 2).unwrap();
+        let d_argmax_ref = b.alloc_device(max_rows * 4).unwrap();
+        let d_argmax_got = b.alloc_device(max_rows * 4).unwrap();
+        let d_arg_sc = b.alloc_device(max_rows * 64 * 4).unwrap();
+        let p_up = b.alloc_pinned(h_w.len()).unwrap();
+
+        let upload = |dst: smalltide_core::DeviceBuf, src: &[u8]| {
+            let chunk = src.len();
+            unsafe {
+                let sl = b.pinned_as_mut_slice(p_up).unwrap();
+                sl[..chunk].copy_from_slice(src);
+            }
+            b.memcpy_h2d_async(dst, 0, p_up, 0, chunk, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+        };
+        upload(d_w, &h_w);
+        upload(d_sc, unsafe {
+            std::slice::from_raw_parts(h_sc.as_ptr() as *const u8, h_sc.len() * 4)
+        });
+        upload(d_x, unsafe {
+            std::slice::from_raw_parts(h_x.as_ptr() as *const u8, h_x.len() * 4)
+        });
+
+        // Pack Q4 v2 block-64 sidecar on GPU and measure pack time.
+        let t_pack = std::time::Instant::now();
+        b.lmhead_q4_cert_pack(d_q4_w, d_q4_meta, d_q4_row_norms, d_w, d_sc, vocab, k_cols, stream).unwrap();
+        b.sync_stream(stream).unwrap();
+        let pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0;
+        let sidecar_mib = (vocab * (k_cols / 2) + vocab * (k_cols / 64) * 4 + vocab * 8) as f64
+            / (1024.0 * 1024.0);
+        eprintln!(
+            "[q4-cert-v2-pack] V={vocab} K={k_cols} (block-64 + row_l2): {:.2} ms | sidecar VRAM = {:.2} MiB",
+            pack_ms, sidecar_mib
+        );
+
+        let min_p_margin = -(0.005f32).ln() + 1e-3; // ~5.2993
+        let mut h_ref = vec![0.0f32; max_rows * vocab];
+        let mut h_got = vec![0.0f32; max_rows * vocab];
+
+        // --- Part 1: Adversarial near-tie (~1e-4 diff) + constant row exact parity ---
+        for &rows in &[1usize, 4, 12, 16] {
+            if rows == 1 {
+                b.gemv_fp8(d_logits_ref, d_x, d_w, d_sc, vocab, k_cols, stream).unwrap();
+            } else {
+                b.gemm_fp8_rows_decode(d_logits_ref, d_x, d_w, d_sc, rows, vocab, k_cols, stream).unwrap();
+            }
+            b.argmax_rows_fast(d_argmax_ref, d_arg_sc, d_logits_ref, rows, vocab, stream).unwrap();
+            let mut ref_ids = vec![0u32; rows];
+            b.memcpy_d2h_sync(
+                unsafe { std::slice::from_raw_parts_mut(ref_ids.as_mut_ptr() as *mut u8, rows * 4) },
+                d_argmax_ref,
+                0,
+                stream,
+            ).unwrap();
+            let ref_bytes = rows * vocab * 4;
+            b.memcpy_d2h_sync(
+                unsafe { std::slice::from_raw_parts_mut(h_ref.as_mut_ptr() as *mut u8, ref_bytes) },
+                d_logits_ref,
+                0,
+                stream,
+            ).unwrap();
+
+            for &(label, margin) in &[("greedy", 0.0f32), ("min_p=0.005", min_p_margin)] {
+                b.lmhead_q4_cert_rows(
+                    d_logits_got, d_x, d_w, d_sc, d_q4_w, d_q4_meta, d_q4_row_norms,
+                    d_cand_ids, d_cand_count, d_best_lb,
+                    rows, vocab, k_cols, max_cand, margin, stream,
+                ).unwrap();
+                b.argmax_rows_fast(d_argmax_got, d_arg_sc, d_logits_got, rows, vocab, stream).unwrap();
+                let mut got_ids = vec![0u32; rows];
+                b.memcpy_d2h_sync(
+                    unsafe { std::slice::from_raw_parts_mut(got_ids.as_mut_ptr() as *mut u8, rows * 4) },
+                    d_argmax_got,
+                    0,
+                    stream,
+                ).unwrap();
+                let mut counts = vec![0u32; rows];
+                b.memcpy_d2h_sync(
+                    unsafe { std::slice::from_raw_parts_mut(counts.as_mut_ptr() as *mut u8, rows * 4) },
+                    d_cand_count,
+                    0,
+                    stream,
+                ).unwrap();
+                b.memcpy_d2h_sync(
+                    unsafe { std::slice::from_raw_parts_mut(h_got.as_mut_ptr() as *mut u8, ref_bytes) },
+                    d_logits_got,
+                    0,
+                    stream,
+                ).unwrap();
+
+                assert_eq!(got_ids, ref_ids, "argmax mismatch rows={rows} mode={label}");
+                let mut max_err = 0.0f32;
+                let mut min_cnt = u32::MAX;
+                let mut max_cnt = 0u32;
+                for r in 0..rows {
+                    let row_ref = &h_ref[r * vocab..(r + 1) * vocab];
+                    let row_got = &h_got[r * vocab..(r + 1) * vocab];
+                    let mut z_max = f32::NEG_INFINITY;
+                    for &v in row_ref {
+                        if v > z_max {
+                            z_max = v;
+                        }
+                    }
+                    let cutoff = z_max - margin;
+                    for v in 0..vocab {
+                        if row_ref[v] >= cutoff {
+                            let err = (row_got[v] - row_ref[v]).abs();
+                            assert!(
+                                row_got[v].is_finite() && err <= 1e-4,
+                                "missing/mismatch token r={r} v={v} rows={rows} mode={label}: ref={} got={} err={} (z_max={z_max})",
+                                row_ref[v], row_got[v], err
+                            );
+                            if err > max_err {
+                                max_err = err;
+                            }
+                        }
+                    }
+                    min_cnt = min_cnt.min(counts[r]);
+                    max_cnt = max_cnt.max(counts[r]);
+                }
+                eprintln!(
+                    "[q4-cert-v2-adv] rows={rows:2} mode={label:11} | argmax=EXACT | max_err={max_err:.2e} | cands=[{min_cnt}, {max_cnt}]"
+                );
+            }
+        }
+
+        // --- Part 2: Realistic LLM distribution (||x||_2 ~ 55.4, w std ~ 0.025, top-1 gap 1.0, top-100 gap 6.0, median gap 18.0) ---
+        // Build realistic RMSNormed activations: ||x||_2 = sqrt(3072) ~= 55.426.
+        let mut h_x_real = vec![0.0f32; max_rows * k_cols];
+        for r in 0..max_rows {
+            let mut s2 = 0.0f32;
+            for k in 0..k_cols {
+                // Sum of 4 uniforms -> roughly Gaussian(0, 1).
+                let mut g = 0.0f32;
+                for _ in 0..4 {
+                    g += ((next_u64() >> 40) as f32) * (1.0 / (1u64 << 24) as f32) - 0.5;
+                }
+                h_x_real[r * k_cols + k] = g;
+                s2 += g * g;
+            }
+            let norm_scale = (k_cols as f32).sqrt() / s2.sqrt();
+            for k in 0..k_cols {
+                h_x_real[r * k_cols + k] *= norm_scale;
+            }
+        }
+        // Realistic lm_head weights: normal-ish std ~ 0.025, with rare mild heavy-tail scaling across rows,
+        // and planted directional alignment for top-1..top-100 so median gap ~= 18.0, top-1 gap ~= 1.0, top-100 gap ~= 6.0!
+        let fp8_small_lut: [u8; 32] = [
+            0x00, 0x10, 0x18, 0x20, 0x24, 0x28, 0x2C, 0x30,
+            0x32, 0x34, 0x36, 0x38, 0x3A, 0x3C, 0x3E, 0x40,
+            0x80, 0x90, 0x98, 0xA0, 0xA4, 0xA8, 0xAC, 0xB0,
+            0xB2, 0xB4, 0xB6, 0xB8, 0xBA, 0xBC, 0xBE, 0xC0,
+        ];
+        let mut h_w_real = vec![0u8; vocab * k_cols];
+        let mut h_sc_real = vec![0.0f32; vocab];
+        for v in 0..vocab {
+            let mut s = next_u64();
+            let base = v * k_cols;
+            for k in (0..k_cols).step_by(8) {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                for j in 0..8 {
+                    h_w_real[base + k + j] = fp8_small_lut[((s >> (j * 5)) & 31) as usize];
+                }
+            }
+            // Typical row std in FP8 lut is ~0.9 -> scale ~0.028 gives w std ~0.025 (||w||_2 ~ 1.38).
+            h_sc_real[v] = 0.024 + ((next_u64() & 0xFF) as f32) * (0.008 / 255.0);
+        }
+        // Encode FP8 E4M3FN helper (nearest finite positive/negative code for realistic planted logits).
+        let f32_to_fp8_e4m3 = |val: f32| -> u8 {
+            let sign = if val < 0.0 { 0x80u8 } else { 0u8 };
+            let a = val.abs();
+            if a == 0.0 { return sign; }
+            let mut best = 0u8;
+            let mut best_d = f32::INFINITY;
+            for code in 0..0x7Fu8 {
+                let exp = (code >> 3) & 0xF;
+                let mant = code & 0x7;
+                let f = if exp == 0 {
+                    (mant as f32) * 2.0f32.powi(-9)
+                } else {
+                    (1.0 + (mant as f32) * 0.125) * 2.0f32.powi((exp as i32) - 7)
+                };
+                let d = (f - a).abs();
+                if d < best_d {
+                    best_d = d;
+                    best = code;
+                }
+            }
+            sign | best
+        };
+        // Plant top-1 (z ~ 18.0), top-2 (z ~ 17.0, gap 1.0), top-3..100 (z ~ 17.0 -> 12.0, top-100 gap 6.0)
+        // for every row r by blending direction `x[r] / ||x[r]||^2` into distinct vocab rows `50_000 + r*128 + rank`.
+        for r in 0..max_rows {
+            let xr = &h_x_real[r * k_cols..(r + 1) * k_cols];
+            let x_norm2: f32 = xr.iter().map(|&v| v * v).sum();
+            for rank in 0..100usize {
+                let vid = 50_000 + r * 128 + rank;
+                let target_logit = if rank == 0 {
+                    18.0f32
+                } else if rank == 1 {
+                    17.0f32
+                } else {
+                    17.0f32 - 5.0f32 * ((rank - 1) as f32 / 98.0f32)
+                };
+                let sc = 0.028f32;
+                let inv_sc_norm2 = target_logit / (sc * x_norm2);
+                h_sc_real[vid] = sc;
+                let base = vid * k_cols;
+                for k in 0..k_cols {
+                    // Base noise + aligned signal (keeps row realistic instead of sparse zero-padded!).
+                    let s_noise = ((next_u64() >> 40) as f32) * (1.0 / (1u64 << 24) as f32) - 0.5;
+                    let w_val = xr[k] * inv_sc_norm2 + s_noise * 1.1;
+                    h_w_real[base + k] = f32_to_fp8_e4m3(w_val);
+                }
+            }
+        }
+        upload(d_w, &h_w_real);
+        upload(d_sc, unsafe {
+            std::slice::from_raw_parts(h_sc_real.as_ptr() as *const u8, h_sc_real.len() * 4)
+        });
+        upload(d_x, unsafe {
+            std::slice::from_raw_parts(h_x_real.as_ptr() as *const u8, h_x_real.len() * 4)
+        });
+        b.lmhead_q4_cert_pack(d_q4_w, d_q4_meta, d_q4_row_norms, d_w, d_sc, vocab, k_cols, stream).unwrap();
+        b.sync_stream(stream).unwrap();
+
+        // Print mean/max err_l2 * x_l2 from real packed norms
+        let mut h_norms = vec![0.0f32; vocab * 2];
+        b.memcpy_d2h_sync(
+            unsafe { std::slice::from_raw_parts_mut(h_norms.as_mut_ptr() as *mut u8, vocab * 8) },
+            d_q4_row_norms,
+            0,
+            stream,
+        ).unwrap();
+        let mean_err_l2 = h_norms.chunks_exact(2).map(|c| c[0] as f64).sum::<f64>() / vocab as f64;
+        let mean_w_l2 = h_norms.chunks_exact(2).map(|c| c[1] as f64).sum::<f64>() / vocab as f64;
+        let x_l2_avg = (k_cols as f64).sqrt();
+        eprintln!(
+            "[q4-cert-v2-norms] mean ||e_v||_2={mean_err_l2:.4} | mean ||w_hat||_2={mean_w_l2:.4} | ||x||_2={x_l2_avg:.2} | mean ||e||_2*||x||_2={:.2}",
+            mean_err_l2 * x_l2_avg
+        );
+
+        let n_chunks = vocab.div_ceil(128);
+        for &rows in &[1usize, 4, 16] {
+            if rows == 1 {
+                b.gemv_fp8(d_logits_ref, d_x, d_w, d_sc, vocab, k_cols, stream).unwrap();
+            } else {
+                b.gemm_fp8_rows_decode(d_logits_ref, d_x, d_w, d_sc, rows, vocab, k_cols, stream).unwrap();
+            }
+            b.argmax_rows_fast(d_argmax_ref, d_arg_sc, d_logits_ref, rows, vocab, stream).unwrap();
+            let mut ref_ids = vec![0u32; rows];
+            b.memcpy_d2h_sync(
+                unsafe { std::slice::from_raw_parts_mut(ref_ids.as_mut_ptr() as *mut u8, rows * 4) },
+                d_argmax_ref,
+                0,
+                stream,
+            ).unwrap();
+            b.lmhead_q4_cert_rows(
+                d_logits_got, d_x, d_w, d_sc, d_q4_w, d_q4_meta, d_q4_row_norms,
+                d_cand_ids, d_cand_count, d_best_lb,
+                rows, vocab, k_cols, max_cand, 0.0, stream,
+            ).unwrap();
+            b.argmax_rows_fast(d_argmax_got, d_arg_sc, d_logits_got, rows, vocab, stream).unwrap();
+            let mut got_ids = vec![0u32; rows];
+            b.memcpy_d2h_sync(
+                unsafe { std::slice::from_raw_parts_mut(got_ids.as_mut_ptr() as *mut u8, rows * 4) },
+                d_argmax_got,
+                0,
+                stream,
+            ).unwrap();
+            let mut counts = vec![0u32; rows];
+            b.memcpy_d2h_sync(
+                unsafe { std::slice::from_raw_parts_mut(counts.as_mut_ptr() as *mut u8, rows * 4) },
+                d_cand_count,
+                0,
+                stream,
+            ).unwrap();
+            assert_eq!(got_ids, ref_ids, "realistic LLM argmax mismatch rows={rows}");
+            let min_c = *counts.iter().min().unwrap();
+            let max_c = *counts.iter().max().unwrap();
+            let avg_c = counts.iter().map(|&c| c as f64).sum::<f64>() / rows as f64;
+            let ov = counts.iter().filter(|&&c| c as usize > max_cand).count();
+
+            // Benchmark on RTX PRO 6000 (greedy, realistic LLM logits)
+            let iters = 30usize;
+            for _ in 0..5 {
+                if rows == 1 {
+                    b.gemv_fp8(d_logits_ref, d_x, d_w, d_sc, vocab, k_cols, stream).unwrap();
+                } else {
+                    b.gemm_fp8_rows_decode(d_logits_ref, d_x, d_w, d_sc, rows, vocab, k_cols, stream).unwrap();
+                }
+                b.argmax_rows_fast(d_argmax_ref, d_arg_sc, d_logits_ref, rows, vocab, stream).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                if rows == 1 {
+                    b.gemv_fp8(d_logits_ref, d_x, d_w, d_sc, vocab, k_cols, stream).unwrap();
+                } else {
+                    b.gemm_fp8_rows_decode(d_logits_ref, d_x, d_w, d_sc, rows, vocab, k_cols, stream).unwrap();
+                }
+                b.argmax_rows_fast(d_argmax_ref, d_arg_sc, d_logits_ref, rows, vocab, stream).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let fp8_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            for _ in 0..5 {
+                b.lmhead_q4_cert_rows(
+                    d_logits_got, d_x, d_w, d_sc, d_q4_w, d_q4_meta, d_q4_row_norms,
+                    d_cand_ids, d_cand_count, d_best_lb,
+                    rows, vocab, k_cols, max_cand, 0.0, stream,
+                ).unwrap();
+                b.argmax_rows_fast(d_argmax_got, d_arg_sc, d_logits_got, rows, vocab, stream).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                b.lmhead_q4_cert_rows(
+                    d_logits_got, d_x, d_w, d_sc, d_q4_w, d_q4_meta, d_q4_row_norms,
+                    d_cand_ids, d_cand_count, d_best_lb,
+                    rows, vocab, k_cols, max_cand, 0.0, stream,
+                ).unwrap();
+                b.argmax_rows_fast(d_argmax_got, d_arg_sc, d_logits_got, rows, vocab, stream).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let cert_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            eprintln!(
+                "[q4-cert-v2-llm] rows={rows:2} | argmax=EXACT | cands avg={avg_c:.1} [{min_c}, {max_c}] ov={ov}/{rows} | fp8={fp8_ms:.3} ms | q4_v2={cert_ms:.3} ms ({:.2}x)",
+                fp8_ms / cert_ms.max(1e-6)
+            );
+
+            if rows == 1 {
+                let part_bytes = rows * n_chunks * 4;
+                let pv = d_logits_ref.slice(0, part_bytes);
+                let pi = d_logits_ref.slice(part_bytes, part_bytes);
+                let ov_buf = d_logits_ref.slice(part_bytes * 2, rows * 4);
+                for _ in 0..5 {
+                    b.qwen4_lmhead_argmax(d_argmax_ref, ov_buf, pv, pi, d_x, d_w, d_sc, rows, vocab, k_cols, 128, stream).unwrap();
+                }
+                b.sync_stream(stream).unwrap();
+                let t2 = std::time::Instant::now();
+                for _ in 0..iters {
+                    b.qwen4_lmhead_argmax(d_argmax_ref, ov_buf, pv, pi, d_x, d_w, d_sc, rows, vocab, k_cols, 128, stream).unwrap();
+                }
+                b.sync_stream(stream).unwrap();
+                let fused_ms = t2.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                eprintln!("[q4-cert-v2-llm] rows= 1 fused_fp8={fused_ms:.3} ms");
+            }
+        }
+
+        // --- Part 3: MTP Draft Q4-32K reuse parity & timing (V = 32,768, rows = 1, 4, 8) ---
+        let draft_vocab = 32_768usize;
+        // Plant clear winners inside [0..32768) for rows 0..8
+        for r in 0..8usize {
+            let win = 256 + r * 3001;
+            let xr = &h_x_real[r * k_cols..(r + 1) * k_cols];
+            let x_norm2: f32 = xr.iter().map(|&v| v * v).sum();
+            let sc = 0.028f32;
+            let inv_sc_norm2 = 22.0f32 / (sc * x_norm2);
+            h_sc_real[win] = sc;
+            for k in 0..k_cols {
+                h_w_real[win * k_cols + k] = f32_to_fp8_e4m3(xr[k] * inv_sc_norm2);
+            }
+        }
+        upload(d_w, &h_w_real[..draft_vocab * k_cols]);
+        upload(d_sc, unsafe {
+            std::slice::from_raw_parts(h_sc_real.as_ptr() as *const u8, draft_vocab * 4)
+        });
+        b.lmhead_q4_cert_pack(d_q4_w, d_q4_meta, d_q4_row_norms, d_w, d_sc, draft_vocab, k_cols, stream).unwrap();
+        b.sync_stream(stream).unwrap();
+
+        for &rows in &[1usize, 4, 8] {
+            if rows == 1 {
+                b.gemv_fp8(d_logits_ref, d_x, d_w, d_sc, draft_vocab, k_cols, stream).unwrap();
+            } else {
+                b.gemm_fp8_rows_decode(d_logits_ref, d_x, d_w, d_sc, rows, draft_vocab, k_cols, stream).unwrap();
+            }
+            b.argmax_rows_fast(d_argmax_ref, d_arg_sc, d_logits_ref, rows, draft_vocab, stream).unwrap();
+            let mut ref_ids = vec![0u32; rows];
+            b.memcpy_d2h_sync(
+                unsafe { std::slice::from_raw_parts_mut(ref_ids.as_mut_ptr() as *mut u8, rows * 4) },
+                d_argmax_ref,
+                0,
+                stream,
+            ).unwrap();
+
+            b.lmhead_q4_draft_argmax(
+                d_argmax_got, d_x, d_q4_w, d_q4_meta, d_best_lb,
+                rows, draft_vocab, k_cols, stream,
+            ).unwrap();
+            let mut got_ids = vec![0u32; rows];
+            b.memcpy_d2h_sync(
+                unsafe { std::slice::from_raw_parts_mut(got_ids.as_mut_ptr() as *mut u8, rows * 4) },
+                d_argmax_got,
+                0,
+                stream,
+            ).unwrap();
+            assert_eq!(got_ids, ref_ids, "draft Q4-32K argmax mismatch rows={rows}");
+
+            let iters = 60usize;
+            for _ in 0..10 {
+                if rows == 1 {
+                    b.gemv_fp8(d_logits_ref, d_x, d_w, d_sc, draft_vocab, k_cols, stream).unwrap();
+                } else {
+                    b.gemm_fp8_rows_decode(d_logits_ref, d_x, d_w, d_sc, rows, draft_vocab, k_cols, stream).unwrap();
+                }
+                b.argmax_rows_fast(d_argmax_ref, d_arg_sc, d_logits_ref, rows, draft_vocab, stream).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                if rows == 1 {
+                    b.gemv_fp8(d_logits_ref, d_x, d_w, d_sc, draft_vocab, k_cols, stream).unwrap();
+                } else {
+                    b.gemm_fp8_rows_decode(d_logits_ref, d_x, d_w, d_sc, rows, draft_vocab, k_cols, stream).unwrap();
+                }
+                b.argmax_rows_fast(d_argmax_ref, d_arg_sc, d_logits_ref, rows, draft_vocab, stream).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let fp8_32k_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            for _ in 0..10 {
+                b.lmhead_q4_draft_argmax(
+                    d_argmax_got, d_x, d_q4_w, d_q4_meta, d_best_lb,
+                    rows, draft_vocab, k_cols, stream,
+                ).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                b.lmhead_q4_draft_argmax(
+                    d_argmax_got, d_x, d_q4_w, d_q4_meta, d_best_lb,
+                    rows, draft_vocab, k_cols, stream,
+                ).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let q4_32k_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            eprintln!(
+                "[q4-draft-32k] rows={rows:2} | argmax=EXACT | fp8_32k={fp8_32k_ms:.3} ms | q4_32k={q4_32k_ms:.3} ms ({:.2}x)",
+                fp8_32k_ms / q4_32k_ms.max(1e-6)
+            );
+        }
+
+        b.free_device(d_w).unwrap();
+        b.free_device(d_sc).unwrap();
+        b.free_device(d_x).unwrap();
+        b.free_device(d_logits_ref).unwrap();
+        b.free_device(d_logits_got).unwrap();
+        b.free_device(d_q4_w).unwrap();
+        b.free_device(d_q4_meta).unwrap();
+        b.free_device(d_q4_row_norms).unwrap();
+        b.free_device(d_cand_ids).unwrap();
+        b.free_device(d_cand_count).unwrap();
+        b.free_device(d_best_lb).unwrap();
+        b.free_device(d_argmax_ref).unwrap();
+        b.free_device(d_argmax_got).unwrap();
+        b.free_device(d_arg_sc).unwrap();
+        b.free_pinned(p_up).unwrap();
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave10l1_gdp_conv_fused_matches_separate() {
+        use crate::backend::arg;
+        use crate::ffi::{check_cu, CuEvent};
+        use smalltide_core::DeviceBuf;
+
+        let b = match CudaBackend::new_auto() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping GPU test: {e}");
+                return;
+            }
+        };
+        assert!(b.kernels.qwen4_gdn_conv1d_silu_prefill_bf16.is_some());
+        assert!(b.kernels.qwen4_gdn_conv1d_state_from_bf16.is_some());
+        assert!(b.kernels.nemochonk_gdp_fused_bf16_v32.is_some());
+        assert!(b.kernels.nemochonk_gdp_conv_fused_bf16_v32.is_some());
+
+        fn f32_to_bf16_bits(x: f32) -> u16 {
+            let bits = x.to_bits();
+            let round = 0x7FFFu32.wrapping_add((bits >> 16) & 1);
+            (bits.wrapping_add(round) >> 16) as u16
+        }
+        fn bf16_to_f32(b: u16) -> f32 {
+            f32::from_bits((b as u32) << 16)
+        }
+        fn cos_and_max(a: &[f32], b: &[f32]) -> (f64, f32) {
+            assert_eq!(a.len(), b.len());
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            let mut max_d = 0.0f32;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                assert!(x.is_finite() && y.is_finite(), "non-finite: x={x} y={y}");
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+                let d = (x - y).abs();
+                if d > max_d {
+                    max_d = d;
+                }
+            }
+            let cos = if na == 0.0 && nb == 0.0 {
+                1.0
+            } else {
+                dot / (na.sqrt() * nb.sqrt())
+            };
+            (cos, max_d)
+        }
+
+        const H: usize = 24;
+        const P: usize = 3;
+        const DK: usize = 128;
+        const DV: usize = 64;
+        const QKV_STRIDE: usize = H * DK * 4 + H * P * DV; // 16896
+        const STATE_ELEMS: usize = H * DV * DK; // 196608
+        const CONV_STATE_ELEMS: usize = 3 * QKV_STRIDE; // 50688
+        const DECAY_LB: f32 = -5.0;
+
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_f32 = |scale: f32| -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        };
+
+        let max_rows = 8192usize;
+        let h_state_init: Vec<f32> = (0..STATE_ELEMS).map(|_| next_f32(0.15)).collect();
+        // Deliberately non-BF16 FP32 values to prove exact FP32 conv_state preservation for rows < 3.
+        let h_conv_state_init: Vec<f32> = (0..CONV_STATE_ELEMS).map(|_| next_f32(0.5)).collect();
+        let h_conv_w: Vec<f32> = (0..QKV_STRIDE * 4).map(|_| next_f32(0.4)).collect();
+        let h_qkv_bf16: Vec<u16> = (0..max_rows * QKV_STRIDE)
+            .map(|_| f32_to_bf16_bits(next_f32(0.8)))
+            .collect();
+        let h_a_raw: Vec<f32> = (0..max_rows * H).map(|_| next_f32(1.5) - 2.0).collect();
+        let h_b_raw: Vec<f32> = (0..max_rows * H * P).map(|_| next_f32(1.2)).collect();
+        let h_a_log: Vec<f32> = (0..H).map(|i| -1.5 - 0.1 * (i as f32)).collect();
+        let h_dt_bias: Vec<f32> = (0..H).map(|_| next_f32(0.4)).collect();
+
+        let d_state_init = b.alloc_device(STATE_ELEMS * 4).unwrap();
+        let d_state_ref = b.alloc_device(STATE_ELEMS * 4).unwrap();
+        let d_state_got = b.alloc_device(STATE_ELEMS * 4).unwrap();
+        let d_cstate_init = b.alloc_device(CONV_STATE_ELEMS * 4).unwrap();
+        let d_cstate_ref = b.alloc_device(CONV_STATE_ELEMS * 4).unwrap();
+        let d_cstate_got = b.alloc_device(CONV_STATE_ELEMS * 4).unwrap();
+        let d_conv_w = b.alloc_device(QKV_STRIDE * 4 * 4).unwrap();
+        let d_qkv = b.alloc_device(max_rows * QKV_STRIDE * 2).unwrap();
+        let d_qkv_conv = b.alloc_device(max_rows * QKV_STRIDE * 2).unwrap();
+        let d_a_raw = b.alloc_device(max_rows * H * 4).unwrap();
+        let d_b_raw = b.alloc_device(max_rows * H * P * 4).unwrap();
+        let d_a_log = b.alloc_device(H * 4).unwrap();
+        let d_dt_bias = b.alloc_device(H * 4).unwrap();
+        let d_out_ref = b.alloc_device(max_rows * H * DV * 4).unwrap();
+        let d_out_got = b.alloc_device(max_rows * H * DV * 4).unwrap();
+        let p_up = b.alloc_pinned(max_rows * QKV_STRIDE * 2).unwrap();
+
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+        let upload_bytes = |dst: DeviceBuf, src: &[u8]| {
+            unsafe {
+                let ps = b.pinned_as_mut_slice(p_up).unwrap();
+                ps[..src.len()].copy_from_slice(src);
+            }
+            b.memcpy_h2d_async(dst, 0, p_up, 0, src.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+        };
+        let copy_u16 = |dst: DeviceBuf, src: &[u16]| {
+            let bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 2)
+            };
+            upload_bytes(dst, bytes);
+        };
+        let copy_f32 = |dst: DeviceBuf, src: &[f32]| {
+            let bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 4)
+            };
+            upload_bytes(dst, bytes);
+        };
+        let read_f32 = |src: DeviceBuf, len: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; len];
+            let bytes: &mut [u8] = unsafe {
+                std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, len * 4)
+            };
+            b.memcpy_d2h_sync(bytes, src, 0, stream).unwrap();
+            out
+        };
+
+        copy_f32(d_state_init, &h_state_init);
+        copy_f32(d_cstate_init, &h_conv_state_init);
+        copy_f32(d_conv_w, &h_conv_w);
+        copy_u16(d_qkv, &h_qkv_bf16);
+        copy_f32(d_a_raw, &h_a_raw);
+        copy_f32(d_b_raw, &h_b_raw);
+        copy_f32(d_a_log, &h_a_log);
+        copy_f32(d_dt_bias, &h_dt_bias);
+
+        for &rows in &[1usize, 2, 3, 17, 256, 1133, 8192] {
+            let out_elems = rows * H * DV;
+            let o_ref = d_out_ref.slice(0, out_elems * 4);
+            let o_got = d_out_got.slice(0, out_elems * 4);
+            let qkv_conv_slice = d_qkv_conv.slice(0, rows * QKV_STRIDE * 2);
+
+            // Reference: separate conv1d_prefill_bf16 + gdp_fused_bf16_v32.
+            b.memcpy_d2d_async(d_cstate_ref, 0, d_cstate_init, 0, CONV_STATE_ELEMS * 4, stream)
+                .unwrap();
+            let ref_cstate = if rows >= 128 {
+                assert!(b
+                    .qwen4_gdn_conv1d_silu_prefill_bf16(
+                        qkv_conv_slice,
+                        d_cstate_ref,
+                        d_qkv,
+                        d_conv_w,
+                        QKV_STRIDE,
+                        rows,
+                        stream,
+                    )
+                    .unwrap());
+                read_f32(d_cstate_ref, CONV_STATE_ELEMS)
+            } else {
+                let mut po = b.dev_ptr(qkv_conv_slice).unwrap();
+                let mut pst = b.dev_ptr(d_cstate_ref).unwrap();
+                let mut px = b.dev_ptr(d_qkv).unwrap();
+                let mut pw = b.dev_ptr(d_conv_w).unwrap();
+                let (mut d, mut r) = (QKV_STRIDE as u32, rows as u32);
+                let mut pargs = [
+                    arg(&mut po),
+                    arg(&mut pst),
+                    arg(&mut px),
+                    arg(&mut pw),
+                    arg(&mut d),
+                    arg(&mut r),
+                ];
+                b.launch(
+                    b.kernels.qwen4_gdn_conv1d_silu_prefill_bf16,
+                    (d.div_ceil(256), r.div_ceil(64), 1),
+                    256,
+                    &mut pargs,
+                    stream,
+                    "ref_conv1d_bf16",
+                )
+                .unwrap();
+                // Exact shift semantics for final 3 raw rows across rows >= 1.
+                let mut cs = h_conv_state_init.clone();
+                for t in 0..rows {
+                    for c in 0..QKV_STRIDE {
+                        cs[c] = cs[QKV_STRIDE + c];
+                        cs[QKV_STRIDE + c] = cs[2 * QKV_STRIDE + c];
+                        cs[2 * QKV_STRIDE + c] = bf16_to_f32(h_qkv_bf16[t * QKV_STRIDE + c]);
+                    }
+                }
+                cs
+            };
+            assert!(b
+                .launch_nemochonk_gdp_fused_bf16(
+                    o_ref,
+                    d_state_ref,
+                    d_state_init,
+                    qkv_conv_slice,
+                    d_a_raw,
+                    d_b_raw,
+                    d_a_log,
+                    d_dt_bias,
+                    DECAY_LB,
+                    rows,
+                    32,
+                    stream,
+                )
+                .unwrap());
+
+            // Fused kernel (non-aliasing conv_state_out != conv_state_in -> single launch, tests rows < 3!).
+            assert!(b
+                .launch_nemochonk_gdp_conv_fused_bf16(
+                    o_got,
+                    d_state_got,
+                    d_state_init,
+                    d_cstate_got,
+                    d_cstate_init,
+                    d_qkv,
+                    d_conv_w,
+                    d_a_raw,
+                    d_b_raw,
+                    d_a_log,
+                    d_dt_bias,
+                    DECAY_LB,
+                    rows,
+                    stream,
+                )
+                .unwrap());
+
+            let (o_cos, o_max) = cos_and_max(
+                &read_f32(o_ref, out_elems),
+                &read_f32(o_got, out_elems),
+            );
+            let (s_cos, s_max) = cos_and_max(
+                &read_f32(d_state_ref, STATE_ELEMS),
+                &read_f32(d_state_got, STATE_ELEMS),
+            );
+            let (c_cos, c_max) = cos_and_max(
+                &ref_cstate,
+                &read_f32(d_cstate_got, CONV_STATE_ELEMS),
+            );
+            eprintln!(
+                "[wave10l1-parity] rows={rows:4} | out cos={o_cos:.9} max={o_max:.3e} | state cos={s_cos:.9} max={s_max:.3e} | conv_state cos={c_cos:.9} max={c_max:.3e}"
+            );
+            assert!(
+                c_max == 0.0,
+                "conv_state mismatch for rows={rows}: max_diff={c_max}"
+            );
+            assert!(
+                o_cos >= 0.999999,
+                "out cos too low for rows={rows}: {o_cos} (max={o_max})"
+            );
+            assert!(
+                s_cos >= 0.999999,
+                "state cos too low for rows={rows}: {s_cos} (max={s_max})"
+            );
+        }
+
+        // Test in-place aliasing (`state_out == state_in` AND `conv_state_out == conv_state_in`) as used in forward.rs!
+        {
+            let rows = 1133usize;
+            let out_elems = rows * H * DV;
+            let o_ref = d_out_ref.slice(0, out_elems * 4);
+            let o_got = d_out_got.slice(0, out_elems * 4);
+            let qkv_conv_slice = d_qkv_conv.slice(0, rows * QKV_STRIDE * 2);
+            b.memcpy_d2d_async(d_state_ref, 0, d_state_init, 0, STATE_ELEMS * 4, stream).unwrap();
+            b.memcpy_d2d_async(d_state_got, 0, d_state_init, 0, STATE_ELEMS * 4, stream).unwrap();
+            b.memcpy_d2d_async(d_cstate_ref, 0, d_cstate_init, 0, CONV_STATE_ELEMS * 4, stream).unwrap();
+            b.memcpy_d2d_async(d_cstate_got, 0, d_cstate_init, 0, CONV_STATE_ELEMS * 4, stream).unwrap();
+            assert!(b
+                .qwen4_gdn_conv1d_silu_prefill_bf16(
+                    qkv_conv_slice, d_cstate_ref, d_qkv, d_conv_w, QKV_STRIDE, rows, stream,
+                )
+                .unwrap());
+            assert!(b
+                .launch_nemochonk_gdp_fused_bf16(
+                    o_ref, d_state_ref, d_state_ref, qkv_conv_slice, d_a_raw, d_b_raw,
+                    d_a_log, d_dt_bias, DECAY_LB, rows, 32, stream,
+                )
+                .unwrap());
+            assert!(b
+                .launch_nemochonk_gdp_conv_fused_bf16(
+                    o_got, d_state_got, d_state_got, d_cstate_got, d_cstate_got, d_qkv,
+                    d_conv_w, d_a_raw, d_b_raw, d_a_log, d_dt_bias, DECAY_LB, rows, stream,
+                )
+                .unwrap());
+            let (o_cos, o_max) = cos_and_max(
+                &read_f32(o_ref, out_elems),
+                &read_f32(o_got, out_elems),
+            );
+            let (s_cos, s_max) = cos_and_max(
+                &read_f32(d_state_ref, STATE_ELEMS),
+                &read_f32(d_state_got, STATE_ELEMS),
+            );
+            let (c_cos, c_max) = cos_and_max(
+                &read_f32(d_cstate_ref, CONV_STATE_ELEMS),
+                &read_f32(d_cstate_got, CONV_STATE_ELEMS),
+            );
+            eprintln!(
+                "[wave10l1-inplace] rows={rows:4} | out cos={o_cos:.9} max={o_max:.3e} | state cos={s_cos:.9} max={s_max:.3e} | conv_state cos={c_cos:.9} max={c_max:.3e}"
+            );
+            assert!(c_max == 0.0 && o_cos >= 0.999999 && s_cos >= 0.999999);
+        }
+
+        // Microbenchmark at rows = 8192 using CUDA events.
+        let rows = 8192usize;
+        let out_elems = rows * H * DV;
+        let o_ref = d_out_ref.slice(0, out_elems * 4);
+        let o_got = d_out_got.slice(0, out_elems * 4);
+        let qkv_conv_slice = d_qkv_conv.slice(0, rows * QKV_STRIDE * 2);
+        let raw_s = b.raw_stream(stream).unwrap();
+        let mut ev0: CuEvent = std::ptr::null_mut();
+        let mut ev1: CuEvent = std::ptr::null_mut();
+        check_cu(unsafe { (b.rt.cu_event_create)(&mut ev0, 0) }, "ev0").unwrap();
+        check_cu(unsafe { (b.rt.cu_event_create)(&mut ev1, 0) }, "ev1").unwrap();
+        let time_iters = |f: &dyn Fn()| -> (f32, f64) {
+            for _ in 0..3 {
+                f();
+            }
+            b.sync_stream(stream).unwrap();
+            let iters = 20usize;
+            let t0 = std::time::Instant::now();
+            check_cu(unsafe { (b.rt.cu_event_record)(ev0, raw_s) }, "rec0").unwrap();
+            for _ in 0..iters {
+                f();
+            }
+            b.flush_stream_id(stream.0).unwrap();
+            check_cu(unsafe { (b.rt.cu_event_record)(ev1, raw_s) }, "rec1").unwrap();
+            check_cu(unsafe { (b.rt.cu_event_synchronize)(ev1) }, "sync1").unwrap();
+            let wall_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            let mut ms = 0.0f32;
+            check_cu(unsafe { (b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1) }, "elapsed").unwrap();
+            (ms / (iters as f32), wall_ms)
+        };
+
+        let (conv_ms, _) = time_iters(&|| {
+            b.qwen4_gdn_conv1d_silu_prefill_bf16(
+                qkv_conv_slice, d_cstate_ref, d_qkv, d_conv_w, QKV_STRIDE, rows, stream,
+            )
+            .unwrap();
+        });
+        let (gdp_ms, _) = time_iters(&|| {
+            b.launch_nemochonk_gdp_fused_bf16(
+                o_ref, d_state_ref, d_state_init, qkv_conv_slice, d_a_raw, d_b_raw,
+                d_a_log, d_dt_bias, DECAY_LB, rows, 32, stream,
+            )
+            .unwrap();
+        });
+        let (sep_ms, sep_wall) = time_iters(&|| {
+            b.qwen4_gdn_conv1d_silu_prefill_bf16(
+                qkv_conv_slice, d_cstate_ref, d_qkv, d_conv_w, QKV_STRIDE, rows, stream,
+            )
+            .unwrap();
+            b.launch_nemochonk_gdp_fused_bf16(
+                o_ref, d_state_ref, d_state_init, qkv_conv_slice, d_a_raw, d_b_raw,
+                d_a_log, d_dt_bias, DECAY_LB, rows, 32, stream,
+            )
+            .unwrap();
+        });
+        let (fused_1l_ms, fused_1l_wall) = time_iters(&|| {
+            b.launch_nemochonk_gdp_conv_fused_bf16(
+                o_got, d_state_got, d_state_init, d_cstate_got, d_cstate_init, d_qkv,
+                d_conv_w, d_a_raw, d_b_raw, d_a_log, d_dt_bias, DECAY_LB, rows, stream,
+            )
+            .unwrap();
+        });
+        let (fused_2l_ms, fused_2l_wall) = time_iters(&|| {
+            b.launch_nemochonk_gdp_conv_fused_bf16(
+                o_got, d_state_got, d_state_init, d_cstate_got, d_cstate_got, d_qkv,
+                d_conv_w, d_a_raw, d_b_raw, d_a_log, d_dt_bias, DECAY_LB, rows, stream,
+            )
+            .unwrap();
+        });
+        eprintln!(
+            "[wave10l1-bench] sm_count={} rows=8192 | conv1d={conv_ms:.4} ms | fused_v32={gdp_ms:.4} ms | sep_total={sep_ms:.4} ms (wall {sep_wall:.4} ms) | conv_fused_1l={fused_1l_ms:.4} ms (wall {fused_1l_wall:.4} ms, {:.2}x) | conv_fused_inplace={fused_2l_ms:.4} ms (wall {fused_2l_wall:.4} ms, {:.2}x)",
+            b.summary.sm_count,
+            sep_ms / fused_1l_ms.max(1e-6),
+            sep_ms / fused_2l_ms.max(1e-6),
+        );
+
+        unsafe {
+            (b.rt.cu_event_destroy)(ev0);
+            (b.rt.cu_event_destroy)(ev1);
+        }
+        b.free_pinned(p_up).unwrap();
+        b.free_device(d_state_init).unwrap();
+        b.free_device(d_state_ref).unwrap();
+        b.free_device(d_state_got).unwrap();
+        b.free_device(d_cstate_init).unwrap();
+        b.free_device(d_cstate_ref).unwrap();
+        b.free_device(d_cstate_got).unwrap();
+        b.free_device(d_conv_w).unwrap();
+        b.free_device(d_qkv).unwrap();
+        b.free_device(d_qkv_conv).unwrap();
+        b.free_device(d_a_raw).unwrap();
+        b.free_device(d_b_raw).unwrap();
+        b.free_device(d_a_log).unwrap();
+        b.free_device(d_dt_bias).unwrap();
+        b.free_device(d_out_ref).unwrap();
+        b.free_device(d_out_got).unwrap();
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn nemochonk_gdp_fused_bf16_matches_wy_recur() {
+        use crate::ffi::{check_cu, CuEvent};
+        use smalltide_core::DeviceBuf;
+
+        let b = match CudaBackend::new_auto() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping GPU test: {e}");
+                return;
+            }
+        };
+        assert!(b.kernels.nemochonk_gdp_chunk_wy_bf16.is_some());
+        assert!(b.kernels.nemochonk_gdp_chunk_recur_f32.is_some());
+        assert!(b.kernels.nemochonk_gdp_fused_bf16_v8.is_some());
+        assert!(b.kernels.nemochonk_gdp_fused_bf16_v16.is_some());
+        assert!(b.kernels.nemochonk_gdp_fused_bf16_v32.is_some());
+
+        fn f32_to_bf16_bits(x: f32) -> u16 {
+            let bits = x.to_bits();
+            let round = 0x7FFFu32.wrapping_add((bits >> 16) & 1);
+            (bits.wrapping_add(round) >> 16) as u16
+        }
+        fn cos_and_max(a: &[f32], b: &[f32]) -> (f64, f32) {
+            assert_eq!(a.len(), b.len());
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            let mut max_d = 0.0f32;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                assert!(x.is_finite() && y.is_finite(), "non-finite: x={x} y={y}");
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+                let d = (x - y).abs();
+                if d > max_d {
+                    max_d = d;
+                }
+            }
+            let cos = if na == 0.0 && nb == 0.0 {
+                1.0
+            } else {
+                dot / (na.sqrt() * nb.sqrt())
+            };
+            (cos, max_d)
+        }
+
+        const H: usize = 24;
+        const P: usize = 3;
+        const DK: usize = 128;
+        const DV: usize = 64;
+        const QKV_STRIDE: usize = H * DK * 4 + H * P * DV; // 16896
+        const STATE_ELEMS: usize = H * DV * DK; // 196608
+        const DECAY_LB: f32 = -5.0;
+
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_f32 = |scale: f32| -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        };
+
+        let max_rows = 8192usize;
+        let h_state_init: Vec<f32> = (0..STATE_ELEMS).map(|_| next_f32(0.15)).collect();
+        let h_qkv_bf16: Vec<u16> = (0..max_rows * QKV_STRIDE)
+            .map(|_| f32_to_bf16_bits(next_f32(0.8)))
+            .collect();
+        let h_a_raw: Vec<f32> = (0..max_rows * H).map(|_| next_f32(1.5) - 2.0).collect();
+        let h_b_raw: Vec<f32> = (0..max_rows * H * P).map(|_| next_f32(1.2)).collect();
+        let h_a_log: Vec<f32> = (0..H).map(|i| -1.5 - 0.1 * (i as f32)).collect();
+        let h_dt_bias: Vec<f32> = (0..H).map(|_| next_f32(0.4)).collect();
+
+        let sub_cap: usize = if b.summary.sm_count <= 64 { 256 } else { 1024 };
+        let scratch_bytes = {
+            let n = sub_cap;
+            let w_b = (n * 3 * 24 * 128 * 2).next_multiple_of(256);
+            let k_b = (n * 3 * 24 * 128 * 2).next_multiple_of(256);
+            let u_b = (n * 3 * 24 * 64 * 4).next_multiple_of(256);
+            let q_b = (n * 24 * 128 * 2).next_multiple_of(256);
+            let qk_b = (n * 24 * 48 * 2).next_multiple_of(256);
+            let gc_b = (n * 24 * 4).next_multiple_of(256);
+            w_b + k_b + u_b + q_b + qk_b + gc_b
+        };
+
+        let d_state_init = b.alloc_device(STATE_ELEMS * 4).unwrap();
+        let d_state_ref = b.alloc_device(STATE_ELEMS * 4).unwrap();
+        let d_state_got = b.alloc_device(STATE_ELEMS * 4).unwrap();
+        let d_qkv = b.alloc_device(max_rows * QKV_STRIDE * 2).unwrap();
+        let d_a_raw = b.alloc_device(max_rows * H * 4).unwrap();
+        let d_b_raw = b.alloc_device(max_rows * H * P * 4).unwrap();
+        let d_a_log = b.alloc_device(H * 4).unwrap();
+        let d_dt_bias = b.alloc_device(H * 4).unwrap();
+        let d_out_ref = b.alloc_device(max_rows * H * DV * 4).unwrap();
+        let d_out_got = b.alloc_device(max_rows * H * DV * 4).unwrap();
+        let d_scratch = b.alloc_device(scratch_bytes).unwrap();
+        let p_up = b.alloc_pinned(max_rows * QKV_STRIDE * 2).unwrap();
+
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+        let upload_bytes = |dst: DeviceBuf, src: &[u8]| {
+            unsafe {
+                let ps = b.pinned_as_mut_slice(p_up).unwrap();
+                ps[..src.len()].copy_from_slice(src);
+            }
+            b.memcpy_h2d_async(dst, 0, p_up, 0, src.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+        };
+        let copy_u16 = |dst: DeviceBuf, src: &[u16]| {
+            let bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 2)
+            };
+            upload_bytes(dst, bytes);
+        };
+        let copy_f32 = |dst: DeviceBuf, src: &[f32]| {
+            let bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 4)
+            };
+            upload_bytes(dst, bytes);
+        };
+        let read_f32 = |src: DeviceBuf, len: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; len];
+            let bytes: &mut [u8] = unsafe {
+                std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, len * 4)
+            };
+            b.memcpy_d2h_sync(bytes, src, 0, stream).unwrap();
+            out
+        };
+
+        copy_f32(d_state_init, &h_state_init);
+        copy_u16(d_qkv, &h_qkv_bf16);
+        copy_f32(d_a_raw, &h_a_raw);
+        copy_f32(d_b_raw, &h_b_raw);
+        copy_f32(d_a_log, &h_a_log);
+        copy_f32(d_dt_bias, &h_dt_bias);
+
+        for &rows in &[17usize, 256, 1133, 8192] {
+            let out_elems = rows * H * DV;
+            let o_ref = d_out_ref.slice(0, out_elems * 4);
+            let o_got = d_out_got.slice(0, out_elems * 4);
+            let (ref_out, ref_st) = if rows >= 64 {
+                assert!(b
+                    .nemochonk_gdp_prefill_wy_unfused_impl(
+                        o_ref, d_state_ref, d_state_init, d_qkv, d_a_raw, d_b_raw, d_a_log,
+                        d_dt_bias, d_scratch, H, P, DECAY_LB, rows, true, stream,
+                    )
+                    .unwrap());
+                (read_f32(o_ref, out_elems), read_f32(d_state_ref, STATE_ELEMS))
+            } else {
+                // For rows < 64, compare against recurrent f32 reference!
+                let d_qkv_f32 = b.alloc_device(rows * QKV_STRIDE * 4).unwrap();
+                let h_qkv_f32: Vec<f32> = h_qkv_bf16[..rows * QKV_STRIDE]
+                    .iter()
+                    .map(|&bits| f32::from_bits((bits as u32) << 16))
+                    .collect();
+                copy_f32(d_qkv_f32, &h_qkv_f32);
+                b.nemochonk_gdp_recurrent(
+                    o_ref, d_state_ref, d_state_init, d_qkv_f32, d_a_raw, d_b_raw, d_a_log,
+                    d_dt_bias, H, P, DECAY_LB, rows, stream,
+                )
+                .unwrap();
+                let res = (read_f32(o_ref, out_elems), read_f32(d_state_ref, STATE_ELEMS));
+                b.free_device(d_qkv_f32).unwrap();
+                res
+            };
+
+            for &vtile in &[8usize, 16, 32] {
+                assert!(b
+                    .launch_nemochonk_gdp_fused_bf16(
+                        o_got, d_state_got, d_state_init, d_qkv, d_a_raw, d_b_raw, d_a_log,
+                        d_dt_bias, DECAY_LB, rows, vtile, stream,
+                    )
+                    .unwrap());
+                let got_out = read_f32(o_got, out_elems);
+                let got_st = read_f32(d_state_got, STATE_ELEMS);
+                let (o_cos, o_max) = cos_and_max(&ref_out, &got_out);
+                let (s_cos, s_max) = cos_and_max(&ref_st, &got_st);
+                eprintln!(
+                    "[gdp-fused-parity] rows={rows:4} vtile={vtile:2} | out cos={o_cos:.8} max_diff={o_max:.3e} | state cos={s_cos:.8} max_diff={s_max:.3e}"
+                );
+                assert!(
+                    o_cos >= 0.99999,
+                    "out cos too low for rows={rows} vtile={vtile}: {o_cos}"
+                );
+                assert!(
+                    s_cos >= 0.99999,
+                    "state cos too low for rows={rows} vtile={vtile}: {s_cos}"
+                );
+            }
+        }
+
+        // Also test in-place state aliasing (`state_out == state_in`).
+        {
+            let rows = 1133usize;
+            let out_elems = rows * H * DV;
+            let o_ref = d_out_ref.slice(0, out_elems * 4);
+            let o_got = d_out_got.slice(0, out_elems * 4);
+            b.memcpy_d2d_async(d_state_ref, 0, d_state_init, 0, STATE_ELEMS * 4, stream).unwrap();
+            b.memcpy_d2d_async(d_state_got, 0, d_state_init, 0, STATE_ELEMS * 4, stream).unwrap();
+            assert!(b
+                .nemochonk_gdp_prefill_wy_unfused_impl(
+                    o_ref, d_state_ref, d_state_ref, d_qkv, d_a_raw, d_b_raw, d_a_log,
+                    d_dt_bias, d_scratch, H, P, DECAY_LB, rows, true, stream,
+                )
+                .unwrap());
+            assert!(b
+                .launch_nemochonk_gdp_fused_bf16(
+                    o_got, d_state_got, d_state_got, d_qkv, d_a_raw, d_b_raw, d_a_log,
+                    d_dt_bias, DECAY_LB, rows, 32, stream,
+                )
+                .unwrap());
+            let (o_cos, o_max) = cos_and_max(
+                &read_f32(o_ref, out_elems),
+                &read_f32(o_got, out_elems),
+            );
+            let (s_cos, s_max) = cos_and_max(
+                &read_f32(d_state_ref, STATE_ELEMS),
+                &read_f32(d_state_got, STATE_ELEMS),
+            );
+            eprintln!(
+                "[gdp-fused-inplace] rows={rows:4} vtile=32 | out cos={o_cos:.8} max_diff={o_max:.3e} | state cos={s_cos:.8} max_diff={s_max:.3e}"
+            );
+            assert!(o_cos >= 0.99999 && s_cos >= 0.99999);
+        }
+
+        // Microbenchmark at rows = 8192 using CUDA events!
+        let rows = 8192usize;
+        let out_elems = rows * H * DV;
+        let o_ref = d_out_ref.slice(0, out_elems * 4);
+        let o_got = d_out_got.slice(0, out_elems * 4);
+        let raw_s = b.raw_stream(stream).unwrap();
+        let mut ev0: CuEvent = std::ptr::null_mut();
+        let mut ev1: CuEvent = std::ptr::null_mut();
+        check_cu(unsafe { (b.rt.cu_event_create)(&mut ev0, 0) }, "ev0").unwrap();
+        check_cu(unsafe { (b.rt.cu_event_create)(&mut ev1, 0) }, "ev1").unwrap();
+        let time_iters = |f: &dyn Fn()| -> (f32, f64) {
+            for _ in 0..3 {
+                f();
+            }
+            b.sync_stream(stream).unwrap();
+            let iters = 20usize;
+            let t0 = std::time::Instant::now();
+            check_cu(unsafe { (b.rt.cu_event_record)(ev0, raw_s) }, "rec0").unwrap();
+            for _ in 0..iters {
+                f();
+            }
+            b.flush_stream_id(stream.0).unwrap();
+            check_cu(unsafe { (b.rt.cu_event_record)(ev1, raw_s) }, "rec1").unwrap();
+            check_cu(unsafe { (b.rt.cu_event_synchronize)(ev1) }, "sync1").unwrap();
+            let wall_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            let mut ms = 0.0f32;
+            check_cu(unsafe { (b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1) }, "elapsed").unwrap();
+            (ms / (iters as f32), wall_ms)
+        };
+
+        let (base_ms, base_wall) = time_iters(&|| {
+            b.nemochonk_gdp_prefill_wy_unfused_impl(
+                o_ref, d_state_ref, d_state_init, d_qkv, d_a_raw, d_b_raw, d_a_log,
+                d_dt_bias, d_scratch, H, P, DECAY_LB, rows, true, stream,
+            )
+            .unwrap();
+        });
+        eprintln!(
+            "[gdp-fused-bench] sm_count={} rows=8192 | wy+recur (sub={sub_cap}) = {base_ms:.4} ms (wall {base_wall:.4} ms)",
+            b.summary.sm_count
+        );
+        // Split WY vs recur timing at sub=1024 (single launch each for 1024 rows) and full 8192 rows.
+        {
+            use crate::backend::arg;
+            let base = b.dev_ptr(d_scratch).unwrap();
+            let (po_base, pso_init, psi_init, pqkv_base, par_base, pbr_base, pal_init, pdb_init) = (
+                b.dev_ptr(o_ref).unwrap(),
+                b.dev_ptr(d_state_ref).unwrap(),
+                b.dev_ptr(d_state_init).unwrap(),
+                b.dev_ptr(d_qkv).unwrap(),
+                b.dev_ptr(d_a_raw).unwrap(),
+                b.dev_ptr(d_b_raw).unwrap(),
+                b.dev_ptr(d_a_log).unwrap(),
+                b.dev_ptr(d_dt_bias).unwrap(),
+            );
+            let qkv_row_bytes = (24 * 128 * 4 + 24 * 3 * 64) * 2usize;
+            let out_row_bytes = 24 * 64 * 4usize;
+            let a_row_bytes = 24 * 4usize;
+            let b_row_bytes = 24 * 3 * 4usize;
+            let (wy_ms, _) = time_iters(&|| {
+                let mut pal = pal_init;
+                let mut pdb = pdb_init;
+                let mut dlb = DECAY_LB;
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let take = (rows - r0).min(sub_cap);
+                    let w_b = (take * 3 * 24 * 128 * 2).next_multiple_of(256);
+                    let k_b = (take * 3 * 24 * 128 * 2).next_multiple_of(256);
+                    let u_b = (take * 3 * 24 * 64 * 4).next_multiple_of(256);
+                    let q_b = (take * 24 * 128 * 2).next_multiple_of(256);
+                    let qk_b = (take * 24 * 48 * 2).next_multiple_of(256);
+                    let mut pw16 = base;
+                    let mut pk16 = pw16 + w_b as u64;
+                    let mut pu32 = pk16 + k_b as u64;
+                    let mut pq16 = pu32 + u_b as u64;
+                    let mut pqk16 = pq16 + q_b as u64;
+                    let mut pgc = pqk16 + qk_b as u64;
+                    let mut pqkv = pqkv_base + (r0 * qkv_row_bytes) as u64;
+                    let mut par = par_base + (r0 * a_row_bytes) as u64;
+                    let mut pbr = pbr_base + (r0 * b_row_bytes) as u64;
+                    let mut r = take as u32;
+                    let n_chunks = take.div_ceil(16) as u32;
+                    let mut wy_args = [
+                        arg(&mut pw16), arg(&mut pk16), arg(&mut pu32), arg(&mut pq16), arg(&mut pqk16), arg(&mut pgc),
+                        arg(&mut pqkv), arg(&mut par), arg(&mut pbr), arg(&mut pal), arg(&mut pdb),
+                        arg(&mut dlb), arg(&mut r),
+                    ];
+                    b.launch(b.kernels.nemochonk_gdp_chunk_wy_bf16, (24, n_chunks, 1), 128, &mut wy_args, stream, "wy_only").unwrap();
+                    r0 += take;
+                }
+            });
+            let (rec_ms, _) = time_iters(&|| {
+                let mut pso = pso_init;
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let take = (rows - r0).min(sub_cap);
+                    let w_b = (take * 3 * 24 * 128 * 2).next_multiple_of(256);
+                    let k_b = (take * 3 * 24 * 128 * 2).next_multiple_of(256);
+                    let u_b = (take * 3 * 24 * 64 * 4).next_multiple_of(256);
+                    let q_b = (take * 24 * 128 * 2).next_multiple_of(256);
+                    let qk_b = (take * 24 * 48 * 2).next_multiple_of(256);
+                    let mut pw16 = base;
+                    let mut pk16 = pw16 + w_b as u64;
+                    let mut pu32 = pk16 + k_b as u64;
+                    let mut pq16 = pu32 + u_b as u64;
+                    let mut pqk16 = pq16 + q_b as u64;
+                    let mut pgc = pqk16 + qk_b as u64;
+                    let mut po = po_base + (r0 * out_row_bytes) as u64;
+                    let mut psi = if r0 == 0 { psi_init } else { pso };
+                    let mut r = take as u32;
+                    let mut rec_args = [
+                        arg(&mut po), arg(&mut pso), arg(&mut psi),
+                        arg(&mut pw16), arg(&mut pk16), arg(&mut pu32), arg(&mut pq16), arg(&mut pqk16), arg(&mut pgc),
+                        arg(&mut r),
+                    ];
+                    b.launch(b.kernels.nemochonk_gdp_chunk_recur_f32, (8, 24, 1), 128, &mut rec_args, stream, "rec_only").unwrap();
+                    r0 += take;
+                }
+            });
+            eprintln!(
+                "[gdp-fused-bench] sm_count={} rows=8192 | wy_only={wy_ms:.4} ms | recur_only={rec_ms:.4} ms",
+                b.summary.sm_count
+            );
+        }
+        for &vtile in &[8usize, 16, 32] {
+            let (ms, wall) = time_iters(&|| {
+                b.launch_nemochonk_gdp_fused_bf16(
+                    o_got, d_state_got, d_state_init, d_qkv, d_a_raw, d_b_raw, d_a_log,
+                    d_dt_bias, DECAY_LB, rows, vtile, stream,
+                )
+                .unwrap();
+            });
+            eprintln!(
+                "[gdp-fused-bench] sm_count={} rows=8192 | fused_v{vtile:<2} = {ms:.4} ms (wall {wall:.4} ms, {:.2}x speedup)",
+                b.summary.sm_count,
+                base_ms / ms.max(1e-6)
+            );
+        }
+
+        unsafe {
+            (b.rt.cu_event_destroy)(ev0);
+            (b.rt.cu_event_destroy)(ev1);
+        }
+        b.free_pinned(p_up).unwrap();
+        b.free_device(d_state_init).unwrap();
+        b.free_device(d_state_ref).unwrap();
+        b.free_device(d_state_got).unwrap();
+        b.free_device(d_qkv).unwrap();
+        b.free_device(d_a_raw).unwrap();
+        b.free_device(d_b_raw).unwrap();
+        b.free_device(d_a_log).unwrap();
+        b.free_device(d_dt_bias).unwrap();
+        b.free_device(d_out_ref).unwrap();
+        b.free_device(d_out_got).unwrap();
+        b.free_device(d_scratch).unwrap();
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave10k2_fused_w1_relu2_bf16_matches_fp32_ref() {
+        use crate::backend::arg;
+        use smalltide_core::QueueKind;
+        let Ok(b) = CudaBackend::new(0) else {
+            return;
+        };
+        if !b.supports_nemochonk_fused_w1_relu2_bf16() {
+            return;
+        }
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+        let m = 256usize;
+        let k = 3072usize;
+        let clamp_scale = 16.0f32;
+        let h_out = 3072usize;
+
+        let upload_f32 = |data: &[f32]| -> smalltide_core::DeviceBuf {
+            let bytes = data.len() * 4;
+            let buf = b.alloc_device(bytes).unwrap();
+            let pin = b.alloc_pinned(bytes).unwrap();
+            unsafe {
+                let sl = b.pinned_as_mut_slice(pin).unwrap();
+                std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, sl.as_mut_ptr(), bytes);
+            }
+            b.memcpy_h2d_async(buf, 0, pin, 0, bytes, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(pin).unwrap();
+            buf
+        };
+        let upload_u8 = |data: &[u8]| -> smalltide_core::DeviceBuf {
+            let buf = b.alloc_device(data.len()).unwrap();
+            let pin = b.alloc_pinned(data.len()).unwrap();
+            unsafe {
+                let sl = b.pinned_as_mut_slice(pin).unwrap();
+                std::ptr::copy_nonoverlapping(data.as_ptr(), sl.as_mut_ptr(), data.len());
+            }
+            b.memcpy_h2d_async(buf, 0, pin, 0, data.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(pin).unwrap();
+            buf
+        };
+        let download_f32 = |buf: smalltide_core::DeviceBuf, count: usize| -> Vec<f32> {
+            let bytes = count * 4;
+            let pin = b.alloc_pinned(bytes).unwrap();
+            b.memcpy_d2h_async(pin, 0, buf, 0, bytes, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let mut out = vec![0.0f32; count];
+            unsafe {
+                let sl = b.pinned_as_mut_slice(pin).unwrap();
+                std::ptr::copy_nonoverlapping(sl.as_ptr(), out.as_mut_ptr() as *mut u8, bytes);
+            }
+            b.free_pinned(pin).unwrap();
+            out
+        };
+        let download_u16 = |buf: smalltide_core::DeviceBuf, count: usize| -> Vec<u16> {
+            let bytes = count * 2;
+            let pin = b.alloc_pinned(bytes).unwrap();
+            b.memcpy_d2h_async(pin, 0, buf, 0, bytes, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let mut out = vec![0u16; count];
+            unsafe {
+                let sl = b.pinned_as_mut_slice(pin).unwrap();
+                std::ptr::copy_nonoverlapping(sl.as_ptr(), out.as_mut_ptr() as *mut u8, bytes);
+            }
+            b.free_pinned(pin).unwrap();
+            out
+        };
+        let download_u8 = |buf: smalltide_core::DeviceBuf, count: usize| -> Vec<u8> {
+            let pin = b.alloc_pinned(count).unwrap();
+            b.memcpy_d2h_async(pin, 0, buf, 0, count, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let mut out = vec![0u8; count];
+            unsafe {
+                let sl = b.pinned_as_mut_slice(pin).unwrap();
+                std::ptr::copy_nonoverlapping(sl.as_ptr(), out.as_mut_ptr(), count);
+            }
+            b.free_pinned(pin).unwrap();
+            out
+        };
+        let cos_sim = |a: &[f32], c: &[f32]| -> f64 {
+            assert_eq!(a.len(), c.len());
+            let (mut dot, mut na, mut nc) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(c.iter()) {
+                let (xd, yd) = (x as f64, y as f64);
+                dot += xd * yd;
+                na += xd * xd;
+                nc += yd * yd;
+            }
+            dot / (na.sqrt() * nc.sqrt()).max(1e-30)
+        };
+        let bf16_to_f32 = |v: u16| f32::from_bits((v as u32) << 16);
+
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u8_fp8 = || -> u8 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            // Keep values finite & moderate (exp in 1..9, sign random)
+            let r = (rng >> 32) as u32;
+            let sign = ((r >> 31) & 1) as u8;
+            let exp = ((r & 7) + 1) as u8;
+            let mant = ((r >> 8) & 7) as u8;
+            (sign << 7) | (exp << 3) | mant
+        };
+
+        let x_f32: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.0137).sin() * 1.3 + ((i as f32) * 0.0041).cos() * 0.5)
+            .collect();
+        let d_x = upload_f32(&x_f32);
+        let x8_bytes = (m * k).next_multiple_of(256);
+        let d_x8 = b.alloc_device(x8_bytes).unwrap();
+        let d_xsc = b.alloc_device(m * 4).unwrap();
+        {
+            let (mut px8, mut pxsc, mut bx) = (b.dev_ptr(d_x8).unwrap(), b.dev_ptr(d_xsc).unwrap(), b.dev_ptr(d_x).unwrap());
+            let (mut mm, mut kk) = (m as u32, k as u32);
+            let mut qargs = [arg(&mut px8), arg(&mut pxsc), arg(&mut bx), arg(&mut mm), arg(&mut kk)];
+            b.launch(b.kernels.f32_to_fp8_rows, (mm, 1, 1), 256, &mut qargs, stream, "f32_to_fp8_rows").unwrap();
+        }
+
+        for &n in &[4096usize, 12288usize] {
+            let w1_data: Vec<u8> = (0..n * k).map(|_| next_u8_fp8()).collect();
+            let w1_sc: Vec<f32> = (0..n).map(|i| 0.02 + 0.01 * ((i % 7) as f32) / 7.0).collect();
+            let w2_data: Vec<u8> = (0..h_out * n).map(|_| next_u8_fp8()).collect();
+            let w2_sc: Vec<f32> = (0..h_out).map(|i| 0.015 + 0.008 * ((i % 5) as f32) / 5.0).collect();
+
+            let d_w1 = upload_u8(&w1_data);
+            let d_w1_sc = upload_f32(&w1_sc);
+            let d_w2 = upload_u8(&w2_data);
+            let d_w2_sc = upload_f32(&w2_sc);
+
+            let d_inter = b.alloc_device(m * n * 4).unwrap();
+            let d_y_ref = b.alloc_device(m * h_out * 4).unwrap();
+            let d_y_got_f32 = b.alloc_device(m * h_out * 4).unwrap();
+            let d_y_got_bf16 = b.alloc_device(m * h_out * 2).unwrap();
+
+            // Reference: FP32 w1 -> clamped_relu2_to_fp8_rows -> w2 (FP32)
+            assert!(
+                b.gemm_fp8_prequant_multi_rows_out_fmt(
+                    d_x8, d_xsc, &[(d_inter, d_w1, d_w1_sc, n, false)], m, k, stream,
+                )
+                .unwrap()
+            );
+            assert!(
+                b.gemm_fp8_rows_from_relu2(d_y_ref, d_inter, d_w2, d_w2_sc, m, h_out, n, clamp_scale, stream)
+                    .unwrap()
+            );
+            let y_ref = download_f32(d_y_ref, m * h_out);
+
+            // Capture reference quantized activation (clamped_relu2_to_fp8_rows)
+            let q_bytes = (m * n).next_multiple_of(256);
+            let d_q_ref = b.alloc_device(q_bytes).unwrap();
+            let d_qs_ref = b.alloc_device(m * 4).unwrap();
+            {
+                let (mut pq, mut pqs, mut pi) = (b.dev_ptr(d_q_ref).unwrap(), b.dev_ptr(d_qs_ref).unwrap(), b.dev_ptr(d_inter).unwrap());
+                let (mut mm, mut nn, mut cs) = (m as u32, n as u32, clamp_scale);
+                let mut qargs = [arg(&mut pq), arg(&mut pqs), arg(&mut pi), arg(&mut mm), arg(&mut nn), arg(&mut cs)];
+                b.launch(b.kernels.clamped_relu2_to_fp8_rows, (mm, 1, 1), 256, &mut qargs, stream, "ref_relu2_q").unwrap();
+            }
+            let q_ref_u8 = download_u8(d_q_ref, m * n);
+            let q_ref_sc = download_f32(d_qs_ref, m);
+
+            // Fused W1 clamped_relu2 -> BF16 -> bf16_to_fp8_rows -> W2 (FP32 and BF16)
+            assert!(
+                b.gemm_fp8_prequant_rows_clamped_relu2_bf16(
+                    d_inter, d_x8, d_xsc, d_w1, d_w1_sc, m, n, k, clamp_scale, stream,
+                )
+                .unwrap()
+            );
+            let d_q_got = b.alloc_device(q_bytes).unwrap();
+            let d_qs_got = b.alloc_device(m * 4).unwrap();
+            {
+                let (mut pq, mut pqs, mut pi) = (b.dev_ptr(d_q_got).unwrap(), b.dev_ptr(d_qs_got).unwrap(), b.dev_ptr(d_inter).unwrap());
+                let (mut mm, mut nn) = (m as u32, n as u32);
+                let mut qargs = [arg(&mut pq), arg(&mut pqs), arg(&mut pi), arg(&mut mm), arg(&mut nn)];
+                b.launch(b.kernels.bf16_to_fp8_rows, (mm, 1, 1), 256, &mut qargs, stream, "got_bf16_q").unwrap();
+            }
+            let q_got_u8 = download_u8(d_q_got, m * n);
+            let q_got_sc = download_f32(d_qs_got, m);
+
+            let decode_fp8 = |u: u8| -> f32 {
+                let sign = if (u & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+                let exp = ((u >> 3) & 0x0F) as i32;
+                let mant = (u & 0x07) as f32;
+                if exp == 0 {
+                    sign * mant * 2.0f32.powi(-9)
+                } else {
+                    sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7)
+                }
+            };
+            let q_ref_f: Vec<f32> = (0..m * n).map(|i| decode_fp8(q_ref_u8[i]) * q_ref_sc[i / n]).collect();
+            let q_got_f: Vec<f32> = (0..m * n).map(|i| decode_fp8(q_got_u8[i]) * q_got_sc[i / n]).collect();
+            let q_cos = cos_sim(&q_ref_f, &q_got_f);
+
+            assert!(
+                b.gemm_fp8_rows_from_bf16_out_fmt(
+                    d_y_got_f32, d_inter, d_w2, d_w2_sc, m, h_out, n, false, stream,
+                )
+                .unwrap()
+            );
+            assert!(
+                b.gemm_fp8_rows_from_bf16_out_fmt(
+                    d_y_got_bf16, d_inter, d_w2, d_w2_sc, m, h_out, n, true, stream,
+                )
+                .unwrap()
+            );
+            let y_got_f32 = download_f32(d_y_got_f32, m * h_out);
+            let y_got_bf16: Vec<f32> = download_u16(d_y_got_bf16, m * h_out).into_iter().map(bf16_to_f32).collect();
+
+            let w2_f32_cos = cos_sim(&y_ref, &y_got_f32);
+            let w2_bf16_cos = cos_sim(&y_ref, &y_got_bf16);
+            eprintln!(
+                "[wave10k2-w1-relu2] N={n:5} | act_fp8_cos={q_cos:.8} | w2_f32_cos={w2_f32_cos:.8} | w2_bf16_cos={w2_bf16_cos:.8}"
+            );
+            assert!(q_cos >= 0.9999, "N={n}: act_fp8_cos={q_cos} < 0.9999");
+            assert!(w2_f32_cos >= 0.9999, "N={n}: w2_f32_cos={w2_f32_cos} < 0.9999");
+            assert!(w2_bf16_cos >= 0.9999, "N={n}: w2_bf16_cos={w2_bf16_cos} < 0.9999");
+
+            for buf in [d_w1, d_w1_sc, d_w2, d_w2_sc, d_inter, d_y_ref, d_y_got_f32, d_y_got_bf16, d_q_ref, d_qs_ref, d_q_got, d_qs_got] {
+                b.free_device(buf).unwrap();
+            }
+        }
+        for buf in [d_x, d_x8, d_xsc] {
+            b.free_device(buf).unwrap();
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave10k2_subout_bf16_rmsnorm_matches_fp32_ref() {
+        use smalltide_core::QueueKind;
+        let Ok(b) = CudaBackend::new(0) else {
+            return;
+        };
+        if !b.supports_nemochonk_subout_bf16() {
+            return;
+        }
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+        let rows = 128usize;
+        let hidden = 3072usize;
+        let eps = 1e-6f32;
+        let n = rows * hidden;
+
+        let upload_f32 = |data: &[f32]| -> smalltide_core::DeviceBuf {
+            let bytes = data.len() * 4;
+            let buf = b.alloc_device(bytes).unwrap();
+            let pin = b.alloc_pinned(bytes).unwrap();
+            unsafe {
+                let sl = b.pinned_as_mut_slice(pin).unwrap();
+                std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, sl.as_mut_ptr(), bytes);
+            }
+            b.memcpy_h2d_async(buf, 0, pin, 0, bytes, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(pin).unwrap();
+            buf
+        };
+        let upload_u16 = |data: &[u16]| -> smalltide_core::DeviceBuf {
+            let bytes = data.len() * 2;
+            let buf = b.alloc_device(bytes).unwrap();
+            let pin = b.alloc_pinned(bytes).unwrap();
+            unsafe {
+                let sl = b.pinned_as_mut_slice(pin).unwrap();
+                std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, sl.as_mut_ptr(), bytes);
+            }
+            b.memcpy_h2d_async(buf, 0, pin, 0, bytes, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(pin).unwrap();
+            buf
+        };
+        let download_f32 = |buf: smalltide_core::DeviceBuf, count: usize| -> Vec<f32> {
+            let bytes = count * 4;
+            let pin = b.alloc_pinned(bytes).unwrap();
+            b.memcpy_d2h_async(pin, 0, buf, 0, bytes, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let mut out = vec![0.0f32; count];
+            unsafe {
+                let sl = b.pinned_as_mut_slice(pin).unwrap();
+                std::ptr::copy_nonoverlapping(sl.as_ptr(), out.as_mut_ptr() as *mut u8, bytes);
+            }
+            b.free_pinned(pin).unwrap();
+            out
+        };
+        let download_u16 = |buf: smalltide_core::DeviceBuf, count: usize| -> Vec<u16> {
+            let bytes = count * 2;
+            let pin = b.alloc_pinned(bytes).unwrap();
+            b.memcpy_d2h_async(pin, 0, buf, 0, bytes, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let mut out = vec![0u16; count];
+            unsafe {
+                let sl = b.pinned_as_mut_slice(pin).unwrap();
+                std::ptr::copy_nonoverlapping(sl.as_ptr(), out.as_mut_ptr() as *mut u8, bytes);
+            }
+            b.free_pinned(pin).unwrap();
+            out
+        };
+        let download_u8 = |buf: smalltide_core::DeviceBuf, count: usize| -> Vec<u8> {
+            let pin = b.alloc_pinned(count).unwrap();
+            b.memcpy_d2h_async(pin, 0, buf, 0, count, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let mut out = vec![0u8; count];
+            unsafe {
+                let sl = b.pinned_as_mut_slice(pin).unwrap();
+                std::ptr::copy_nonoverlapping(sl.as_ptr(), out.as_mut_ptr(), count);
+            }
+            b.free_pinned(pin).unwrap();
+            out
+        };
+        let f32_to_bf16_rne = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let lsb = (bits >> 16) & 1;
+            ((bits.wrapping_add(0x7FFF + lsb)) >> 16) as u16
+        };
+        let bf16_to_f32 = |v: u16| f32::from_bits((v as u32) << 16);
+        let decode_fp8 = |u: u8| -> f32 {
+            let sign = if (u & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+            let exp = ((u >> 3) & 0x0F) as i32;
+            let mant = (u & 0x07) as f32;
+            if exp == 0 {
+                sign * mant * 2.0f32.powi(-9)
+            } else {
+                sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7)
+            }
+        };
+        let cos_sim = |a: &[f32], c: &[f32]| -> f64 {
+            assert_eq!(a.len(), c.len());
+            let (mut dot, mut na, mut nc) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(c.iter()) {
+                let (xd, yd) = (x as f64, y as f64);
+                dot += xd * yd;
+                na += xd * xd;
+                nc += yd * yd;
+            }
+            dot / (na.sqrt() * nc.sqrt()).max(1e-30)
+        };
+
+        let streams_init: Vec<u16> = (0..rows * 3 * hidden)
+            .map(|i| f32_to_bf16_rne(((i as f32) * 0.0173).sin() * 1.1))
+            .collect();
+        let u1_f32: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.0117).cos() * 0.9).collect();
+        let u2_f32: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.0231).sin() * 0.7).collect();
+        let u1_bf16: Vec<u16> = u1_f32.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let u2_bf16: Vec<u16> = u2_f32.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let norm_w_a: Vec<f32> = (0..hidden).map(|i| 0.8 + 0.4 * ((i as f32) * 0.031).sin()).collect();
+        let norm_w_b: Vec<f32> = (0..hidden).map(|i| 0.9 + 0.3 * ((i as f32) * 0.019).cos()).collect();
+
+        let d_u1_f32 = upload_f32(&u1_f32);
+        let d_u2_f32 = upload_f32(&u2_f32);
+        let d_u1_bf16 = upload_u16(&u1_bf16);
+        let d_u2_bf16 = upload_u16(&u2_bf16);
+        let d_nwa = upload_f32(&norm_w_a);
+        let d_nwb = upload_f32(&norm_w_b);
+
+        let gamma = [0.92f32, 0.85, 0.97];
+        let w = [0.35f32, -0.22, 0.48];
+        let alpha_a = [0.5f32, 0.3, 0.2];
+        let alpha_b = [-0.2f32, 0.6, 0.4];
+
+        for has_u2 in [false, true] {
+            // Single rmsnorm quant
+            let ds_ref = upload_u16(&streams_init);
+            let ds_got = upload_u16(&streams_init);
+            let o_ref_f = b.alloc_device(n * 4).unwrap();
+            let o_got_f = b.alloc_device(n * 4).unwrap();
+            let o_ref_b = b.alloc_device(n * 2).unwrap();
+            let o_got_b = b.alloc_device(n * 2).unwrap();
+            let o_ref_8 = b.alloc_device(n).unwrap();
+            let o_got_8 = b.alloc_device(n).unwrap();
+            let o_ref_s = b.alloc_device(rows * 4).unwrap();
+            let o_got_s = b.alloc_device(rows * 4).unwrap();
+
+            b.nemochonk_wide_write_read_rmsnorm_quant_bf16s(
+                Some(o_ref_f), Some((o_ref_8, o_ref_s)), Some(o_ref_b), ds_ref, d_u1_f32,
+                has_u2.then_some(d_u2_f32), gamma, w, alpha_a, d_nwa, rows, hidden, eps, stream,
+            ).unwrap();
+            b.nemochonk_wide_write_read_rmsnorm_quant_bf16s_ubf16(
+                Some(o_got_f), Some((o_got_8, o_got_s)), Some(o_got_b), ds_got, d_u1_bf16,
+                has_u2.then_some(d_u2_bf16), gamma, w, alpha_a, d_nwa, rows, hidden, eps, stream,
+            ).unwrap();
+
+            let rf = download_f32(o_ref_f, n);
+            let gf = download_f32(o_got_f, n);
+            let rb: Vec<f32> = download_u16(o_ref_b, n).into_iter().map(bf16_to_f32).collect();
+            let gb: Vec<f32> = download_u16(o_got_b, n).into_iter().map(bf16_to_f32).collect();
+            let r8 = download_u8(o_ref_8, n);
+            let g8 = download_u8(o_got_8, n);
+            let rs = download_f32(o_ref_s, rows);
+            let gs = download_f32(o_got_s, rows);
+            let r8f: Vec<f32> = (0..n).map(|i| decode_fp8(r8[i]) * rs[i / hidden]).collect();
+            let g8f: Vec<f32> = (0..n).map(|i| decode_fp8(g8[i]) * gs[i / hidden]).collect();
+            let sr: Vec<f32> = download_u16(ds_ref, rows * 3 * hidden).into_iter().map(bf16_to_f32).collect();
+            let sg: Vec<f32> = download_u16(ds_got, rows * 3 * hidden).into_iter().map(bf16_to_f32).collect();
+
+            let cf = cos_sim(&rf, &gf);
+            let cb = cos_sim(&rb, &gb);
+            let c8 = cos_sim(&r8f, &g8f);
+            let cs = cos_sim(&sr, &sg);
+            eprintln!("[wave10k2-subout-single] u2={has_u2:<5} | f32={cf:.8} | bf16={cb:.8} | fp8={c8:.8} | streams={cs:.8}");
+            assert!(cf >= 0.99999, "single u2={has_u2} f32 cos={cf}");
+            assert!(cb >= 0.99999, "single u2={has_u2} bf16 cos={cb}");
+            assert!(c8 >= 0.999, "single u2={has_u2} fp8 cos={c8}");
+            assert!(cs >= 0.99999, "single u2={has_u2} streams cos={cs}");
+
+            for buf in [ds_ref, ds_got, o_ref_f, o_got_f, o_ref_b, o_got_b, o_ref_8, o_got_8, o_ref_s, o_got_s] {
+                b.free_device(buf).unwrap();
+            }
+
+            // Dual rmsnorm quant
+            let ds_ref = upload_u16(&streams_init);
+            let ds_got = upload_u16(&streams_init);
+            let oa_rf = b.alloc_device(n * 4).unwrap();
+            let oa_gf = b.alloc_device(n * 4).unwrap();
+            let oa_rb = b.alloc_device(n * 2).unwrap();
+            let oa_gb = b.alloc_device(n * 2).unwrap();
+            let oa_r8 = b.alloc_device(n).unwrap();
+            let oa_g8 = b.alloc_device(n).unwrap();
+            let oa_rs = b.alloc_device(rows * 4).unwrap();
+            let oa_gs = b.alloc_device(rows * 4).unwrap();
+            let ob_rf = b.alloc_device(n * 4).unwrap();
+            let ob_gf = b.alloc_device(n * 4).unwrap();
+            let ob_rb = b.alloc_device(n * 2).unwrap();
+            let ob_gb = b.alloc_device(n * 2).unwrap();
+            let ob_r8 = b.alloc_device(n).unwrap();
+            let ob_g8 = b.alloc_device(n).unwrap();
+            let ob_rs = b.alloc_device(rows * 4).unwrap();
+            let ob_gs = b.alloc_device(rows * 4).unwrap();
+
+            b.nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s(
+                Some(oa_rf), Some((oa_r8, oa_rs)), Some(oa_rb),
+                Some(ob_rf), Some((ob_r8, ob_rs)), Some(ob_rb),
+                ds_ref, d_u1_f32, has_u2.then_some(d_u2_f32),
+                gamma, w, alpha_a, d_nwa, alpha_b, d_nwb, rows, hidden, eps, stream,
+            ).unwrap();
+            b.nemochonk_wide_write_read_dual_rmsnorm_quant_bf16s_ubf16(
+                Some(oa_gf), Some((oa_g8, oa_gs)), Some(oa_gb),
+                Some(ob_gf), Some((ob_g8, ob_gs)), Some(ob_gb),
+                ds_got, d_u1_bf16, has_u2.then_some(d_u2_bf16),
+                gamma, w, alpha_a, d_nwa, alpha_b, d_nwb, rows, hidden, eps, stream,
+            ).unwrap();
+
+            let cfa = cos_sim(&download_f32(oa_rf, n), &download_f32(oa_gf, n));
+            let cfb = cos_sim(&download_f32(ob_rf, n), &download_f32(ob_gf, n));
+            let cba = cos_sim(
+                &download_u16(oa_rb, n).into_iter().map(bf16_to_f32).collect::<Vec<_>>(),
+                &download_u16(oa_gb, n).into_iter().map(bf16_to_f32).collect::<Vec<_>>(),
+            );
+            let cbb = cos_sim(
+                &download_u16(ob_rb, n).into_iter().map(bf16_to_f32).collect::<Vec<_>>(),
+                &download_u16(ob_gb, n).into_iter().map(bf16_to_f32).collect::<Vec<_>>(),
+            );
+            let ra8 = download_u8(oa_r8, n);
+            let ga8 = download_u8(oa_g8, n);
+            let ras = download_f32(oa_rs, rows);
+            let gas = download_f32(oa_gs, rows);
+            let c8a = cos_sim(
+                &(0..n).map(|i| decode_fp8(ra8[i]) * ras[i / hidden]).collect::<Vec<_>>(),
+                &(0..n).map(|i| decode_fp8(ga8[i]) * gas[i / hidden]).collect::<Vec<_>>(),
+            );
+            let rb8 = download_u8(ob_r8, n);
+            let gb8 = download_u8(ob_g8, n);
+            let rbs = download_f32(ob_rs, rows);
+            let gbs = download_f32(ob_gs, rows);
+            let c8b = cos_sim(
+                &(0..n).map(|i| decode_fp8(rb8[i]) * rbs[i / hidden]).collect::<Vec<_>>(),
+                &(0..n).map(|i| decode_fp8(gb8[i]) * gbs[i / hidden]).collect::<Vec<_>>(),
+            );
+            let cs = cos_sim(
+                &download_u16(ds_ref, rows * 3 * hidden).into_iter().map(bf16_to_f32).collect::<Vec<_>>(),
+                &download_u16(ds_got, rows * 3 * hidden).into_iter().map(bf16_to_f32).collect::<Vec<_>>(),
+            );
+            eprintln!("[wave10k2-subout-dual  ] u2={has_u2:<5} | f32=({cfa:.8},{cfb:.8}) | bf16=({cba:.8},{cbb:.8}) | fp8=({c8a:.8},{c8b:.8}) | streams={cs:.8}");
+            assert!(cfa >= 0.99999 && cfb >= 0.99999, "dual u2={has_u2} f32 cos=({cfa},{cfb})");
+            assert!(cba >= 0.99999 && cbb >= 0.99999, "dual u2={has_u2} bf16 cos=({cba},{cbb})");
+            assert!(c8a >= 0.999 && c8b >= 0.999, "dual u2={has_u2} fp8 cos=({c8a},{c8b})");
+            assert!(cs >= 0.99999, "dual u2={has_u2} streams cos={cs}");
+
+            for buf in [
+                ds_ref, ds_got,
+                oa_rf, oa_gf, oa_rb, oa_gb, oa_r8, oa_g8, oa_rs, oa_gs,
+                ob_rf, ob_gf, ob_rb, ob_gb, ob_r8, ob_g8, ob_rs, ob_gs,
+            ] {
+                b.free_device(buf).unwrap();
+            }
+        }
+        for buf in [d_u1_f32, d_u2_f32, d_u1_bf16, d_u2_bf16, d_nwa, d_nwb] {
+            b.free_device(buf).unwrap();
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave11c_fp8_dsa_indexer_matches_fp16_ref() {
+        use super::{arg, check_cu, CuEvent, DeviceBuf};
+        let Some(b) = CudaBackend::new(0).ok() else {
+            eprintln!("[wave11c] skipping GPU test: no CUDA device");
+            return;
+        };
+        assert!(
+            b.supports_nemochonk_fp8_ik(),
+            "expected supports_nemochonk_fp8_ik() == true on sm_{}{}",
+            b.summary.cc_major,
+            b.summary.cc_minor
+        );
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+        let topk: usize = 2048;
+        let d_head: usize = 128;
+        let n_heads: usize = 4;
+        let iq_dim: usize = n_heads * d_head;
+        let ln_eps: f32 = 1e-5;
+
+        let upload_bytes = |dst: DeviceBuf, bytes: &[u8]| {
+            let p = b.alloc_pinned(bytes.len()).unwrap();
+            unsafe { b.pinned_as_mut_slice(p).unwrap()[..bytes.len()].copy_from_slice(bytes); }
+            b.memcpy_h2d_async(dst, 0, p, 0, bytes.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+        };
+        let upload_f32 = |data: &[f32]| -> DeviceBuf {
+            let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+            let d = b.alloc_device(bytes.len()).unwrap();
+            upload_bytes(d, bytes);
+            d
+        };
+        let upload_u32 = |data: &[u32]| -> DeviceBuf {
+            let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+            let d = b.alloc_device(bytes.len()).unwrap();
+            upload_bytes(d, bytes);
+            d
+        };
+        let download_u32 = |src: DeviceBuf, n: usize| -> Vec<u32> {
+            let mut out = vec![0u32; n];
+            let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * 4) };
+            b.sync_stream(stream).unwrap();
+            b.memcpy_d2h_sync(bytes, src.slice(0, n * 4), 0, stream).unwrap();
+            out
+        };
+
+        // Deterministic PRNG.
+        let mut rng: u64 = 0x5EED_11C0_CAFE_BABEu64;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
+            u * 2.0 - 1.0
+        };
+
+        // -------------------------------------------------------------------
+        // 1. Correctness, Causal Mask, Shuffled Paging, Needle Recall & Jaccard
+        // -------------------------------------------------------------------
+        for &kv_len in &[4096usize, 32768usize] {
+            let num_pages = kv_len.div_ceil(64);
+            let total_tokens = num_pages * 64;
+            // Deterministic permutation of page IDs to exercise multi-page tiling.
+            let mut page_table: Vec<u32> = (0..num_pages as u32).collect();
+            let mut shuf_rng: u64 = 0x11C0_540F_u64 ^ (kv_len as u64);
+            for i in (1..num_pages).rev() {
+                shuf_rng = shuf_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let j = ((shuf_rng >> 33) as usize) % (i + 1);
+                page_table.swap(i, j);
+            }
+            let d_pt = upload_u32(&page_table);
+
+            let max_rows = 128usize;
+            let pos0_max = kv_len - max_rows;
+            // Shared needle direction vector (unit-ish across 128 dims).
+            let mut needle_dir = vec![0.0f32; d_head];
+            for v in &mut needle_dir {
+                *v = next_f();
+            }
+            let nd_norm = needle_dir.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for v in &mut needle_dir {
+                *v /= nd_norm;
+            }
+
+            // 16 scattered needle positions inside [0, pos0_max)
+            let num_needles = 16usize;
+            let needles: Vec<usize> = (0..num_needles)
+                .map(|i| {
+                    let pos = (i * (pos0_max - 16)) / (num_needles - 1);
+                    pos.min(pos0_max - 1)
+                })
+                .collect();
+            let needle_set: std::collections::HashSet<usize> = needles.iter().copied().collect();
+
+            // Build `ik_raw`, `k_ln_w`, `k_ln_b`.
+            let k_ln_w: Vec<f32> = (0..d_head).map(|_| 0.85 + 0.3 * next_f()).collect();
+            let k_ln_b: Vec<f32> = (0..d_head).map(|_| 0.05 * next_f()).collect();
+            let d_ln_w = upload_f32(&k_ln_w);
+            let d_ln_b = upload_f32(&k_ln_b);
+
+            let mut ik_raw = vec![0.0f32; kv_len * d_head];
+            for s in 0..kv_len {
+                let row = &mut ik_raw[s * d_head..(s + 1) * d_head];
+                if needle_set.contains(&s) {
+                    for d in 0..d_head {
+                        row[d] = needle_dir[d] * 3.0 + 0.05 * next_f();
+                    }
+                } else {
+                    for d in 0..d_head {
+                        row[d] = next_f();
+                    }
+                }
+            }
+            let d_ik_raw = upload_f32(&ik_raw);
+            let d_k_in = b.alloc_device(kv_len * 256 * 4).unwrap();
+            let d_v_in = b.alloc_device(kv_len * 256 * 4).unwrap();
+            b.zero_f32(d_k_in, kv_len * 256, stream).unwrap();
+            b.zero_f32(d_v_in, kv_len * 256, stream).unwrap();
+
+            let d_kc = b.alloc_device(total_tokens * 256).unwrap();
+            let d_ks = b.alloc_device(total_tokens * 4).unwrap();
+            let d_vc = b.alloc_device(total_tokens * 256).unwrap();
+            let d_vs = b.alloc_device(total_tokens * 4).unwrap();
+            let d_ik_fp16 = b.alloc_device(total_tokens * d_head * 2).unwrap();
+            let d_ik_fp8 = b.alloc_device(total_tokens * d_head).unwrap();
+            let d_ik_sc = b.alloc_device(total_tokens * 4).unwrap();
+
+            // Populate both caches in chunks of 4096 rows to keep launch grid clean.
+            let mut s0 = 0usize;
+            while s0 < kv_len {
+                let take = (kv_len - s0).min(4096);
+                b.nemochonk_dsa_kv_store(
+                    d_kc, d_ks, d_vc, d_vs, d_ik_fp16,
+                    d_k_in.slice(s0 * 256 * 4, take * 256 * 4),
+                    d_v_in.slice(s0 * 256 * 4, take * 256 * 4),
+                    d_ik_raw.slice(s0 * d_head * 4, take * d_head * 4),
+                    d_ln_w, d_ln_b, d_pt, s0, take, ln_eps, stream,
+                ).unwrap();
+                b.nemochonk_dsa_kv_store_fp8(
+                    d_kc, d_ks, d_vc, d_vs, d_ik_fp8, d_ik_sc,
+                    d_k_in.slice(s0 * 256 * 4, take * 256 * 4),
+                    d_v_in.slice(s0 * 256 * 4, take * 256 * 4),
+                    d_ik_raw.slice(s0 * d_head * 4, take * d_head * 4),
+                    d_ln_w, d_ln_b, d_pt, s0, take, ln_eps, stream,
+                ).unwrap();
+                s0 += take;
+            }
+
+            // Build queries aligned moderately with needle_dir plus noise.
+            let mut q_idx = vec![0.0f32; max_rows * iq_dim];
+            let mut w_idx = vec![0.0f32; max_rows * n_heads];
+            for r in 0..max_rows {
+                for h in 0..n_heads {
+                    w_idx[r * n_heads + h] = 0.5 + 0.5 * (next_f() * 0.5 + 0.5);
+                    let qv = &mut q_idx[(r * n_heads + h) * d_head..(r * n_heads + h + 1) * d_head];
+                    for d in 0..d_head {
+                        qv[d] = needle_dir[d] * 0.90 + 0.65 * next_f();
+                    }
+                }
+            }
+            let d_q = upload_f32(&q_idx);
+            let d_w = upload_f32(&w_idx);
+            let stride = kv_len.next_multiple_of(64);
+            let d_sc_fp32 = b.alloc_device(max_rows * stride * 4).unwrap();
+            let d_sc_u16 = b.alloc_device(max_rows * stride * 2).unwrap();
+            let d_tk_ref = b.alloc_device(max_rows * topk * 4).unwrap();
+            let d_tk_fp8 = b.alloc_device(max_rows * topk * 4).unwrap();
+
+            for &rows in &[1usize, 7, 17, 64, 128] {
+                let pos0 = kv_len - rows;
+                b.nemochonk_dsa_indexer_topk(
+                    d_sc_fp32, d_tk_ref.slice(0, rows * topk * 4),
+                    d_q.slice(0, rows * iq_dim * 4),
+                    d_w.slice(0, rows * n_heads * 4),
+                    d_ik_fp16, d_pt, pos0, rows, stride, topk, stream,
+                ).unwrap();
+                b.nemochonk_dsa_indexer_topk_fp8(
+                    d_sc_u16, d_tk_fp8.slice(0, rows * topk * 4),
+                    d_q.slice(0, rows * iq_dim * 4),
+                    d_w.slice(0, rows * n_heads * 4),
+                    d_ik_fp8, d_ik_sc, d_pt, pos0, rows, stride, topk, stream,
+                ).unwrap();
+
+                let h_ref = download_u32(d_tk_ref, rows * topk);
+                let h_fp8 = download_u32(d_tk_fp8, rows * topk);
+
+                let mut sum_jaccard = 0.0f64;
+                let mut min_jaccard = 1.0f64;
+                let mut ref_needle_hits = 0usize;
+                let mut needle_hits = 0usize;
+                for r in 0..rows {
+                    let row_pos = pos0 + r;
+                    let ref_set: std::collections::HashSet<u32> =
+                        h_ref[r * topk..(r + 1) * topk].iter().copied().collect();
+                    let fp8_set: std::collections::HashSet<u32> =
+                        h_fp8[r * topk..(r + 1) * topk].iter().copied().collect();
+                    assert_eq!(fp8_set.len(), topk, "kv={kv_len} rows={rows} r={r}: duplicate idx");
+                    for &idx in &fp8_set {
+                        assert!(
+                            (idx as usize) <= row_pos,
+                            "kv={kv_len} rows={rows} r={r}: causal violation idx={idx} > pos={row_pos}"
+                        );
+                    }
+                    let inter = ref_set.intersection(&fp8_set).count();
+                    let union = ref_set.union(&fp8_set).count();
+                    let jacc = inter as f64 / union as f64;
+                    sum_jaccard += jacc;
+                    min_jaccard = min_jaccard.min(jacc);
+                    for &np in &needles {
+                        if ref_set.contains(&(np as u32)) {
+                            ref_needle_hits += 1;
+                        }
+                        if fp8_set.contains(&(np as u32)) {
+                            needle_hits += 1;
+                        }
+                    }
+                }
+                let mean_jacc = sum_jaccard / rows as f64;
+                let total_needles = rows * num_needles;
+                eprintln!(
+                    "[wave11c-parity] kv={kv_len:<6} rows={rows:<3} | needles={needle_hits}/{total_needles} (ref={ref_needle_hits}/{total_needles}) | top2048 Jaccard mean={mean_jacc:.4} min={min_jaccard:.4}"
+                );
+                assert_eq!(ref_needle_hits, total_needles, "ref needle recall failed!");
+                assert_eq!(needle_hits, total_needles, "fp8 needle recall failed!");
+                assert!(mean_jacc >= 0.85, "kv={kv_len} rows={rows} mean Jaccard too low: {mean_jacc}");
+            }
+
+            // Boundary crossing check: pos0 = 2040, rows = 17 (first 8 rows <= topk, last 9 rows > topk)
+            if kv_len >= 4096 {
+                let pos0 = 2040usize;
+                let rows = 17usize;
+                b.nemochonk_dsa_indexer_topk(
+                    d_sc_fp32, d_tk_ref.slice(0, rows * topk * 4),
+                    d_q.slice(0, rows * iq_dim * 4),
+                    d_w.slice(0, rows * n_heads * 4),
+                    d_ik_fp16, d_pt, pos0, rows, stride, topk, stream,
+                ).unwrap();
+                b.nemochonk_dsa_indexer_topk_fp8(
+                    d_sc_u16, d_tk_fp8.slice(0, rows * topk * 4),
+                    d_q.slice(0, rows * iq_dim * 4),
+                    d_w.slice(0, rows * n_heads * 4),
+                    d_ik_fp8, d_ik_sc, d_pt, pos0, rows, stride, topk, stream,
+                ).unwrap();
+                let h_ref = download_u32(d_tk_ref, rows * topk);
+                let h_fp8 = download_u32(d_tk_fp8, rows * topk);
+                let mut sum_j = 0.0f64;
+                for r in 8..rows {
+                    let row_pos = pos0 + r;
+                    let ref_set: std::collections::HashSet<u32> =
+                        h_ref[r * topk..(r + 1) * topk].iter().copied().collect();
+                    let fp8_set: std::collections::HashSet<u32> =
+                        h_fp8[r * topk..(r + 1) * topk].iter().copied().collect();
+                    assert_eq!(fp8_set.len(), topk);
+                    assert!(fp8_set.iter().all(|&idx| idx as usize <= row_pos));
+                    let inter = ref_set.intersection(&fp8_set).count();
+                    let union = ref_set.union(&fp8_set).count();
+                    sum_j += inter as f64 / union as f64;
+                }
+                let mean_j = sum_j / 9.0;
+                eprintln!("[wave11c-parity] boundary pos0=2040 rows=17 | top2048 Jaccard mean={mean_j:.4}");
+                assert!(mean_j >= 0.85, "boundary Jaccard too low: {mean_j}");
+            }
+
+            for buf in [
+                d_pt, d_ln_w, d_ln_b, d_ik_raw, d_k_in, d_v_in,
+                d_kc, d_ks, d_vc, d_vs, d_ik_fp16, d_ik_fp8, d_ik_sc,
+                d_q, d_w, d_sc_fp32, d_sc_u16, d_tk_ref, d_tk_fp8,
+            ] {
+                b.free_device(buf).unwrap();
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // 2. Performance Microbench: 131K and 262K (rows = 64 & 128)
+        // -------------------------------------------------------------------
+        let raw_s = b.raw_stream(stream).unwrap();
+        let mut ev0: CuEvent = std::ptr::null_mut();
+        let mut ev1: CuEvent = std::ptr::null_mut();
+        check_cu(unsafe { (b.rt.cu_event_create)(&mut ev0, 0) }, "ev0").unwrap();
+        check_cu(unsafe { (b.rt.cu_event_create)(&mut ev1, 0) }, "ev1").unwrap();
+        let time_iters = |iters: usize, f: &dyn Fn()| -> f32 {
+            for _ in 0..3 {
+                f();
+            }
+            b.sync_stream(stream).unwrap();
+            check_cu(unsafe { (b.rt.cu_event_record)(ev0, raw_s) }, "rec0").unwrap();
+            for _ in 0..iters {
+                f();
+            }
+            b.flush_stream_id(stream.0).unwrap();
+            check_cu(unsafe { (b.rt.cu_event_record)(ev1, raw_s) }, "rec1").unwrap();
+            check_cu(unsafe { (b.rt.cu_event_synchronize)(ev1) }, "sync1").unwrap();
+            let mut ms = 0.0f32;
+            check_cu(unsafe { (b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1) }, "elapsed").unwrap();
+            ms / (iters as f32)
+        };
+
+        for &kv_len in &[131072usize, 262144usize] {
+            let num_pages = kv_len.div_ceil(64);
+            let total_tokens = num_pages * 64;
+            let page_table: Vec<u32> = (0..num_pages as u32).collect();
+            let d_pt = upload_u32(&page_table);
+            let rows = 128usize;
+            let pos0 = kv_len - rows;
+
+            let d_ik_fp16 = b.alloc_device(total_tokens * d_head * 2).unwrap();
+            let d_ik_fp8 = b.alloc_device(total_tokens * d_head).unwrap();
+            let d_ik_sc = b.alloc_device(total_tokens * 4).unwrap();
+            let d_q = b.alloc_device(rows * iq_dim * 4).unwrap();
+            let d_w = b.alloc_device(rows * n_heads * 4).unwrap();
+            let d_sc_fp32 = b.alloc_device(rows * kv_len * 4).unwrap();
+            let d_sc_u16 = b.alloc_device(rows * kv_len * 2).unwrap();
+            let d_tk = b.alloc_device(rows * topk * 4).unwrap();
+
+            // Fill with realistic non-zero patterns via small H2D/repeat? Init `ik_raw` & store in chunks.
+            let chunk = 4096usize;
+            let mut q_h = vec![0.0f32; rows * iq_dim];
+            for v in &mut q_h { *v = next_f(); }
+            let mut w_h = vec![0.0f32; rows * n_heads];
+            for v in &mut w_h { *v = 0.5 + 0.5 * next_f().abs(); }
+            let d_q_init = upload_f32(&q_h);
+            let d_w_init = upload_f32(&w_h);
+            let mut ik_h = vec![0.0f32; chunk * d_head];
+            for v in &mut ik_h { *v = next_f(); }
+            let d_ik_chunk = upload_f32(&ik_h);
+            let d_ln_w = upload_f32(&vec![1.0f32; d_head]);
+            let d_ln_b = upload_f32(&vec![0.0f32; d_head]);
+            let d_k0 = b.alloc_device(chunk * 256 * 4).unwrap();
+            let d_v0 = b.alloc_device(chunk * 256 * 4).unwrap();
+            let d_kc0 = b.alloc_device(chunk * 256).unwrap();
+            let d_ks0 = b.alloc_device(chunk * 4).unwrap();
+            b.zero_f32(d_k0, chunk * 256, stream).unwrap();
+            b.zero_f32(d_v0, chunk * 256, stream).unwrap();
+            // Dummy table mapping chunk rows cleanly isn't needed; just populate via kv_store with shifted pos0 & linear table.
+            let mut pt_chunk = 0usize;
+            while pt_chunk < kv_len {
+                let take = (kv_len - pt_chunk).min(chunk);
+                b.nemochonk_dsa_kv_store_fp8(
+                    d_kc0, d_ks0, d_kc0, d_ks0,
+                    d_ik_fp8.slice(pt_chunk * d_head, take * d_head),
+                    d_ik_sc.slice(pt_chunk * 4, take * 4),
+                    d_k0, d_v0, d_ik_chunk, d_ln_w, d_ln_b,
+                    d_pt, 0, take, ln_eps, stream,
+                ).unwrap();
+                b.nemochonk_dsa_kv_store(
+                    d_kc0, d_ks0, d_kc0, d_ks0,
+                    d_ik_fp16.slice(pt_chunk * d_head * 2, take * d_head * 2),
+                    d_k0, d_v0, d_ik_chunk, d_ln_w, d_ln_b,
+                    d_pt, 0, take, ln_eps, stream,
+                ).unwrap();
+                pt_chunk += take;
+            }
+            b.sync_stream(stream).unwrap();
+
+            // Helper to time score alone, topk alone, and total.
+            let bench_pair = |sub_rows: usize, use_fp8: bool| -> (f32, f32, f32) {
+                let num_subs = rows / sub_rows;
+                let iters = 10usize;
+                let sc_ms = time_iters(iters, &|| {
+                    for s_i in 0..num_subs {
+                        let r_off = s_i * sub_rows;
+                        let (mut pq, mut pw, mut ppt) = (
+                            b.dev_ptr(d_q_init.slice(r_off * iq_dim * 4, sub_rows * iq_dim * 4)).unwrap(),
+                            b.dev_ptr(d_w_init.slice(r_off * n_heads * 4, sub_rows * n_heads * 4)).unwrap(),
+                            b.dev_ptr(d_pt).unwrap(),
+                        );
+                        let (mut p0, mut r, mut ss, mut tk) = ((pos0 + r_off) as u32, sub_rows as u32, kv_len as u32, topk as u32);
+                        if use_fp8 {
+                            let (mut psc, mut pik, mut piks) = (
+                                b.dev_ptr(d_sc_u16).unwrap(),
+                                b.dev_ptr(d_ik_fp8).unwrap(),
+                                b.dev_ptr(d_ik_sc).unwrap(),
+                            );
+                            let mut sargs = [
+                                arg(&mut psc), arg(&mut pq), arg(&mut pw), arg(&mut pik), arg(&mut piks), arg(&mut ppt),
+                                arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk),
+                            ];
+                            b.launch(
+                                b.kernels.nemochonk_dsa_indexer_score_mma_fp8_bf16sc,
+                                ((pos0 + r_off + sub_rows).div_ceil(128) as u32, r.div_ceil(64), 1),
+                                256,
+                                &mut sargs,
+                                stream,
+                                "bench_score_fp8",
+                            ).unwrap();
+                        } else {
+                            let (mut psc, mut pik) = (b.dev_ptr(d_sc_fp32).unwrap(), b.dev_ptr(d_ik_fp16).unwrap());
+                            let mut sargs = [
+                                arg(&mut psc), arg(&mut pq), arg(&mut pw), arg(&mut pik), arg(&mut ppt),
+                                arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk),
+                            ];
+                            b.launch(
+                                b.kernels.nemochonk_dsa_indexer_score_mma_f32,
+                                ((pos0 + r_off + sub_rows).div_ceil(128) as u32, r.div_ceil(8), 1),
+                                256,
+                                &mut sargs,
+                                stream,
+                                "bench_score_fp16",
+                            ).unwrap();
+                        }
+                    }
+                });
+                let tk_ms = time_iters(iters, &|| {
+                    for s_i in 0..num_subs {
+                        let r_off = s_i * sub_rows;
+                        let mut ptk = b.dev_ptr(d_tk.slice(r_off * topk * 4, sub_rows * topk * 4)).unwrap();
+                        let (mut p0, mut r, mut ss, mut tk) = ((pos0 + r_off) as u32, sub_rows as u32, kv_len as u32, topk as u32);
+                        if use_fp8 {
+                            let mut psc = b.dev_ptr(d_sc_u16).unwrap();
+                            let mut targs = [arg(&mut ptk), arg(&mut psc), arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk)];
+                            b.launch(b.kernels.nemochonk_dsa_indexer_topk_1024_u16, (r, 1, 1), 1024, &mut targs, stream, "bench_topk_u16").unwrap();
+                        } else {
+                            let mut psc = b.dev_ptr(d_sc_fp32).unwrap();
+                            let mut targs = [arg(&mut ptk), arg(&mut psc), arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk)];
+                            b.launch(b.kernels.nemochonk_dsa_indexer_topk_1024_f32, (r, 1, 1), 1024, &mut targs, stream, "bench_topk_f32").unwrap();
+                        }
+                    }
+                });
+                let tot_ms = time_iters(iters, &|| {
+                    for s_i in 0..num_subs {
+                        let r_off = s_i * sub_rows;
+                        if use_fp8 {
+                            b.nemochonk_dsa_indexer_topk_fp8(
+                                d_sc_u16,
+                                d_tk.slice(r_off * topk * 4, sub_rows * topk * 4),
+                                d_q_init.slice(r_off * iq_dim * 4, sub_rows * iq_dim * 4),
+                                d_w_init.slice(r_off * n_heads * 4, sub_rows * n_heads * 4),
+                                d_ik_fp8, d_ik_sc, d_pt,
+                                pos0 + r_off, sub_rows, kv_len, topk, stream,
+                            ).unwrap();
+                        } else {
+                            b.nemochonk_dsa_indexer_topk(
+                                d_sc_fp32,
+                                d_tk.slice(r_off * topk * 4, sub_rows * topk * 4),
+                                d_q_init.slice(r_off * iq_dim * 4, sub_rows * iq_dim * 4),
+                                d_w_init.slice(r_off * n_heads * 4, sub_rows * n_heads * 4),
+                                d_ik_fp16, d_pt,
+                                pos0 + r_off, sub_rows, kv_len, topk, stream,
+                            ).unwrap();
+                        }
+                    }
+                });
+                (sc_ms, tk_ms, tot_ms)
+            };
+
+            let (s16, t16, tot16) = bench_pair(64, false);
+            let (s8_64, t8_64, tot8_64) = bench_pair(64, true);
+            let (s8_128, t8_128, tot8_128) = bench_pair(128, true);
+            eprintln!(
+                "[wave11c-bench] sm_count={} kv={kv_len:<6} rows=128 | FP16(sub=64): score={s16:.3} ms topk={t16:.3} ms total={tot16:.3} ms | FP8(sub=64): score={s8_64:.3} ms topk={t8_64:.3} ms total={tot8_64:.3} ms ({:.2}x) | FP8(sub=128): score={s8_128:.3} ms topk={t8_128:.3} ms total={tot8_128:.3} ms ({:.2}x)",
+                b.summary.sm_count,
+                tot16 / tot8_64,
+                tot16 / tot8_128,
+            );
+
+            for buf in [
+                d_pt, d_ik_fp16, d_ik_fp8, d_ik_sc, d_q, d_w, d_sc_fp32, d_sc_u16, d_tk,
+                d_q_init, d_w_init, d_ik_chunk, d_ln_w, d_ln_b, d_k0, d_v0, d_kc0, d_ks0,
+            ] {
+                b.free_device(buf).unwrap();
+            }
+        }
+        unsafe {
+            let _ = (b.rt.cu_event_destroy)(ev0);
+            let _ = (b.rt.cu_event_destroy)(ev1);
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave11d1_verify_batch_kernels_parity_and_bench() {
+        use super::{check_cu, CuEvent, DeviceBuf};
+        let Some(b) = CudaBackend::new(0).ok() else {
+            eprintln!("[wave11d1] skipping GPU test: no CUDA device");
+            return;
+        };
+        assert!(
+            b.supports_nemochonk_verify_batch_kernels(),
+            "expected all 5 Wave 11D-1 batched verify kernels to load"
+        );
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+
+        let upload_bytes = |dst: DeviceBuf, bytes: &[u8]| {
+            let p = b.alloc_pinned(bytes.len()).unwrap();
+            unsafe { b.pinned_as_mut_slice(p).unwrap()[..bytes.len()].copy_from_slice(bytes); }
+            b.memcpy_h2d_async(dst, 0, p, 0, bytes.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+        };
+        let upload_f32 = |data: &[f32]| -> DeviceBuf {
+            let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+            let d = b.alloc_device(bytes.len()).unwrap();
+            upload_bytes(d, bytes);
+            d
+        };
+        let upload_u32 = |data: &[u32]| -> DeviceBuf {
+            let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+            let d = b.alloc_device(bytes.len()).unwrap();
+            upload_bytes(d, bytes);
+            d
+        };
+        let download_f32 = |src: DeviceBuf, n: usize| -> Vec<f32> {
+            let mut out = vec![0f32; n];
+            let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * 4) };
+            b.sync_stream(stream).unwrap();
+            b.memcpy_d2h_sync(bytes, src.slice(0, n * 4), 0, stream).unwrap();
+            out
+        };
+        let download_u8 = |src: DeviceBuf, n: usize| -> Vec<u8> {
+            let mut out = vec![0u8; n];
+            b.sync_stream(stream).unwrap();
+            b.memcpy_d2h_sync(&mut out, src.slice(0, n), 0, stream).unwrap();
+            out
+        };
+
+        let mut rng: u64 = 0x11D1_C0DE_5EED_0001u64;
+        let mut shuf_rng: u64 = 0x11D1_540F_CAFE_0002u64;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        };
+        let max_abs_diff = |a: &[f32], c: &[f32]| -> f32 {
+            assert_eq!(a.len(), c.len());
+            a.iter().zip(c.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+
+        let mut ev0: CuEvent = std::ptr::null_mut();
+        let mut ev1: CuEvent = std::ptr::null_mut();
+        unsafe {
+            check_cu((b.rt.cu_event_create)(&mut ev0, 0), "ev0").unwrap();
+            check_cu((b.rt.cu_event_create)(&mut ev1, 0), "ev1").unwrap();
+        }
+        let time_us = |iters: usize, f: &dyn Fn()| -> f32 {
+            for _ in 0..5 { f(); }
+            b.sync_stream(stream).unwrap();
+            unsafe { check_cu((b.rt.cu_event_record)(ev0, stream.0 as _), "rec0").unwrap(); }
+            for _ in 0..iters { f(); }
+            unsafe { check_cu((b.rt.cu_event_record)(ev1, stream.0 as _), "rec1").unwrap(); }
+            b.sync_stream(stream).unwrap();
+            let mut ms = 0.0f32;
+            unsafe { check_cu((b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1), "elapsed").unwrap(); }
+            (ms * 1000.0) / (iters as f32)
+        };
+
+        let num_heads: usize = 24;
+        let num_householder: usize = 3;
+        let conv_dim: usize = num_heads * 128 + num_heads * num_householder * 128 + num_heads * num_householder * 64; // 16896
+        assert_eq!(conv_dim, 16896);
+        let out_dim: usize = num_heads * 64;
+        let b_dim: usize = num_heads * num_householder;
+        let state_elems: usize = num_heads * 64 * 128;
+        let n_q_heads: usize = 16;
+        let topk: usize = 2048;
+        let max_splits: usize = 16;
+        let ln_eps: f32 = 1e-5;
+        let decay_lb: f32 = -1.0e30;
+
+        for &b_len in &[4usize, 8usize] {
+            // Heterogeneous `w_rows` (sum <= 16) and heterogeneous `pos_start` / `num_splits` (dense + sparse!).
+            let w_rows_list: Vec<usize> = if b_len == 4 {
+                vec![4, 2, 3, 4]
+            } else {
+                vec![2, 2, 2, 2, 2, 2, 2, 2]
+            };
+            let pos_list: Vec<usize> = if b_len == 4 {
+                vec![64, 512, 2046, 4096] // dense, dense, crossing topk boundary, sparse!
+            } else {
+                vec![32, 256, 1024, 2047, 2050, 3072, 4096, 6144]
+            };
+            let ns_list: Vec<usize> = if b_len == 4 {
+                vec![1, 2, 4, 8]
+            } else {
+                vec![1, 1, 2, 4, 4, 8, 8, 12]
+            };
+            let mut row_starts = Vec::with_capacity(b_len);
+            let mut total_rows = 0usize;
+            for &wr in &w_rows_list {
+                row_starts.push(total_rows);
+                total_rows += wr;
+            }
+            assert!(total_rows <= 16);
+
+            // 1. Conv1d + SiLU verify batch parity + bench
+            let x_host: Vec<f32> = (0..total_rows * conv_dim).map(|_| next_f()).collect();
+            let w_host: Vec<f32> = (0..conv_dim * 4).map(|_| next_f() * 0.25).collect();
+            let d_x = upload_f32(&x_host);
+            let d_w = upload_f32(&w_host);
+
+            let mut ref_outs = Vec::new();
+            let mut ref_states = Vec::new();
+            let mut ref_hists = Vec::new();
+            let mut bat_outs = Vec::new();
+            let mut bat_states = Vec::new();
+            let mut bat_hists = Vec::new();
+            for bl in 0..b_len {
+                let st_host: Vec<f32> = (0..3 * conv_dim).map(|_| next_f()).collect();
+                let wr = w_rows_list[bl];
+                ref_outs.push(b.alloc_device(wr * conv_dim * 4).unwrap());
+                ref_states.push(upload_f32(&st_host));
+                ref_hists.push(b.alloc_device((3 + wr) * conv_dim * 4).unwrap());
+                bat_outs.push(b.alloc_device(wr * conv_dim * 4).unwrap());
+                bat_states.push(upload_f32(&st_host));
+                bat_hists.push(b.alloc_device((3 + wr) * conv_dim * 4).unwrap());
+            }
+            for bl in 0..b_len {
+                let rs = row_starts[bl];
+                let wr = w_rows_list[bl];
+                b.qwen4_gdn_conv1d_silu(
+                    ref_outs[bl], ref_states[bl],
+                    d_x.slice(rs * conv_dim * 4, wr * conv_dim * 4),
+                    d_w, Some(ref_hists[bl]), conv_dim, wr, stream,
+                ).unwrap();
+            }
+            let conv_lanes: Vec<_> = (0..b_len)
+                .map(|bl| (bat_outs[bl], bat_states[bl], Some(bat_hists[bl]), row_starts[bl], w_rows_list[bl]))
+                .collect();
+            b.nemochonk_gdn_conv1d_silu_verify_batch(&conv_lanes, d_x, d_w, conv_dim, stream).unwrap();
+            let mut conv_diff = 0.0f32;
+            for bl in 0..b_len {
+                let wr = w_rows_list[bl];
+                conv_diff = conv_diff.max(max_abs_diff(&download_f32(ref_outs[bl], wr * conv_dim), &download_f32(bat_outs[bl], wr * conv_dim)));
+                conv_diff = conv_diff.max(max_abs_diff(&download_f32(ref_states[bl], 3 * conv_dim), &download_f32(bat_states[bl], 3 * conv_dim)));
+                conv_diff = conv_diff.max(max_abs_diff(&download_f32(ref_hists[bl], (3 + wr) * conv_dim), &download_f32(bat_hists[bl], (3 + wr) * conv_dim)));
+            }
+            assert_eq!(conv_diff, 0.0, "conv1d_silu_verify_batch B={b_len} mismatch: {conv_diff}");
+            let conv_ref_us = time_us(60, &|| {
+                for bl in 0..b_len {
+                    let rs = row_starts[bl];
+                    let wr = w_rows_list[bl];
+                    b.qwen4_gdn_conv1d_silu(ref_outs[bl], ref_states[bl], d_x.slice(rs * conv_dim * 4, wr * conv_dim * 4), d_w, Some(ref_hists[bl]), conv_dim, wr, stream).unwrap();
+                }
+            });
+            let conv_bat_us = time_us(60, &|| {
+                b.nemochonk_gdn_conv1d_silu_verify_batch(&conv_lanes, d_x, d_w, conv_dim, stream).unwrap();
+            });
+
+            // 2. GDP recurrent verify batch parity + bench
+            let a_log_h: Vec<f32> = (0..num_heads).map(|_| next_f() * 0.5).collect();
+            let dt_bias_h: Vec<f32> = (0..num_heads).map(|_| next_f() * 0.5).collect();
+            let d_alog = upload_f32(&a_log_h);
+            let d_dtb = upload_f32(&dt_bias_h);
+            let d_gdp_ref_out = b.alloc_device(total_rows * out_dim * 4).unwrap();
+            let d_gdp_bat_out = b.alloc_device(total_rows * out_dim * 4).unwrap();
+            let mut gdp_st_in = Vec::new();
+            let mut gdp_ref_so = Vec::new();
+            let mut gdp_bat_so = Vec::new();
+            let mut gdp_a = Vec::new();
+            let mut gdp_b = Vec::new();
+            for bl in 0..b_len {
+                let wr = w_rows_list[bl];
+                let st_h: Vec<f32> = (0..state_elems).map(|_| next_f() * 0.25).collect();
+                let ar_h: Vec<f32> = (0..wr * num_heads).map(|_| next_f()).collect();
+                let br_h: Vec<f32> = (0..wr * b_dim).map(|_| next_f()).collect();
+                gdp_st_in.push(upload_f32(&st_h));
+                gdp_ref_so.push(b.alloc_device(state_elems * 4).unwrap());
+                gdp_bat_so.push(b.alloc_device(state_elems * 4).unwrap());
+                gdp_a.push(upload_f32(&ar_h));
+                gdp_b.push(upload_f32(&br_h));
+            }
+            for bl in 0..b_len {
+                let rs = row_starts[bl];
+                let wr = w_rows_list[bl];
+                b.nemochonk_gdp_recurrent(
+                    d_gdp_ref_out.slice(rs * out_dim * 4, wr * out_dim * 4),
+                    gdp_ref_so[bl], gdp_st_in[bl], ref_outs[bl], gdp_a[bl], gdp_b[bl],
+                    d_alog, d_dtb, num_heads, num_householder, decay_lb, wr, stream,
+                ).unwrap();
+            }
+            let gdp_lanes: Vec<_> = (0..b_len)
+                .map(|bl| (gdp_bat_so[bl], gdp_st_in[bl], bat_outs[bl], gdp_a[bl], gdp_b[bl], row_starts[bl], w_rows_list[bl]))
+                .collect();
+            b.nemochonk_gdp_recurrent_verify_batch(
+                d_gdp_bat_out, &gdp_lanes, d_alog, d_dtb, num_heads, num_householder, decay_lb, stream,
+            ).unwrap();
+            let mut gdp_diff = max_abs_diff(&download_f32(d_gdp_ref_out, total_rows * out_dim), &download_f32(d_gdp_bat_out, total_rows * out_dim));
+            for bl in 0..b_len {
+                gdp_diff = gdp_diff.max(max_abs_diff(&download_f32(gdp_ref_so[bl], state_elems), &download_f32(gdp_bat_so[bl], state_elems)));
+            }
+            assert_eq!(gdp_diff, 0.0, "gdp_recurrent_verify_batch B={b_len} mismatch: {gdp_diff}");
+            let gdp_ref_us = time_us(60, &|| {
+                for bl in 0..b_len {
+                    let rs = row_starts[bl];
+                    let wr = w_rows_list[bl];
+                    b.nemochonk_gdp_recurrent(
+                        d_gdp_ref_out.slice(rs * out_dim * 4, wr * out_dim * 4),
+                        gdp_ref_so[bl], gdp_st_in[bl], ref_outs[bl], gdp_a[bl], gdp_b[bl],
+                        d_alog, d_dtb, num_heads, num_householder, decay_lb, wr, stream,
+                    ).unwrap();
+                }
+            });
+            let gdp_bat_us = time_us(60, &|| {
+                b.nemochonk_gdp_recurrent_verify_batch(
+                    d_gdp_bat_out, &gdp_lanes, d_alog, d_dtb, num_heads, num_householder, decay_lb, stream,
+                ).unwrap();
+            });
+
+            // 3. DSA FP8 KV store verify batch parity + bench
+            let max_pos_end = pos_list.iter().zip(w_rows_list.iter()).map(|(p, w)| p + w).max().unwrap();
+            let pages_per_lane = max_pos_end.div_ceil(64);
+            let total_pages = b_len * pages_per_lane;
+            let pool_tokens = total_pages * 64;
+            let d_ref_kc = b.alloc_device(pool_tokens * 256).unwrap();
+            let d_ref_ks = b.alloc_device(pool_tokens * 4).unwrap();
+            let d_ref_vc = b.alloc_device(pool_tokens * 256).unwrap();
+            let d_ref_vs = b.alloc_device(pool_tokens * 4).unwrap();
+            let d_ref_ikc = b.alloc_device(pool_tokens * 128).unwrap();
+            let d_ref_iks = b.alloc_device(pool_tokens * 4).unwrap();
+            let d_bat_kc = b.alloc_device(pool_tokens * 256).unwrap();
+            let d_bat_ks = b.alloc_device(pool_tokens * 4).unwrap();
+            let d_bat_vc = b.alloc_device(pool_tokens * 256).unwrap();
+            let d_bat_vs = b.alloc_device(pool_tokens * 4).unwrap();
+            let d_bat_ikc = b.alloc_device(pool_tokens * 128).unwrap();
+            let d_bat_iks = b.alloc_device(pool_tokens * 4).unwrap();
+
+            // Pre-populate KV pool with deterministic data via fp8 kv_store so attention has realistic non-zero keys.
+            let ln_w_h: Vec<f32> = (0..128).map(|_| 0.8 + 0.4 * next_f()).collect();
+            let ln_b_h: Vec<f32> = (0..128).map(|_| next_f() * 0.2).collect();
+            let d_ln_w = upload_f32(&ln_w_h);
+            let d_ln_b = upload_f32(&ln_b_h);
+            let mut d_pts = Vec::with_capacity(b_len);
+            let mut all_pages: Vec<u32> = (0..total_pages as u32).collect();
+            for i in (1..all_pages.len()).rev() {
+                shuf_rng = shuf_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let j = ((shuf_rng >> 33) as usize) % (i + 1);
+                all_pages.swap(i, j);
+            }
+            for bl in 0..b_len {
+                let pt = &all_pages[bl * pages_per_lane..(bl + 1) * pages_per_lane];
+                d_pts.push(upload_u32(pt));
+            }
+            let init_k: Vec<f32> = (0..pool_tokens * 256).map(|_| next_f()).collect();
+            let init_v: Vec<f32> = (0..pool_tokens * 256).map(|_| next_f()).collect();
+            let init_ik: Vec<f32> = (0..pool_tokens * 128).map(|_| next_f()).collect();
+            let d_init_k = upload_f32(&init_k);
+            let d_init_v = upload_f32(&init_v);
+            let d_init_ik = upload_f32(&init_ik);
+            let id_pt: Vec<u32> = (0..total_pages as u32).collect();
+            let d_id_pt = upload_u32(&id_pt);
+            b.nemochonk_dsa_kv_store_fp8(d_ref_kc, d_ref_ks, d_ref_vc, d_ref_vs, d_ref_ikc, d_ref_iks, d_init_k, d_init_v, d_init_ik, d_ln_w, d_ln_b, d_id_pt, 0, pool_tokens, ln_eps, stream).unwrap();
+            b.nemochonk_dsa_kv_store_fp8(d_bat_kc, d_bat_ks, d_bat_vc, d_bat_vs, d_bat_ikc, d_bat_iks, d_init_k, d_init_v, d_init_ik, d_ln_w, d_ln_b, d_id_pt, 0, pool_tokens, ln_eps, stream).unwrap();
+
+            let kin_h: Vec<f32> = (0..total_rows * 256).map(|_| next_f()).collect();
+            let vin_h: Vec<f32> = (0..total_rows * 256).map(|_| next_f()).collect();
+            let ikr_h: Vec<f32> = (0..total_rows * 128).map(|_| next_f()).collect();
+            let d_kin = upload_f32(&kin_h);
+            let d_vin = upload_f32(&vin_h);
+            let d_ikr = upload_f32(&ikr_h);
+            for bl in 0..b_len {
+                let rs = row_starts[bl];
+                let wr = w_rows_list[bl];
+                b.nemochonk_dsa_kv_store_fp8(
+                    d_ref_kc, d_ref_ks, d_ref_vc, d_ref_vs, d_ref_ikc, d_ref_iks,
+                    d_kin.slice(rs * 256 * 4, wr * 256 * 4),
+                    d_vin.slice(rs * 256 * 4, wr * 256 * 4),
+                    d_ikr.slice(rs * 128 * 4, wr * 128 * 4),
+                    d_ln_w, d_ln_b, d_pts[bl], pos_list[bl], wr, ln_eps, stream,
+                ).unwrap();
+            }
+            let kv_lanes: Vec<_> = (0..b_len)
+                .map(|bl| (d_pts[bl], pos_list[bl], row_starts[bl], w_rows_list[bl]))
+                .collect();
+            b.nemochonk_dsa_kv_store_fp8_verify_batch(
+                d_bat_kc, d_bat_ks, d_bat_vc, d_bat_vs, d_bat_ikc, d_bat_iks,
+                d_kin, d_vin, d_ikr, d_ln_w, d_ln_b, &kv_lanes, ln_eps, stream,
+            ).unwrap();
+            assert_eq!(download_u8(d_ref_kc, pool_tokens * 256), download_u8(d_bat_kc, pool_tokens * 256), "kv_store k_cache mismatch B={b_len}");
+            assert_eq!(download_u8(d_ref_vc, pool_tokens * 256), download_u8(d_bat_vc, pool_tokens * 256), "kv_store v_cache mismatch B={b_len}");
+            assert_eq!(download_u8(d_ref_ikc, pool_tokens * 128), download_u8(d_bat_ikc, pool_tokens * 128), "kv_store ik_cache mismatch B={b_len}");
+            assert_eq!(max_abs_diff(&download_f32(d_ref_ks, pool_tokens), &download_f32(d_bat_ks, pool_tokens)), 0.0);
+            assert_eq!(max_abs_diff(&download_f32(d_ref_vs, pool_tokens), &download_f32(d_bat_vs, pool_tokens)), 0.0);
+            assert_eq!(max_abs_diff(&download_f32(d_ref_iks, pool_tokens), &download_f32(d_bat_iks, pool_tokens)), 0.0);
+            let kv_ref_us = time_us(60, &|| {
+                for bl in 0..b_len {
+                    let rs = row_starts[bl];
+                    let wr = w_rows_list[bl];
+                    b.nemochonk_dsa_kv_store_fp8(
+                        d_ref_kc, d_ref_ks, d_ref_vc, d_ref_vs, d_ref_ikc, d_ref_iks,
+                        d_kin.slice(rs * 256 * 4, wr * 256 * 4),
+                        d_vin.slice(rs * 256 * 4, wr * 256 * 4),
+                        d_ikr.slice(rs * 128 * 4, wr * 128 * 4),
+                        d_ln_w, d_ln_b, d_pts[bl], pos_list[bl], wr, ln_eps, stream,
+                    ).unwrap();
+                }
+            });
+            let kv_bat_us = time_us(60, &|| {
+                b.nemochonk_dsa_kv_store_fp8_verify_batch(
+                    d_bat_kc, d_bat_ks, d_bat_vc, d_bat_vs, d_bat_ikc, d_bat_iks,
+                    d_kin, d_vin, d_ikr, d_ln_w, d_ln_b, &kv_lanes, ln_eps, stream,
+                ).unwrap();
+            });
+
+            // 4. DSA MQA attn (+ reduce) verify batch parity + bench
+            let q_h: Vec<f32> = (0..total_rows * n_q_heads * 256).map(|_| next_f()).collect();
+            let d_q = upload_f32(&q_h);
+            let d_att_ref = b.alloc_device(total_rows * n_q_heads * 256 * 4).unwrap();
+            let d_att_bat = b.alloc_device(total_rows * n_q_heads * 256 * 4).unwrap();
+            let d_po = b.alloc_device(16 * n_q_heads * max_splits * 256 * 4).unwrap();
+            let d_pm = b.alloc_device(16 * n_q_heads * max_splits * 4).unwrap();
+            let d_pl = b.alloc_device(16 * n_q_heads * max_splits * 4).unwrap();
+            let mut topk_h = vec![0u32; total_rows * topk];
+            for bl in 0..b_len {
+                for r in 0..w_rows_list[bl] {
+                    let row_g = row_starts[bl] + r;
+                    let lim = pos_list[bl] + r + 1;
+                    for j in 0..topk {
+                        shuf_rng = shuf_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        topk_h[row_g * topk + j] = ((shuf_rng >> 33) as usize % lim) as u32;
+                    }
+                }
+            }
+            let d_tk = upload_u32(&topk_h);
+            let q_stride = n_q_heads * 256 * 4;
+            for bl in 0..b_len {
+                let rs = row_starts[bl];
+                let wr = w_rows_list[bl];
+                let pb = pos_list[bl];
+                let tk_opt = if pb + wr > topk { Some(d_tk.slice(rs * topk * 4, wr * topk * 4)) } else { None };
+                b.nemochonk_dsa_mqa_attn(
+                    d_att_ref.slice(rs * q_stride, wr * q_stride),
+                    d_po, d_pm, d_pl,
+                    d_q.slice(rs * q_stride, wr * q_stride),
+                    d_bat_kc, d_bat_ks, d_bat_vc, d_bat_vs,
+                    d_pts[bl], tk_opt, n_q_heads, pb, wr, topk, ns_list[bl], stream,
+                ).unwrap();
+            }
+            let attn_lanes: Vec<_> = (0..b_len)
+                .map(|bl| {
+                    let rs = row_starts[bl];
+                    let wr = w_rows_list[bl];
+                    let pb = pos_list[bl];
+                    let tk_opt = if pb + wr > topk { Some(d_tk.slice(rs * topk * 4, wr * topk * 4)) } else { None };
+                    (d_pts[bl], tk_opt, pb, rs, wr, ns_list[bl])
+                })
+                .collect();
+            b.nemochonk_dsa_mqa_attn_verify_batch(
+                d_att_bat, d_po, d_pm, d_pl, d_q,
+                d_bat_kc, d_bat_ks, d_bat_vc, d_bat_vs,
+                &attn_lanes, n_q_heads, topk, stream,
+            ).unwrap();
+            let att_diff = max_abs_diff(&download_f32(d_att_ref, total_rows * n_q_heads * 256), &download_f32(d_att_bat, total_rows * n_q_heads * 256));
+            assert_eq!(att_diff, 0.0, "dsa_mqa_attn_verify_batch B={b_len} mismatch: {att_diff}");
+            let att_ref_us = time_us(60, &|| {
+                for bl in 0..b_len {
+                    let rs = row_starts[bl];
+                    let wr = w_rows_list[bl];
+                    let pb = pos_list[bl];
+                    let tk_opt = if pb + wr > topk { Some(d_tk.slice(rs * topk * 4, wr * topk * 4)) } else { None };
+                    b.nemochonk_dsa_mqa_attn(
+                        d_att_ref.slice(rs * q_stride, wr * q_stride),
+                        d_po, d_pm, d_pl,
+                        d_q.slice(rs * q_stride, wr * q_stride),
+                        d_bat_kc, d_bat_ks, d_bat_vc, d_bat_vs,
+                        d_pts[bl], tk_opt, n_q_heads, pb, wr, topk, ns_list[bl], stream,
+                    ).unwrap();
+                }
+            });
+            let att_bat_us = time_us(60, &|| {
+                b.nemochonk_dsa_mqa_attn_verify_batch(
+                    d_att_bat, d_po, d_pm, d_pl, d_q,
+                    d_bat_kc, d_bat_ks, d_bat_vc, d_bat_vs,
+                    &attn_lanes, n_q_heads, topk, stream,
+                ).unwrap();
+            });
+
+            eprintln!(
+                "[wave11d1-bench] B={b_len} conv: {conv_ref_us:.1}->{conv_bat_us:.1}us ({:.2}x) | gdp: {gdp_ref_us:.1}->{gdp_bat_us:.1}us ({:.2}x) | kv_fp8: {kv_ref_us:.1}->{kv_bat_us:.1}us ({:.2}x) | mqa+red: {att_ref_us:.1}->{att_bat_us:.1}us ({:.2}x) | sum: {:.1}->{:.1}us ({:.2}x)",
+                conv_ref_us / conv_bat_us,
+                gdp_ref_us / gdp_bat_us,
+                kv_ref_us / kv_bat_us,
+                att_ref_us / att_bat_us,
+                conv_ref_us + gdp_ref_us + kv_ref_us + att_ref_us,
+                conv_bat_us + gdp_bat_us + kv_bat_us + att_bat_us,
+                (conv_ref_us + gdp_ref_us + kv_ref_us + att_ref_us) / (conv_bat_us + gdp_bat_us + kv_bat_us + att_bat_us),
+            );
+
+            for buf in ref_outs.into_iter().chain(ref_states).chain(ref_hists).chain(bat_outs).chain(bat_states).chain(bat_hists)
+                .chain(gdp_st_in).chain(gdp_ref_so).chain(gdp_bat_so).chain(gdp_a).chain(gdp_b).chain(d_pts)
+                .chain([
+                    d_x, d_w, d_alog, d_dtb, d_gdp_ref_out, d_gdp_bat_out,
+                    d_ref_kc, d_ref_ks, d_ref_vc, d_ref_vs, d_ref_ikc, d_ref_iks,
+                    d_bat_kc, d_bat_ks, d_bat_vc, d_bat_vs, d_bat_ikc, d_bat_iks,
+                    d_ln_w, d_ln_b, d_init_k, d_init_v, d_init_ik, d_id_pt,
+                    d_kin, d_vin, d_ikr, d_q, d_att_ref, d_att_bat, d_po, d_pm, d_pl, d_tk,
+                ]) {
+                b.free_device(buf).unwrap();
+            }
+        }
+        unsafe {
+            let _ = (b.rt.cu_event_destroy)(ev0);
+            let _ = (b.rt.cu_event_destroy)(ev1);
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave12_bf16_kv_and_attn_parity() {
+        use super::{check_cu, CuEvent, DeviceBuf};
+        let b = match CudaBackend::new(0) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping wave12_bf16_kv_and_attn_parity: {e}");
+                return;
+            }
+        };
+        assert!(b.supports_nemochonk_kv_bf16(), "Wave 12.1 BF16 KV kernels missing");
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+
+        let mut rng = 0x1212_3434_5656_7878u64;
+        let mut next_f = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32) * (1.0 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        let bf16_round = |x: f32| -> f32 {
+            let bits = x.to_bits();
+            let round = 0x7FFFu32 + ((bits >> 16) & 1);
+            f32::from_bits(bits.wrapping_add(round) & 0xFFFF_0000u32)
+        };
+        let upload_bytes = |data: &[u8]| -> DeviceBuf {
+            let buf = b.alloc_device(data.len()).unwrap();
+            let p = b.alloc_pinned(data.len().max(4096)).unwrap();
+            unsafe { b.pinned_as_mut_slice(p).unwrap()[..data.len()].copy_from_slice(data); }
+            b.memcpy_h2d_async(buf, 0, p, 0, data.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+            buf
+        };
+        let upload_f32 = |data: &[f32]| -> DeviceBuf {
+            let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+            upload_bytes(bytes)
+        };
+        let upload_u32 = |data: &[u32]| -> DeviceBuf {
+            let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+            upload_bytes(bytes)
+        };
+        let download_bytes = |buf: DeviceBuf, nbytes: usize| -> Vec<u8> {
+            let p = b.alloc_pinned(nbytes.max(4096)).unwrap();
+            b.memcpy_d2h_async(p, 0, buf, 0, nbytes, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let out = unsafe { b.pinned_as_mut_slice(p).unwrap()[..nbytes].to_vec() };
+            b.free_pinned(p).unwrap();
+            out
+        };
+        let download_u16 = |buf: DeviceBuf, n: usize| -> Vec<u16> {
+            let bytes = download_bytes(buf, n * 2);
+            let mut v = vec![0u16; n];
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), v.as_mut_ptr() as *mut u8, n * 2); }
+            v
+        };
+        let download_f32 = |buf: DeviceBuf, n: usize| -> Vec<f32> {
+            let bytes = download_bytes(buf, n * 4);
+            let mut v = vec![0f32; n];
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), v.as_mut_ptr() as *mut u8, n * 4); }
+            v
+        };
+        let max_abs_diff = |a: &[f32], c: &[f32]| -> f32 {
+            assert_eq!(a.len(), c.len());
+            a.iter().zip(c.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+
+        let raw_s = b.raw_stream(stream).unwrap();
+        let mut ev0: CuEvent = std::ptr::null_mut();
+        let mut ev1: CuEvent = std::ptr::null_mut();
+        unsafe {
+            check_cu((b.rt.cu_event_create)(&mut ev0, 0), "ev0").unwrap();
+            check_cu((b.rt.cu_event_create)(&mut ev1, 0), "ev1").unwrap();
+        }
+        let time_us = |iters: usize, f: &dyn Fn()| -> f32 {
+            for _ in 0..10 { f(); }
+            b.sync_stream(stream).unwrap();
+            unsafe { check_cu((b.rt.cu_event_record)(ev0, raw_s), "rec0").unwrap(); }
+            for _ in 0..iters { f(); }
+            b.flush_stream_id(stream.0).unwrap();
+            unsafe { check_cu((b.rt.cu_event_record)(ev1, raw_s), "rec1").unwrap(); }
+            unsafe { check_cu((b.rt.cu_event_synchronize)(ev1), "sync1").unwrap(); }
+            let mut ms = 0.0f32;
+            unsafe { check_cu((b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1), "elapsed").unwrap(); }
+            (ms * 1000.0) / iters as f32
+        };
+
+        let n_q_heads = 32usize;
+        let topk = 64usize;
+        let max_splits = 16usize;
+        let ln_eps = 1e-5f32;
+
+        for &b_len in &[4usize, 8usize] {
+            let pages_per_lane = 8usize;
+            let num_pages = b_len * pages_per_lane;
+            let pool_tokens = num_pages * 64;
+            let mut page_order: Vec<u32> = (0..num_pages as u32).collect();
+            let mut shuf_rng = 0xCAFE_BABEu64 ^ (b_len as u64);
+            for i in (1..page_order.len()).rev() {
+                shuf_rng = shuf_rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let j = (shuf_rng as usize) % (i + 1);
+                page_order.swap(i, j);
+            }
+            let d_pts: Vec<DeviceBuf> = (0..b_len)
+                .map(|bl| upload_u32(&page_order[bl * pages_per_lane..(bl + 1) * pages_per_lane]))
+                .collect();
+            let id_pt: Vec<u32> = (0..num_pages as u32).collect();
+            let d_id_pt = upload_u32(&id_pt);
+
+            let w_rows_list: Vec<usize> = (0..b_len).map(|bl| [1, 3, 4, 2, 4, 1, 2, 4][bl]).collect();
+            let pos_list: Vec<usize> = (0..b_len).map(|bl| [20, 62, 130, 300, 45, 255, 190, 400][bl]).collect();
+            let ns_list: Vec<usize> = (0..b_len).map(|bl| [1, 2, 4, 8, 1, 4, 2, 8][bl]).collect();
+            let mut row_starts = Vec::with_capacity(b_len);
+            let mut total_rows = 0usize;
+            for &wr in &w_rows_list {
+                row_starts.push(total_rows);
+                total_rows += wr;
+            }
+
+            let d_ref_kc = b.alloc_device(pool_tokens * 256 * 2).unwrap();
+            let d_ref_vc = b.alloc_device(pool_tokens * 256 * 2).unwrap();
+            let d_ref_ikc = b.alloc_device(pool_tokens * 128 * 2).unwrap();
+            let d_bat_kc = b.alloc_device(pool_tokens * 256 * 2).unwrap();
+            let d_bat_vc = b.alloc_device(pool_tokens * 256 * 2).unwrap();
+            let d_bat_ikc = b.alloc_device(pool_tokens * 128 * 2).unwrap();
+
+            let init_k_h: Vec<f32> = (0..pool_tokens * 256).map(|_| next_f() * 1.5).collect();
+            let init_v_h: Vec<f32> = (0..pool_tokens * 256).map(|_| next_f() * 1.5).collect();
+            let init_ik_h: Vec<f32> = (0..pool_tokens * 128).map(|_| next_f()).collect();
+            let ln_w_h: Vec<f32> = (0..128).map(|_| 0.8 + 0.4 * next_f()).collect();
+            let ln_b_h: Vec<f32> = (0..128).map(|_| 0.1 * next_f()).collect();
+            let d_init_k = upload_f32(&init_k_h);
+            let d_init_v = upload_f32(&init_v_h);
+            let d_init_ik = upload_f32(&init_ik_h);
+            let d_ln_w = upload_f32(&ln_w_h);
+            let d_ln_b = upload_f32(&ln_b_h);
+
+            b.nemochonk_dsa_kv_store_bf16(d_ref_kc, d_ref_vc, d_ref_ikc, d_init_k, d_init_v, d_init_ik, d_ln_w, d_ln_b, d_id_pt, 0, pool_tokens, ln_eps, stream).unwrap();
+            b.nemochonk_dsa_kv_store_bf16(d_bat_kc, d_bat_vc, d_bat_ikc, d_init_k, d_init_v, d_init_ik, d_ln_w, d_ln_b, d_id_pt, 0, pool_tokens, ln_eps, stream).unwrap();
+
+            let kin_h: Vec<f32> = (0..total_rows * 256).map(|_| next_f() * 2.0).collect();
+            let vin_h: Vec<f32> = (0..total_rows * 256).map(|_| next_f() * 2.0).collect();
+            let ikr_h: Vec<f32> = (0..total_rows * 128).map(|_| next_f()).collect();
+            let d_kin = upload_f32(&kin_h);
+            let d_vin = upload_f32(&vin_h);
+            let d_ikr = upload_f32(&ikr_h);
+
+            for bl in 0..b_len {
+                let rs = row_starts[bl];
+                let wr = w_rows_list[bl];
+                b.nemochonk_dsa_kv_store_bf16(
+                    d_ref_kc, d_ref_vc, d_ref_ikc,
+                    d_kin.slice(rs * 256 * 4, wr * 256 * 4),
+                    d_vin.slice(rs * 256 * 4, wr * 256 * 4),
+                    d_ikr.slice(rs * 128 * 4, wr * 128 * 4),
+                    d_ln_w, d_ln_b, d_pts[bl], pos_list[bl], wr, ln_eps, stream,
+                ).unwrap();
+            }
+            let kv_lanes: Vec<_> = (0..b_len).map(|bl| (d_pts[bl], pos_list[bl], row_starts[bl], w_rows_list[bl])).collect();
+            b.nemochonk_dsa_kv_store_bf16_verify_batch(
+                d_bat_kc, d_bat_vc, d_bat_ikc,
+                d_kin, d_vin, d_ikr, d_ln_w, d_ln_b, &kv_lanes, ln_eps, stream,
+            ).unwrap();
+
+            // Exact bit-for-bit parity: batched vs single-lane KV & IK cache!
+            let ref_k_u16 = download_u16(d_ref_kc, pool_tokens * 256);
+            let bat_k_u16 = download_u16(d_bat_kc, pool_tokens * 256);
+            let ref_v_u16 = download_u16(d_ref_vc, pool_tokens * 256);
+            let bat_v_u16 = download_u16(d_bat_vc, pool_tokens * 256);
+            let ref_ik_u16 = download_u16(d_ref_ikc, pool_tokens * 128);
+            let bat_ik_u16 = download_u16(d_bat_ikc, pool_tokens * 128);
+            assert_eq!(ref_k_u16, bat_k_u16, "BF16 K cache verify_batch B={b_len} mismatch");
+            assert_eq!(ref_v_u16, bat_v_u16, "BF16 V cache verify_batch B={b_len} mismatch");
+            assert_eq!(ref_ik_u16, bat_ik_u16, "FP16 IK cache verify_batch B={b_len} mismatch");
+
+            // Also verify CPU FP32 -> BF16 rounding match on stored K/V slots.
+            let mut kv_cpu_diff = 0.0f32;
+            for bl in 0..b_len {
+                for r in 0..w_rows_list[bl] {
+                    let pos = pos_list[bl] + r;
+                    let phys = page_order[bl * pages_per_lane + pos / 64] as usize * 64 + (pos % 64);
+                    let rg = row_starts[bl] + r;
+                    for d in 0..256 {
+                        let exp_k = bf16_round(kin_h[rg * 256 + d]);
+                        let got_k = f32::from_bits((bat_k_u16[phys * 256 + d] as u32) << 16);
+                        kv_cpu_diff = kv_cpu_diff.max((exp_k - got_k).abs());
+                        let exp_v = bf16_round(vin_h[rg * 256 + d]);
+                        let got_v = f32::from_bits((bat_v_u16[phys * 256 + d] as u32) << 16);
+                        kv_cpu_diff = kv_cpu_diff.max((exp_v - got_v).abs());
+                    }
+                }
+            }
+            assert_eq!(kv_cpu_diff, 0.0, "BF16 KV store vs CPU bf16_round mismatch: {kv_cpu_diff}");
+
+            // Attention parity: single-lane vs batched (exact 0.0) AND vs CPU FP32 reference (< 2e-3).
+            let q_h: Vec<f32> = (0..total_rows * n_q_heads * 256).map(|_| next_f()).collect();
+            let d_q = upload_f32(&q_h);
+            let d_att_ref = b.alloc_device(total_rows * n_q_heads * 256 * 4).unwrap();
+            let d_att_bat = b.alloc_device(total_rows * n_q_heads * 256 * 4).unwrap();
+            let d_po = b.alloc_device(16 * n_q_heads * max_splits * 256 * 4).unwrap();
+            let d_pm = b.alloc_device(16 * n_q_heads * max_splits * 4).unwrap();
+            let d_pl = b.alloc_device(16 * n_q_heads * max_splits * 4).unwrap();
+            let mut topk_h = vec![0u32; total_rows * topk];
+            for bl in 0..b_len {
+                for r in 0..w_rows_list[bl] {
+                    let row_g = row_starts[bl] + r;
+                    let lim = pos_list[bl] + r + 1;
+                    for j in 0..topk {
+                        shuf_rng = shuf_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        topk_h[row_g * topk + j] = ((shuf_rng >> 33) as usize % lim) as u32;
+                    }
+                }
+            }
+            let d_tk = upload_u32(&topk_h);
+            let q_stride = n_q_heads * 256 * 4;
+            for bl in 0..b_len {
+                let rs = row_starts[bl];
+                let wr = w_rows_list[bl];
+                let pb = pos_list[bl];
+                let tk_opt = if pb + wr > topk { Some(d_tk.slice(rs * topk * 4, wr * topk * 4)) } else { None };
+                b.nemochonk_dsa_mqa_attn_bf16(
+                    d_att_ref.slice(rs * q_stride, wr * q_stride),
+                    d_po, d_pm, d_pl,
+                    d_q.slice(rs * q_stride, wr * q_stride),
+                    d_bat_kc, d_bat_vc,
+                    d_pts[bl], tk_opt, n_q_heads, pb, wr, topk, ns_list[bl], stream,
+                ).unwrap();
+            }
+            let attn_lanes: Vec<_> = (0..b_len)
+                .map(|bl| {
+                    let rs = row_starts[bl];
+                    let wr = w_rows_list[bl];
+                    let pb = pos_list[bl];
+                    let tk_opt = if pb + wr > topk { Some(d_tk.slice(rs * topk * 4, wr * topk * 4)) } else { None };
+                    (d_pts[bl], tk_opt, pb, rs, wr, ns_list[bl])
+                })
+                .collect();
+            b.nemochonk_dsa_mqa_attn_bf16_verify_batch(
+                d_att_bat, d_po, d_pm, d_pl, d_q,
+                d_bat_kc, d_bat_vc,
+                &attn_lanes, n_q_heads, topk, stream,
+            ).unwrap();
+            let got_ref = download_f32(d_att_ref, total_rows * n_q_heads * 256);
+            let got_bat = download_f32(d_att_bat, total_rows * n_q_heads * 256);
+            let bat_diff = max_abs_diff(&got_ref, &got_bat);
+            assert_eq!(bat_diff, 0.0, "BF16 mqa_attn verify_batch B={b_len} mismatch vs single-lane: {bat_diff}");
+
+            // CPU FP32 reference check (using stored BF16 K/V decoded exactly to f32).
+            let mut cpu_max_diff = 0.0f32;
+            for bl in 0..b_len {
+                for r in 0..w_rows_list[bl] {
+                    let rg = row_starts[bl] + r;
+                    let pos = pos_list[bl] + r;
+                    let is_sparse = (pos_list[bl] + w_rows_list[bl] > topk) && (pos + 1 > topk);
+                    let n_keys = if is_sparse { topk } else { pos + 1 };
+                    let phys_keys: Vec<usize> = (0..n_keys)
+                        .map(|ki| {
+                            let kv_pos = if is_sparse { topk_h[rg * topk + ki] as usize } else { ki };
+                            page_order[bl * pages_per_lane + kv_pos / 64] as usize * 64 + (kv_pos % 64)
+                        })
+                        .collect();
+                    for h in 0..n_q_heads {
+                        let q_row = &q_h[(rg * n_q_heads + h) * 256..(rg * n_q_heads + h + 1) * 256];
+                        let mut scores = Vec::with_capacity(n_keys);
+                        let mut mx = f32::NEG_INFINITY;
+                        for &phys in &phys_keys {
+                            let mut dot = 0.0f32;
+                            for d in 0..256 {
+                                let kf = f32::from_bits((bat_k_u16[phys * 256 + d] as u32) << 16);
+                                dot += q_row[d] * kf;
+                            }
+                            let s = dot * 0.0625;
+                            scores.push(s);
+                            if s > mx { mx = s; }
+                        }
+                        let mut denom = 0.0f32;
+                        let weights: Vec<f32> = scores.iter().map(|&s| { let e = (s - mx).exp(); denom += e; e }).collect();
+                        let inv = 1.0 / denom;
+                        for d in 0..256 {
+                            let mut acc = 0.0f32;
+                            for (ki, &phys) in phys_keys.iter().enumerate() {
+                                let vf = f32::from_bits((bat_v_u16[phys * 256 + d] as u32) << 16);
+                                acc += weights[ki] * vf;
+                            }
+                            let exp = acc * inv;
+                            let got = got_bat[(rg * n_q_heads + h) * 256 + d];
+                            cpu_max_diff = cpu_max_diff.max((exp - got).abs());
+                        }
+                    }
+                }
+            }
+            assert!(cpu_max_diff < 2e-3, "BF16 mqa_attn B={b_len} vs CPU FP32 max_diff={cpu_max_diff} >= 2e-3");
+
+            let kv_ref_us = time_us(60, &|| {
+                for bl in 0..b_len {
+                    let rs = row_starts[bl];
+                    let wr = w_rows_list[bl];
+                    b.nemochonk_dsa_kv_store_bf16(
+                        d_ref_kc, d_ref_vc, d_ref_ikc,
+                        d_kin.slice(rs * 256 * 4, wr * 256 * 4),
+                        d_vin.slice(rs * 256 * 4, wr * 256 * 4),
+                        d_ikr.slice(rs * 128 * 4, wr * 128 * 4),
+                        d_ln_w, d_ln_b, d_pts[bl], pos_list[bl], wr, ln_eps, stream,
+                    ).unwrap();
+                }
+            });
+            let kv_bat_us = time_us(60, &|| {
+                b.nemochonk_dsa_kv_store_bf16_verify_batch(
+                    d_bat_kc, d_bat_vc, d_bat_ikc,
+                    d_kin, d_vin, d_ikr, d_ln_w, d_ln_b, &kv_lanes, ln_eps, stream,
+                ).unwrap();
+            });
+            let att_ref_us = time_us(60, &|| {
+                for bl in 0..b_len {
+                    let rs = row_starts[bl];
+                    let wr = w_rows_list[bl];
+                    let pb = pos_list[bl];
+                    let tk_opt = if pb + wr > topk { Some(d_tk.slice(rs * topk * 4, wr * topk * 4)) } else { None };
+                    b.nemochonk_dsa_mqa_attn_bf16(
+                        d_att_ref.slice(rs * q_stride, wr * q_stride),
+                        d_po, d_pm, d_pl,
+                        d_q.slice(rs * q_stride, wr * q_stride),
+                        d_bat_kc, d_bat_vc,
+                        d_pts[bl], tk_opt, n_q_heads, pb, wr, topk, ns_list[bl], stream,
+                    ).unwrap();
+                }
+            });
+            let att_bat_us = time_us(60, &|| {
+                b.nemochonk_dsa_mqa_attn_bf16_verify_batch(
+                    d_att_bat, d_po, d_pm, d_pl, d_q,
+                    d_bat_kc, d_bat_vc,
+                    &attn_lanes, n_q_heads, topk, stream,
+                ).unwrap();
+            });
+            eprintln!(
+                "[wave12.1-bf16-kv] B={b_len} cpu_max_diff={cpu_max_diff:.3e} bat_vs_single={bat_diff:.3e} | kv: {kv_ref_us:.1}->{kv_bat_us:.1}us ({:.2}x) | mqa+red: {att_ref_us:.1}->{att_bat_us:.1}us ({:.2}x)",
+                kv_ref_us / kv_bat_us,
+                att_ref_us / att_bat_us,
+            );
+
+            for buf in d_pts.into_iter().chain([
+                d_id_pt, d_ref_kc, d_ref_vc, d_ref_ikc, d_bat_kc, d_bat_vc, d_bat_ikc,
+                d_init_k, d_init_v, d_init_ik, d_ln_w, d_ln_b, d_kin, d_vin, d_ikr,
+                d_q, d_att_ref, d_att_bat, d_po, d_pm, d_pl, d_tk,
+            ]) {
+                b.free_device(buf).unwrap();
+            }
+        }
+        unsafe {
+            let _ = (b.rt.cu_event_destroy)(ev0);
+            let _ = (b.rt.cu_event_destroy)(ev1);
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave12_lmhead_q4_cert_bf16_parity() {
+        use super::{check_cu, CuEvent, DeviceBuf};
+        let b = match CudaBackend::new(0) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping wave12_lmhead_q4_cert_bf16_parity: {e}");
+                return;
+            }
+        };
+        assert!(b.supports_lmhead_q4_cert_bf16(), "Wave 12.2 BF16 Q4-cert kernels missing");
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+        let upload_bytes = |data: &[u8]| -> DeviceBuf {
+            let buf = b.alloc_device(data.len()).unwrap();
+            let chunk = 16usize << 20;
+            let p = b.alloc_pinned(data.len().min(chunk).max(4096)).unwrap();
+            let mut off = 0usize;
+            while off < data.len() {
+                let take = (data.len() - off).min(chunk);
+                unsafe { b.pinned_as_mut_slice(p).unwrap()[..take].copy_from_slice(&data[off..off + take]); }
+                b.memcpy_h2d_async(buf, off, p, 0, take, stream).unwrap();
+                b.sync_stream(stream).unwrap();
+                off += take;
+            }
+            b.free_pinned(p).unwrap();
+            buf
+        };
+        let download_bytes = |buf: DeviceBuf, nbytes: usize| -> Vec<u8> {
+            let chunk = 16usize << 20;
+            let p = b.alloc_pinned(nbytes.min(chunk).max(4096)).unwrap();
+            let mut out = vec![0u8; nbytes];
+            let mut off = 0usize;
+            while off < nbytes {
+                let take = (nbytes - off).min(chunk);
+                b.memcpy_d2h_async(p, 0, buf, off, take, stream).unwrap();
+                b.sync_stream(stream).unwrap();
+                unsafe { out[off..off + take].copy_from_slice(&b.pinned_as_mut_slice(p).unwrap()[..take]); }
+                off += take;
+            }
+            b.free_pinned(p).unwrap();
+            out
+        };
+        let vocab = 262_144usize;
+        let k_cols = 3_072usize;
+        let max_rows = 8usize;
+        let max_cand = 8_192usize;
+
+        let mut rng = 0x5EED_C0DE_1222_3333u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let f32_to_bf16 = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let round = 0x7FFFu32 + ((bits >> 16) & 1);
+            (bits.wrapping_add(round) >> 16) as u16
+        };
+
+        let mut h_w = vec![0u16; vocab * k_cols];
+        for v in 0..vocab {
+            let base = v * k_cols;
+            let mut s = next_u64();
+            for k in (0..k_cols).step_by(4) {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                for j in 0..4 {
+                    let u = (((s >> (j * 16)) & 0xFFFF) as f32) * (1.0 / 65536.0) - 0.5;
+                    h_w[base + k + j] = f32_to_bf16(u * 0.08);
+                }
+            }
+        }
+        // Plant distinct winners for rows 0..max_rows so greedy argmax has clear margins.
+        let mut h_x = vec![0.0f32; max_rows * k_cols];
+        for r in 0..max_rows {
+            let mut s2 = 0.0f32;
+            for k in 0..k_cols {
+                let mut g = 0.0f32;
+                for _ in 0..4 {
+                    g += ((next_u64() >> 40) as f32) * (1.0 / (1u64 << 24) as f32) - 0.5;
+                }
+                h_x[r * k_cols + k] = g;
+                s2 += g * g;
+            }
+            let scale = (k_cols as f32).sqrt() / s2.sqrt();
+            for k in 0..k_cols {
+                h_x[r * k_cols + k] *= scale;
+            }
+            // Plant strong aligned winner at row v = 1000 * (r + 1).
+            let win_v = 1000 * (r + 1);
+            for k in 0..k_cols {
+                h_w[win_v * k_cols + k] = f32_to_bf16(h_x[r * k_cols + k] * 0.015);
+            }
+        }
+
+        let d_w = upload_bytes(unsafe { std::slice::from_raw_parts(h_w.as_ptr() as *const u8, h_w.len() * 2) });
+        let d_x = upload_bytes(unsafe { std::slice::from_raw_parts(h_x.as_ptr() as *const u8, h_x.len() * 4) });
+
+        let d_q4_w = b.alloc_device(vocab * (k_cols / 2)).unwrap();
+        let d_q4_meta = b.alloc_device(vocab * (k_cols / 64) * 4).unwrap();
+        let d_q4_row_norms = b.alloc_device(vocab * 8).unwrap();
+        let d_cand_ids = b.alloc_device(max_rows * max_cand * 4).unwrap();
+        let d_cand_count = b.alloc_device(max_rows * 4).unwrap();
+        let d_best_lb = b.alloc_device(256 + max_rows * 64 * 16 + max_rows * 8192 * 2).unwrap();
+        let d_logits_ref = b.alloc_device(max_rows * vocab * 4).unwrap();
+        let d_logits_got = b.alloc_device(max_rows * vocab * 4).unwrap();
+        let d_arg_ref = b.alloc_device(max_rows * 4).unwrap();
+        let d_arg_got = b.alloc_device(max_rows * 4).unwrap();
+        let d_arg_sc = b.alloc_device(max_rows * 4096).unwrap();
+
+        b.lmhead_q4_cert_pack_bf16(d_q4_w, d_q4_meta, d_q4_row_norms, d_w, vocab, k_cols, stream).unwrap();
+        b.sync_stream(stream).unwrap();
+
+        for &rows in &[1usize, 4usize, 8usize] {
+            b.gemm_bf16_rows(d_logits_ref, d_x, d_w, rows, vocab, k_cols, stream).unwrap();
+            b.argmax_rows_fast(d_arg_ref, d_arg_sc, d_logits_ref, rows, vocab, stream).unwrap();
+            b.lmhead_q4_cert_rows_bf16(
+                d_logits_got, d_x, d_w, d_q4_w, d_q4_meta, d_q4_row_norms,
+                d_cand_ids, d_cand_count, d_best_lb,
+                rows, vocab, k_cols, max_cand, 0.0, stream,
+            ).unwrap();
+            b.argmax_rows_fast(d_arg_got, d_arg_sc, d_logits_got, rows, vocab, stream).unwrap();
+
+            let mut ref_ids = vec![0u32; rows];
+            let mut got_ids = vec![0u32; rows];
+            let mut counts = vec![0u32; rows];
+            let mut h_ref = vec![0f32; rows * vocab];
+            let mut h_got = vec![0f32; rows * vocab];
+            let ref_id_b = download_bytes(d_arg_ref, rows * 4);
+            let got_id_b = download_bytes(d_arg_got, rows * 4);
+            let cnt_b = download_bytes(d_cand_count, rows * 4);
+            let h_ref_b = download_bytes(d_logits_ref, rows * vocab * 4);
+            let h_got_b = download_bytes(d_logits_got, rows * vocab * 4);
+            unsafe {
+                std::ptr::copy_nonoverlapping(ref_id_b.as_ptr(), ref_ids.as_mut_ptr() as *mut u8, rows * 4);
+                std::ptr::copy_nonoverlapping(got_id_b.as_ptr(), got_ids.as_mut_ptr() as *mut u8, rows * 4);
+                std::ptr::copy_nonoverlapping(cnt_b.as_ptr(), counts.as_mut_ptr() as *mut u8, rows * 4);
+                std::ptr::copy_nonoverlapping(h_ref_b.as_ptr(), h_ref.as_mut_ptr() as *mut u8, rows * vocab * 4);
+                std::ptr::copy_nonoverlapping(h_got_b.as_ptr(), h_got.as_mut_ptr() as *mut u8, rows * vocab * 4);
+            }
+
+            assert_eq!(got_ids, ref_ids, "BF16 Q4-cert argmax mismatch at rows={rows}");
+            // Exact 0-ULP check: winning logit vs exact CPU FP32 dot product matching rescore_cands lane order!
+            let mut max_err_cpu = 0.0f32;
+            let mut max_err_gemm = 0.0f32;
+            for r in 0..rows {
+                let v = ref_ids[r] as usize;
+                let got = h_got[r * vocab + v];
+                let gemm_ref = h_ref[r * vocab + v];
+                assert!(got.is_finite());
+                max_err_gemm = max_err_gemm.max((got - gemm_ref).abs());
+                let mut lane_sums = [0.0f32; 32];
+                let mut a0_l = [0.0f32; 32];
+                let mut a1_l = [0.0f32; 32];
+                for c in 0..(k_cols / 8) {
+                    let lane = c & 31;
+                    for j in 0..4 {
+                        let w = f32::from_bits((h_w[v * k_cols + c * 8 + j] as u32) << 16);
+                        a0_l[lane] = w.mul_add(h_x[r * k_cols + c * 8 + j], a0_l[lane]);
+                    }
+                    for j in 4..8 {
+                        let w = f32::from_bits((h_w[v * k_cols + c * 8 + j] as u32) << 16);
+                        a1_l[lane] = w.mul_add(h_x[r * k_cols + c * 8 + j], a1_l[lane]);
+                    }
+                }
+                for lane in 0..32 {
+                    lane_sums[lane] = a0_l[lane] + a1_l[lane];
+                }
+                for off in [16usize, 8, 4, 2, 1] {
+                    let prev = lane_sums;
+                    for lane in 0..32 {
+                        lane_sums[lane] = prev[lane] + prev[lane ^ off];
+                    }
+                }
+                let exact = lane_sums[0];
+                let err_cpu = (got - exact).abs();
+                assert_eq!(err_cpu, 0.0, "BF16 Q4-cert 0-ULP mismatch r={r} v={v}: exact={exact:?} got={got:?} err={err_cpu}");
+                max_err_cpu = max_err_cpu.max(err_cpu);
+                assert!(max_err_gemm < 2e-2, "BF16 Q4-cert vs gemm_bf16_rows r={r} id={v}: ref={gemm_ref} got={got}");
+            }
+            eprintln!(
+                "[wave12.2-lmhead-bf16] rows={rows} argmax=EXACT max_diff_cpu_exact={max_err_cpu:.2e} max_diff_vs_gemm={max_err_gemm:.2e} cands={counts:?}"
+            );
+        }
+
+        // Microbench at V=262144, K=3072, rows=4.
+        let raw_s = b.raw_stream(stream).unwrap();
+        let mut ev0: CuEvent = std::ptr::null_mut();
+        let mut ev1: CuEvent = std::ptr::null_mut();
+        unsafe {
+            check_cu((b.rt.cu_event_create)(&mut ev0, 0), "ev0").unwrap();
+            check_cu((b.rt.cu_event_create)(&mut ev1, 0), "ev1").unwrap();
+        }
+        let time_ms = |iters: usize, f: &dyn Fn()| -> f32 {
+            for _ in 0..5 { f(); }
+            b.sync_stream(stream).unwrap();
+            unsafe { check_cu((b.rt.cu_event_record)(ev0, raw_s), "rec0").unwrap(); }
+            for _ in 0..iters { f(); }
+            b.flush_stream_id(stream.0).unwrap();
+            unsafe { check_cu((b.rt.cu_event_record)(ev1, raw_s), "rec1").unwrap(); }
+            unsafe { check_cu((b.rt.cu_event_synchronize)(ev1), "sync1").unwrap(); }
+            let mut ms = 0.0f32;
+            unsafe { check_cu((b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1), "elapsed").unwrap(); }
+            ms / iters as f32
+        };
+        let base_ms = time_ms(30, &|| {
+            b.gemm_bf16_rows(d_logits_ref, d_x, d_w, 4, vocab, k_cols, stream).unwrap();
+        });
+        let cert_ms = time_ms(30, &|| {
+            b.lmhead_q4_cert_rows_bf16(
+                d_logits_got, d_x, d_w, d_q4_w, d_q4_meta, d_q4_row_norms,
+                d_cand_ids, d_cand_count, d_best_lb,
+                4, vocab, k_cols, max_cand, 0.0, stream,
+            ).unwrap();
+        });
+        eprintln!(
+            "[wave12.2-lmhead-bf16-bench] V={vocab} K={k_cols} rows=4 | gemm_bf16={base_ms:.3}ms | q4_cert_bf16={cert_ms:.3}ms | speedup={:.2}x (saved {:.3}ms)",
+            base_ms / cert_ms,
+            base_ms - cert_ms,
+        );
+        unsafe {
+            let _ = (b.rt.cu_event_destroy)(ev0);
+            let _ = (b.rt.cu_event_destroy)(ev1);
+        }
+        for buf in [d_w, d_x, d_q4_w, d_q4_meta, d_q4_row_norms, d_cand_ids, d_cand_count, d_best_lb, d_logits_ref, d_logits_got, d_arg_ref, d_arg_got, d_arg_sc] {
+            b.free_device(buf).unwrap();
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave12_gemm_bf16_3s_parity_and_bench() {
+        use super::{arg, check_cu, gemm_staged_tile, CuEvent, DeviceBuf, GEMM_STAGED_SHARED_MAX};
+        let b = match CudaBackend::new(0) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping wave12_gemm_bf16_3s_parity_and_bench: {e}");
+                return;
+            }
+        };
+        assert!(b.kernels.gemm_bf16_3s.is_some(), "smalltide_gemm_bf16_3s missing");
+        assert!(b.kernels.gemm_bf16_3s_bf16.is_some(), "smalltide_gemm_bf16_3s_bf16 missing");
+        assert!(b.kernels.gemm_bf16_3s_clamped_relu2_bf16.is_some(), "smalltide_gemm_bf16_3s_clamped_relu2_bf16 missing");
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+        let upload_bytes = |data: &[u8]| -> DeviceBuf {
+            let buf = b.alloc_device(data.len()).unwrap();
+            let p = b.alloc_pinned(data.len().max(4096)).unwrap();
+            unsafe { b.pinned_as_mut_slice(p).unwrap()[..data.len()].copy_from_slice(data); }
+            b.memcpy_h2d_async(buf, 0, p, 0, data.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+            buf
+        };
+        let download_bytes = |buf: DeviceBuf, nbytes: usize| -> Vec<u8> {
+            let p = b.alloc_pinned(nbytes.max(4096)).unwrap();
+            b.memcpy_d2h_async(p, 0, buf, 0, nbytes, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let out = unsafe { b.pinned_as_mut_slice(p).unwrap()[..nbytes].to_vec() };
+            b.free_pinned(p).unwrap();
+            out
+        };
+
+        let mut rng = 0xBEEF_1234_ABCD_5678u64;
+        let mut next_f = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32) * (1.0 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        let f32_to_bf16 = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let round = 0x7FFFu32 + ((bits >> 16) & 1);
+            (bits.wrapping_add(round) >> 16) as u16
+        };
+        let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits((h as u32) << 16) };
+
+        // 1. Parity check at M=256, N=384, K=512 (exercises interior + tail + L2 swizzle + clamp_scale).
+        let (pm, pn, pk) = (256usize, 384usize, 512usize);
+        let clamp_scale = 2.0f32;
+        let x_h: Vec<u16> = (0..pm * pk).map(|_| f32_to_bf16(next_f() * 0.25)).collect();
+        let w_h: Vec<u16> = (0..pn * pk).map(|_| f32_to_bf16(next_f() * 0.25)).collect();
+        let d_x = upload_bytes(unsafe { std::slice::from_raw_parts(x_h.as_ptr() as *const u8, x_h.len() * 2) });
+        let d_w = upload_bytes(unsafe { std::slice::from_raw_parts(w_h.as_ptr() as *const u8, w_h.len() * 2) });
+        let d_y_ref = b.alloc_device(pm * pn * 4).unwrap();
+        let d_y_3s = b.alloc_device(pm * pn * 4).unwrap();
+        let d_y_bf16 = b.alloc_device(pm * pn * 2).unwrap();
+        let d_y_relu = b.alloc_device(pm * pn * 2).unwrap();
+
+        let (mut py_ref, mut px, mut pw) = (b.dev_ptr(d_y_ref).unwrap(), b.dev_ptr(d_x).unwrap(), b.dev_ptr(d_w).unwrap());
+        let (mut mm, mut nr, mut kc) = (pm as u32, pn as u32, pk as u32);
+        let shared_max = (b.summary.max_shared_optin.max(0) as usize).min(GEMM_STAGED_SHARED_MAX);
+        let (mut tr, mut tn) = gemm_staged_tile(pm, pn, b.summary.sm_count.max(1) as usize, shared_max / 256);
+        let mut sargs = [arg(&mut py_ref), arg(&mut px), arg(&mut pw), arg(&mut mm), arg(&mut nr), arg(&mut kc), arg(&mut tr), arg(&mut tn)];
+        b.launch_shared(b.kernels.gemm_bf16_staged, (nr.div_ceil(tn), mm.div_ceil(tr), 1), 512, 2 * (tr + tn) * 128, &mut sargs, stream, "gemm_bf16_staged").unwrap();
+
+        let (mut py3, mut pyb, mut pyr, mut cs) = (b.dev_ptr(d_y_3s).unwrap(), b.dev_ptr(d_y_bf16).unwrap(), b.dev_ptr(d_y_relu).unwrap(), clamp_scale);
+        let mut args3 = [arg(&mut py3), arg(&mut px), arg(&mut pw), arg(&mut mm), arg(&mut nr), arg(&mut kc)];
+        b.launch_shared(b.kernels.gemm_bf16_3s, (nr.div_ceil(128), mm.div_ceil(128), 1), 256, 49_152, &mut args3, stream, "gemm_bf16_3s").unwrap();
+        let mut argsb = [arg(&mut pyb), arg(&mut px), arg(&mut pw), arg(&mut mm), arg(&mut nr), arg(&mut kc)];
+        b.launch_shared(b.kernels.gemm_bf16_3s_bf16, (nr.div_ceil(128), mm.div_ceil(128), 1), 256, 49_152, &mut argsb, stream, "gemm_bf16_3s_bf16").unwrap();
+        let mut argsr = [arg(&mut pyr), arg(&mut px), arg(&mut pw), arg(&mut mm), arg(&mut nr), arg(&mut kc), arg(&mut cs)];
+        b.launch_shared(b.kernels.gemm_bf16_3s_clamped_relu2_bf16, (nr.div_ceil(128), mm.div_ceil(128), 1), 256, 49_152, &mut argsr, stream, "gemm_bf16_3s_clamped_relu2_bf16").unwrap();
+
+        let mut y_ref = vec![0f32; pm * pn];
+        let mut y_3s = vec![0f32; pm * pn];
+        let mut y_bf16 = vec![0u16; pm * pn];
+        let mut y_relu = vec![0u16; pm * pn];
+        let yr_b = download_bytes(d_y_ref, pm * pn * 4);
+        let y3_b = download_bytes(d_y_3s, pm * pn * 4);
+        let yb_b = download_bytes(d_y_bf16, pm * pn * 2);
+        let yrl_b = download_bytes(d_y_relu, pm * pn * 2);
+        unsafe {
+            std::ptr::copy_nonoverlapping(yr_b.as_ptr(), y_ref.as_mut_ptr() as *mut u8, pm * pn * 4);
+            std::ptr::copy_nonoverlapping(y3_b.as_ptr(), y_3s.as_mut_ptr() as *mut u8, pm * pn * 4);
+            std::ptr::copy_nonoverlapping(yb_b.as_ptr(), y_bf16.as_mut_ptr() as *mut u8, pm * pn * 2);
+            std::ptr::copy_nonoverlapping(yrl_b.as_ptr(), y_relu.as_mut_ptr() as *mut u8, pm * pn * 2);
+        }
+
+        let mut diff_fp32 = 0.0f32;
+        let mut diff_bf16 = 0.0f32;
+        let mut diff_relu = 0.0f32;
+        for i in 0..pm * pn {
+            diff_fp32 = diff_fp32.max((y_3s[i] - y_ref[i]).abs());
+            let exp_b = bf16_to_f32(f32_to_bf16(y_ref[i]));
+            diff_bf16 = diff_bf16.max((bf16_to_f32(y_bf16[i]) - exp_b).abs());
+            let exp_r = if y_ref[i] <= 0.0 {
+                0.0
+            } else {
+                let c = clamp_scale * (y_ref[i] / clamp_scale).tanh();
+                c * c
+            };
+            diff_relu = diff_relu.max((bf16_to_f32(y_relu[i]) - exp_r).abs());
+        }
+        assert!(diff_fp32 < 5e-3, "gemm_bf16_3s diff_fp32={diff_fp32}");
+        assert!(diff_bf16 < 5e-3, "gemm_bf16_3s_bf16 diff_bf16={diff_bf16}");
+        // BF16 rounding of clamped_relu2 <= 1 ULP of BF16 (~1e-2 at values near 2.0).
+        assert!(diff_relu < 1e-2, "gemm_bf16_3s_clamped_relu2_bf16 diff_relu={diff_relu}");
+        eprintln!("[wave12.3-gemm-bf16-3s] parity M={pm} N={pn} K={pk}: diff_fp32={diff_fp32:.2e} diff_bf16={diff_bf16:.2e} diff_relu={diff_relu:.2e}");
+        for buf in [d_x, d_w, d_y_ref, d_y_3s, d_y_bf16, d_y_relu] { b.free_device(buf).unwrap(); }
+
+        // 2. Microbench at M=8192, N=3072, K=3072 and M=8192, N=12288, K=3072.
+        let raw_s = b.raw_stream(stream).unwrap();
+        let mut ev0: CuEvent = std::ptr::null_mut();
+        let mut ev1: CuEvent = std::ptr::null_mut();
+        unsafe {
+            check_cu((b.rt.cu_event_create)(&mut ev0, 0), "ev0").unwrap();
+            check_cu((b.rt.cu_event_create)(&mut ev1, 0), "ev1").unwrap();
+        }
+        let time_ms = |iters: usize, f: &dyn Fn()| -> f32 {
+            for _ in 0..3 { f(); }
+            b.sync_stream(stream).unwrap();
+            unsafe { check_cu((b.rt.cu_event_record)(ev0, raw_s), "rec0").unwrap(); }
+            for _ in 0..iters { f(); }
+            b.flush_stream_id(stream.0).unwrap();
+            unsafe { check_cu((b.rt.cu_event_record)(ev1, raw_s), "rec1").unwrap(); }
+            unsafe { check_cu((b.rt.cu_event_synchronize)(ev1), "sync1").unwrap(); }
+            let mut ms = 0.0f32;
+            unsafe { check_cu((b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1), "elapsed").unwrap(); }
+            ms / iters as f32
+        };
+        for &(bm, bn, bk) in &[(8192usize, 3072usize, 3072usize), (8192usize, 12288usize, 3072usize)] {
+            let db_x = b.alloc_device(bm * bk * 2).unwrap();
+            let db_w = b.alloc_device(bn * bk * 2).unwrap();
+            let db_y = b.alloc_device(bm * bn * 4).unwrap();
+            let db_yb = b.alloc_device(bm * bn * 2).unwrap();
+            let (py, pyb, px, pw) = (b.dev_ptr(db_y).unwrap(), b.dev_ptr(db_yb).unwrap(), b.dev_ptr(db_x).unwrap(), b.dev_ptr(db_w).unwrap());
+            let (mm, nr, kc) = (bm as u32, bn as u32, bk as u32);
+            let (tr, tn) = gemm_staged_tile(bm, bn, b.summary.sm_count.max(1) as usize, shared_max / 256);
+            let flops = 2.0 * (bm as f64) * (bn as f64) * (bk as f64);
+            let staged_ms = time_ms(12, &|| {
+                let (mut py, mut px, mut pw, mut mm, mut nr, mut kc, mut tr, mut tn) = (py, px, pw, mm, nr, kc, tr, tn);
+                let mut sa = [arg(&mut py), arg(&mut px), arg(&mut pw), arg(&mut mm), arg(&mut nr), arg(&mut kc), arg(&mut tr), arg(&mut tn)];
+                b.launch_shared(b.kernels.gemm_bf16_staged, (nr.div_ceil(tn), mm.div_ceil(tr), 1), 512, 2 * (tr + tn) * 128, &mut sa, stream, "gemm_bf16_staged").unwrap();
+            });
+            let s3_ms = time_ms(12, &|| {
+                let (mut py, mut px, mut pw, mut mm, mut nr, mut kc) = (py, px, pw, mm, nr, kc);
+                let mut sa = [arg(&mut py), arg(&mut px), arg(&mut pw), arg(&mut mm), arg(&mut nr), arg(&mut kc)];
+                b.launch_shared(b.kernels.gemm_bf16_3s, (nr.div_ceil(128), mm.div_ceil(128), 1), 256, 49_152, &mut sa, stream, "gemm_bf16_3s").unwrap();
+            });
+            let s3b_ms = time_ms(12, &|| {
+                let (mut pyb, mut px, mut pw, mut mm, mut nr, mut kc) = (pyb, px, pw, mm, nr, kc);
+                let mut sa = [arg(&mut pyb), arg(&mut px), arg(&mut pw), arg(&mut mm), arg(&mut nr), arg(&mut kc)];
+                b.launch_shared(b.kernels.gemm_bf16_3s_bf16, (nr.div_ceil(128), mm.div_ceil(128), 1), 256, 49_152, &mut sa, stream, "gemm_bf16_3s_bf16").unwrap();
+            });
+            eprintln!(
+                "[wave12.3-gemm-bf16-3s-bench] M={bm} N={bn} K={bk} | staged={staged_ms:.3}ms ({:.1} TF) | 3s_f32={s3_ms:.3}ms ({:.1} TF, {:.2}x) | 3s_bf16={s3b_ms:.3}ms ({:.1} TF, {:.2}x)",
+                flops / (staged_ms as f64 * 1e9),
+                flops / (s3_ms as f64 * 1e9),
+                staged_ms / s3_ms,
+                flops / (s3b_ms as f64 * 1e9),
+                staged_ms / s3b_ms,
+            );
+            for buf in [db_x, db_w, db_y, db_yb] { b.free_device(buf).unwrap(); }
+        }
+        unsafe {
+            let _ = (b.rt.cu_event_destroy)(ev0);
+            let _ = (b.rt.cu_event_destroy)(ev1);
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave12_bf16_pico12_parity_and_bench() {
+        use super::{check_cu, Bf16Pico12Segment, CuEvent, DeviceBuf, GemvSegment};
+        let b = match CudaBackend::new(0) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping wave12_bf16_pico12_parity_and_bench: {e}");
+                return;
+            }
+        };
+        assert!(b.supports_bf16_pico12(), "bf16_pico12 kernels missing");
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+
+        let upload_bytes = |data: &[u8]| -> DeviceBuf {
+            let buf = b.alloc_device(data.len()).unwrap();
+            let p = b.alloc_pinned(data.len().max(4096)).unwrap();
+            unsafe { b.pinned_as_mut_slice(p).unwrap()[..data.len()].copy_from_slice(data); }
+            b.memcpy_h2d_async(buf, 0, p, 0, data.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+            buf
+        };
+        let download_bytes = |buf: DeviceBuf, nbytes: usize| -> Vec<u8> {
+            if nbytes == 0 { return Vec::new(); }
+            let p = b.alloc_pinned(nbytes.max(4096)).unwrap();
+            b.memcpy_d2h_async(p, 0, buf, 0, nbytes, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let out = unsafe { b.pinned_as_mut_slice(p).unwrap()[..nbytes].to_vec() };
+            b.free_pinned(p).unwrap();
+            out
+        };
+        let f32_to_bf16 = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let round = 0x7FFFu32 + ((bits >> 16) & 1);
+            (bits.wrapping_add(round) >> 16) as u16
+        };
+        let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits((h as u32) << 16) };
+
+        let mut rng = 0xC0DE_51DE_1234_9876u64;
+        let next_u = |rng: &mut u64| -> f32 {
+            *rng ^= *rng << 13;
+            *rng ^= *rng >> 7;
+            *rng ^= *rng << 17;
+            ((*rng >> 40) as f32) * (1.0 / (1u64 << 24) as f32)
+        };
+        let next_gauss = |rng: &mut u64| -> f32 {
+            let u1 = next_u(rng).max(1e-7);
+            let u2 = next_u(rng);
+            (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+        };
+
+        struct PackedTest {
+            w_h: Vec<u16>,
+            d_w: DeviceBuf,
+            lo: DeviceBuf,
+            hi: DeviceBuf,
+            row_pal_bits: Option<DeviceBuf>,
+            tile_off: Option<DeviceBuf>,
+            out_rc: Option<DeviceBuf>,
+            out_val: Option<DeviceBuf>,
+            n_outliers: usize,
+            exp_lut0: [u8; 16],
+            exp_lut1: [u8; 16],
+            n_rows: usize,
+            k_cols: usize,
+        }
+        let build_lut = |hist_slice: &[u32]| -> ([u8; 16], [u8; 256], usize) {
+            let mut order: Vec<(u32, u8)> = (1u8..=255u8)
+                .filter_map(|e| (hist_slice[e as usize] > 0).then_some((hist_slice[e as usize], e)))
+                .collect();
+            order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut exp_lut = [0u8; 16];
+            let mut exp_to_nib = [15u8; 256];
+            for (slot, &(_cnt, exp)) in order.iter().take(14).enumerate() {
+                let nib = (slot + 1) as u8;
+                exp_lut[nib as usize] = exp;
+                exp_to_nib[exp as usize] = nib;
+            }
+            let mut out = 0usize;
+            for e in 0..256 {
+                if exp_to_nib[e] == 15 { out += hist_slice[e] as usize; }
+            }
+            (exp_lut, exp_to_nib, out)
+        };
+        let pack_and_verify = |w_h: Vec<u16>, n_rows: usize, k_cols: usize| -> PackedTest {
+            let n_elems = n_rows * k_cols;
+            let n_tiles = n_rows / 16;
+            let d_w = upload_bytes(unsafe {
+                std::slice::from_raw_parts(w_h.as_ptr() as *const u8, n_elems * 2)
+            });
+            let d_hist = b.alloc_device(512 * 4).unwrap();
+            b.zero_f32(d_hist, 256, stream).unwrap();
+            b.bf16_pico12_hist(d_hist, d_w, n_elems, stream).unwrap();
+            let hist_b = download_bytes(d_hist, 256 * 4);
+            let mut hist = [0u32; 256];
+            for i in 0..256 {
+                hist[i] = u32::from_le_bytes(hist_b[i * 4..(i + 1) * 4].try_into().unwrap());
+            }
+            let (mut exp_lut0, mut exp_to_nib0, mut n_outliers) = build_lut(&hist);
+            let mut exp_lut1 = [0u8; 16];
+            let mut exp_to_nib1 = [15u8; 256];
+            let mut row_pal_bits = None;
+            let mut pal_bits_h = vec![0u32; n_rows.div_ceil(32)];
+
+            if n_outliers > n_elems / 50 {
+                let n_pal_u32 = n_rows.div_ceil(32);
+                let d_pal = b.alloc_device(n_pal_u32 * 4).unwrap();
+                b.zero_f32(d_hist, 512, stream).unwrap();
+                b.zero_f32(d_pal, n_pal_u32, stream).unwrap();
+                b.bf16_pico12_row_classify_hist(d_hist, d_pal, d_w, n_rows, k_cols, 107, stream).unwrap();
+                let h512_b = download_bytes(d_hist, 512 * 4);
+                let mut h512 = [0u32; 512];
+                for i in 0..512 {
+                    h512[i] = u32::from_le_bytes(h512_b[i * 4..(i + 1) * 4].try_into().unwrap());
+                }
+                let pb = download_bytes(d_pal, n_pal_u32 * 4);
+                for i in 0..n_pal_u32 {
+                    pal_bits_h[i] = u32::from_le_bytes(pb[i * 4..(i + 1) * 4].try_into().unwrap());
+                }
+                let (l0, m0, o0) = build_lut(&h512[..256]);
+                let (l1, m1, o1) = build_lut(&h512[256..]);
+                exp_lut0 = l0;
+                exp_to_nib0 = m0;
+                exp_lut1 = l1;
+                exp_to_nib1 = m1;
+                n_outliers = o0 + o1;
+                row_pal_bits = Some(d_pal);
+            }
+
+            let lo = b.alloc_device(n_elems).unwrap();
+            let hi = b.alloc_device(n_elems / 2).unwrap();
+            let (tile_off, out_rc, out_val) = if n_outliers > 0 {
+                let d_tcnt = b.alloc_device(n_tiles * 4).unwrap();
+                b.bf16_pico12_count_tile_outliers(
+                    d_tcnt, row_pal_bits, &exp_to_nib0, &exp_to_nib1, d_w, n_rows, k_cols, stream,
+                ).unwrap();
+                let tc_b = download_bytes(d_tcnt, n_tiles * 4);
+                b.free_device(d_tcnt).unwrap();
+                let mut toff_h = vec![0u32; n_tiles + 1];
+                for t in 0..n_tiles {
+                    let c = u32::from_le_bytes(tc_b[t * 4..(t + 1) * 4].try_into().unwrap());
+                    toff_h[t + 1] = toff_h[t] + c;
+                }
+                assert_eq!(toff_h[n_tiles] as usize, n_outliers, "tile CSR outlier sum mismatch");
+                let d_toff = upload_bytes(unsafe {
+                    std::slice::from_raw_parts(toff_h.as_ptr() as *const u8, toff_h.len() * 4)
+                });
+                (
+                    Some(d_toff),
+                    Some(b.alloc_device(n_outliers * 4).unwrap()),
+                    Some(b.alloc_device(n_outliers * 2).unwrap()),
+                )
+            } else {
+                (None, None, None)
+            };
+            b.bf16_pico12_pack(
+                lo, hi, row_pal_bits, tile_off, out_rc, out_val,
+                &exp_to_nib0, &exp_to_nib1, d_w, n_rows, k_cols, n_outliers, stream,
+            ).unwrap();
+            b.sync_stream(stream).unwrap();
+
+            // Verify EXACT bit-for-bit reconstruction of every weight (incl. 2-palette & subnormals!).
+            let lo_h = download_bytes(lo, n_elems);
+            let hi_h = download_bytes(hi, n_elems / 2);
+            let mut recon = vec![0u16; n_elems];
+            let mut seen_esc = 0usize;
+            for r in 0..n_rows {
+                let pal1 = row_pal_bits.is_some() && ((pal_bits_h[r >> 5] >> (r & 31)) & 1) != 0;
+                let lut = if pal1 { &exp_lut1 } else { &exp_lut0 };
+                for c in 0..k_cols {
+                    let i = r * k_cols + c;
+                    let nib = if (i & 1) == 0 { hi_h[i / 2] & 0xF } else { hi_h[i / 2] >> 4 } as usize;
+                    let lb = lo_h[i] as u16;
+                    if nib == 0 {
+                        assert_eq!(lb, 0, "nib==0 must have lo==0 at {i}");
+                        recon[i] = 0;
+                    } else if nib == 15 {
+                        assert_eq!(lb, 0, "nib==15 must have lo==0 at {i}");
+                        seen_esc += 1;
+                        recon[i] = 0;
+                    } else {
+                        let exp = lut[nib] as u16;
+                        recon[i] = ((lb & 0x80) << 8) | (exp << 7) | (lb & 0x7F);
+                    }
+                }
+            }
+            assert_eq!(seen_esc, n_outliers, "escape count mismatch");
+            if n_outliers > 0 {
+                let to_b = download_bytes(tile_off.unwrap(), (n_tiles + 1) * 4);
+                let rc_b = download_bytes(out_rc.unwrap(), n_outliers * 4);
+                let v_b = download_bytes(out_val.unwrap(), n_outliers * 2);
+                for t in 0..n_tiles {
+                    let beg = u32::from_le_bytes(to_b[t * 4..(t + 1) * 4].try_into().unwrap()) as usize;
+                    let end = u32::from_le_bytes(to_b[(t + 1) * 4..(t + 2) * 4].try_into().unwrap()) as usize;
+                    for j in beg..end {
+                        let rc = u32::from_le_bytes(rc_b[j * 4..(j + 1) * 4].try_into().unwrap());
+                        let lrow = (rc >> 28) as usize;
+                        let c = (rc & 0x0FFF_FFFF) as usize;
+                        let r = t * 16 + lrow;
+                        let v = u16::from_le_bytes(v_b[j * 2..(j + 1) * 2].try_into().unwrap());
+                        recon[r * k_cols + c] = v;
+                    }
+                }
+            }
+            for i in 0..n_elems {
+                if (w_h[i] & 0x7FFF) == 0 {
+                    assert_eq!(recon[i], 0, "zero mismatch at {i}: got {:#06x}", recon[i]);
+                } else {
+                    assert_eq!(recon[i], w_h[i], "bit mismatch at {i}: exp {:#06x} got {:#06x}", w_h[i], recon[i]);
+                }
+            }
+            b.free_device(d_hist).unwrap();
+            PackedTest { w_h, d_w, lo, hi, row_pal_bits, tile_off, out_rc, out_val, n_outliers, exp_lut0, exp_lut1, n_rows, k_cols }
+        };
+        let free_pt = |pt: PackedTest| {
+            b.free_device(pt.d_w).unwrap();
+            b.free_device(pt.lo).unwrap();
+            b.free_device(pt.hi).unwrap();
+            if let Some(x) = pt.row_pal_bits { b.free_device(x).unwrap(); }
+            if let Some(x) = pt.tile_off { b.free_device(x).unwrap(); }
+            if let Some(x) = pt.out_rc { b.free_device(x).unwrap(); }
+            if let Some(x) = pt.out_val { b.free_device(x).unwrap(); }
+        };
+        let make_realistic_weights = |rng: &mut u64, n_rows: usize, k_cols: usize| -> Vec<u16> {
+            let mut w: Vec<u16> = (0..n_rows * k_cols)
+                .map(|i| {
+                    if i % 977 == 0 { 0x0000u16 }
+                    else if i % 1301 == 0 { 0x8000u16 }
+                    else { f32_to_bf16(next_gauss(rng) * 0.02) }
+                })
+                .collect();
+            // Inject extreme outliers: +-10.0, +-1e-6, and exact BF16 subnormal (exp==0, mant!=0).
+            let stride = (n_rows * k_cols / 16).max(1);
+            let extremes: [u16; 6] = [
+                f32_to_bf16(10.0),
+                f32_to_bf16(-10.0),
+                f32_to_bf16(1e-6),
+                f32_to_bf16(-1e-6),
+                0x0005u16, // subnormal
+                0x8013u16, // negative subnormal
+            ];
+            for (j, &val) in extremes.iter().enumerate() {
+                w[(j * stride + 7) % (n_rows * k_cols)] = val;
+            }
+            w
+        };
+        // Mimics NemoChonk dead-ReLU² neuron rows (8% of random rows shrunk to exp = 65..95).
+        let make_dead_neuron_weights = |rng: &mut u64, n_rows: usize, k_cols: usize| -> Vec<u16> {
+            let mut w = vec![0u16; n_rows * k_cols];
+            for r in 0..n_rows {
+                let is_dead = (r * 37 + 11) % 100 < 8; // 8% dead rows scattered across tiles!
+                if is_dead {
+                    for c in 0..k_cols {
+                        let sign = ((next_u(rng) > 0.5) as u16) << 15;
+                        let exp = (78u16 + (next_u(rng) * 14.0) as u16).min(95);
+                        let mant = (next_u(rng) * 127.0) as u16;
+                        w[r * k_cols + c] = sign | (exp << 7) | mant;
+                    }
+                } else {
+                    for c in 0..k_cols {
+                        let i = r * k_cols + c;
+                        w[i] = if i % 977 == 0 {
+                            0x0000u16
+                        } else if i % 1301 == 0 {
+                            0x8000u16
+                        } else {
+                            f32_to_bf16(next_gauss(rng) * 0.02)
+                        };
+                    }
+                }
+            }
+            w[7] = 0x0005u16; // subnormal in normal row
+            w[13 * k_cols + 19] = f32_to_bf16(10.0);
+            w
+        };
+
+        // 1. Parity: Single (3072x3072), Dead-Neuron 2-Palette (4096x3072), Odd-K tail (64x96), and 3-way Multi
+        let pt_single = pack_and_verify(make_realistic_weights(&mut rng, 3072, 3072), 3072, 3072);
+        let pt_dead = pack_and_verify(make_dead_neuron_weights(&mut rng, 4096, 3072), 4096, 3072);
+        let pt_odd = pack_and_verify(make_realistic_weights(&mut rng, 64, 96), 64, 96);
+        let pt_m0 = pack_and_verify(make_realistic_weights(&mut rng, 3072, 3072), 3072, 3072);
+        let pt_m1 = pack_and_verify(make_realistic_weights(&mut rng, 1024, 3072), 1024, 3072);
+        let pt_m2 = pack_and_verify(make_realistic_weights(&mut rng, 2048, 3072), 2048, 3072);
+        let single_out_pct = (pt_single.n_outliers as f64 / (3072.0 * 3072.0)) * 100.0;
+        let dead_out_pct = (pt_dead.n_outliers as f64 / (4096.0 * 3072.0)) * 100.0;
+        assert!(pt_dead.row_pal_bits.is_some(), "dead-neuron matrix must trigger 2-palette rescue");
+        assert!(dead_out_pct < 0.5, "2-palette dead-neuron outliers={dead_out_pct:.4}% >= 0.5%");
+        eprintln!(
+            "[wave14a-pico12v2-pack] 3072x3072 outliers={} ({:.4}%) | dead_4096x3072 (2-pal) outliers={} ({:.4}%) | 64x96 outliers={} | multi=[{}, {}, {}]",
+            pt_single.n_outliers, single_out_pct,
+            pt_dead.n_outliers, dead_out_pct,
+            pt_odd.n_outliers,
+            pt_m0.n_outliers, pt_m1.n_outliers, pt_m2.n_outliers,
+        );
+
+        let check_case = |rng: &mut u64, label: &str, pts: &[&PackedTest], rows: usize| {
+            let k = pts[0].k_cols;
+            let x_f32: Vec<f32> = (0..rows * k).map(|_| next_gauss(rng) * 0.5).collect();
+            let d_x = upload_bytes(unsafe {
+                std::slice::from_raw_parts(x_f32.as_ptr() as *const u8, x_f32.len() * 4)
+            });
+            let mut d_y_ref = Vec::new();
+            let mut d_y_p12 = Vec::new();
+            let mut ref_segs = Vec::new();
+            let mut p12_segs = Vec::new();
+            for pt in pts {
+                let yr = b.alloc_device(rows * pt.n_rows * 4).unwrap();
+                let yp = b.alloc_device(rows * pt.n_rows * 4).unwrap();
+                d_y_ref.push(yr);
+                d_y_p12.push(yp);
+                ref_segs.push(GemvSegment {
+                    w: pt.d_w, row_scales: None, x: d_x, y: yr,
+                    n_rows: pt.n_rows, k_cols: pt.k_cols, is_bf16: true,
+                });
+                p12_segs.push(Bf16Pico12Segment {
+                    lo_bytes: pt.lo, hi_nibs: pt.hi,
+                    row_pal_bits: pt.row_pal_bits,
+                    tile_off: pt.tile_off, out_rc: pt.out_rc, out_val: pt.out_val,
+                    n_outliers: pt.n_outliers, exp_lut0: pt.exp_lut0, exp_lut1: pt.exp_lut1,
+                    x: d_x, y: yp, n_rows: pt.n_rows, k_cols: pt.k_cols,
+                });
+            }
+            b.gemv_multi_rows(&ref_segs, rows, stream).unwrap();
+            b.gemv_multi_bf16_pico12_rows(&p12_segs, rows, stream).unwrap();
+            let mut max_diff_ref = 0.0f32;
+            let mut max_diff_cpu = 0.0f32;
+            for (si, pt) in pts.iter().enumerate() {
+                let rb = download_bytes(d_y_ref[si], rows * pt.n_rows * 4);
+                let pb = download_bytes(d_y_p12[si], rows * pt.n_rows * 4);
+                let mut yr = vec![0f32; rows * pt.n_rows];
+                let mut yp = vec![0f32; rows * pt.n_rows];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(rb.as_ptr(), yr.as_mut_ptr() as *mut u8, rb.len());
+                    std::ptr::copy_nonoverlapping(pb.as_ptr(), yp.as_mut_ptr() as *mut u8, pb.len());
+                }
+                for i in 0..yr.len() {
+                    max_diff_ref = max_diff_ref.max((yp[i] - yr[i]).abs());
+                }
+                let sample_n = pt.n_rows.min(16);
+                for r in 0..rows {
+                    for n in 0..sample_n {
+                        let mut acc = 0.0f64;
+                        for c in 0..pt.k_cols {
+                            let xv = bf16_to_f32(f32_to_bf16(x_f32[r * pt.k_cols + c])) as f64;
+                            let wv = bf16_to_f32(pt.w_h[n * pt.k_cols + c]) as f64;
+                            acc += xv * wv;
+                        }
+                        max_diff_cpu = max_diff_cpu.max((yp[r * pt.n_rows + n] - acc as f32).abs());
+                    }
+                }
+                b.free_device(d_y_ref[si]).unwrap();
+                b.free_device(d_y_p12[si]).unwrap();
+            }
+            b.free_device(d_x).unwrap();
+            eprintln!("[wave14a-pico12v2-parity] {label} rows={rows:2} | max_diff_vs_bf16_gpu={max_diff_ref:.3e} | max_diff_vs_cpu_bf16={max_diff_cpu:.3e}");
+            assert!(max_diff_ref < 2e-4, "{label} rows={rows}: max_diff_vs_bf16_gpu={max_diff_ref}");
+            assert!(max_diff_cpu < 2e-4, "{label} rows={rows}: max_diff_vs_cpu_bf16={max_diff_cpu}");
+        };
+
+        for &rows in &[1usize, 4, 8, 16] {
+            check_case(&mut rng, "single_3072x3072", &[&pt_single], rows);
+            check_case(&mut rng, "dead_2pal_4096x3072", &[&pt_dead], rows);
+            check_case(&mut rng, "odd_64x96", &[&pt_odd], rows);
+            check_case(&mut rng, "multi_6144x3072", &[&pt_m0, &pt_m1, &pt_m2], rows);
+        }
+        free_pt(pt_odd);
+        free_pt(pt_m0);
+        free_pt(pt_m1);
+        free_pt(pt_m2);
+        free_pt(pt_dead);
+        free_pt(pt_single);
+
+        // 2. Wave 16A: Verify Palette-0 outlier-mask classifier (`exp_thresh > 255`) rescues shifted rows
+        //    whose max nonzero exponent is >= 107 (which the old `< 107` rule missed completely!).
+        {
+            let bn = 1024usize;
+            let bk = 3072usize;
+            let n_elems = bn * bk;
+            let mut w_shifted = make_realistic_weights(&mut rng, bn, bk);
+            // Put 1 shifted row in tile 3 with 3000 weights at exp=105..110 and 72 normal weights at exp=120!
+            // Old rule sees rmax=120 >= 107 and leaves 3000 outliers in Palette 0 (max_tile_out > 3000).
+            let sr = 3 * 16 + 5;
+            for c in 0..bk {
+                let sign = ((c & 1) as u16) << 15;
+                let exp = if c < 3000 { 105u16 + (c % 6) as u16 } else { 120u16 };
+                let mant = ((c * 17) & 0x7F) as u16;
+                w_shifted[sr * bk + c] = sign | (exp << 7) | mant;
+            }
+            let d_ws = upload_bytes(unsafe {
+                std::slice::from_raw_parts(w_shifted.as_ptr() as *const u8, n_elems * 2)
+            });
+            let d_h = b.alloc_device(512 * 4).unwrap();
+            b.zero_f32(d_h, 256, stream).unwrap();
+            b.bf16_pico12_hist(d_h, d_ws, n_elems, stream).unwrap();
+            let hb = download_bytes(d_h, 256 * 4);
+            let mut h256 = [0u32; 256];
+            for i in 0..256 {
+                h256[i] = u32::from_le_bytes(hb[i * 4..(i + 1) * 4].try_into().unwrap());
+            }
+            let (l0_1, _m0_1, o1) = build_lut(&h256);
+            // Pack Palette 0 top-14 into `(mask24 << 8) | base8`.
+            let mut in_pal = [false; 256];
+            for &e in &l0_1[1..=14] { if e > 0 { in_pal[e as usize] = true; } }
+            let mut best_base = 1u32;
+            let mut best_sum = 0u64;
+            for base in 1usize..=232usize {
+                let mut s = 0u64;
+                for d in 0..24 { if in_pal[base + d] { s += h256[base + d] as u64; } }
+                if s > best_sum { best_sum = s; best_base = base as u32; }
+            }
+            let mut mask = 0u32;
+            for d in 0..24u32 { if in_pal[(best_base + d) as usize] { mask |= 1u32 << d; } }
+            let pal_mask_arg = (mask << 8) | best_base;
+            assert!(pal_mask_arg > 255);
+            let n_pal_u32 = bn.div_ceil(32);
+            let d_pal = b.alloc_device(n_pal_u32 * 4).unwrap();
+            b.zero_f32(d_h, 512, stream).unwrap();
+            b.zero_f32(d_pal, n_pal_u32, stream).unwrap();
+            b.bf16_pico12_row_classify_hist(d_h, d_pal, d_ws, bn, bk, pal_mask_arg, stream).unwrap();
+            let h512_b = download_bytes(d_h, 512 * 4);
+            let mut h512 = [0u32; 512];
+            for i in 0..512 {
+                h512[i] = u32::from_le_bytes(h512_b[i * 4..(i + 1) * 4].try_into().unwrap());
+            }
+            let (_l0, _m0, o0) = build_lut(&h512[..256]);
+            let (_l1, _m1, o1p) = build_lut(&h512[256..]);
+            let out2 = o0 + o1p;
+            let pb = download_bytes(d_pal, n_pal_u32 * 4);
+            let sr_bit = (u32::from_le_bytes(pb[(sr >> 5) * 4..((sr >> 5) + 1) * 4].try_into().unwrap()) >> (sr & 31)) & 1;
+            eprintln!("[wave16a-mask-classify] shifted_row_1024x3072: pal_bit={sr_bit} | out1={o1} -> out2={out2}");
+            assert_eq!(sr_bit, 1, "shifted row with rmax=120 must be classified into Palette 1");
+            assert!(out2 < o1 / 2, "mask-mode 2-pal must cut shifted-row outliers drastically: {o1} -> {out2}");
+            b.free_device(d_pal).unwrap();
+            b.free_device(d_h).unwrap();
+            b.free_device(d_ws).unwrap();
+        }
+
+        // 3. Cold-DRAM Bandwidth Microbench (`rows = 1, 4, 8, 16`) using rotating weight banks >> 96 MiB L2
+        let raw_s = b.raw_stream(stream).unwrap();
+        let mut ev0: CuEvent = std::ptr::null_mut();
+        let mut ev1: CuEvent = std::ptr::null_mut();
+        unsafe {
+            check_cu((b.rt.cu_event_create)(&mut ev0, 0), "ev0").unwrap();
+            check_cu((b.rt.cu_event_create)(&mut ev1, 0), "ev1").unwrap();
+        }
+        let time_ms_ring = |iters: usize, f: &dyn Fn(usize)| -> f32 {
+            for i in 0..8 { f(i); }
+            b.sync_stream(stream).unwrap();
+            unsafe { check_cu((b.rt.cu_event_record)(ev0, raw_s), "rec0").unwrap(); }
+            for i in 0..iters { f(i); }
+            b.flush_stream_id(stream.0).unwrap();
+            unsafe {
+                check_cu((b.rt.cu_event_record)(ev1, raw_s), "rec1").unwrap();
+                check_cu((b.rt.cu_event_synchronize)(ev1), "sync1").unwrap();
+                let mut ms = 0.0f32;
+                check_cu((b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1), "elapsed").unwrap();
+                ms / iters as f32
+            }
+        };
+
+        // 1-pal cold-DRAM bench + 2-pal cold-DRAM bench + stress cases (max_tile=3200, out=2.5%)
+        let make_spike_3200_weights = |rng: &mut u64, n_rows: usize, k_cols: usize| -> Vec<u16> {
+            let mut w = make_realistic_weights(rng, n_rows, k_cols);
+            // Inject 3200 outlier weights in tile 5 (scattered across 16 rows) at exp=140.
+            let r0 = 5 * 16;
+            for j in 0..3200usize {
+                let r = r0 + (j % 16);
+                let c = (j * 7) % k_cols;
+                w[r * k_cols + c] = (140u16 << 7) | ((j & 0x7F) as u16);
+            }
+            w
+        };
+        let make_out25_weights = |rng: &mut u64, n_rows: usize, k_cols: usize| -> Vec<u16> {
+            let mut w = make_realistic_weights(rng, n_rows, k_cols);
+            // Inject ~2.5% outliers across columns (simulating dead-column w2).
+            for r in 0..n_rows {
+                for c in (0..k_cols).step_by(40) {
+                    w[r * k_cols + c] = (140u16 << 7) | (((r + c) & 0x7F) as u16);
+                }
+            }
+            w
+        };
+
+        for &(label, bn, bk, n_banks, kind) in &[
+            ("1pal", 3072usize, 3072usize, 12usize, 0u32),
+            ("1pal", 6144usize, 3072usize, 6usize, 0u32),
+            ("1pal", 12288usize, 3072usize, 4usize, 0u32),
+            ("1pal", 16896usize, 3072usize, 4usize, 0u32),
+            ("1pal_0out", 12288usize, 3072usize, 4usize, 4u32),
+            ("2pal", 12288usize, 3072usize, 4usize, 1u32),
+            ("spike3200", 12288usize, 3072usize, 4usize, 2u32),
+            ("out2.5pct", 12288usize, 3072usize, 4usize, 3u32),
+        ] {
+            let mut banks = Vec::with_capacity(n_banks);
+            let w_tmpl = match kind {
+                0 => make_realistic_weights(&mut rng, bn, bk),
+                1 => make_dead_neuron_weights(&mut rng, bn, bk),
+                2 => make_spike_3200_weights(&mut rng, bn, bk),
+                3 => make_out25_weights(&mut rng, bn, bk),
+                _ => (0..bn * bk).map(|_| f32_to_bf16(0.015625 * (1.0 + (next_u(&mut rng) * 0.5)))).collect(),
+            };
+            for _ in 0..n_banks {
+                banks.push(pack_and_verify(w_tmpl.clone(), bn, bk));
+            }
+            let n_out_b = banks[0].n_outliers;
+            let x_f32: Vec<f32> = (0..16 * bk).map(|_| next_gauss(&mut rng) * 0.5).collect();
+            let d_x = upload_bytes(unsafe {
+                std::slice::from_raw_parts(x_f32.as_ptr() as *const u8, x_f32.len() * 4)
+            });
+            let d_y = b.alloc_device(16 * bn * 4).unwrap();
+            let bf16_bytes = (bn * bk * 2) as f64;
+            let pico_bytes = (bn * bk + bn * bk / 2 + n_out_b * 6) as f64;
+            // Warm up GPU clocks cleanly before timing so P8 idle state doesn't skew small banks.
+            let ref_warm = GemvSegment {
+                w: banks[0].d_w, row_scales: None, x: d_x, y: d_y,
+                n_rows: bn, k_cols: bk, is_bf16: true,
+            };
+            for _ in 0..64 {
+                b.gemv_multi_rows(&[ref_warm], 8, stream).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            for &rows in &[1usize, 4, 8, 16] {
+                let ref_segs: Vec<GemvSegment> = banks.iter().map(|pt| GemvSegment {
+                    w: pt.d_w, row_scales: None, x: d_x, y: d_y,
+                    n_rows: bn, k_cols: bk, is_bf16: true,
+                }).collect();
+                let p12_segs: Vec<Bf16Pico12Segment> = banks.iter().map(|pt| Bf16Pico12Segment {
+                    lo_bytes: pt.lo, hi_nibs: pt.hi,
+                    row_pal_bits: pt.row_pal_bits,
+                    tile_off: pt.tile_off, out_rc: pt.out_rc, out_val: pt.out_val,
+                    n_outliers: pt.n_outliers, exp_lut0: pt.exp_lut0, exp_lut1: pt.exp_lut1,
+                    x: d_x, y: d_y, n_rows: bn, k_cols: bk,
+                }).collect();
+                let iters = 32usize;
+                let ref_ms = time_ms_ring(iters, &|i| {
+                    b.gemv_multi_rows(&[ref_segs[i % n_banks]], rows, stream).unwrap();
+                });
+                let p12_ms = time_ms_ring(iters, &|i| {
+                    b.gemv_multi_bf16_pico12_rows(&[p12_segs[i % n_banks]], rows, stream).unwrap();
+                });
+                let eff_tb = bf16_bytes / (p12_ms as f64 * 1e9);
+                let phys_tb = pico_bytes / (p12_ms as f64 * 1e9);
+                let ref_tb = bf16_bytes / (ref_ms as f64 * 1e9);
+                eprintln!(
+                    "[wave16b-pico12-bench] {label:9} {bn}x{bk} (out={n_out_b}) rows={rows:2} | bf16={ref_ms:.4}ms ({ref_tb:.2} TB/s) | p12={p12_ms:.4}ms (phys={phys_tb:.2}, eff={eff_tb:.2} TB/s) | speedup={:.3}x",
+                    ref_ms / p12_ms
+                );
+            }
+            b.free_device(d_x).unwrap();
+            b.free_device(d_y).unwrap();
+            for pt in banks { free_pt(pt); }
+        }
+
+        unsafe {
+            let _ = (b.rt.cu_event_destroy)(ev0);
+            let _ = (b.rt.cu_event_destroy)(ev1);
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave13b_tma_wired_parity_and_bench() {
+        use super::{arg, check_cu, CuEvent, DeviceBuf};
+        let b = match CudaBackend::new(0) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping wave13b_tma_wired_parity_and_bench: {e}");
+                return;
+            }
+        };
+        if b.summary.cc_major < 12 {
+            eprintln!("skipping wave13b_tma_wired_parity_and_bench: cc_major={}", b.summary.cc_major);
+            return;
+        }
+        assert!(b.rt.cu_tensor_map_encode_tiled.is_some(), "cuTensorMapEncodeTiled missing");
+        assert!(b.kernels.gemm_bf16_tma.is_some(), "smalltide_gemm_bf16_tma missing");
+        assert!(b.kernels.gemm_bf16_tma_bf16.is_some(), "smalltide_gemm_bf16_tma_bf16 missing");
+        assert!(b.kernels.gemm_bf16_tma_clamped_relu2_bf16.is_some(), "smalltide_gemm_bf16_tma_clamped_relu2_bf16 missing");
+        assert!(b.kernels.gemm_fp8_tma.is_some(), "smalltide_gemm_fp8_tma missing");
+        assert!(b.kernels.gemm_fp8_tma_bf16.is_some(), "smalltide_gemm_fp8_tma_bf16 missing");
+        assert!(b.kernels.gemm_fp8_tma_clamped_relu2_bf16.is_some(), "smalltide_gemm_fp8_tma_clamped_relu2_bf16 missing");
+
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+        let upload_bytes = |data: &[u8]| -> DeviceBuf {
+            let buf = b.alloc_device(data.len()).unwrap();
+            let p = b.alloc_pinned(data.len().max(4096)).unwrap();
+            unsafe { b.pinned_as_mut_slice(p).unwrap()[..data.len()].copy_from_slice(data); }
+            b.memcpy_h2d_async(buf, 0, p, 0, data.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+            buf
+        };
+        let download_bytes = |buf: DeviceBuf, nbytes: usize| -> Vec<u8> {
+            let p = b.alloc_pinned(nbytes.max(4096)).unwrap();
+            b.memcpy_d2h_async(p, 0, buf, 0, nbytes, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let out = unsafe { b.pinned_as_mut_slice(p).unwrap()[..nbytes].to_vec() };
+            b.free_pinned(p).unwrap();
+            out
+        };
+
+        let mut rng = 0xCAFE_BABE_1337_0001u64;
+        let mut next_f = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32) * (1.0 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        let f32_to_bf16 = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let round = 0x7FFFu32 + ((bits >> 16) & 1);
+            (bits.wrapping_add(round) >> 16) as u16
+        };
+        let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits((h as u32) << 16) };
+
+        // 1. Parity checks for all 6 wired TMA kernels vs 3s (at M=256, N=384, K=512; clamp_scale=2.0).
+        let (pm, pn, pk) = (256usize, 384usize, 512usize);
+        let clamp_scale = 2.0f32;
+        let (mut mm, mut nr, mut kc, mut cs) = (pm as u32, pn as u32, pk as u32, clamp_scale);
+
+        // 1a. BF16 parity (FP32, BF16, ClampedReLU^2 BF16)
+        let x_bf16: Vec<u16> = (0..pm * pk).map(|_| f32_to_bf16(next_f() * 0.25)).collect();
+        let w_bf16: Vec<u16> = (0..pn * pk).map(|_| f32_to_bf16(next_f() * 0.25)).collect();
+        let d_xb = upload_bytes(unsafe { std::slice::from_raw_parts(x_bf16.as_ptr() as *const u8, x_bf16.len() * 2) });
+        let d_wb = upload_bytes(unsafe { std::slice::from_raw_parts(w_bf16.as_ptr() as *const u8, w_bf16.len() * 2) });
+        let d_y3 = b.alloc_device(pm * pn * 4).unwrap();
+        let d_y3b = b.alloc_device(pm * pn * 2).unwrap();
+        let d_y3r = b.alloc_device(pm * pn * 2).unwrap();
+        let d_yt = b.alloc_device(pm * pn * 4).unwrap();
+        let d_ytb = b.alloc_device(pm * pn * 2).unwrap();
+        let d_ytr = b.alloc_device(pm * pn * 2).unwrap();
+        let (mut px, mut pw) = (b.dev_ptr(d_xb).unwrap(), b.dev_ptr(d_wb).unwrap());
+        let (mut py3, mut py3b, mut py3r) = (b.dev_ptr(d_y3).unwrap(), b.dev_ptr(d_y3b).unwrap(), b.dev_ptr(d_y3r).unwrap());
+        let (pyt, pytb, pytr) = (b.dev_ptr(d_yt).unwrap(), b.dev_ptr(d_ytb).unwrap(), b.dev_ptr(d_ytr).unwrap());
+
+        let mut a3 = [arg(&mut py3), arg(&mut px), arg(&mut pw), arg(&mut mm), arg(&mut nr), arg(&mut kc)];
+        b.launch_shared(b.kernels.gemm_bf16_3s, (nr.div_ceil(128), mm.div_ceil(128), 1), 256, 49_152, &mut a3, stream, "gemm_bf16_3s").unwrap();
+        let mut a3b = [arg(&mut py3b), arg(&mut px), arg(&mut pw), arg(&mut mm), arg(&mut nr), arg(&mut kc)];
+        b.launch_shared(b.kernels.gemm_bf16_3s_bf16, (nr.div_ceil(128), mm.div_ceil(128), 1), 256, 49_152, &mut a3b, stream, "gemm_bf16_3s_bf16").unwrap();
+        let mut a3r = [arg(&mut py3r), arg(&mut px), arg(&mut pw), arg(&mut mm), arg(&mut nr), arg(&mut kc), arg(&mut cs)];
+        b.launch_shared(b.kernels.gemm_bf16_3s_clamped_relu2_bf16, (nr.div_ceil(128), mm.div_ceil(128), 1), 256, 49_152, &mut a3r, stream, "gemm_bf16_3s_clamped_relu2_bf16").unwrap();
+
+        assert!(b.try_launch_gemm_bf16_tma(b.kernels.gemm_bf16_tma, pyt, px, pw, pm, pn, pk, None, stream, "gemm_bf16_tma").unwrap());
+        assert!(b.try_launch_gemm_bf16_tma(b.kernels.gemm_bf16_tma_bf16, pytb, px, pw, pm, pn, pk, None, stream, "gemm_bf16_tma_bf16").unwrap());
+        assert!(b.try_launch_gemm_bf16_tma(b.kernels.gemm_bf16_tma_clamped_relu2_bf16, pytr, px, pw, pm, pn, pk, Some(clamp_scale), stream, "gemm_bf16_tma_clamped_relu2_bf16").unwrap());
+
+        let to_f32_vec = |raw: Vec<u8>| -> Vec<f32> {
+            let mut v = vec![0f32; raw.len() / 4];
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), v.as_mut_ptr() as *mut u8, v.len() * 4); }
+            v
+        };
+        let to_u16_vec = |raw: Vec<u8>| -> Vec<u16> {
+            let mut v = vec![0u16; raw.len() / 2];
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), v.as_mut_ptr() as *mut u8, v.len() * 2); }
+            v
+        };
+        let bf16_ulp_diff = |a: u16, b: u16| -> u32 {
+            // Order-preserving sign-magnitude to linear int for BF16 finite values.
+            let ord = |h: u16| -> i32 {
+                if (h & 0x8000) != 0 { -(h as i32 & 0x7FFF) } else { h as i32 }
+            };
+            (ord(a) - ord(b)).unsigned_abs()
+        };
+
+        let y3 = to_f32_vec(download_bytes(d_y3, pm * pn * 4));
+        let yt = to_f32_vec(download_bytes(d_yt, pm * pn * 4));
+        let y3b = to_u16_vec(download_bytes(d_y3b, pm * pn * 2));
+        let ytb = to_u16_vec(download_bytes(d_ytb, pm * pn * 2));
+        let y3r = to_u16_vec(download_bytes(d_y3r, pm * pn * 2));
+        let ytr = to_u16_vec(download_bytes(d_ytr, pm * pn * 2));
+
+        let mut bf16_diff_f32 = 0.0f32;
+        let mut bf16_ulp_b = 0u32;
+        let mut bf16_ulp_r = 0u32;
+        for i in 0..pm * pn {
+            bf16_diff_f32 = bf16_diff_f32.max((yt[i] - y3[i]).abs());
+            bf16_ulp_b = bf16_ulp_b.max(bf16_ulp_diff(ytb[i], y3b[i]));
+            bf16_ulp_r = bf16_ulp_r.max(bf16_ulp_diff(ytr[i], y3r[i]));
+        }
+        eprintln!("[wave13b-tma-parity] BF16 M={pm} N={pn} K={pk}: max_diff_f32={bf16_diff_f32:.2e} max_ulp_bf16={bf16_ulp_b} max_ulp_relu2={bf16_ulp_r}");
+        assert!(bf16_diff_f32 < 1e-4, "BF16 TMA vs 3s f32 diff={bf16_diff_f32}");
+        assert!(bf16_ulp_b <= 1, "BF16 TMA vs 3s bf16 ulp={bf16_ulp_b}");
+        assert!(bf16_ulp_r <= 1, "BF16 TMA vs 3s relu2 ulp={bf16_ulp_r}");
+        for buf in [d_xb, d_wb, d_y3, d_y3b, d_y3r, d_yt, d_ytb, d_ytr] { b.free_device(buf).unwrap(); }
+
+        // 1b. FP8 E4M3 parity (FP32, BF16, ClampedReLU^2 BF16)
+        // Use small normal E4M3 bytes (exponents 4..8, sign 0/1) to avoid NaN/Inf.
+        let rand_e4m3 = |r: &mut u64| -> u8 {
+            *r ^= *r << 13;
+            *r ^= *r >> 7;
+            *r ^= *r << 17;
+            let sign = (((*r >> 63) & 1) as u8) << 7;
+            let exp = (4u8 + ((*r >> 50) & 3) as u8) << 3;
+            let man = ((*r >> 40) & 7) as u8;
+            sign | exp | man
+        };
+        let mut rng8 = 0xD00D_F00D_1337_8888u64;
+        let x_fp8: Vec<u8> = (0..pm * pk).map(|_| rand_e4m3(&mut rng8)).collect();
+        let w_fp8: Vec<u8> = (0..pn * pk).map(|_| rand_e4m3(&mut rng8)).collect();
+        let asc: Vec<f32> = (0..pm).map(|_| 0.05 + next_f().abs() * 0.1).collect();
+        let bsc: Vec<f32> = (0..pn).map(|_| 0.05 + next_f().abs() * 0.1).collect();
+        let d_x8 = upload_bytes(&x_fp8);
+        let d_w8 = upload_bytes(&w_fp8);
+        let d_asc = upload_bytes(unsafe { std::slice::from_raw_parts(asc.as_ptr() as *const u8, asc.len() * 4) });
+        let d_bsc = upload_bytes(unsafe { std::slice::from_raw_parts(bsc.as_ptr() as *const u8, bsc.len() * 4) });
+        let d_y3 = b.alloc_device(pm * pn * 4).unwrap();
+        let d_y3b = b.alloc_device(pm * pn * 2).unwrap();
+        let d_y3r = b.alloc_device(pm * pn * 2).unwrap();
+        let d_yt = b.alloc_device(pm * pn * 4).unwrap();
+        let d_ytb = b.alloc_device(pm * pn * 2).unwrap();
+        let d_ytr = b.alloc_device(pm * pn * 2).unwrap();
+        let (mut px8, mut pw8, mut pasc, mut pbsc) = (
+            b.dev_ptr(d_x8).unwrap(), b.dev_ptr(d_w8).unwrap(), b.dev_ptr(d_asc).unwrap(), b.dev_ptr(d_bsc).unwrap(),
+        );
+        let (mut py3, mut py3b, mut py3r) = (b.dev_ptr(d_y3).unwrap(), b.dev_ptr(d_y3b).unwrap(), b.dev_ptr(d_y3r).unwrap());
+        let (pyt, pytb, pytr) = (b.dev_ptr(d_yt).unwrap(), b.dev_ptr(d_ytb).unwrap(), b.dev_ptr(d_ytr).unwrap());
+
+        let mut a3 = [arg(&mut py3), arg(&mut px8), arg(&mut pasc), arg(&mut pw8), arg(&mut pbsc), arg(&mut mm), arg(&mut nr), arg(&mut kc)];
+        b.launch_shared(b.kernels.gemm_fp8_e4m3_3s, (nr.div_ceil(128), mm.div_ceil(128), 1), 256, 49_152, &mut a3, stream, "gemm_fp8_e4m3_3s").unwrap();
+        let mut a3b = [arg(&mut py3b), arg(&mut px8), arg(&mut pasc), arg(&mut pw8), arg(&mut pbsc), arg(&mut mm), arg(&mut nr), arg(&mut kc)];
+        b.launch_shared(b.kernels.gemm_fp8_e4m3_3s_bf16, (nr.div_ceil(128), mm.div_ceil(128), 1), 256, 49_152, &mut a3b, stream, "gemm_fp8_e4m3_3s_bf16").unwrap();
+        let mut a3r = [arg(&mut py3r), arg(&mut px8), arg(&mut pasc), arg(&mut pw8), arg(&mut pbsc), arg(&mut mm), arg(&mut nr), arg(&mut kc), arg(&mut cs)];
+        b.launch_shared(b.kernels.gemm_fp8_e4m3_3s_clamped_relu2_bf16, (nr.div_ceil(128), mm.div_ceil(128), 1), 256, 49_152, &mut a3r, stream, "gemm_fp8_e4m3_3s_clamped_relu2_bf16").unwrap();
+
+        eprintln!(
+            "[wave13b-tma-gate] sm_count={} tma_bf16_enabled={} tma_fp8_enabled={}",
+            b.summary.sm_count, b.tma_bf16_enabled(), b.tma_fp8_enabled()
+        );
+        assert!(b.tma_bf16_enabled(), "BF16 TMA should default ON for cc_major >= 12");
+        assert_eq!(b.tma_fp8_enabled(), b.summary.sm_count > 64, "FP8 TMA should default ON iff sm_count > 64");
+        assert!(b.try_launch_gemm_fp8_tma_impl(b.kernels.gemm_fp8_tma, pyt, px8, pasc, pw8, pbsc, pm, pn, pk, None, stream, "gemm_fp8_tma").unwrap());
+        assert!(b.try_launch_gemm_fp8_tma_impl(b.kernels.gemm_fp8_tma_bf16, pytb, px8, pasc, pw8, pbsc, pm, pn, pk, None, stream, "gemm_fp8_tma_bf16").unwrap());
+        assert!(b.try_launch_gemm_fp8_tma_impl(b.kernels.gemm_fp8_tma_clamped_relu2_bf16, pytr, px8, pasc, pw8, pbsc, pm, pn, pk, Some(clamp_scale), stream, "gemm_fp8_tma_clamped_relu2_bf16").unwrap());
+
+        let y3 = to_f32_vec(download_bytes(d_y3, pm * pn * 4));
+        let yt = to_f32_vec(download_bytes(d_yt, pm * pn * 4));
+        let y3b = to_u16_vec(download_bytes(d_y3b, pm * pn * 2));
+        let ytb = to_u16_vec(download_bytes(d_ytb, pm * pn * 2));
+        let y3r = to_u16_vec(download_bytes(d_y3r, pm * pn * 2));
+        let ytr = to_u16_vec(download_bytes(d_ytr, pm * pn * 2));
+
+        let mut fp8_diff_f32 = 0.0f32;
+        let mut fp8_ulp_b = 0u32;
+        let mut fp8_ulp_r = 0u32;
+        let mut fp8_max_b = 0.0f32;
+        let mut fp8_max_r = 0.0f32;
+        for i in 0..pm * pn {
+            fp8_diff_f32 = fp8_diff_f32.max((yt[i] - y3[i]).abs());
+            fp8_ulp_b = fp8_ulp_b.max(bf16_ulp_diff(ytb[i], y3b[i]));
+            fp8_ulp_r = fp8_ulp_r.max(bf16_ulp_diff(ytr[i], y3r[i]));
+            fp8_max_b = fp8_max_b.max((bf16_to_f32(ytb[i]) - bf16_to_f32(y3b[i])).abs());
+            fp8_max_r = fp8_max_r.max((bf16_to_f32(ytr[i]) - bf16_to_f32(y3r[i])).abs());
+        }
+        eprintln!("[wave13b-tma-parity] FP8  M={pm} N={pn} K={pk}: max_diff_f32={fp8_diff_f32:.2e} max_ulp_bf16={fp8_ulp_b} (abs={fp8_max_b:.2e}) max_ulp_relu2={fp8_ulp_r} (abs={fp8_max_r:.2e})");
+        assert!(fp8_diff_f32 < 1e-4, "FP8 TMA vs 3s f32 diff={fp8_diff_f32}");
+        assert!(fp8_ulp_b <= 1, "FP8 TMA vs 3s bf16 ulp={fp8_ulp_b}");
+        assert!(fp8_ulp_r <= 1, "FP8 TMA vs 3s relu2 ulp={fp8_ulp_r}");
+        for buf in [d_x8, d_w8, d_asc, d_bsc, d_y3, d_y3b, d_y3r, d_yt, d_ytb, d_ytr] { b.free_device(buf).unwrap(); }
+
+        // 2. Head-to-head TFLOPS benchmark: TMA vs 3s at 8192x3072x3072 and 8192x12288x3072
+        let raw_s = b.raw_stream(stream).unwrap();
+        let mut ev0: CuEvent = std::ptr::null_mut();
+        let mut ev1: CuEvent = std::ptr::null_mut();
+        unsafe {
+            check_cu((b.rt.cu_event_create)(&mut ev0, 0), "ev0").unwrap();
+            check_cu((b.rt.cu_event_create)(&mut ev1, 0), "ev1").unwrap();
+        }
+        let time_ms = |iters: usize, f: &dyn Fn()| -> f32 {
+            for _ in 0..3 { f(); }
+            b.sync_stream(stream).unwrap();
+            unsafe { check_cu((b.rt.cu_event_record)(ev0, raw_s), "rec0").unwrap(); }
+            for _ in 0..iters { f(); }
+            b.flush_stream_id(stream.0).unwrap();
+            unsafe { check_cu((b.rt.cu_event_record)(ev1, raw_s), "rec1").unwrap(); }
+            unsafe { check_cu((b.rt.cu_event_synchronize)(ev1), "sync1").unwrap(); }
+            let mut ms = 0.0f32;
+            unsafe { check_cu((b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1), "elapsed").unwrap(); }
+            ms / iters as f32
+        };
+
+        for &(bm, bn, bk) in &[(8192usize, 3072usize, 3072usize), (8192usize, 12288usize, 3072usize)] {
+            let flops = 2.0 * (bm as f64) * (bn as f64) * (bk as f64);
+            let (mm, nr, kc) = (bm as u32, bn as u32, bk as u32);
+            // BF16
+            let db_x = b.alloc_device(bm * bk * 2).unwrap();
+            let db_w = b.alloc_device(bn * bk * 2).unwrap();
+            let db_y = b.alloc_device(bm * bn * 4).unwrap();
+            let db_yb = b.alloc_device(bm * bn * 2).unwrap();
+            let (py, pyb, px, pw) = (b.dev_ptr(db_y).unwrap(), b.dev_ptr(db_yb).unwrap(), b.dev_ptr(db_x).unwrap(), b.dev_ptr(db_w).unwrap());
+            let bf16_3s_f32 = time_ms(10, &|| {
+                let (mut py, mut px, mut pw, mut mm, mut nr, mut kc) = (py, px, pw, mm, nr, kc);
+                let mut sa = [arg(&mut py), arg(&mut px), arg(&mut pw), arg(&mut mm), arg(&mut nr), arg(&mut kc)];
+                b.launch_shared(b.kernels.gemm_bf16_3s, (nr.div_ceil(128), mm.div_ceil(128), 1), 256, 49_152, &mut sa, stream, "gemm_bf16_3s").unwrap();
+            });
+            let bf16_tma_f32 = time_ms(10, &|| {
+                b.try_launch_gemm_bf16_tma(b.kernels.gemm_bf16_tma, py, px, pw, bm, bn, bk, None, stream, "gemm_bf16_tma").unwrap();
+            });
+            let bf16_3s_b16 = time_ms(10, &|| {
+                let (mut pyb, mut px, mut pw, mut mm, mut nr, mut kc) = (pyb, px, pw, mm, nr, kc);
+                let mut sa = [arg(&mut pyb), arg(&mut px), arg(&mut pw), arg(&mut mm), arg(&mut nr), arg(&mut kc)];
+                b.launch_shared(b.kernels.gemm_bf16_3s_bf16, (nr.div_ceil(128), mm.div_ceil(128), 1), 256, 49_152, &mut sa, stream, "gemm_bf16_3s_bf16").unwrap();
+            });
+            let bf16_tma_b16 = time_ms(10, &|| {
+                b.try_launch_gemm_bf16_tma(b.kernels.gemm_bf16_tma_bf16, pyb, px, pw, bm, bn, bk, None, stream, "gemm_bf16_tma_bf16").unwrap();
+            });
+            eprintln!(
+                "[wave13b-tma-bench] BF16 {bm}x{bn}x{bk} | 3s_f32={bf16_3s_f32:.3}ms ({:.1} TF) vs tma_f32={bf16_tma_f32:.3}ms ({:.1} TF, {:.2}x) | 3s_bf16={bf16_3s_b16:.3}ms ({:.1} TF) vs tma_bf16={bf16_tma_b16:.3}ms ({:.1} TF, {:.2}x)",
+                flops / (bf16_3s_f32 as f64 * 1e9), flops / (bf16_tma_f32 as f64 * 1e9), bf16_3s_f32 / bf16_tma_f32,
+                flops / (bf16_3s_b16 as f64 * 1e9), flops / (bf16_tma_b16 as f64 * 1e9), bf16_3s_b16 / bf16_tma_b16,
+            );
+            for buf in [db_x, db_w, db_y, db_yb] { b.free_device(buf).unwrap(); }
+
+            // FP8
+            let d8_x = b.alloc_device(bm * bk).unwrap();
+            let d8_w = b.alloc_device(bn * bk).unwrap();
+            let d8_as = b.alloc_device(bm * 4).unwrap();
+            let d8_bs = b.alloc_device(bn * 4).unwrap();
+            let d8_y = b.alloc_device(bm * bn * 4).unwrap();
+            let d8_yb = b.alloc_device(bm * bn * 2).unwrap();
+            let (py, pyb, px, pw, pa, pb) = (
+                b.dev_ptr(d8_y).unwrap(), b.dev_ptr(d8_yb).unwrap(), b.dev_ptr(d8_x).unwrap(),
+                b.dev_ptr(d8_w).unwrap(), b.dev_ptr(d8_as).unwrap(), b.dev_ptr(d8_bs).unwrap(),
+            );
+            let fp8_3s_f32 = time_ms(10, &|| {
+                let (mut py, mut px, mut pa, mut pw, mut pb, mut mm, mut nr, mut kc) = (py, px, pa, pw, pb, mm, nr, kc);
+                let mut sa = [arg(&mut py), arg(&mut px), arg(&mut pa), arg(&mut pw), arg(&mut pb), arg(&mut mm), arg(&mut nr), arg(&mut kc)];
+                b.launch_shared(b.kernels.gemm_fp8_e4m3_3s, (nr.div_ceil(128), mm.div_ceil(128), 1), 256, 49_152, &mut sa, stream, "gemm_fp8_e4m3_3s").unwrap();
+            });
+            let fp8_tma_f32 = time_ms(10, &|| {
+                b.try_launch_gemm_fp8_tma_impl(b.kernels.gemm_fp8_tma, py, px, pa, pw, pb, bm, bn, bk, None, stream, "gemm_fp8_tma").unwrap();
+            });
+            let fp8_3s_b16 = time_ms(10, &|| {
+                let (mut pyb, mut px, mut pa, mut pw, mut pb, mut mm, mut nr, mut kc) = (pyb, px, pa, pw, pb, mm, nr, kc);
+                let mut sa = [arg(&mut pyb), arg(&mut px), arg(&mut pa), arg(&mut pw), arg(&mut pb), arg(&mut mm), arg(&mut nr), arg(&mut kc)];
+                b.launch_shared(b.kernels.gemm_fp8_e4m3_3s_bf16, (nr.div_ceil(128), mm.div_ceil(128), 1), 256, 49_152, &mut sa, stream, "gemm_fp8_e4m3_3s_bf16").unwrap();
+            });
+            let fp8_tma_b16 = time_ms(10, &|| {
+                b.try_launch_gemm_fp8_tma_impl(b.kernels.gemm_fp8_tma_bf16, pyb, px, pa, pw, pb, bm, bn, bk, None, stream, "gemm_fp8_tma_bf16").unwrap();
+            });
+            eprintln!(
+                "[wave13b-tma-bench] FP8  {bm}x{bn}x{bk} | 3s_f32={fp8_3s_f32:.3}ms ({:.1} TF) vs tma_f32={fp8_tma_f32:.3}ms ({:.1} TF, {:.2}x) | 3s_bf16={fp8_3s_b16:.3}ms ({:.1} TF) vs tma_bf16={fp8_tma_b16:.3}ms ({:.1} TF, {:.2}x)",
+                flops / (fp8_3s_f32 as f64 * 1e9), flops / (fp8_tma_f32 as f64 * 1e9), fp8_3s_f32 / fp8_tma_f32,
+                flops / (fp8_3s_b16 as f64 * 1e9), flops / (fp8_tma_b16 as f64 * 1e9), fp8_3s_b16 / fp8_tma_b16,
+            );
+            for buf in [d8_x, d8_w, d8_as, d8_bs, d8_y, d8_yb] { b.free_device(buf).unwrap(); }
+        }
+        unsafe {
+            let _ = (b.rt.cu_event_destroy)(ev0);
+            let _ = (b.rt.cu_event_destroy)(ev1);
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave13a_decode_256b_efl2_parity_and_bench() {
+        use super::{check_cu, arg, Bf16Pico12Segment, CuEvent, DeviceBuf};
+        let b = match CudaBackend::new(0) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping wave13a_decode_256b_efl2_parity_and_bench: {e}");
+                return;
+            }
+        };
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+        let raw_s = b.raw_stream(stream).unwrap();
+        let upload_bytes = |data: &[u8]| -> DeviceBuf {
+            let buf = b.alloc_device(data.len()).unwrap();
+            let p = b.alloc_pinned(data.len().max(4096)).unwrap();
+            unsafe { b.pinned_as_mut_slice(p).unwrap()[..data.len()].copy_from_slice(data); }
+            b.memcpy_h2d_async(buf, 0, p, 0, data.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+            buf
+        };
+        let download_bytes = |buf: DeviceBuf, nbytes: usize| -> Vec<u8> {
+            if nbytes == 0 { return Vec::new(); }
+            let p = b.alloc_pinned(nbytes.max(4096)).unwrap();
+            b.memcpy_d2h_async(p, 0, buf, 0, nbytes, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let out = unsafe { b.pinned_as_mut_slice(p).unwrap()[..nbytes].to_vec() };
+            b.free_pinned(p).unwrap();
+            out
+        };
+        let mut rng = 0x13A0_256B_EF12_0001u64;
+        let next_u = |rng: &mut u64| -> f32 {
+            *rng ^= *rng << 13; *rng ^= *rng >> 7; *rng ^= *rng << 17;
+            ((*rng >> 40) as f32) * (1.0 / (1u64 << 24) as f32)
+        };
+        let next_gauss = |rng: &mut u64| -> f32 {
+            let u1 = next_u(rng).max(1e-7);
+            let u2 = next_u(rng);
+            (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+        };
+        let fp8_e4m3_to_f32 = |byte: u8| -> f32 {
+            let sign = if (byte & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+            let exp = ((byte >> 3) & 0x0F) as i32;
+            let mant = (byte & 0x07) as i32;
+            if exp == 0 {
+                if mant == 0 { 0.0f32 } else { sign * (mant as f32) * (2.0f32).powi(-9) }
+            } else if exp == 15 && mant == 7 {
+                f32::NAN
+            } else {
+                sign * (1.0 + (mant as f32) / 8.0) * (2.0f32).powi(exp - 7)
+            }
+        };
+        let f32_to_f16_bits = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xFF) as i32;
+            let mant = bits & 0x007F_FFFF;
+            if exp == 255 {
+                return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+            }
+            let e = exp - 127 + 15;
+            if e >= 31 { return sign | 0x7C00; }
+            if e <= 0 {
+                if e < -10 { return sign; }
+                let m = (mant | 0x0080_0000) >> (14 - e);
+                return sign | ((m + 1) >> 1) as u16;
+            }
+            let r = mant.wrapping_add(0x0000_0FFF + ((mant >> 13) & 1));
+            if (r & 0x0080_0000) != 0 {
+                if e + 1 >= 31 { sign | 0x7C00 } else { sign | (((e + 1) as u16) << 10) }
+            } else {
+                sign | ((e as u16) << 10) | ((r >> 13) as u16)
+            }
+        };
+        let f16_bits_to_f32 = |h: u16| -> f32 {
+            let sign = ((h & 0x8000) as u32) << 16;
+            let exp = ((h >> 10) & 0x1F) as i32;
+            let mant = (h & 0x03FF) as u32;
+            if exp == 0 {
+                if mant == 0 { return f32::from_bits(sign); }
+                let mut m = mant;
+                let mut e = -14i32;
+                while (m & 0x0400) == 0 { m <<= 1; e -= 1; }
+                m &= 0x03FF;
+                return f32::from_bits(sign | (((e + 127) as u32) << 23) | (m << 13));
+            }
+            if exp == 31 {
+                return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+            }
+            f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+        };
+        let f32_to_fp16_round = |x: f32| -> f32 {
+            f16_bits_to_f32(f32_to_f16_bits(x))
+        };
+        let mut ev0: CuEvent = std::ptr::null_mut();
+        let mut ev1: CuEvent = std::ptr::null_mut();
+        unsafe {
+            check_cu((b.rt.cu_event_create)(&mut ev0, 0), "ev0").unwrap();
+            check_cu((b.rt.cu_event_create)(&mut ev1, 0), "ev1").unwrap();
+        }
+        let time_ms_ring = |iters: usize, f: &dyn Fn(usize)| -> f32 {
+            for i in 0..8 { f(i); }
+            b.sync_stream(stream).unwrap();
+            unsafe { check_cu((b.rt.cu_event_record)(ev0, raw_s), "rec0").unwrap(); }
+            for i in 0..iters { f(i); }
+            b.flush_stream_id(stream.0).unwrap();
+            unsafe {
+                check_cu((b.rt.cu_event_record)(ev1, raw_s), "rec1").unwrap();
+                check_cu((b.rt.cu_event_synchronize)(ev1), "sync1").unwrap();
+                let mut ms = 0.0f32;
+                check_cu((b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1), "elapsed").unwrap();
+                ms / iters as f32
+            }
+        };
+
+        // 1. FP8 `gemv_multi_wmma_n16_sk` (+ `_r16`, `_relu2`, `_relu2_r16`) parity + cold-DRAM GB/s
+        for &(n_rows, k_cols) in &[(256usize, 768usize), (256usize, 3072usize), (256usize, 192usize)] {
+            // Generate valid finite E4M3 weights (exclude 0x7F/0xFF NaN)
+            let mut w = Vec::with_capacity(n_rows * k_cols);
+            for _ in 0..(n_rows * k_cols) {
+                let mut b8 = ((next_u(&mut rng) * 254.0) as u8) & 0x7F;
+                if b8 == 0x7F { b8 = 0x7E; }
+                let sign = if next_u(&mut rng) < 0.5 { 0x80u8 } else { 0u8 };
+                w.push(b8 | sign);
+            }
+            let sc: Vec<f32> = (0..n_rows).map(|_| 0.01 + next_u(&mut rng) * 0.05).collect();
+            let d_w = upload_bytes(&w);
+            let d_sc = upload_bytes(unsafe { std::slice::from_raw_parts(sc.as_ptr() as *const u8, sc.len() * 4) });
+            for &rows in &[1usize, 4, 8, 16] {
+                let x: Vec<f32> = (0..rows * k_cols).map(|_| next_gauss(&mut rng) * 0.25).collect();
+                let d_x = upload_bytes(unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 4) });
+                let d_y = b.alloc_device(rows * n_rows * 4).unwrap();
+                b.launch_fp8_decode_wmma_variant("n16_sk", 8, d_y, d_x, d_w, d_sc, rows, n_rows, k_cols, None, stream).unwrap();
+                let yb = download_bytes(d_y, rows * n_rows * 4);
+                let mut y = vec![0f32; rows * n_rows];
+                unsafe { std::ptr::copy_nonoverlapping(yb.as_ptr(), y.as_mut_ptr() as *mut u8, yb.len()); }
+                let mut max_diff = 0.0f32;
+                for r in 0..rows {
+                    for n in 0..n_rows.min(32) {
+                        let mut acc = 0.0f64;
+                        for k in 0..k_cols {
+                            let xv = f32_to_fp16_round(x[r * k_cols + k]) as f64;
+                            let wv = fp8_e4m3_to_f32(w[n * k_cols + k]) as f64;
+                            acc += xv * wv;
+                        }
+                        let ref_v = (acc as f32) * sc[n];
+                        max_diff = max_diff.max((y[r * n_rows + n] - ref_v).abs());
+                    }
+                }
+                // ReLU2 parity
+                let clamp_s = 16.0f32;
+                b.launch_fp8_decode_wmma_variant("n16_sk", 6, d_y, d_x, d_w, d_sc, rows, n_rows, k_cols, Some(clamp_s), stream).unwrap();
+                let yrb = download_bytes(d_y, rows * n_rows * 4);
+                let mut yr = vec![0f32; rows * n_rows];
+                unsafe { std::ptr::copy_nonoverlapping(yrb.as_ptr(), yr.as_mut_ptr() as *mut u8, yrb.len()); }
+                let mut max_diff_r = 0.0f32;
+                for r in 0..rows {
+                    for n in 0..n_rows.min(32) {
+                        let mut acc = 0.0f64;
+                        for k in 0..k_cols {
+                            let xv = f32_to_fp16_round(x[r * k_cols + k]) as f64;
+                            let wv = fp8_e4m3_to_f32(w[n * k_cols + k]) as f64;
+                            acc += xv * wv;
+                        }
+                        let v = (acc as f32) * sc[n];
+                        let rv = if v <= 0.0 { 0.0 } else { (clamp_s * (v / clamp_s).tanh()).powi(2) };
+                        max_diff_r = max_diff_r.max((yr[r * n_rows + n] - rv).abs());
+                    }
+                }
+                assert!(max_diff < 1e-2, "n16_sk {n_rows}x{k_cols} r={rows} max_diff={max_diff}");
+                assert!(max_diff_r < 2e-2, "n16_sk_relu2 {n_rows}x{k_cols} r={rows} max_diff={max_diff_r}");
+                if n_rows == 256 && k_cols == 3072 {
+                    eprintln!("[wave13a-fp8-parity] {n_rows}x{k_cols} rows={rows:2} | n16_sk={max_diff:.3e} | relu2={max_diff_r:.3e}");
+                }
+                b.free_device(d_x).unwrap();
+                b.free_device(d_y).unwrap();
+            }
+            b.free_device(d_w).unwrap();
+            b.free_device(d_sc).unwrap();
+        }
+
+        // Cold-DRAM bench for `gemv_multi_wmma_n16_sk` (+ kw sweep!)
+        for &(n_rows, k_cols, n_banks) in &[(3072usize, 3072usize, 16usize), (12288usize, 3072usize, 6usize), (16896usize, 3072usize, 4usize)] {
+            let mut w_banks = Vec::with_capacity(n_banks);
+            let mut sc_banks = Vec::with_capacity(n_banks);
+            let w_host = vec![0x3Cu8; n_rows * k_cols];
+            let sc_host = vec![0.01f32; n_rows];
+            for _ in 0..n_banks {
+                w_banks.push(upload_bytes(&w_host));
+                sc_banks.push(upload_bytes(unsafe { std::slice::from_raw_parts(sc_host.as_ptr() as *const u8, sc_host.len() * 4) }));
+            }
+            let x_host: Vec<f32> = (0..16 * k_cols).map(|_| next_gauss(&mut rng) * 0.1).collect();
+            let d_x = upload_bytes(unsafe { std::slice::from_raw_parts(x_host.as_ptr() as *const u8, x_host.len() * 4) });
+            let d_y = b.alloc_device(16 * n_rows * 4).unwrap();
+            let bytes = (n_rows * k_cols) as f64;
+            for &rows in &[1usize, 4, 8, 16] {
+                let mut best_ms = f32::MAX;
+                let mut best_kw = 0u32;
+                let mut row_str = String::new();
+                for &kw in &[2u32, 4, 6, 8] {
+                    let ms = time_ms_ring(32, &|i| {
+                        let idx = i % n_banks;
+                        b.launch_fp8_decode_wmma_variant("n16_sk", kw, d_y, d_x, w_banks[idx], sc_banks[idx], rows, n_rows, k_cols, None, stream).unwrap();
+                    });
+                    if ms < best_ms { best_ms = ms; best_kw = kw; }
+                    row_str.push_str(&format!(" kw{kw}={:.2}GB/s", bytes / (ms as f64 * 1e6)));
+                }
+                eprintln!("[wave13a-fp8-bench] {n_rows}x{k_cols} rows={rows:2} | best=kw{best_kw} ({best_ms:.4}ms, {:.2} GB/s) |{row_str}", bytes / (best_ms as f64 * 1e6));
+            }
+            b.free_device(d_x).unwrap();
+            b.free_device(d_y).unwrap();
+            for wb in w_banks { b.free_device(wb).unwrap(); }
+            for sb in sc_banks { b.free_device(sb).unwrap(); }
+        }
+
+        // 2. `lmhead_q4_screen_r{1,4,8,16}` BF16 cold-DRAM bench (131072x3072 Q4 = 201 MiB > L2!)
+        {
+            let vocab = 131072usize;
+            let k_cols = 3072usize;
+            let n_blocks64 = k_cols / 64;
+            let q4_w = b.alloc_device(vocab * (k_cols / 2)).unwrap();
+            let q4_meta = b.alloc_device(vocab * n_blocks64 * 4).unwrap();
+            let q4_rn = b.alloc_device(vocab * 8).unwrap();
+            let best_lb = b.alloc_device(4160 * 4 + 16 * k_cols * 2).unwrap();
+            let cert_ub = b.alloc_device(16 * vocab * 4).unwrap();
+            b.zero_f32(q4_w, vocab * (k_cols / 8), stream).unwrap();
+            b.zero_f32(q4_meta, vocab * n_blocks64, stream).unwrap();
+            b.zero_f32(q4_rn, vocab * 2, stream).unwrap();
+            b.zero_f32(best_lb, 4160 + 16 * (k_cols / 2), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let q4_bytes = (vocab * (k_cols / 2) + vocab * n_blocks64 * 4) as f64;
+            for &rows in &[1usize, 4, 8, 16] {
+                let (kfn, kname) = if rows <= 1 {
+                    (b.kernels.lmhead_q4_screen_r1, "lmhead_q4_screen_r1")
+                } else if rows <= 4 {
+                    (b.kernels.lmhead_q4_screen_r4, "lmhead_q4_screen_r4")
+                } else if rows <= 8 {
+                    (b.kernels.lmhead_q4_screen_r8, "lmhead_q4_screen_r8")
+                } else {
+                    (b.kernels.lmhead_q4_screen_r16, "lmhead_q4_screen_r16")
+                };
+                let (pub_p, plb_p, pq_p, pm_p, prn_p) = (
+                    b.dev_ptr(cert_ub).unwrap(),
+                    b.dev_ptr(best_lb).unwrap(),
+                    b.dev_ptr(q4_w).unwrap(),
+                    b.dev_ptr(q4_meta).unwrap(),
+                    b.dev_ptr(q4_rn).unwrap(),
+                );
+                let (mr, nr, kc) = (rows as u32, vocab as u32, k_cols as u32);
+                let grid_x = ((vocab as u32).div_ceil(32)).min(2048);
+                let ms = time_ms_ring(16, &|_| {
+                    let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
+                        (pub_p, plb_p, pq_p, pm_p, prn_p, mr, nr, kc);
+                    let mut args = [arg(&mut a0), arg(&mut a1), arg(&mut a2), arg(&mut a3), arg(&mut a4), arg(&mut a5), arg(&mut a6), arg(&mut a7)];
+                    b.launch(kfn, (grid_x, 1, 1), 128, &mut args, stream, kname).unwrap();
+                });
+                eprintln!("[wave13a-lmhead-q4-bench] {vocab}x{k_cols} rows={rows:2} | {kname}: {ms:.4}ms ({:.2} GB/s)", q4_bytes / (ms as f64 * 1e6));
+            }
+            b.free_device(q4_w).unwrap(); b.free_device(q4_meta).unwrap(); b.free_device(q4_rn).unwrap();
+            b.free_device(best_lb).unwrap(); b.free_device(cert_ub).unwrap();
+        }
+
+        // 3. `moe_w1_mxfp4_grouped_bm` & `moe_w2_mxfp4_grouped_bm` parity (np=1 & np=4, neuron-major v1!)
+        {
+            let e2m1_lut = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+            let dec_e2m1 = |nib: u8| -> f32 {
+                let mag = e2m1_lut[(nib & 7) as usize];
+                if (nib & 8) != 0 { -mag } else { mag }
+            };
+            let dec_ue8m0 = |b8: u8| -> f32 {
+                if b8 == 0 { 0.0f32 } else { f32::from_bits((b8 as u32) << 23) }
+            };
+            let hidden = 768usize;
+            let inter = 4096usize;
+            let w1_w_bytes = inter * (hidden / 2);
+            let w1_s_bytes = inter * (hidden / 32);
+            let w2_w_bytes = inter * (hidden / 2);
+            let w2_s_bytes = (inter / 32) * hidden;
+            let hdr_bytes = 64usize;
+            let w1_w_off = hdr_bytes;
+            let w1_s_off = (w1_w_off + w1_w_bytes).next_multiple_of(256);
+            let w2_w_off = (w1_s_off + w1_s_bytes).next_multiple_of(256);
+            let w2_s_off = (w2_w_off + w2_w_bytes).next_multiple_of(256);
+            let slab_bytes = (w2_s_off + w2_s_bytes).next_multiple_of(256);
+            let mut slab = vec![0u8; slab_bytes];
+            // Write ExpertSlabHeaderGpu (v1 neuron-major flag: _reserved[0] = 1 @ offset 28)
+            let put_u32 = |buf: &mut [u8], off: usize, v: u32| buf[off..off+4].copy_from_slice(&v.to_le_bytes());
+            put_u32(&mut slab, 8, w1_w_off as u32);
+            put_u32(&mut slab, 12, w1_s_off as u32);
+            put_u32(&mut slab, 16, w2_w_off as u32);
+            put_u32(&mut slab, 20, w2_s_off as u32);
+            put_u32(&mut slab, 28, 1u32);
+            for i in 0..w1_w_bytes { slab[w1_w_off + i] = ((next_u(&mut rng) * 255.0) as u8) & 0xFF; }
+            for i in 0..w1_s_bytes { slab[w1_s_off + i] = 123u8 + ((next_u(&mut rng) * 3.0) as u8); }
+            for i in 0..w2_w_bytes { slab[w2_w_off + i] = ((next_u(&mut rng) * 255.0) as u8) & 0xFF; }
+            for i in 0..w2_s_bytes { slab[w2_s_off + i] = 123u8 + ((next_u(&mut rng) * 3.0) as u8); }
+            let d_pool = upload_bytes(&slab);
+            for &np in &[1usize, 4usize] {
+                let x_h: Vec<u16> = (0..np * hidden).map(|_| f32_to_f16_bits(next_gauss(&mut rng) * 0.2)).collect();
+                let d_x16 = upload_bytes(unsafe { std::slice::from_raw_parts(x_h.as_ptr() as *const u8, x_h.len() * 2) });
+                let d_mid = b.alloc_device(np * inter * 2).unwrap();
+                let d_tmp = b.alloc_device(np * hidden * 4).unwrap();
+                let work = vec![0u32, 0u32, np as u32, 0u32];
+                let pairs: Vec<u32> = (0..np as u32).collect();
+                let d_work = upload_bytes(unsafe { std::slice::from_raw_parts(work.as_ptr() as *const u8, 16) });
+                let d_pairs = upload_bytes(unsafe { std::slice::from_raw_parts(pairs.as_ptr() as *const u8, np * 4) });
+                let d_bm = b.alloc_device(512).unwrap();
+                b.zero_f32(d_bm, 128, stream).unwrap();
+                let (mut pm, mut px, mut pp, mut pw, mut ppr, mut pbm, mut pt) = (
+                    b.dev_ptr(d_mid).unwrap(), b.dev_ptr(d_x16).unwrap(), b.dev_ptr(d_pool).unwrap(),
+                    b.dev_ptr(d_work).unwrap(), b.dev_ptr(d_pairs).unwrap(), b.dev_ptr(d_bm).unwrap(),
+                    b.dev_ptr(d_tmp).unwrap(),
+                );
+                let (mut stride, mut hu, mut iu, mut tku, mut eps, mut phost) = (
+                    slab_bytes as u64, hidden as u32, inter as u32, 1u32, 0.0f32, 0u64,
+                );
+                let mut w1a = [arg(&mut pm), arg(&mut px), arg(&mut pp), arg(&mut pw), arg(&mut ppr), arg(&mut pbm), arg(&mut stride), arg(&mut hu), arg(&mut iu), arg(&mut tku), arg(&mut eps), arg(&mut phost)];
+                b.launch(b.kernels.nemochonk_moe_w1_mxfp4_grouped_bm, (1, (inter as u32).div_ceil(64), 1), 128, &mut w1a, stream, "nemochonk_moe_w1_mxfp4_grouped_bm").unwrap();
+                let mut w2a = [arg(&mut pt), arg(&mut pm), arg(&mut pp), arg(&mut pw), arg(&mut ppr), arg(&mut pbm), arg(&mut stride), arg(&mut hu), arg(&mut iu), arg(&mut tku), arg(&mut phost)];
+                b.launch(b.kernels.nemochonk_moe_w2_mxfp4_grouped_bm, (1, (hidden as u32).div_ceil(64), 1), 256, &mut w2a, stream, "nemochonk_moe_w2_mxfp4_grouped_bm").unwrap();
+                let mid_b = download_bytes(d_mid, np * inter * 2);
+                let tmp_b = download_bytes(d_tmp, np * hidden * 4);
+                let mut mid_h = vec![0u16; np * inter];
+                let mut tmp_f = vec![0f32; np * hidden];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(mid_b.as_ptr(), mid_h.as_mut_ptr() as *mut u8, mid_b.len());
+                    std::ptr::copy_nonoverlapping(tmp_b.as_ptr(), tmp_f.as_mut_ptr() as *mut u8, tmp_b.len());
+                }
+                let mut w1_err = 0.0f32;
+                let mut w2_err = 0.0f32;
+                for p in 0..np {
+                    for n in 0..64 {
+                        let mut acc = 0.0f32;
+                        for blk in 0..(hidden / 32) {
+                            let s = dec_ue8m0(slab[w1_s_off + n * (hidden / 32) + blk]);
+                            let mut dot = 0.0f32;
+                            for j in 0..16 {
+                                let by = slab[w1_w_off + n * (hidden / 2) + blk * 16 + j];
+                                let x0 = f16_bits_to_f32(x_h[p * hidden + blk * 32 + j * 2]);
+                                let x1 = f16_bits_to_f32(x_h[p * hidden + blk * 32 + j * 2 + 1]);
+                                dot += dec_e2m1(by & 0xF) * x0 + dec_e2m1(by >> 4) * x1;
+                            }
+                            acc += dot * s;
+                        }
+                        let rv = if acc <= 0.0 { 0.0 } else { (16.0f32 * (acc / 16.0).tanh()).powi(2) };
+                        w1_err = w1_err.max((f16_bits_to_f32(mid_h[p * inter + n]) - rv).abs());
+                    }
+                    for c in 0..64 {
+                        let mut acc = 0.0f32;
+                        for k in 0..inter {
+                            let mv = f16_bits_to_f32(mid_h[p * inter + k]);
+                            if mv == 0.0 { continue; }
+                            let s = dec_ue8m0(slab[w2_s_off + (k / 32) * hidden + c]);
+                            let by = slab[w2_w_off + k * (hidden / 2) + (c / 2)];
+                            let nib = if (c & 1) == 0 { by & 0xF } else { by >> 4 };
+                            acc += mv * dec_e2m1(nib) * s;
+                        }
+                        let got = tmp_f[p * hidden + c];
+                        let rel = (got - acc).abs() / acc.abs().max(1.0);
+                        w2_err = w2_err.max(rel);
+                    }
+                }
+                eprintln!("[wave13a-moe-bm-parity] np={np} | w1_max_abs={w1_err:.3e} | w2_max_rel={w2_err:.3e}");
+                assert!(w1_err < 1e-1, "moe w1 bm np={np} err={w1_err}");
+                assert!(w2_err < 1e-3, "moe w2 bm np={np} rel_err={w2_err}");
+                b.free_device(d_x16).unwrap(); b.free_device(d_mid).unwrap(); b.free_device(d_tmp).unwrap();
+                b.free_device(d_work).unwrap(); b.free_device(d_pairs).unwrap(); b.free_device(d_bm).unwrap();
+            }
+            b.free_device(d_pool).unwrap();
+        }
+
+        // Suppress unused warnings if BF16 pico12 helper wasn't re-checked directly (covered by wave12_bf16_pico12_parity_and_bench)
+        let _ = std::mem::size_of::<Bf16Pico12Segment>();
+        unsafe {
+            let _ = (b.rt.cu_event_destroy)(ev0);
+            let _ = (b.rt.cu_event_destroy)(ev1);
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave15b_tree_mtp_kernels_parity() {
+        let b = match CudaBackend::new(0) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping wave15b_tree_mtp_kernels_parity: {e}");
+                return;
+            }
+        };
+        assert!(b.supports_nemochonk_tree_mtp(), "Wave 15B-1 tree-MTP kernels missing");
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+
+        let h2d_bytes = |d: smalltide_core::backend::DeviceBuf, data: &[u8]| {
+            let p = b.alloc_pinned(data.len().max(1)).unwrap();
+            unsafe { b.pinned_as_mut_slice(p).unwrap()[..data.len()].copy_from_slice(data); }
+            b.memcpy_h2d_async(d, 0, p, 0, data.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+        };
+        let f32_bytes = |v: &[f32]| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+        };
+        let u32_bytes = |v: &[u32]| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+        };
+        let up_f32 = |v: &[f32]| -> smalltide_core::backend::DeviceBuf {
+            let d = b.alloc_device(v.len() * 4).unwrap();
+            h2d_bytes(d, f32_bytes(v));
+            d
+        };
+        let up_u32 = |v: &[u32]| -> smalltide_core::backend::DeviceBuf {
+            let d = b.alloc_device(v.len() * 4).unwrap();
+            h2d_bytes(d, u32_bytes(v));
+            d
+        };
+        let dl_f32 = |d: smalltide_core::backend::DeviceBuf, n: usize| -> Vec<f32> {
+            let mut raw = vec![0u8; n * 4];
+            b.memcpy_d2h_sync(&mut raw, d, 0, stream).unwrap();
+            raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        let dl_u32 = |d: smalltide_core::backend::DeviceBuf, n: usize| -> Vec<u32> {
+            let mut raw = vec![0u8; n * 4];
+            b.memcpy_d2h_sync(&mut raw, d, 0, stream).unwrap();
+            raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        let dl_u8 = |d: smalltide_core::backend::DeviceBuf, n: usize| -> Vec<u8> {
+            let mut raw = vec![0u8; n];
+            b.memcpy_d2h_sync(&mut raw, d, 0, stream).unwrap();
+            raw
+        };
+        let max_abs_diff = |a: &[f32], c: &[f32]| -> f32 {
+            assert_eq!(a.len(), c.len());
+            a.iter().zip(c.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+        let mut rng_state = 0x9E3779B97F4A7C15u64;
+        let mut next_f32 = |scale: f32| -> f32 {
+            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((rng_state >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        };
+
+        let m_rows = 7usize;
+        let branch_split = 4usize; // [a0, A1, A2, A3, B1, B2, B3]
+
+        // 1. Conv1d + SiLU tree + commit_tree parity
+        {
+            let conv_dim = 16896usize;
+            let state_init: Vec<f32> = (0..3 * conv_dim).map(|_| next_f32(1.5)).collect();
+            let conv_w: Vec<f32> = (0..conv_dim * 4).map(|_| next_f32(0.8)).collect();
+            let qkv_tree: Vec<f32> = (0..m_rows * conv_dim).map(|_| next_f32(1.2)).collect();
+            let mut qkv_a = Vec::with_capacity(4 * conv_dim);
+            for r in [0, 1, 2, 3] {
+                qkv_a.extend_from_slice(&qkv_tree[r * conv_dim..(r + 1) * conv_dim]);
+            }
+            let mut qkv_b = Vec::with_capacity(4 * conv_dim);
+            for r in [0, 4, 5, 6] {
+                qkv_b.extend_from_slice(&qkv_tree[r * conv_dim..(r + 1) * conv_dim]);
+            }
+
+            let d_w = up_f32(&conv_w);
+            let d_sin = up_f32(&state_init);
+            let d_qkv_tree = up_f32(&qkv_tree);
+            let d_sout_a = b.alloc_device(3 * conv_dim * 4).unwrap();
+            let d_hist = b.alloc_device((3 + m_rows) * conv_dim * 4).unwrap();
+            b.nemochonk_gdn_conv1d_silu_tree(
+                d_qkv_tree, d_sin, Some(d_sout_a), Some(d_hist), d_w, conv_dim, m_rows, branch_split, stream,
+            ).unwrap();
+            let got_tree = dl_f32(d_qkv_tree, m_rows * conv_dim);
+            let got_sa = dl_f32(d_sout_a, 3 * conv_dim);
+
+            let d_qa_ref = up_f32(&qkv_a);
+            let d_sa_ref = up_f32(&state_init);
+            b.qwen4_gdn_conv1d_silu(d_qa_ref, d_sa_ref, d_qa_ref, d_w, None, conv_dim, 4, stream).unwrap();
+            let ref_a = dl_f32(d_qa_ref, 4 * conv_dim);
+            let ref_sa = dl_f32(d_sa_ref, 3 * conv_dim);
+
+            let d_qb_ref = up_f32(&qkv_b);
+            let d_sb_ref = up_f32(&state_init);
+            b.qwen4_gdn_conv1d_silu(d_qb_ref, d_sb_ref, d_qb_ref, d_w, None, conv_dim, 4, stream).unwrap();
+            let ref_b = dl_f32(d_qb_ref, 4 * conv_dim);
+
+            let mut diff_a = 0.0f32;
+            for (tr, lr) in [(0, 0), (1, 1), (2, 2), (3, 3)] {
+                diff_a = diff_a.max(max_abs_diff(
+                    &got_tree[tr * conv_dim..(tr + 1) * conv_dim],
+                    &ref_a[lr * conv_dim..(lr + 1) * conv_dim],
+                ));
+            }
+            let diff_sa = max_abs_diff(&got_sa, &ref_sa);
+            let mut diff_b = 0.0f32;
+            for (tr, lr) in [(0, 0), (4, 1), (5, 2), (6, 3)] {
+                diff_b = diff_b.max(max_abs_diff(
+                    &got_tree[tr * conv_dim..(tr + 1) * conv_dim],
+                    &ref_b[lr * conv_dim..(lr + 1) * conv_dim],
+                ));
+            }
+
+            let mut diff_commit = 0.0f32;
+            let d_commit = b.alloc_device(3 * conv_dim * 4).unwrap();
+            for win_branch in 0..2 {
+                let src = if win_branch == 0 { &qkv_a } else { &qkv_b };
+                for acc_drafts in 0..=3 {
+                    b.nemochonk_gdn_conv1d_commit_tree(
+                        d_commit, d_hist, conv_dim, win_branch, acc_drafts, branch_split, stream,
+                    ).unwrap();
+                    let got_c = dl_f32(d_commit, 3 * conv_dim);
+                    let d_sc_ref = up_f32(&state_init);
+                    let d_xc = up_f32(&src[..(1 + acc_drafts) * conv_dim]);
+                    b.qwen4_gdn_conv1d_silu(d_xc, d_sc_ref, d_xc, d_w, None, conv_dim, 1 + acc_drafts, stream).unwrap();
+                    let ref_c = dl_f32(d_sc_ref, 3 * conv_dim);
+                    diff_commit = diff_commit.max(max_abs_diff(&got_c, &ref_c));
+                    b.free_device(d_sc_ref).unwrap();
+                    b.free_device(d_xc).unwrap();
+                }
+            }
+            eprintln!("[wave15b-conv1d-tree] diff_a={diff_a:.3e} diff_b={diff_b:.3e} diff_sa={diff_sa:.3e} diff_commit={diff_commit:.3e}");
+            assert_eq!(diff_a, 0.0);
+            assert_eq!(diff_b, 0.0);
+            assert_eq!(diff_sa, 0.0);
+            assert_eq!(diff_commit, 0.0);
+            for d in [d_w, d_sin, d_qkv_tree, d_sout_a, d_hist, d_qa_ref, d_sa_ref, d_qb_ref, d_sb_ref, d_commit] {
+                b.free_device(d).unwrap();
+            }
+        }
+
+        // 2. GDP recurrent tree + commit_batch (2 layers) parity
+        {
+            let n_heads = 24usize;
+            let p_hh = 3usize;
+            let decay_lb = -10.0f32;
+            let qkv_stride = n_heads * 128 + n_heads * p_hh * 128 + n_heads * p_hh * 64;
+            let b_stride = n_heads * p_hh;
+            let st_len = n_heads * 64 * 128;
+
+            let state_init: Vec<f32> = (0..st_len).map(|_| next_f32(0.3)).collect();
+            let qkv_tree: Vec<f32> = (0..m_rows * qkv_stride).map(|_| next_f32(0.5)).collect();
+            let a_tree: Vec<f32> = (0..m_rows * n_heads).map(|_| next_f32(1.0)).collect();
+            let b_tree: Vec<f32> = (0..m_rows * b_stride).map(|_| next_f32(1.0)).collect();
+            let a_log: Vec<f32> = (0..n_heads).map(|_| next_f32(0.4) - 0.5).collect();
+            let dt_bias: Vec<f32> = (0..n_heads).map(|_| next_f32(0.3)).collect();
+
+            let gather_rows = |src: &[f32], stride: usize, rows: &[usize]| -> Vec<f32> {
+                let mut dst = Vec::with_capacity(rows.len() * stride);
+                for &r in rows {
+                    dst.extend_from_slice(&src[r * stride..(r + 1) * stride]);
+                }
+                dst
+            };
+            let qkv_a = gather_rows(&qkv_tree, qkv_stride, &[0, 1, 2, 3]);
+            let a_a = gather_rows(&a_tree, n_heads, &[0, 1, 2, 3]);
+            let b_a = gather_rows(&b_tree, b_stride, &[0, 1, 2, 3]);
+            let qkv_b = gather_rows(&qkv_tree, qkv_stride, &[0, 4, 5, 6]);
+            let a_b = gather_rows(&a_tree, n_heads, &[0, 4, 5, 6]);
+            let b_b = gather_rows(&b_tree, b_stride, &[0, 4, 5, 6]);
+
+            let d_sin = up_f32(&state_init);
+            let d_sanc = b.alloc_device(st_len * 4).unwrap();
+            let d_sout_a = b.alloc_device(st_len * 4).unwrap();
+            let d_out_tree = b.alloc_device(m_rows * n_heads * 64 * 4).unwrap();
+            let d_qkv = up_f32(&qkv_tree);
+            let d_a = up_f32(&a_tree);
+            let d_b = up_f32(&b_tree);
+            let d_alog = up_f32(&a_log);
+            let d_dt = up_f32(&dt_bias);
+            let d_vqkv = b.alloc_device(m_rows * qkv_stride * 4).unwrap();
+            let d_va = b.alloc_device(m_rows * n_heads * 4).unwrap();
+            let d_vb = b.alloc_device(m_rows * b_stride * 4).unwrap();
+
+            b.nemochonk_gdp_recurrent_tree(
+                d_out_tree, d_sin, d_sanc, Some(d_sout_a), d_qkv, d_a, d_b, d_alog, d_dt,
+                Some(d_vqkv), Some(d_va), Some(d_vb),
+                n_heads, p_hh, decay_lb, m_rows, branch_split, stream,
+            ).unwrap();
+            let got_out = dl_f32(d_out_tree, m_rows * n_heads * 64);
+            let got_sa = dl_f32(d_sout_a, st_len);
+            let diff_vqkv = max_abs_diff(&dl_f32(d_vqkv, qkv_tree.len()), &qkv_tree);
+            let diff_va = max_abs_diff(&dl_f32(d_va, a_tree.len()), &a_tree);
+            let diff_vb = max_abs_diff(&dl_f32(d_vb, b_tree.len()), &b_tree);
+
+            let d_oa_ref = b.alloc_device(4 * n_heads * 64 * 4).unwrap();
+            let d_sa_ref = b.alloc_device(st_len * 4).unwrap();
+            let d_qkv_a = up_f32(&qkv_a);
+            let d_a_a = up_f32(&a_a);
+            let d_b_a = up_f32(&b_a);
+            b.nemochonk_gdp_recurrent(
+                d_oa_ref, d_sa_ref, d_sin, d_qkv_a, d_a_a, d_b_a, d_alog, d_dt,
+                n_heads, p_hh, decay_lb, 4, stream,
+            ).unwrap();
+            let ref_oa = dl_f32(d_oa_ref, 4 * n_heads * 64);
+            let ref_sa = dl_f32(d_sa_ref, st_len);
+
+            let d_ob_ref = b.alloc_device(4 * n_heads * 64 * 4).unwrap();
+            let d_sb_ref = b.alloc_device(st_len * 4).unwrap();
+            let d_qkv_b = up_f32(&qkv_b);
+            let d_a_b = up_f32(&a_b);
+            let d_b_b = up_f32(&b_b);
+            b.nemochonk_gdp_recurrent(
+                d_ob_ref, d_sb_ref, d_sin, d_qkv_b, d_a_b, d_b_b, d_alog, d_dt,
+                n_heads, p_hh, decay_lb, 4, stream,
+            ).unwrap();
+            let ref_ob = dl_f32(d_ob_ref, 4 * n_heads * 64);
+
+            let o_stride = n_heads * 64;
+            let mut diff_oa = 0.0f32;
+            for (tr, lr) in [(0, 0), (1, 1), (2, 2), (3, 3)] {
+                diff_oa = diff_oa.max(max_abs_diff(
+                    &got_out[tr * o_stride..(tr + 1) * o_stride],
+                    &ref_oa[lr * o_stride..(lr + 1) * o_stride],
+                ));
+            }
+            let mut diff_ob = 0.0f32;
+            for (tr, lr) in [(0, 0), (4, 1), (5, 2), (6, 3)] {
+                diff_ob = diff_ob.max(max_abs_diff(
+                    &got_out[tr * o_stride..(tr + 1) * o_stride],
+                    &ref_ob[lr * o_stride..(lr + 1) * o_stride],
+                ));
+            }
+            let diff_sa = max_abs_diff(&got_sa, &ref_sa);
+
+            let d_dst0 = b.alloc_device(st_len * 4).unwrap();
+            let d_dst1 = b.alloc_device(st_len * 4).unwrap();
+            let d_tmp_o = b.alloc_device(4 * o_stride * 4).unwrap();
+            let d_tmp_s = b.alloc_device(st_len * 4).unwrap();
+            let mut diff_commit = 0.0f32;
+            for (start_row, q_ref, a_ref, b_ref) in [
+                (1usize, d_qkv_a, d_a_a, d_b_a),
+                (branch_split, d_qkv_b, d_a_b, d_b_b),
+            ] {
+                for n_steps in 0..=3usize {
+                    let layers = [
+                        (d_sanc, d_dst0, d_vqkv, d_va, d_vb, d_alog, d_dt),
+                        (d_sanc, d_dst1, d_vqkv, d_va, d_vb, d_alog, d_dt),
+                    ];
+                    b.nemochonk_gdp_recurrent_tree_commit_batch(
+                        &layers, n_heads, p_hh, decay_lb, start_row, n_steps, stream,
+                    ).unwrap();
+                    b.nemochonk_gdp_recurrent(
+                        d_tmp_o, d_tmp_s, d_sin, q_ref, a_ref, b_ref, d_alog, d_dt,
+                        n_heads, p_hh, decay_lb, 1 + n_steps, stream,
+                    ).unwrap();
+                    let ref_s = dl_f32(d_tmp_s, st_len);
+                    diff_commit = diff_commit.max(max_abs_diff(&dl_f32(d_dst0, st_len), &ref_s));
+                    diff_commit = diff_commit.max(max_abs_diff(&dl_f32(d_dst1, st_len), &ref_s));
+                }
+            }
+            eprintln!(
+                "[wave15b-gdp-tree] diff_oa={diff_oa:.3e} diff_ob={diff_ob:.3e} diff_sa={diff_sa:.3e} diff_commit={diff_commit:.3e} verify_copy=({diff_vqkv:.1e},{diff_va:.1e},{diff_vb:.1e})"
+            );
+            assert_eq!(diff_oa, 0.0);
+            assert_eq!(diff_ob, 0.0);
+            assert_eq!(diff_sa, 0.0);
+            assert_eq!(diff_commit, 0.0);
+            assert_eq!(diff_vqkv, 0.0);
+            assert_eq!(diff_va, 0.0);
+            assert_eq!(diff_vb, 0.0);
+            for d in [
+                d_sin, d_sanc, d_sout_a, d_out_tree, d_qkv, d_a, d_b, d_alog, d_dt,
+                d_vqkv, d_va, d_vb, d_oa_ref, d_sa_ref, d_qkv_a, d_a_a, d_b_a,
+                d_ob_ref, d_sb_ref, d_qkv_b, d_a_b, d_b_b, d_dst0, d_dst1, d_tmp_o, d_tmp_s,
+            ] {
+                b.free_device(d).unwrap();
+            }
+        }
+
+        // 3. DSA MQA Attention Tree (FP8 KV & BF16 KV, dense + sparse + page boundary) & KV Compact
+        {
+            let n_q_heads = 32usize;
+            let n_pages = 4usize;
+            let pool_tok = n_pages * 64;
+            let page_table = vec![2u32, 0, 3, 1]; // non-identity page order!
+            let d_pt = up_u32(&page_table);
+
+            let tree_mask: u64 =
+                (0x01u64 << (0 * 8))
+                | (0x03u64 << (1 * 8))
+                | (0x07u64 << (2 * 8))
+                | (0x0Fu64 << (3 * 8))
+                | (0x11u64 << (4 * 8))
+                | (0x31u64 << (5 * 8))
+                | (0x71u64 << (6 * 8));
+
+            let k_ln_w: Vec<f32> = (0..128).map(|_| next_f32(0.5) + 1.0).collect();
+            let k_ln_b: Vec<f32> = (0..128).map(|_| next_f32(0.2)).collect();
+            let d_lnw = up_f32(&k_ln_w);
+            let d_lnb = up_f32(&k_ln_b);
+
+            let part_elems = m_rows * n_q_heads * 8;
+            let d_po = b.alloc_device(part_elems * 256 * 4).unwrap();
+            let d_pm = b.alloc_device(part_elems * 4).unwrap();
+            let d_pl = b.alloc_device(part_elems * 4).unwrap();
+            let d_out_tree = b.alloc_device(m_rows * n_q_heads * 256 * 4).unwrap();
+            let d_out_ref = b.alloc_device(4 * n_q_heads * 256 * 4).unwrap();
+
+            for pos0 in [30usize, 61usize] {
+                let total_hist = pos0;
+                let k_hist: Vec<f32> = (0..total_hist * 256).map(|_| next_f32(1.0)).collect();
+                let v_hist: Vec<f32> = (0..total_hist * 256).map(|_| next_f32(1.0)).collect();
+                let ik_hist: Vec<f32> = (0..total_hist * 128).map(|_| next_f32(1.0)).collect();
+                let k_tree: Vec<f32> = (0..m_rows * 256).map(|_| next_f32(1.0)).collect();
+                let v_tree: Vec<f32> = (0..m_rows * 256).map(|_| next_f32(1.0)).collect();
+                let ik_tree: Vec<f32> = (0..m_rows * 128).map(|_| next_f32(1.0)).collect();
+                let q_tree: Vec<f32> = (0..m_rows * n_q_heads * 256).map(|_| next_f32(1.0)).collect();
+
+                let q_stride = n_q_heads * 256;
+                let mut q_a = Vec::with_capacity(4 * q_stride);
+                for r in [0, 1, 2, 3] { q_a.extend_from_slice(&q_tree[r * q_stride..(r + 1) * q_stride]); }
+                let mut q_b = Vec::with_capacity(4 * q_stride);
+                for r in [0, 4, 5, 6] { q_b.extend_from_slice(&q_tree[r * q_stride..(r + 1) * q_stride]); }
+                let mut kb_tok = Vec::with_capacity(4 * 256);
+                let mut vb_tok = Vec::with_capacity(4 * 256);
+                let mut ikb_tok = Vec::with_capacity(4 * 128);
+                for r in [0, 4, 5, 6] {
+                    kb_tok.extend_from_slice(&k_tree[r * 256..(r + 1) * 256]);
+                    vb_tok.extend_from_slice(&v_tree[r * 256..(r + 1) * 256]);
+                    ikb_tok.extend_from_slice(&ik_tree[r * 128..(r + 1) * 128]);
+                }
+
+                let d_kh = up_f32(&k_hist); let d_vh = up_f32(&v_hist); let d_ikh = up_f32(&ik_hist);
+                let d_kt = up_f32(&k_tree); let d_vt = up_f32(&v_tree); let d_ikt = up_f32(&ik_tree);
+                let d_kb = up_f32(&kb_tok); let d_vb = up_f32(&vb_tok); let d_ikb = up_f32(&ikb_tok);
+                let d_qt = up_f32(&q_tree); let d_qa = up_f32(&q_a); let d_qb = up_f32(&q_b);
+
+                // FP8 KV
+                {
+                    let d_kc = b.alloc_device(pool_tok * 256).unwrap();
+                    let d_ks = b.alloc_device(pool_tok * 4).unwrap();
+                    let d_vc = b.alloc_device(pool_tok * 256).unwrap();
+                    let d_vs = b.alloc_device(pool_tok * 4).unwrap();
+                    let d_ikc = b.alloc_device(pool_tok * 128).unwrap();
+                    let d_iks = b.alloc_device(pool_tok * 4).unwrap();
+                    b.nemochonk_dsa_kv_store_fp8(d_kc, d_ks, d_vc, d_vs, d_ikc, d_iks, d_kh, d_vh, d_ikh, d_lnw, d_lnb, d_pt, 0, total_hist, 1e-5, stream).unwrap();
+                    b.nemochonk_dsa_kv_store_fp8(d_kc, d_ks, d_vc, d_vs, d_ikc, d_iks, d_kt, d_vt, d_ikt, d_lnw, d_lnb, d_pt, pos0, m_rows, 1e-5, stream).unwrap();
+
+                    let d_kc_b = b.alloc_device(pool_tok * 256).unwrap();
+                    let d_ks_b = b.alloc_device(pool_tok * 4).unwrap();
+                    let d_vc_b = b.alloc_device(pool_tok * 256).unwrap();
+                    let d_vs_b = b.alloc_device(pool_tok * 4).unwrap();
+                    let d_ikc_b = b.alloc_device(pool_tok * 128).unwrap();
+                    let d_iks_b = b.alloc_device(pool_tok * 4).unwrap();
+                    b.nemochonk_dsa_kv_store_fp8(d_kc_b, d_ks_b, d_vc_b, d_vs_b, d_ikc_b, d_iks_b, d_kh, d_vh, d_ikh, d_lnw, d_lnb, d_pt, 0, total_hist, 1e-5, stream).unwrap();
+                    b.nemochonk_dsa_kv_store_fp8(d_kc_b, d_ks_b, d_vc_b, d_vs_b, d_ikc_b, d_iks_b, d_kb, d_vb, d_ikb, d_lnw, d_lnb, d_pt, pos0, 4, 1e-5, stream).unwrap();
+
+                    for ns in [1usize, 4usize] {
+                        b.nemochonk_dsa_mqa_attn_tree(d_out_tree, d_po, d_pm, d_pl, d_qt, d_kc, d_ks, d_vc, d_vs, d_pt, None, n_q_heads, pos0, m_rows, 1024, ns, tree_mask, stream).unwrap();
+                        let got = dl_f32(d_out_tree, m_rows * q_stride);
+
+                        b.nemochonk_dsa_mqa_attn(d_out_ref, d_po, d_pm, d_pl, d_qa, d_kc, d_ks, d_vc, d_vs, d_pt, None, n_q_heads, pos0, 4, 1024, ns, stream).unwrap();
+                        let ref_a = dl_f32(d_out_ref, 4 * q_stride);
+
+                        b.nemochonk_dsa_mqa_attn(d_out_ref, d_po, d_pm, d_pl, d_qb, d_kc_b, d_ks_b, d_vc_b, d_vs_b, d_pt, None, n_q_heads, pos0, 4, 1024, ns, stream).unwrap();
+                        let ref_b = dl_f32(d_out_ref, 4 * q_stride);
+
+                        let mut da = 0.0f32;
+                        for (tr, lr) in [(0, 0), (1, 1), (2, 2), (3, 3)] {
+                            da = da.max(max_abs_diff(&got[tr * q_stride..(tr + 1) * q_stride], &ref_a[lr * q_stride..(lr + 1) * q_stride]));
+                        }
+                        let mut db = 0.0f32;
+                        for (tr, lr) in [(0, 0), (4, 1), (5, 2), (6, 3)] {
+                            db = db.max(max_abs_diff(&got[tr * q_stride..(tr + 1) * q_stride], &ref_b[lr * q_stride..(lr + 1) * q_stride]));
+                        }
+                        eprintln!("[wave15b-attn-fp8-tree] pos0={pos0} ns={ns} diff_a={da:.3e} diff_b={db:.3e}");
+                        assert!(da == 0.0, "FP8 tree attn Branch A must be exact 0.0 pos0={pos0} ns={ns}: da={da}");
+                        assert!(db < 1e-4, "FP8 tree attn Branch B mismatch pos0={pos0} ns={ns}: db={db}");
+                    }
+
+                    // Compact Branch B (3 tokens) and assert exact byte-for-byte match vs linear Branch B cache!
+                    b.nemochonk_dsa_kv_compact_fp8(d_kc, d_ks, d_vc, d_vs, Some(d_ikc), Some(d_iks), d_pt, pos0, branch_split, 3, stream).unwrap();
+                    let kc_a = dl_u8(d_kc, pool_tok * 256); let kc_b = dl_u8(d_kc_b, pool_tok * 256);
+                    let vc_a = dl_u8(d_vc, pool_tok * 256); let vc_b = dl_u8(d_vc_b, pool_tok * 256);
+                    let ik_a = dl_u8(d_ikc, pool_tok * 128); let ik_b = dl_u8(d_ikc_b, pool_tok * 128);
+                    let ks_a = dl_f32(d_ks, pool_tok); let ks_b = dl_f32(d_ks_b, pool_tok);
+                    let vs_a = dl_f32(d_vs, pool_tok); let vs_b = dl_f32(d_vs_b, pool_tok);
+                    let iks_a = dl_f32(d_iks, pool_tok); let iks_b = dl_f32(d_iks_b, pool_tok);
+                    for p in 0..pos0 + 4 {
+                        let ph = ((page_table[p >> 6] as usize) << 6) | (p & 63);
+                        assert_eq!(&kc_a[ph * 256..(ph + 1) * 256], &kc_b[ph * 256..(ph + 1) * 256]);
+                        assert_eq!(&vc_a[ph * 256..(ph + 1) * 256], &vc_b[ph * 256..(ph + 1) * 256]);
+                        assert_eq!(&ik_a[ph * 128..(ph + 1) * 128], &ik_b[ph * 128..(ph + 1) * 128]);
+                        assert_eq!(ks_a[ph], ks_b[ph]);
+                        assert_eq!(vs_a[ph], vs_b[ph]);
+                        assert_eq!(iks_a[ph], iks_b[ph]);
+                    }
+                    for d in [d_kc, d_ks, d_vc, d_vs, d_ikc, d_iks, d_kc_b, d_ks_b, d_vc_b, d_vs_b, d_ikc_b, d_iks_b] {
+                        b.free_device(d).unwrap();
+                    }
+                }
+
+                // BF16 KV
+                {
+                    let d_kc = b.alloc_device(pool_tok * 256 * 2).unwrap();
+                    let d_vc = b.alloc_device(pool_tok * 256 * 2).unwrap();
+                    let d_ikc = b.alloc_device(pool_tok * 128 * 2).unwrap();
+                    b.nemochonk_dsa_kv_store_bf16(d_kc, d_vc, d_ikc, d_kh, d_vh, d_ikh, d_lnw, d_lnb, d_pt, 0, total_hist, 1e-5, stream).unwrap();
+                    b.nemochonk_dsa_kv_store_bf16(d_kc, d_vc, d_ikc, d_kt, d_vt, d_ikt, d_lnw, d_lnb, d_pt, pos0, m_rows, 1e-5, stream).unwrap();
+
+                    let d_kc_b = b.alloc_device(pool_tok * 256 * 2).unwrap();
+                    let d_vc_b = b.alloc_device(pool_tok * 256 * 2).unwrap();
+                    let d_ikc_b = b.alloc_device(pool_tok * 128 * 2).unwrap();
+                    b.nemochonk_dsa_kv_store_bf16(d_kc_b, d_vc_b, d_ikc_b, d_kh, d_vh, d_ikh, d_lnw, d_lnb, d_pt, 0, total_hist, 1e-5, stream).unwrap();
+                    b.nemochonk_dsa_kv_store_bf16(d_kc_b, d_vc_b, d_ikc_b, d_kb, d_vb, d_ikb, d_lnw, d_lnb, d_pt, pos0, 4, 1e-5, stream).unwrap();
+
+                    for ns in [1usize, 4usize] {
+                        b.nemochonk_dsa_mqa_attn_bf16_tree(d_out_tree, d_po, d_pm, d_pl, d_qt, d_kc, d_vc, d_pt, None, n_q_heads, pos0, m_rows, 1024, ns, tree_mask, stream).unwrap();
+                        let got = dl_f32(d_out_tree, m_rows * q_stride);
+
+                        b.nemochonk_dsa_mqa_attn_bf16(d_out_ref, d_po, d_pm, d_pl, d_qa, d_kc, d_vc, d_pt, None, n_q_heads, pos0, 4, 1024, ns, stream).unwrap();
+                        let ref_a = dl_f32(d_out_ref, 4 * q_stride);
+
+                        b.nemochonk_dsa_mqa_attn_bf16(d_out_ref, d_po, d_pm, d_pl, d_qb, d_kc_b, d_vc_b, d_pt, None, n_q_heads, pos0, 4, 1024, ns, stream).unwrap();
+                        let ref_b = dl_f32(d_out_ref, 4 * q_stride);
+
+                        let mut da = 0.0f32;
+                        for (tr, lr) in [(0, 0), (1, 1), (2, 2), (3, 3)] {
+                            da = da.max(max_abs_diff(&got[tr * q_stride..(tr + 1) * q_stride], &ref_a[lr * q_stride..(lr + 1) * q_stride]));
+                        }
+                        let mut db = 0.0f32;
+                        for (tr, lr) in [(0, 0), (4, 1), (5, 2), (6, 3)] {
+                            db = db.max(max_abs_diff(&got[tr * q_stride..(tr + 1) * q_stride], &ref_b[lr * q_stride..(lr + 1) * q_stride]));
+                        }
+                        eprintln!("[wave15b-attn-bf16-tree] pos0={pos0} ns={ns} diff_a={da:.3e} diff_b={db:.3e}");
+                        assert!(da == 0.0, "BF16 tree attn Branch A must be exact 0.0 pos0={pos0} ns={ns}: da={da}");
+                        assert!(db < 1e-3, "BF16 tree attn Branch B mismatch pos0={pos0} ns={ns}: db={db}");
+                    }
+
+                    // Compact Branch B (3 tokens) and assert exact byte-for-byte equality!
+                    b.nemochonk_dsa_kv_compact_bf16(d_kc, d_vc, Some(d_ikc), d_pt, pos0, branch_split, 3, stream).unwrap();
+                    let kc_a = dl_u8(d_kc, pool_tok * 512); let kc_b = dl_u8(d_kc_b, pool_tok * 512);
+                    let vc_a = dl_u8(d_vc, pool_tok * 512); let vc_b = dl_u8(d_vc_b, pool_tok * 512);
+                    let ik_a = dl_u8(d_ikc, pool_tok * 256); let ik_b = dl_u8(d_ikc_b, pool_tok * 256);
+                    for p in 0..pos0 + 4 {
+                        let ph = ((page_table[p >> 6] as usize) << 6) | (p & 63);
+                        assert_eq!(&kc_a[ph * 512..(ph + 1) * 512], &kc_b[ph * 512..(ph + 1) * 512]);
+                        assert_eq!(&vc_a[ph * 512..(ph + 1) * 512], &vc_b[ph * 512..(ph + 1) * 512]);
+                        assert_eq!(&ik_a[ph * 256..(ph + 1) * 256], &ik_b[ph * 256..(ph + 1) * 256]);
+                    }
+                    // Sparse masking check: intentionally inject sibling token pos0+4 into topk for row 1 (Branch A1)
+                    if pos0 == 61 {
+                        let topk = 32usize;
+                        let mut tk_tree = vec![0u32; m_rows * topk];
+                        let mut tk_clean = vec![0u32; m_rows * topk];
+                        for r in 0..m_rows {
+                            for j in 0..topk {
+                                let v = (j * 2).min(pos0 - 1) as u32;
+                                tk_tree[r * topk + j] = v;
+                                tk_clean[r * topk + j] = v;
+                            }
+                        }
+                        // Inject sibling B1 (pos0+4) into row 1's topk list: tree kernel MUST mask it out!
+                        tk_tree[1 * topk + 31] = (pos0 + 4) as u32;
+                        let d_tkt = up_u32(&tk_tree);
+                        let d_tkc = up_u32(&tk_clean);
+                        let d_out_s1 = b.alloc_device(m_rows * q_stride * 4).unwrap();
+                        let d_out_s2 = b.alloc_device(m_rows * q_stride * 4).unwrap();
+                        let mask_sparse = tree_mask & !(1u64 << (1 * 8 + 0)); // row 1 only sees history (< pos0) and pos0+1
+                        b.nemochonk_dsa_mqa_attn_bf16_tree(d_out_s1, d_po, d_pm, d_pl, d_qt, d_kc, d_vc, d_pt, Some(d_tkt), n_q_heads, pos0, m_rows, topk, 1, mask_sparse, stream).unwrap();
+                        b.nemochonk_dsa_mqa_attn_bf16_tree(d_out_s2, d_po, d_pm, d_pl, d_qt, d_kc, d_vc, d_pt, Some(d_tkc), n_q_heads, pos0, m_rows, topk, 1, mask_sparse, stream).unwrap();
+                        let o1 = dl_f32(d_out_s1, m_rows * q_stride);
+                        let o2 = dl_f32(d_out_s2, m_rows * q_stride);
+                        let ds = max_abs_diff(&o1[q_stride..2 * q_stride], &o2[q_stride..2 * q_stride]);
+                        eprintln!("[wave15b-attn-bf16-sparse-mask] sibling_injected_diff={ds:.3e}");
+                        // Note: o2 slot 31 has pos 0 (visible) whereas o1 slot 31 is masked, so check row 1 against row 1 with sentinel masked slot
+                        let mut tk_only_31 = tk_clean.clone();
+                        tk_only_31[1 * topk + 31] = (pos0 + 5) as u32; // different sibling token, also masked
+                        let d_tk31 = up_u32(&tk_only_31);
+                        b.nemochonk_dsa_mqa_attn_bf16_tree(d_out_s2, d_po, d_pm, d_pl, d_qt, d_kc, d_vc, d_pt, Some(d_tk31), n_q_heads, pos0, m_rows, topk, 1, mask_sparse, stream).unwrap();
+                        let o3 = dl_f32(d_out_s2, m_rows * q_stride);
+                        let dmask = max_abs_diff(&o1[q_stride..2 * q_stride], &o3[q_stride..2 * q_stride]);
+                        assert_eq!(dmask, 0.0, "masked sibling positions must have zero effect (diff={dmask})");
+                        for d in [d_tkt, d_tkc, d_tk31, d_out_s1, d_out_s2] { b.free_device(d).unwrap(); }
+                    }
+                    for d in [d_kc, d_vc, d_ikc, d_kc_b, d_vc_b, d_ikc_b] {
+                        b.free_device(d).unwrap();
+                    }
+                }
+                for d in [d_kh, d_vh, d_ikh, d_kt, d_vt, d_ikt, d_kb, d_vb, d_ikb, d_qt, d_qa, d_qb] {
+                    b.free_device(d).unwrap();
+                }
+            }
+            for d in [d_pt, d_lnw, d_lnb, d_po, d_pm, d_pl, d_out_tree, d_out_ref] {
+                b.free_device(d).unwrap();
+            }
+        }
+
+        // 4. GPU Top-2 row reduction parity
+        {
+            let d_ids = b.alloc_device(8).unwrap();
+            for vocab in [32768usize, 32771usize] {
+                let mut logits: Vec<f32> = (0..vocab).map(|_| next_f32(5.0)).collect();
+                // Insert exact ties and special values
+                logits[17] = 42.5;
+                logits[1024] = 42.5;
+                logits[555] = 42.5;
+                logits[vocab - 1] = f32::NAN;
+                let d_logits = up_f32(&logits);
+                b.top2_row_f32(d_ids, d_logits, vocab, stream).unwrap();
+                let got = dl_u32(d_ids, 2);
+                assert_eq!(got, vec![17, 555], "top2 tie-break mismatch for vocab={vocab}: got={got:?}");
+
+                // Unique random peaks
+                logits[17] = 1.0;
+                logits[1024] = 1.0;
+                logits[555] = 1.0;
+                logits[vocab - 2] = 99.0;
+                logits[3] = 88.0;
+                h2d_bytes(d_logits, f32_bytes(&logits));
+                b.top2_row_f32(d_ids, d_logits, vocab, stream).unwrap();
+                let got2 = dl_u32(d_ids, 2);
+                assert_eq!(got2, vec![(vocab - 2) as u32, 3], "top2 mismatch for vocab={vocab}: got={got2:?}");
+
+                // All -inf
+                let neginf = vec![f32::NEG_INFINITY; vocab];
+                h2d_bytes(d_logits, f32_bytes(&neginf));
+                b.top2_row_f32(d_ids, d_logits, vocab, stream).unwrap();
+                let got3 = dl_u32(d_ids, 2);
+                assert_eq!(got3, vec![0, 1], "top2 -inf mismatch for vocab={vocab}: got={got3:?}");
+
+                b.free_device(d_logits).unwrap();
+            }
+            eprintln!("[wave15b-top2-row] PASSED (32768 + 32771 + ties + NaN + -inf)");
+            b.free_device(d_ids).unwrap();
+        }
+
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave17a_fp16_dsa_indexer_64r_parity_and_bench() {
+        use super::{arg, check_cu, CuEvent, DeviceBuf};
+        let b = match CudaBackend::new(0) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping wave17a_fp16_dsa_indexer_64r_parity_and_bench: {e}");
+                return;
+            }
+        };
+        assert!(b.kernels.nemochonk_dsa_indexer_score_mma_f32.is_some());
+        assert!(b.kernels.nemochonk_dsa_indexer_score_mma_fp16_bf16sc.is_some());
+        assert!(b.kernels.nemochonk_dsa_indexer_topk_1024_f32.is_some());
+        assert!(b.kernels.nemochonk_dsa_indexer_topk_1024_u16.is_some());
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+
+        let mut rng = 0x17A0_17A0_CAFE_BABEu64;
+        let mut next_f = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32) * (1.0 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        let upload_bytes = |data: &[u8]| -> DeviceBuf {
+            let buf = b.alloc_device(data.len()).unwrap();
+            let p = b.alloc_pinned(data.len().max(4096)).unwrap();
+            unsafe { b.pinned_as_mut_slice(p).unwrap()[..data.len()].copy_from_slice(data); }
+            b.memcpy_h2d_async(buf, 0, p, 0, data.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+            buf
+        };
+        let upload_f32 = |data: &[f32]| -> DeviceBuf {
+            let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+            upload_bytes(bytes)
+        };
+        let upload_u32 = |data: &[u32]| -> DeviceBuf {
+            let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+            upload_bytes(bytes)
+        };
+        let download_bytes = |buf: DeviceBuf, nbytes: usize| -> Vec<u8> {
+            let p = b.alloc_pinned(nbytes.max(4096)).unwrap();
+            b.memcpy_d2h_async(p, 0, buf, 0, nbytes, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let out = unsafe { b.pinned_as_mut_slice(p).unwrap()[..nbytes].to_vec() };
+            b.free_pinned(p).unwrap();
+            out
+        };
+        let download_u32 = |buf: DeviceBuf, n: usize| -> Vec<u32> {
+            let bytes = download_bytes(buf, n * 4);
+            let mut v = vec![0u32; n];
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), v.as_mut_ptr() as *mut u8, n * 4); }
+            v
+        };
+        let download_u16 = |buf: DeviceBuf, n: usize| -> Vec<u16> {
+            let bytes = download_bytes(buf, n * 2);
+            let mut v = vec![0u16; n];
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), v.as_mut_ptr() as *mut u8, n * 2); }
+            v
+        };
+        let download_f32 = |buf: DeviceBuf, n: usize| -> Vec<f32> {
+            let bytes = download_bytes(buf, n * 4);
+            let mut v = vec![0f32; n];
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), v.as_mut_ptr() as *mut u8, n * 4); }
+            v
+        };
+        let f32_to_ordered_bf16 = |f: f32| -> u16 {
+            let bits = f.to_bits();
+            let round = 0x7FFFu32 + ((bits >> 16) & 1);
+            let mut bb = (bits.wrapping_add(round) >> 16) as u16;
+            if bb == 0x8000 { bb = 0x0000; }
+            if (bb & 0x7F80) == 0x7F80 && (bb & 0x007F) != 0 { return 0; }
+            if (bb & 0x8000) != 0 { !bb } else { bb ^ 0x8000 }
+        };
+
+        let n_heads = 4usize;
+        let d_head = 128usize;
+        let iq_dim = n_heads * d_head;
+        let topk = 2048usize;
+        let ln_eps = 1e-5f32;
+
+        // 1. Parity & causal boundary check at kv=32768 (shuffled pages + needles + boundary crossing).
+        {
+            let kv_len = 32768usize;
+            let num_pages = kv_len / 64;
+            let mut page_table: Vec<u32> = (0..num_pages as u32).collect();
+            let mut s = 0x9E37_79B9_7F4A_7C15u64;
+            for i in (1..num_pages).rev() {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let j = ((s >> 32) as usize) % (i + 1);
+                page_table.swap(i, j);
+            }
+            let d_pt = upload_u32(&page_table);
+
+            let mut ik_raw = vec![0.0f32; kv_len * d_head];
+            for v in &mut ik_raw { *v = next_f(); }
+            let mut needle_dir = vec![0.0f32; d_head];
+            for d in &mut needle_dir { *d = next_f(); }
+            let needles = [17usize, 513, 1999, 4096, 12345, 25000, 31000];
+            for &np in &needles {
+                let row = &mut ik_raw[np * d_head..(np + 1) * d_head];
+                for d in 0..d_head {
+                    row[d] = needle_dir[d] * 3.5 + 0.1 * next_f();
+                }
+            }
+            let d_ik_raw = upload_f32(&ik_raw);
+            let d_ln_w = upload_f32(&vec![1.0f32; d_head]);
+            let d_ln_b = upload_f32(&vec![0.0f32; d_head]);
+            let d_k0 = b.alloc_device(4096 * 256 * 4).unwrap();
+            let d_v0 = b.alloc_device(4096 * 256 * 4).unwrap();
+            b.zero_f32(d_k0, 4096 * 256, stream).unwrap();
+            b.zero_f32(d_v0, 4096 * 256, stream).unwrap();
+            let d_kc0 = b.alloc_device(kv_len * 256).unwrap();
+            let d_ks0 = b.alloc_device(kv_len * 4).unwrap();
+            let d_vc0 = b.alloc_device(kv_len * 256).unwrap();
+            let d_vs0 = b.alloc_device(kv_len * 4).unwrap();
+            let d_ik_fp16 = b.alloc_device(kv_len * d_head * 2).unwrap();
+            for off in (0..kv_len).step_by(4096) {
+                let take = (kv_len - off).min(4096);
+                b.nemochonk_dsa_kv_store(
+                    d_kc0, d_ks0, d_vc0, d_vs0, d_ik_fp16,
+                    d_k0, d_v0,
+                    d_ik_raw.slice(off * d_head * 4, take * d_head * 4),
+                    d_ln_w, d_ln_b, d_pt, off, take, ln_eps, stream,
+                ).unwrap();
+            }
+
+            let max_rows = 256usize;
+            let mut q_idx = vec![0.0f32; max_rows * iq_dim];
+            let mut w_idx = vec![0.0f32; max_rows * n_heads];
+            for r in 0..max_rows {
+                for h in 0..n_heads {
+                    w_idx[r * n_heads + h] = 0.5 + 0.5 * (next_f() * 0.5 + 0.5);
+                    let qv = &mut q_idx[(r * n_heads + h) * d_head..(r * n_heads + h + 1) * d_head];
+                    for d in 0..d_head {
+                        qv[d] = needle_dir[d] * 1.1 + 0.65 * next_f();
+                    }
+                }
+            }
+            // Extreme Q scaling on row 5 (magnitudes ~ 50000 -> would overflow raw FP16 without qsc!).
+            for d in 0..iq_dim {
+                q_idx[5 * iq_dim + d] *= 5000.0;
+            }
+            let d_q = upload_f32(&q_idx);
+            let d_w = upload_f32(&w_idx);
+            let d_sc_f32 = b.alloc_device(max_rows * kv_len * 4).unwrap();
+            let d_sc_u16 = b.alloc_device(max_rows * kv_len * 2).unwrap();
+            let d_tk_ref = b.alloc_device(max_rows * topk * 4).unwrap();
+            let d_tk_new = b.alloc_device(max_rows * topk * 4).unwrap();
+
+            for &(pos0, rows, label) in &[
+                (kv_len - 256, 256usize, "sparse_256"),
+                (kv_len - 64, 64usize, "sparse_64"),
+                (2030usize, 80usize, "boundary_cross_topk"),
+            ] {
+                let (mut psc_ref, mut psc_new, mut ptk_ref, mut ptk_new) = (
+                    b.dev_ptr(d_sc_f32).unwrap(),
+                    b.dev_ptr(d_sc_u16).unwrap(),
+                    b.dev_ptr(d_tk_ref).unwrap(),
+                    b.dev_ptr(d_tk_new).unwrap(),
+                );
+                let (mut pq, mut pw, mut pik, mut ppt) = (
+                    b.dev_ptr(d_q).unwrap(),
+                    b.dev_ptr(d_w).unwrap(),
+                    b.dev_ptr(d_ik_fp16).unwrap(),
+                    b.dev_ptr(d_pt).unwrap(),
+                );
+                let (mut p0, mut r, mut ss, mut tk) = (pos0 as u32, rows as u32, kv_len as u32, topk as u32);
+                let mut ref_sargs = [
+                    arg(&mut psc_ref), arg(&mut pq), arg(&mut pw), arg(&mut pik), arg(&mut ppt),
+                    arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk),
+                ];
+                b.launch(
+                    b.kernels.nemochonk_dsa_indexer_score_mma_f32,
+                    ((pos0 + rows).div_ceil(128) as u32, r.div_ceil(8), 1),
+                    256,
+                    &mut ref_sargs,
+                    stream,
+                    "ref_score_f32",
+                ).unwrap();
+                let mut ref_targs = [arg(&mut ptk_ref), arg(&mut psc_ref), arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk)];
+                b.launch(
+                    b.kernels.nemochonk_dsa_indexer_topk_1024_f32,
+                    (r, 1, 1),
+                    1024,
+                    &mut ref_targs,
+                    stream,
+                    "ref_topk_f32",
+                ).unwrap();
+
+                let mut new_sargs = [
+                    arg(&mut psc_new), arg(&mut pq), arg(&mut pw), arg(&mut pik), arg(&mut ppt),
+                    arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk),
+                ];
+                b.launch(
+                    b.kernels.nemochonk_dsa_indexer_score_mma_fp16_bf16sc,
+                    ((pos0 + rows).div_ceil(128) as u32, r.div_ceil(64), 1),
+                    256,
+                    &mut new_sargs,
+                    stream,
+                    "new_score_fp16_64r",
+                ).unwrap();
+                let mut new_targs = [arg(&mut ptk_new), arg(&mut psc_new), arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk)];
+                b.launch(
+                    b.kernels.nemochonk_dsa_indexer_topk_1024_u16,
+                    (r, 1, 1),
+                    1024,
+                    &mut new_targs,
+                    stream,
+                    "new_topk_u16",
+                ).unwrap();
+
+                let h_ref_sc = download_f32(d_sc_f32, rows * kv_len);
+                let h_new_sc = download_u16(d_sc_u16, rows * kv_len);
+                let h_ref_tk = download_u32(d_tk_ref, rows * topk);
+                let h_new_tk = download_u32(d_tk_new, rows * topk);
+
+                let mut sum_overlap = 0.0f64;
+                let mut min_overlap = 1.0f64;
+                let mut checked_rows = 0usize;
+                let mut score_u16_exact = 0usize;
+                let mut score_u16_total = 0usize;
+                let mut max_u16_err = 0i32;
+                let mut max_rel_err = 0.0f32;
+                let mut worst_rel_info = (0usize, 0usize, 0.0f32, 0.0f32, 0u16, 0u16);
+                let mut max_f32_err = 0.0f32;
+                let mut worst_info = (0usize, 0usize, 0.0f32, 0u16, 0u16);
+                let mut needle_hits = 0usize;
+                let mut needle_total = 0usize;
+                let ordered_bf16_to_f32 = |u: u16| -> f32 {
+                    if u == 0 { return 0.0; }
+                    let b = if (u & 0x8000) != 0 { u ^ 0x8000 } else { !u };
+                    f32::from_bits((b as u32) << 16)
+                };
+                for row_i in 0..rows {
+                    let row_pos = pos0 + row_i;
+                    if row_pos + 1 <= topk { continue; }
+                    checked_rows += 1;
+                    let ref_set: std::collections::HashSet<u32> =
+                        h_ref_tk[row_i * topk..(row_i + 1) * topk].iter().copied().collect();
+                    let new_set: std::collections::HashSet<u32> =
+                        h_new_tk[row_i * topk..(row_i + 1) * topk].iter().copied().collect();
+                    assert_eq!(new_set.len(), topk, "{label} row={row_i}: duplicate topk idx");
+                    assert!(new_set.iter().all(|&idx| idx as usize <= row_pos), "{label} row={row_i}: causal violation");
+                    let inter = ref_set.intersection(&new_set).count();
+                    let ov = inter as f64 / topk as f64;
+                    sum_overlap += ov;
+                    min_overlap = min_overlap.min(ov);
+                    for &np in &needles {
+                        if np <= row_pos && ref_set.contains(&(np as u32)) {
+                            needle_total += 1;
+                            if new_set.contains(&(np as u32)) { needle_hits += 1; }
+                        }
+                    }
+                    let mut row_max = 1e-6f32;
+                    for col in 0..=row_pos {
+                        row_max = row_max.max(h_ref_sc[row_i * kv_len + col].abs());
+                    }
+                    for col in 0..=row_pos {
+                        let ref_f = h_ref_sc[row_i * kv_len + col];
+                        let ref_u = f32_to_ordered_bf16(ref_f);
+                        let got_u = h_new_sc[row_i * kv_len + col];
+                        let err = (got_u as i32 - ref_u as i32).abs();
+                        if err == 0 { score_u16_exact += 1; }
+                        max_u16_err = max_u16_err.max(err);
+                        let got_f = ordered_bf16_to_f32(got_u);
+                        let ref_bf_f = ordered_bf16_to_f32(ref_u);
+                        let ferr = (got_f - ref_bf_f).abs();
+                        if ferr > max_f32_err {
+                            max_f32_err = ferr;
+                            worst_info = (row_i, col, ref_f, ref_u, got_u);
+                        }
+                        let rel = ferr / row_max;
+                        if rel > max_rel_err {
+                            max_rel_err = rel;
+                            worst_rel_info = (row_i, col, ref_bf_f, got_f, ref_u, got_u);
+                        }
+                        score_u16_total += 1;
+                    }
+                    let r_half_end = (pos0 + ((row_i / 32) + 1) * 32).min(pos0 + rows);
+                    for col in (row_pos + 1)..r_half_end {
+                        assert_eq!(h_new_sc[row_i * kv_len + col], 0, "{label} row={row_i} col={col}: causal tail not 0");
+                    }
+                }
+                let mean_ov = sum_overlap / checked_rows as f64;
+                let exact_pct = 100.0 * score_u16_exact as f64 / score_u16_total.max(1) as f64;
+                eprintln!(
+                    "[wave17a-parity] {label:<20} rows={checked_rows:<3} | top2048 overlap mean={:.4}% min={:.4}% | needles={needle_hits}/{needle_total} | bf16_exact={exact_pct:.2}% max_rel={max_rel_err:.4} worst_rel={worst_rel_info:?}",
+                    mean_ov * 100.0,
+                    min_overlap * 100.0,
+                );
+                assert_eq!(needle_hits, needle_total, "{label}: missed needle!");
+                assert!(max_rel_err <= 0.02, "{label}: score rel error too large: {max_rel_err} worst={worst_rel_info:?}");
+                let min_ov_req = if pos0 + rows < topk + 128 { 0.98 } else { 0.99 };
+                assert!(mean_ov >= min_ov_req, "{label}: top2048 overlap too low: {mean_ov}");
+                let _ = (max_u16_err, max_f32_err, worst_info);
+            }
+
+            // 2. Microbenchmark on RTX PRO 6000: kv=32768 rows=256 (and batched rows=1024).
+            let raw_s = b.raw_stream(stream).unwrap();
+            let mut ev0: CuEvent = std::ptr::null_mut();
+            let mut ev1: CuEvent = std::ptr::null_mut();
+            unsafe {
+                check_cu((b.rt.cu_event_create)(&mut ev0, 0), "ev0").unwrap();
+                check_cu((b.rt.cu_event_create)(&mut ev1, 0), "ev1").unwrap();
+            }
+            let time_ms = |iters: usize, f: &dyn Fn()| -> f32 {
+                for _ in 0..3 { f(); }
+                b.sync_stream(stream).unwrap();
+                unsafe { check_cu((b.rt.cu_event_record)(ev0, raw_s), "rec0").unwrap(); }
+                for _ in 0..iters { f(); }
+                b.flush_stream_id(stream.0).unwrap();
+                unsafe { check_cu((b.rt.cu_event_record)(ev1, raw_s), "rec1").unwrap(); }
+                unsafe { check_cu((b.rt.cu_event_synchronize)(ev1), "sync1").unwrap(); }
+                let mut ms = 0.0f32;
+                unsafe { check_cu((b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1), "elapsed").unwrap(); }
+                ms / iters as f32
+            };
+            let bench_rows = 256usize;
+            let pos0 = kv_len - bench_rows;
+            let run_ref_sc = || {
+                let (mut psc, mut pq, mut pw, mut pik, mut ppt) = (
+                    b.dev_ptr(d_sc_f32).unwrap(), b.dev_ptr(d_q).unwrap(), b.dev_ptr(d_w).unwrap(),
+                    b.dev_ptr(d_ik_fp16).unwrap(), b.dev_ptr(d_pt).unwrap(),
+                );
+                let (mut p0, mut r, mut ss, mut tk) = (pos0 as u32, bench_rows as u32, kv_len as u32, topk as u32);
+                let mut args = [arg(&mut psc), arg(&mut pq), arg(&mut pw), arg(&mut pik), arg(&mut ppt), arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_dsa_indexer_score_mma_f32, ((pos0 + bench_rows).div_ceil(128) as u32, r.div_ceil(8), 1), 256, &mut args, stream, "b_ref_sc").unwrap();
+            };
+            let run_ref_tk = || {
+                let (mut ptk, mut psc) = (b.dev_ptr(d_tk_ref).unwrap(), b.dev_ptr(d_sc_f32).unwrap());
+                let (mut p0, mut r, mut ss, mut tk) = (pos0 as u32, bench_rows as u32, kv_len as u32, topk as u32);
+                let mut args = [arg(&mut ptk), arg(&mut psc), arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_dsa_indexer_topk_1024_f32, (r, 1, 1), 1024, &mut args, stream, "b_ref_tk").unwrap();
+            };
+            let run_new_sc = || {
+                let (mut psc, mut pq, mut pw, mut pik, mut ppt) = (
+                    b.dev_ptr(d_sc_u16).unwrap(), b.dev_ptr(d_q).unwrap(), b.dev_ptr(d_w).unwrap(),
+                    b.dev_ptr(d_ik_fp16).unwrap(), b.dev_ptr(d_pt).unwrap(),
+                );
+                let (mut p0, mut r, mut ss, mut tk) = (pos0 as u32, bench_rows as u32, kv_len as u32, topk as u32);
+                let mut args = [arg(&mut psc), arg(&mut pq), arg(&mut pw), arg(&mut pik), arg(&mut ppt), arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_dsa_indexer_score_mma_fp16_bf16sc, ((pos0 + bench_rows).div_ceil(128) as u32, r.div_ceil(64), 1), 256, &mut args, stream, "b_new_sc").unwrap();
+            };
+            let run_new_tk = || {
+                let (mut ptk, mut psc) = (b.dev_ptr(d_tk_new).unwrap(), b.dev_ptr(d_sc_u16).unwrap());
+                let (mut p0, mut r, mut ss, mut tk) = (pos0 as u32, bench_rows as u32, kv_len as u32, topk as u32);
+                let mut args = [arg(&mut ptk), arg(&mut psc), arg(&mut p0), arg(&mut r), arg(&mut ss), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_dsa_indexer_topk_1024_u16, (r, 1, 1), 1024, &mut args, stream, "b_new_tk").unwrap();
+            };
+            let s_ref = time_ms(10, &run_ref_sc);
+            let t_ref = time_ms(10, &run_ref_tk);
+            let s_new = time_ms(10, &run_new_sc);
+            let t_new = time_ms(10, &run_new_tk);
+            let tot_ref = s_ref + t_ref;
+            let tot_new = s_new + t_new;
+            eprintln!(
+                "[wave17a-bench] sm_count={} kv={kv_len} rows={bench_rows} | REF(8r+f32): score={s_ref:.3}ms topk={t_ref:.3}ms tot={tot_ref:.3}ms | NEW(64r+u16): score={s_new:.3}ms topk={t_new:.3}ms tot={tot_new:.3}ms | speedup: score={:.2}x topk={:.2}x total={:.2}x",
+                b.summary.sm_count, s_ref / s_new, t_ref / t_new, tot_ref / tot_new
+            );
+            unsafe {
+                let _ = (b.rt.cu_event_destroy)(ev0);
+                let _ = (b.rt.cu_event_destroy)(ev1);
+            }
+            for buf in [d_pt, d_ik_raw, d_ln_w, d_ln_b, d_k0, d_v0, d_kc0, d_ks0, d_vc0, d_vs0, d_ik_fp16, d_q, d_w, d_sc_f32, d_sc_u16, d_tk_ref, d_tk_new] {
+                b.free_device(buf).unwrap();
+            }
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave17b_bf16_mqa_prefill_parity_and_bench() {
+        use super::{arg, check_cu, CuEvent, DeviceBuf};
+        let b = match CudaBackend::new(0) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping wave17b_bf16_mqa_prefill_parity_and_bench: {e}");
+                return;
+            }
+        };
+        assert!(b.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_f32.is_some());
+        assert!(b.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_h32_prefill_f32.is_some());
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+
+        let mut rng = 0x17B0_17B0_DEAD_BEEFu64;
+        let mut next_f = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32) * (1.0 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        let upload_bytes = |data: &[u8]| -> DeviceBuf {
+            let buf = b.alloc_device(data.len()).unwrap();
+            let p = b.alloc_pinned(data.len().max(4096)).unwrap();
+            unsafe { b.pinned_as_mut_slice(p).unwrap()[..data.len()].copy_from_slice(data); }
+            b.memcpy_h2d_async(buf, 0, p, 0, data.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+            buf
+        };
+        let upload_f32 = |data: &[f32]| -> DeviceBuf {
+            let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+            upload_bytes(bytes)
+        };
+        let upload_u32 = |data: &[u32]| -> DeviceBuf {
+            let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+            upload_bytes(bytes)
+        };
+        let download_f32 = |buf: DeviceBuf, n: usize| -> Vec<f32> {
+            let p = b.alloc_pinned((n * 4).max(4096)).unwrap();
+            b.memcpy_d2h_async(p, 0, buf, 0, n * 4, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let out = unsafe {
+                let s = b.pinned_as_mut_slice(p).unwrap();
+                let mut v = vec![0f32; n];
+                std::ptr::copy_nonoverlapping(s.as_ptr(), v.as_mut_ptr() as *mut u8, n * 4);
+                v
+            };
+            b.free_pinned(p).unwrap();
+            out
+        };
+
+        let n_q_heads = 32usize;
+        let head_dim = 256usize;
+        let topk = 2048usize;
+        let rows = 2048usize;
+        let kv_len = 10240usize;
+        let num_pages = kv_len / 64;
+        let mut page_table: Vec<u32> = (0..num_pages as u32).collect();
+        let mut s = 0x517C_C1B7_2722_0A95u64;
+        for i in (1..num_pages).rev() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let j = ((s >> 32) as usize) % (i + 1);
+            page_table.swap(i, j);
+        }
+        let d_pt = upload_u32(&page_table);
+
+        let d_kc = b.alloc_device(kv_len * head_dim * 2).unwrap();
+        let d_vc = b.alloc_device(kv_len * head_dim * 2).unwrap();
+        let d_ik = b.alloc_device(kv_len * 128 * 2).unwrap();
+        let d_ln_w = upload_f32(&vec![1.0f32; 128]);
+        let d_ln_b = upload_f32(&vec![0.0f32; 128]);
+        let chunk = 2048usize;
+        let k_chunk: Vec<f32> = (0..chunk * head_dim).map(|_| next_f() * 1.2).collect();
+        let v_chunk: Vec<f32> = (0..chunk * head_dim).map(|_| next_f() * 1.2).collect();
+        let ik_chunk: Vec<f32> = (0..chunk * 128).map(|_| next_f()).collect();
+        let d_kc_in = upload_f32(&k_chunk);
+        let d_vc_in = upload_f32(&v_chunk);
+        let d_ik_in = upload_f32(&ik_chunk);
+        for off in (0..kv_len).step_by(chunk) {
+            b.nemochonk_dsa_kv_store_bf16(d_kc, d_vc, d_ik, d_kc_in, d_vc_in, d_ik_in, d_ln_w, d_ln_b, d_pt, off, chunk, 1e-5, stream).unwrap();
+        }
+        let q_h: Vec<f32> = (0..rows * n_q_heads * head_dim).map(|_| next_f() * 1.2).collect();
+        let d_q = upload_f32(&q_h);
+        let mut tk_h = vec![0u32; rows * topk];
+        for r in 0..rows {
+            let max_pos = 8192 + r;
+            for k in 0..topk {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                tk_h[r * topk + k] = ((s >> 32) as usize % (max_pos + 1)) as u32;
+            }
+        }
+        let d_tk = upload_u32(&tk_h);
+        let d_out_ref = b.alloc_device(rows * n_q_heads * head_dim * 4).unwrap();
+        let d_out_new = b.alloc_device(rows * n_q_heads * head_dim * 4).unwrap();
+        let d_dummy = b.alloc_device(4096).unwrap();
+
+        let raw_s = b.raw_stream(stream).unwrap();
+        let mut ev0: CuEvent = std::ptr::null_mut();
+        let mut ev1: CuEvent = std::ptr::null_mut();
+        unsafe {
+            check_cu((b.rt.cu_event_create)(&mut ev0, 0), "ev0").unwrap();
+            check_cu((b.rt.cu_event_create)(&mut ev1, 0), "ev1").unwrap();
+        }
+        let time_ms = |iters: usize, f: &dyn Fn()| -> f32 {
+            for _ in 0..3 { f(); }
+            b.sync_stream(stream).unwrap();
+            unsafe { check_cu((b.rt.cu_event_record)(ev0, raw_s), "rec0").unwrap(); }
+            for _ in 0..iters { f(); }
+            b.flush_stream_id(stream.0).unwrap();
+            unsafe { check_cu((b.rt.cu_event_record)(ev1, raw_s), "rec1").unwrap(); }
+            unsafe { check_cu((b.rt.cu_event_synchronize)(ev1), "sync1").unwrap(); }
+            let mut ms = 0.0f32;
+            unsafe { check_cu((b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1), "elapsed").unwrap(); }
+            ms / iters as f32
+        };
+
+        for &(pos0, is_sparse, label) in &[
+            (0usize, false, "dense_2048"),
+            (8192usize, true, "sparse_8192_2048"),
+        ] {
+            let run_ref = || {
+                let (mut pout, mut pd, mut pq, mut pkc, mut pvc, mut ppt, mut ptk) = (
+                    b.dev_ptr(d_out_ref).unwrap(), b.dev_ptr(d_dummy).unwrap(), b.dev_ptr(d_q).unwrap(),
+                    b.dev_ptr(d_kc).unwrap(), b.dev_ptr(d_vc).unwrap(), b.dev_ptr(d_pt).unwrap(),
+                    if is_sparse { b.dev_ptr(d_tk).unwrap() } else { 0 },
+                );
+                let (mut nq, mut p0, mut r, mut tk, mut ns) = (n_q_heads as u32, pos0 as u32, rows as u32, topk as u32, 1u32);
+                let mut args = [arg(&mut pout), arg(&mut pd), arg(&mut pd), arg(&mut pd), arg(&mut pq), arg(&mut pkc), arg(&mut pvc), arg(&mut ppt), arg(&mut ptk), arg(&mut nq), arg(&mut p0), arg(&mut r), arg(&mut tk), arg(&mut ns)];
+                b.launch(b.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_f32, (r, 2, 1), 128, &mut args, stream, "mqa_ref").unwrap();
+            };
+            let run_new = || {
+                let (mut pout, mut pq, mut pkc, mut pvc, mut ppt, mut ptk) = (
+                    b.dev_ptr(d_out_new).unwrap(), b.dev_ptr(d_q).unwrap(),
+                    b.dev_ptr(d_kc).unwrap(), b.dev_ptr(d_vc).unwrap(), b.dev_ptr(d_pt).unwrap(),
+                    if is_sparse { b.dev_ptr(d_tk).unwrap() } else { 0 },
+                );
+                let (mut nq, mut p0, mut r, mut tk) = (n_q_heads as u32, pos0 as u32, rows as u32, topk as u32);
+                let mut args = [arg(&mut pout), arg(&mut pq), arg(&mut pkc), arg(&mut pvc), arg(&mut ppt), arg(&mut ptk), arg(&mut nq), arg(&mut p0), arg(&mut r), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_h32_prefill_f32, (r, 1, 1), 256, &mut args, stream, "mqa_h32").unwrap();
+            };
+            run_ref();
+            run_new();
+            let h_ref = download_f32(d_out_ref, rows * n_q_heads * head_dim);
+            let h_new = download_f32(d_out_new, rows * n_q_heads * head_dim);
+            let max_diff = h_ref.iter().zip(h_new.iter()).map(|(a, c)| (a - c).abs()).fold(0.0f32, f32::max);
+            let mean_diff = h_ref.iter().zip(h_new.iter()).map(|(a, c)| (a - c).abs() as f64).sum::<f64>() / (h_ref.len() as f64);
+            let ref_max = h_ref.iter().map(|a| a.abs()).fold(0.0f32, f32::max);
+            let ms_ref = time_ms(10, &run_ref);
+            let ms_new = time_ms(10, &run_new);
+            let total_pairs: f64 = if is_sparse {
+                (rows * topk) as f64
+            } else {
+                (rows as f64) * ((rows + 1) as f64) * 0.5
+            };
+            let flops = 4.0 * total_pairs * (n_q_heads as f64) * (head_dim as f64);
+            let tf_ref = flops / (ms_ref as f64 * 1e9);
+            let tf_new = flops / (ms_new as f64 * 1e9);
+            eprintln!(
+                "[wave17b-bench] sm_count={} {label:<18} | max_diff={max_diff:.2e} mean_diff={mean_diff:.2e} ref_max={ref_max:.3} | REF(h16): {ms_ref:.3}ms ({tf_ref:.1} TF) | NEW(h32+cp.async): {ms_new:.3}ms ({tf_new:.1} TF) | speedup={:.2}x",
+                b.summary.sm_count, ms_ref / ms_new
+            );
+            assert!(max_diff <= 2e-3, "{label}: max_diff={max_diff} > 2e-3");
+        }
+
+        unsafe {
+            let _ = (b.rt.cu_event_destroy)(ev0);
+            let _ = (b.rt.cu_event_destroy)(ev1);
+        }
+        for buf in [d_pt, d_kc, d_vc, d_ik, d_ln_w, d_ln_b, d_kc_in, d_vc_in, d_ik_in, d_q, d_tk, d_out_ref, d_out_new, d_dummy] {
+            b.free_device(buf).unwrap();
+        }
+        // --- Wave 17B-Fix: real NemoChonk `n_q_heads = 16` parity + bench (dense_pair, sparse_t32, odd rows=65, mixed boundary!) ---
+        {
+            assert!(b.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_h16_dense_pair_f32.is_some());
+            assert!(b.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_h16_sparse_t32_f32.is_some());
+            let h16 = 16usize;
+            let d_pt = upload_u32(&page_table);
+            let d_kc = b.alloc_device(kv_len * head_dim * 2).unwrap();
+            let d_vc = b.alloc_device(kv_len * head_dim * 2).unwrap();
+            let d_ik = b.alloc_device(kv_len * 128 * 2).unwrap();
+            let d_ln_w = upload_f32(&vec![1.0f32; 128]);
+            let d_ln_b = upload_f32(&vec![0.0f32; 128]);
+            let d_kc_in = upload_f32(&k_chunk);
+            let d_vc_in = upload_f32(&v_chunk);
+            let d_ik_in = upload_f32(&ik_chunk);
+            for off in (0..kv_len).step_by(chunk) {
+                b.nemochonk_dsa_kv_store_bf16(d_kc, d_vc, d_ik, d_kc_in, d_vc_in, d_ik_in, d_ln_w, d_ln_b, d_pt, off, chunk, 1e-5, stream).unwrap();
+            }
+            let q16_h: Vec<f32> = (0..rows * h16 * head_dim).map(|_| next_f() * 1.2).collect();
+            let d_q16 = upload_f32(&q16_h);
+            let d_tk16 = upload_u32(&tk_h);
+            let d_o_ref = b.alloc_device(rows * h16 * head_dim * 4).unwrap();
+            let d_o_new = b.alloc_device(rows * h16 * head_dim * 4).unwrap();
+            let d_dum = b.alloc_device(4096).unwrap();
+
+            let mut ev0: CuEvent = std::ptr::null_mut();
+            let mut ev1: CuEvent = std::ptr::null_mut();
+            unsafe {
+                check_cu((b.rt.cu_event_create)(&mut ev0, 0), "ev0").unwrap();
+                check_cu((b.rt.cu_event_create)(&mut ev1, 0), "ev1").unwrap();
+            }
+            let time_ms = |iters: usize, f: &dyn Fn()| -> f32 {
+                for _ in 0..3 { f(); }
+                b.sync_stream(stream).unwrap();
+                unsafe { check_cu((b.rt.cu_event_record)(ev0, raw_s), "rec0").unwrap(); }
+                for _ in 0..iters { f(); }
+                b.flush_stream_id(stream.0).unwrap();
+                unsafe { check_cu((b.rt.cu_event_record)(ev1, raw_s), "rec1").unwrap(); }
+                unsafe { check_cu((b.rt.cu_event_synchronize)(ev1), "sync1").unwrap(); }
+                let mut ms = 0.0f32;
+                unsafe { check_cu((b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1), "elapsed").unwrap(); }
+                ms / iters as f32
+            };
+
+            let check_diff = |d_a, d_c, n: usize, label: &str| -> (f32, f64) {
+                let ha = download_f32(d_a, n);
+                let hc = download_f32(d_c, n);
+                let mx = ha.iter().zip(hc.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                let mn = ha.iter().zip(hc.iter()).map(|(x, y)| (x - y).abs() as f64).sum::<f64>() / n as f64;
+                let mn_lim = if n <= 65 * 16 * 256 { 1e-4 } else { 2e-5 };
+                assert!(mx <= 2e-3 && mn <= mn_lim, "{label}: max_diff={mx:.3e} mean_diff={mn:.3e}");
+                (mx, mn)
+            };
+
+            // 1. Dense parity & bench (2048 and odd tail rows=65!)
+            for &(r_test, bench_it) in &[(65usize, false), (2048usize, true)] {
+                let run_ref = || {
+                    let (mut po, mut pd, mut pq, mut pkc, mut pvc, mut ppt, mut ptk) = (
+                        b.dev_ptr(d_o_ref).unwrap(), b.dev_ptr(d_dum).unwrap(), b.dev_ptr(d_q16).unwrap(),
+                        b.dev_ptr(d_kc).unwrap(), b.dev_ptr(d_vc).unwrap(), b.dev_ptr(d_pt).unwrap(), 0u64,
+                    );
+                    let (mut nq, mut p0, mut r, mut tk, mut ns) = (16u32, 0u32, r_test as u32, topk as u32, 1u32);
+                    let mut args = [arg(&mut po), arg(&mut pd), arg(&mut pd), arg(&mut pd), arg(&mut pq), arg(&mut pkc), arg(&mut pvc), arg(&mut ppt), arg(&mut ptk), arg(&mut nq), arg(&mut p0), arg(&mut r), arg(&mut tk), arg(&mut ns)];
+                    b.launch(b.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_f32, (r, 1, 1), 128, &mut args, stream, "h16_d_ref").unwrap();
+                };
+                let run_new = || {
+                    let (mut po, mut pq, mut pkc, mut pvc, mut ppt) = (
+                        b.dev_ptr(d_o_new).unwrap(), b.dev_ptr(d_q16).unwrap(),
+                        b.dev_ptr(d_kc).unwrap(), b.dev_ptr(d_vc).unwrap(), b.dev_ptr(d_pt).unwrap(),
+                    );
+                    let (mut p0, mut r) = (0u32, r_test as u32);
+                    let mut args = [arg(&mut po), arg(&mut pq), arg(&mut pkc), arg(&mut pvc), arg(&mut ppt), arg(&mut p0), arg(&mut r)];
+                    b.launch(b.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_h16_dense_pair_f32, (r.div_ceil(2), 1, 1), 256, &mut args, stream, "h16_d_pair").unwrap();
+                };
+                run_ref();
+                run_new();
+                let (mx, mn) = check_diff(d_o_ref, d_o_new, r_test * h16 * head_dim, &format!("h16_dense_{r_test}"));
+                if bench_it {
+                    let mr = time_ms(10, &run_ref);
+                    let mnew = time_ms(10, &run_new);
+                    let flops = 4.0 * ((r_test as f64) * ((r_test + 1) as f64) * 0.5) * 16.0 * 256.0;
+                    eprintln!(
+                        "[wave17b-h16] dense_{r_test:<12} | max={mx:.2e} mean={mn:.2e} | REF: {mr:.3}ms ({:.1} TF) | dense_pair: {mnew:.3}ms ({:.1} TF) | speedup={:.2}x",
+                        flops / (mr as f64 * 1e9), flops / (mnew as f64 * 1e9), mr / mnew
+                    );
+                } else {
+                    eprintln!("[wave17b-h16] dense_{r_test:<12} | max={mx:.2e} mean={mn:.2e} | PASS");
+                }
+            }
+
+            // 2. Sparse parity & bench (t32) at rows=2048, pos0=8192 (and odd rows=65!)
+            for &(r_test, bench_it) in &[(65usize, false), (2048usize, true)] {
+                let run_ref = || {
+                    let (mut po, mut pd, mut pq, mut pkc, mut pvc, mut ppt, mut ptk) = (
+                        b.dev_ptr(d_o_ref).unwrap(), b.dev_ptr(d_dum).unwrap(), b.dev_ptr(d_q16).unwrap(),
+                        b.dev_ptr(d_kc).unwrap(), b.dev_ptr(d_vc).unwrap(), b.dev_ptr(d_pt).unwrap(), b.dev_ptr(d_tk16).unwrap(),
+                    );
+                    let (mut nq, mut p0, mut r, mut tk, mut ns) = (16u32, 8192u32, r_test as u32, topk as u32, 1u32);
+                    let mut args = [arg(&mut po), arg(&mut pd), arg(&mut pd), arg(&mut pd), arg(&mut pq), arg(&mut pkc), arg(&mut pvc), arg(&mut ppt), arg(&mut ptk), arg(&mut nq), arg(&mut p0), arg(&mut r), arg(&mut tk), arg(&mut ns)];
+                    b.launch(b.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_f32, (r, 1, 1), 128, &mut args, stream, "h16_s_ref").unwrap();
+                };
+                let run_t32 = || {
+                    let (mut po, mut pq, mut pkc, mut pvc, mut ppt, mut ptk) = (
+                        b.dev_ptr(d_o_new).unwrap(), b.dev_ptr(d_q16).unwrap(),
+                        b.dev_ptr(d_kc).unwrap(), b.dev_ptr(d_vc).unwrap(), b.dev_ptr(d_pt).unwrap(), b.dev_ptr(d_tk16).unwrap(),
+                    );
+                    let (mut p0, mut r, mut tk) = (8192u32, r_test as u32, topk as u32);
+                    let mut args = [arg(&mut po), arg(&mut pq), arg(&mut pkc), arg(&mut pvc), arg(&mut ppt), arg(&mut ptk), arg(&mut p0), arg(&mut r), arg(&mut tk)];
+                    b.launch(b.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_h16_sparse_t32_f32, (r, 1, 1), 128, &mut args, stream, "h16_s_t32").unwrap();
+                };
+                run_ref();
+                run_t32();
+                let (mx_t, mn_t) = check_diff(d_o_ref, d_o_new, r_test * h16 * head_dim, &format!("h16_sparse_t32_{r_test}"));
+                if bench_it {
+                    let mr = time_ms(10, &run_ref);
+                    let mt = time_ms(10, &run_t32);
+                    let flops = 4.0 * (r_test * topk) as f64 * 16.0 * 256.0;
+                    eprintln!(
+                        "[wave17b-h16] sparse_{r_test:<11} | max={mx_t:.2e} mean={mn_t:.2e} | REF: {mr:.3}ms ({:.1} TF) | t32: {mt:.3}ms ({:.1} TF) | speedup={:.2}x",
+                        flops / (mr as f64 * 1e9), flops / (mt as f64 * 1e9), mr / mt
+                    );
+                } else {
+                    eprintln!("[wave17b-h16] sparse_{r_test:<11} | max={mx_t:.2e} mean={mn_t:.2e} | PASS");
+                }
+            }
+
+            // 3. Mixed boundary dispatch test: pos0=2000, rows=96 (first 48 dense, last 48 sparse!)
+            {
+                let pos0_m = 2000usize;
+                let r_m = 96usize;
+                let (mut po, mut pd, mut pq, mut pkc, mut pvc, mut ppt, mut ptk) = (
+                    b.dev_ptr(d_o_ref).unwrap(), b.dev_ptr(d_dum).unwrap(), b.dev_ptr(d_q16).unwrap(),
+                    b.dev_ptr(d_kc).unwrap(), b.dev_ptr(d_vc).unwrap(), b.dev_ptr(d_pt).unwrap(), b.dev_ptr(d_tk16).unwrap(),
+                );
+                let (mut nq, mut p0, mut r, mut tk, mut ns) = (16u32, pos0_m as u32, r_m as u32, topk as u32, 1u32);
+                let mut args = [arg(&mut po), arg(&mut pd), arg(&mut pd), arg(&mut pd), arg(&mut pq), arg(&mut pkc), arg(&mut pvc), arg(&mut ppt), arg(&mut ptk), arg(&mut nq), arg(&mut p0), arg(&mut r), arg(&mut tk), arg(&mut ns)];
+                b.launch(b.kernels.nemochonk_dsa_mqa_attn_wmma_bf16_f32, (r, 1, 1), 128, &mut args, stream, "h16_m_ref").unwrap();
+                b.nemochonk_dsa_mqa_attn_bf16(d_o_new, d_dum, d_dum, d_dum, d_q16, d_kc, d_vc, d_pt, Some(d_tk16), 16, pos0_m, r_m, topk, 1, stream).unwrap();
+                let (mx, mn) = check_diff(d_o_ref, d_o_new, r_m * h16 * head_dim, "h16_mixed_boundary");
+                eprintln!("[wave17b-h16] mixed_2000_96      | max={mx:.2e} mean={mn:.2e} | PASS");
+            }
+
+            unsafe {
+                let _ = (b.rt.cu_event_destroy)(ev0);
+                let _ = (b.rt.cu_event_destroy)(ev1);
+            }
+            for buf in [d_pt, d_kc, d_vc, d_ik, d_ln_w, d_ln_b, d_kc_in, d_vc_in, d_ik_in, d_q16, d_tk16, d_o_ref, d_o_new, d_dum] {
+                b.free_device(buf).unwrap();
+            }
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave19a_moe_p128_and_w2_tc_parity_and_bench() {
+        use super::{arg, CuEvent, CuFunction, DeviceBuf};
+        let Ok(b) = CudaBackend::new(0) else {
+            return;
+        };
+        if b.kernels.nemochonk_moe_w1_mxfp4_p128_mxf8.is_none()
+            || b.kernels.nemochonk_moe_w2_mxfp4_p128_mxf8.is_none()
+            || b.kernels.nemochonk_moe_w2_mxfp4_p128_mxf4.is_none()
+            || b.kernels.nemochonk_moe_w2_mxfp4_grouped_bm.is_none()
+        {
+            return;
+        }
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+        let raw_s = b.raw_stream(stream).unwrap();
+        let mut ev0: CuEvent = std::ptr::null_mut();
+        let mut ev1: CuEvent = std::ptr::null_mut();
+        unsafe {
+            assert_eq!((b.rt.cu_event_create)(&mut ev0, 0), 0);
+            assert_eq!((b.rt.cu_event_create)(&mut ev1, 0), 0);
+        }
+        let time_ms = |iters: usize, f: &dyn Fn()| -> f32 {
+            f();
+            f();
+            f();
+            b.sync_stream(stream).unwrap();
+            unsafe { assert_eq!((b.rt.cu_event_record)(ev0, raw_s), 0); }
+            for _ in 0..iters {
+                f();
+            }
+            b.flush_stream_id(stream.0).unwrap();
+            unsafe {
+                assert_eq!((b.rt.cu_event_record)(ev1, raw_s), 0);
+                assert_eq!((b.rt.cu_event_synchronize)(ev1), 0);
+            }
+            let mut ms = 0.0f32;
+            unsafe { assert_eq!((b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1), 0); }
+            ms / iters as f32
+        };
+
+        let mut rng: u64 = 0x19A0_C0DE_5EED_CAFE;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *s
+        };
+        let next_f32 = |s: &mut u64| -> f32 {
+            ((next_u64(s) >> 40) as f32) / (1u32 << 24) as f32
+        };
+        let f32_to_f16_bits = |x: f32| -> u16 { f32_to_f16_rne(x) };
+        let bf16_to_f32 = |v: u16| -> f32 { f32::from_bits((v as u32) << 16) };
+        let upload_bytes = |data: &[u8]| -> DeviceBuf {
+            let d = b.alloc_device(data.len().max(16)).unwrap();
+            let p = b.alloc_pinned(data.len().max(16)).unwrap();
+            unsafe {
+                let ps = b.pinned_as_mut_slice(p).unwrap();
+                ps[..data.len()].copy_from_slice(data);
+            }
+            b.memcpy_h2d_async(d, 0, p, 0, data.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+            d
+        };
+        let download_f32 = |d: DeviceBuf, count: usize| -> Vec<f32> {
+            let mut raw = vec![0u8; count * 4];
+            b.memcpy_d2h_sync(&mut raw, d, 0, stream).unwrap();
+            raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        };
+        let download_bf16 = |d: DeviceBuf, count: usize| -> Vec<f32> {
+            let mut raw = vec![0u8; count * 2];
+            b.memcpy_d2h_sync(&mut raw, d, 0, stream).unwrap();
+            raw.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect()
+        };
+        let diff_stats = |a: &[f32], c: &[f32]| -> (f32, f32, f32, f64) {
+            assert_eq!(a.len(), c.len());
+            let mut max_d = 0.0f32;
+            let mut max_rel = 0.0f32;
+            let mut max_v = 0.0f32;
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(c.iter()) {
+                assert!(x.is_finite() && y.is_finite(), "non-finite: {x} vs {y}");
+                let d = (x - y).abs();
+                let m = x.abs().max(y.abs());
+                max_d = max_d.max(d);
+                max_rel = max_rel.max(d / m.max(1.0));
+                max_v = max_v.max(m);
+                let (xd, yd) = (x as f64, y as f64);
+                dot += xd * yd;
+                na += xd * xd;
+                nb += yd * yd;
+            }
+            let cos = if na == 0.0 && nb == 0.0 { 1.0 } else { dot / (na.sqrt() * nb.sqrt()).max(1e-30) };
+            (max_d, max_rel, max_v, cos)
+        };
+
+        let hidden = 768usize;
+        let inter = 4096usize;
+        let top_k = 10usize;
+        let n_experts = 512usize;
+        let align256 = |v: usize| (v + 255) & !255;
+
+        // Build realistic v1 neuron-major slab layout (and a v0 row-major slab for fallback parity).
+        let w1_w_bytes = inter * (hidden / 2);
+        let w1_s_bytes = inter * (hidden / 32);
+        let w2_w_bytes = inter * (hidden / 2);
+        let w2_s_bytes = (inter / 32) * hidden;
+        let w1_w_off = 64usize;
+        let w1_s_off = align256(w1_w_off + w1_w_bytes);
+        let w2_w_off = align256(w1_s_off + w1_s_bytes);
+        let w2_s_off = align256(w2_w_off + w2_w_bytes);
+        let slab_bytes = align256(w2_s_off + w2_s_bytes);
+
+        let fill_slab = |buf: &mut [u8], v1_nm: bool, seed: &mut u64| {
+            buf[..64].fill(0);
+            buf[8..12].copy_from_slice(&(w1_w_off as u32).to_le_bytes());
+            buf[12..16].copy_from_slice(&(w1_s_off as u32).to_le_bytes());
+            buf[16..20].copy_from_slice(&(w2_w_off as u32).to_le_bytes());
+            buf[20..24].copy_from_slice(&(w2_s_off as u32).to_le_bytes());
+            buf[28..32].copy_from_slice(&(u32::from(v1_nm)).to_le_bytes());
+            for i in 0..w1_w_bytes { buf[w1_w_off + i] = (next_u64(seed) & 0xFF) as u8; }
+            for i in 0..w1_s_bytes { buf[w1_s_off + i] = 123 + ((next_u64(seed) % 4) as u8); }
+            for i in 0..w2_w_bytes { buf[w2_w_off + i] = (next_u64(seed) & 0xFF) as u8; }
+            for i in 0..w2_s_bytes { buf[w2_s_off + i] = 123 + ((next_u64(seed) % 4) as u8); }
+        };
+
+        // ------------------------------------------------------------------
+        // Part A: `p128_mxf8` & `p128_mxf4` vs `p64` at `rows = 8192` (Zipfian!)
+        // ------------------------------------------------------------------
+        let n_pool = 64usize; // 64 unique expert slabs (~214 MB > L2) replicated across 512 expert slots
+        let mut pool_h = vec![0u8; n_pool * slab_bytes];
+        for e in 0..n_pool {
+            fill_slab(&mut pool_h[e * slab_bytes..(e + 1) * slab_bytes], true, &mut rng);
+        }
+        let d_pool = upload_bytes(&pool_h);
+
+        let rows = 8192usize;
+        let total_pairs = rows * top_k; // 81,920 pairs!
+        // Zipfian expert distribution across 512 experts (sum weights ~ 1/rank^0.85)
+        let mut cdf = vec![0.0f64; n_experts];
+        let mut acc_w = 0.0f64;
+        for e in 0..n_experts {
+            acc_w += 1.0 / ((e + 1) as f64).powf(0.85);
+            cdf[e] = acc_w;
+        }
+        for v in &mut cdf { *v /= acc_w; }
+        let mut counts = vec![0usize; n_experts];
+        let mut route_pairs: Vec<Vec<u32>> = vec![Vec::new(); n_experts];
+        for q in 0..total_pairs {
+            let u = next_f32(&mut rng) as f64;
+            let e = cdf.partition_point(|&c| c < u).min(n_experts - 1);
+            counts[e] += 1;
+            route_pairs[e].push(q as u32);
+        }
+        // Build deterministic work arrays for MAX_P = 64 and MAX_P = 128 sharing the EXACT same `pairs` ordering!
+        let mut pairs_h = Vec::with_capacity(total_pairs);
+        let mut work64_h = Vec::<u32>::new();
+        let mut work128_h = Vec::<u32>::new();
+        for e in 0..n_experts {
+            let c = route_pairs[e].len();
+            if c == 0 { continue; }
+            let slot = (e % n_pool) as u32;
+            let off = pairs_h.len() as u32;
+            pairs_h.extend_from_slice(&route_pairs[e]);
+            let mut p = 0usize;
+            while p < c {
+                work64_h.extend_from_slice(&[slot, off + p as u32, (c - p).min(64) as u32, 0]);
+                p += 64;
+            }
+            let mut p = 0usize;
+            while p < c {
+                work128_h.extend_from_slice(&[slot, off + p as u32, (c - p).min(128) as u32, 0]);
+                p += 128;
+            }
+        }
+        let nw64 = (work64_h.len() / 4) as u32;
+        let nw128 = (work128_h.len() / 4) as u32;
+        let d_pairs = upload_bytes(unsafe { std::slice::from_raw_parts(pairs_h.as_ptr() as *const u8, pairs_h.len() * 4) });
+        let d_w64 = upload_bytes(unsafe { std::slice::from_raw_parts(work64_h.as_ptr() as *const u8, work64_h.len() * 4) });
+        let d_w128 = upload_bytes(unsafe { std::slice::from_raw_parts(work128_h.as_ptr() as *const u8, work128_h.len() * 4) });
+
+        // Quantized MXFP8 input activation buffer `x8 + x_sc`
+        let x_sc_off = (rows * hidden) as u64;
+        let mut x_buf = vec![0u8; rows * hidden + rows * (hidden / 32)];
+        for i in 0..(rows * hidden) {
+            // Valid finite E4M3 codes (avoid NaN 0x7F/0xFF)
+            let code = (next_u64(&mut rng) % 0x78) as u8;
+            let sign = ((next_u64(&mut rng) & 1) as u8) << 7;
+            x_buf[i] = code | sign;
+        }
+        for i in 0..(rows * (hidden / 32)) {
+            x_buf[rows * hidden + i] = 123 + ((next_u64(&mut rng) % 4) as u8);
+        }
+        let d_x = upload_bytes(&x_buf);
+        let mid_mxf8_sc_off = (total_pairs * inter) as u64;
+        let mid_mxf4_sc_off = (((total_pairs * (inter / 2)) + 255) & !255) as u64;
+        let d_mid64 = b.alloc_device(total_pairs * inter + total_pairs * (inter / 32) + 256).unwrap();
+        let d_mid128 = b.alloc_device(total_pairs * inter + total_pairs * (inter / 32) + 256).unwrap();
+        let d_tmp64 = b.alloc_device(total_pairs * hidden * 4).unwrap();
+        let d_tmp128 = b.alloc_device(total_pairs * hidden * 4).unwrap();
+
+        let (px, pp, ppr, pm64, pm128, pt64, pt128, pw64, pw128) = (
+            b.dev_ptr(d_x).unwrap(), b.dev_ptr(d_pool).unwrap(), b.dev_ptr(d_pairs).unwrap(),
+            b.dev_ptr(d_mid64).unwrap(), b.dev_ptr(d_mid128).unwrap(),
+            b.dev_ptr(d_tmp64).unwrap(), b.dev_ptr(d_tmp128).unwrap(),
+            b.dev_ptr(d_w64).unwrap(), b.dev_ptr(d_w128).unwrap(),
+        );
+        let (stride_u64, xsc_u64, hu, iu, tku) = (
+            slab_bytes as u64, x_sc_off, hidden as u32, inter as u32, top_k as u32,
+        );
+
+        let max_c = counts.iter().copied().max().unwrap();
+        let nz_e = counts.iter().filter(|&&c| c > 0).count();
+        eprintln!(
+            "[wave19a-prefill] rows={rows} pairs={total_pairs} active_experts={nz_e}/{n_experts} max_c={max_c} | nw64={nw64} nw128={nw128}"
+        );
+
+        // 1) MXFP8 path (`w1_mxf8 + w2_mxf8` f32tmp parity + bf16tmp bench)
+        {
+            let msc = mid_mxf8_sc_off;
+            let launch_p64_mxf8 = |w2_fn: Option<CuFunction>| {
+                let (mut pm, mut x, mut p, mut w, mut pr, mut t) = (pm64, px, pp, pw64, ppr, pt64);
+                let (mut st, mut xs, mut ms, mut h, mut i, mut tk) = (stride_u64, xsc_u64, msc, hu, iu, tku);
+                let mut w1a = [arg(&mut pm), arg(&mut x), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut xs), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8, (nw64, i.div_ceil(128), 1), 256, &mut w1a, stream, "w1_p64_mxf8").unwrap();
+                let mut w2a = [arg(&mut t), arg(&mut pm), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(w2_fn, (h.div_ceil(256), nw64, 1), 256, &mut w2a, stream, "w2_p64_mxf8").unwrap();
+            };
+            let launch_p128_mxf8 = |w2_fn: Option<CuFunction>| {
+                let (mut pm, mut x, mut p, mut w, mut pr, mut t) = (pm128, px, pp, pw128, ppr, pt128);
+                let (mut st, mut xs, mut ms, mut h, mut i, mut tk) = (stride_u64, xsc_u64, msc, hu, iu, tku);
+                let mut w1a = [arg(&mut pm), arg(&mut x), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut xs), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_moe_w1_mxfp4_p128_mxf8, (i.div_ceil(128), nw128, 1), 256, &mut w1a, stream, "w1_p128_mxf8").unwrap();
+                let mut w2a = [arg(&mut t), arg(&mut pm), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(w2_fn, (h.div_ceil(128), nw128, 1), 256, &mut w2a, stream, "w2_p128_mxf8").unwrap();
+            };
+            launch_p64_mxf8(b.kernels.nemochonk_moe_w2_mxfp4_p64_mxf8);
+            launch_p128_mxf8(b.kernels.nemochonk_moe_w2_mxfp4_p128_mxf8);
+            b.sync_stream(stream).unwrap();
+            let got64 = download_f32(d_tmp64, total_pairs * hidden);
+            let got128 = download_f32(d_tmp128, total_pairs * hidden);
+            let (md, mr, mv, cos) = diff_stats(&got64, &got128);
+            let flops = 4.0 * total_pairs as f64 * hidden as f64 * inter as f64;
+            let ms64 = time_ms(10, &|| launch_p64_mxf8(b.kernels.nemochonk_moe_w2_mxfp4_p64_mxf8_bf16tmp));
+            let ms128 = time_ms(10, &|| launch_p128_mxf8(b.kernels.nemochonk_moe_w2_mxfp4_p128_mxf8_bf16tmp));
+            let ms128_w1 = time_ms(10, &|| {
+                let (mut pm, mut x, mut p, mut w, mut pr) = (pm128, px, pp, pw128, ppr);
+                let (mut st, mut xs, mut ms, mut h, mut i, mut tk) = (stride_u64, xsc_u64, msc, hu, iu, tku);
+                let mut w1a = [arg(&mut pm), arg(&mut x), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut xs), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_moe_w1_mxfp4_p128_mxf8, (i.div_ceil(128), nw128, 1), 256, &mut w1a, stream, "w1_p128_mxf8").unwrap();
+            });
+            let ms128_w2 = time_ms(10, &|| {
+                let (mut pm, mut p, mut w, mut pr, mut t) = (pm128, pp, pw128, ppr, pt128);
+                let (mut st, mut ms, mut h, mut i, mut tk) = (stride_u64, msc, hu, iu, tku);
+                let mut w2a = [arg(&mut t), arg(&mut pm), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_moe_w2_mxfp4_p128_mxf8_bf16tmp, (h.div_ceil(128), nw128, 1), 256, &mut w2a, stream, "w2_p128_mxf8_bf16").unwrap();
+            });
+            let ms64_w1 = time_ms(10, &|| {
+                let (mut pm, mut x, mut p, mut w, mut pr) = (pm64, px, pp, pw64, ppr);
+                let (mut st, mut xs, mut ms, mut h, mut i, mut tk) = (stride_u64, xsc_u64, msc, hu, iu, tku);
+                let mut w1a = [arg(&mut pm), arg(&mut x), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut xs), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8, (nw64, i.div_ceil(128), 1), 256, &mut w1a, stream, "w1_p64_mxf8").unwrap();
+            });
+            let ms64_w2 = time_ms(10, &|| {
+                let (mut pm, mut p, mut w, mut pr, mut t) = (pm64, pp, pw64, ppr, pt64);
+                let (mut st, mut ms, mut h, mut i, mut tk) = (stride_u64, msc, hu, iu, tku);
+                let mut w2a = [arg(&mut t), arg(&mut pm), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_moe_w2_mxfp4_p64_mxf8_bf16tmp, (h.div_ceil(256), nw64, 1), 256, &mut w2a, stream, "w2_p64_mxf8_bf16").unwrap();
+            });
+            eprintln!(
+                "[wave19a-mxf8-bf16] parity: max_abs={md:.3e} max_rel={mr:.3e} max_val={mv:.2} cos={cos:.8} | p64={ms64:.3}ms ({:.1} TF, w1={ms64_w1:.3} w2={ms64_w2:.3}) | p128={ms128:.3}ms ({:.1} TF, w1={ms128_w1:.3} w2={ms128_w2:.3}) | speedup={:.2}x",
+                flops / (ms64 as f64 * 1e9), flops / (ms128 as f64 * 1e9), ms64 / ms128
+            );
+            assert!(mv > 0.0 && mr <= 1e-3 && cos >= 0.99999, "p128_mxf8 vs p64_mxf8 failed: md={md} mr={mr} mv={mv} cos={cos}");
+            launch_p64_mxf8(b.kernels.nemochonk_moe_w2_mxfp4_p64_mxf8_bf16tmp);
+            launch_p128_mxf8(b.kernels.nemochonk_moe_w2_mxfp4_p128_mxf8_bf16tmp);
+            b.sync_stream(stream).unwrap();
+            let b64 = download_bf16(d_tmp64, total_pairs * hidden);
+            let b128 = download_bf16(d_tmp128, total_pairs * hidden);
+            let (mdb, mrb, mvb, cosb) = diff_stats(&b64, &b128);
+            eprintln!("[wave19a-mxf8-bf16tmp-out] max_abs={mdb:.3e} max_rel={mrb:.3e} max_val={mvb:.2} cos={cosb:.8}");
+            assert!(mvb > 0.0 && cosb >= 0.99999, "p128_mxf8_bf16tmp mismatch: md={mdb} cos={cosb}");
+        }
+
+        // 2) MXFP4 (W4A4 default path: `w1_mid4 + w2_mxf4`) parity + bf16tmp bench
+        {
+            let msc = mid_mxf4_sc_off;
+            let launch_p64_mxf4 = |w2_fn: Option<CuFunction>| {
+                let (mut pm, mut x, mut p, mut w, mut pr, mut t) = (pm64, px, pp, pw64, ppr, pt64);
+                let (mut st, mut xs, mut ms, mut h, mut i, mut tk) = (stride_u64, xsc_u64, msc, hu, iu, tku);
+                let mut w1a = [arg(&mut pm), arg(&mut x), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut xs), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8_mid4, (nw64, i.div_ceil(128), 1), 256, &mut w1a, stream, "w1_p64_mid4").unwrap();
+                let mut w2a = [arg(&mut t), arg(&mut pm), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(w2_fn, (h.div_ceil(256), nw64, 1), 256, &mut w2a, stream, "w2_p64_mxf4").unwrap();
+            };
+            let launch_p128_mxf4 = |w2_fn: Option<CuFunction>| {
+                let (mut pm, mut x, mut p, mut w, mut pr, mut t) = (pm128, px, pp, pw128, ppr, pt128);
+                let (mut st, mut xs, mut ms, mut h, mut i, mut tk) = (stride_u64, xsc_u64, msc, hu, iu, tku);
+                let mut w1a = [arg(&mut pm), arg(&mut x), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut xs), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_moe_w1_mxfp4_p128_mxf8_mid4, (i.div_ceil(128), nw128, 1), 256, &mut w1a, stream, "w1_p128_mid4").unwrap();
+                let mut w2a = [arg(&mut t), arg(&mut pm), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(w2_fn, (h.div_ceil(128), nw128, 1), 256, &mut w2a, stream, "w2_p128_mxf4").unwrap();
+            };
+            launch_p64_mxf4(b.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4);
+            launch_p128_mxf4(b.kernels.nemochonk_moe_w2_mxfp4_p128_mxf4);
+            b.sync_stream(stream).unwrap();
+            let got64 = download_f32(d_tmp64, total_pairs * hidden);
+            let got128 = download_f32(d_tmp128, total_pairs * hidden);
+            let (md, mr, mv, cos) = diff_stats(&got64, &got128);
+            let flops = 4.0 * total_pairs as f64 * hidden as f64 * inter as f64;
+            let ms64 = time_ms(10, &|| launch_p64_mxf4(b.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4_bf16tmp));
+            let ms128 = time_ms(10, &|| launch_p128_mxf4(b.kernels.nemochonk_moe_w2_mxfp4_p128_mxf4_bf16tmp));
+            let ms64_w1 = time_ms(10, &|| {
+                let (mut pm, mut x, mut p, mut w, mut pr) = (pm64, px, pp, pw64, ppr);
+                let (mut st, mut xs, mut ms, mut h, mut i, mut tk) = (stride_u64, xsc_u64, msc, hu, iu, tku);
+                let mut w1a = [arg(&mut pm), arg(&mut x), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut xs), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8_mid4, (nw64, i.div_ceil(128), 1), 256, &mut w1a, stream, "w1_p64_mid4").unwrap();
+            });
+            let ms64_w2 = time_ms(10, &|| {
+                let (mut pm, mut p, mut w, mut pr, mut t) = (pm64, pp, pw64, ppr, pt64);
+                let (mut st, mut ms, mut h, mut i, mut tk) = (stride_u64, msc, hu, iu, tku);
+                let mut w2a = [arg(&mut t), arg(&mut pm), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4_bf16tmp, (h.div_ceil(256), nw64, 1), 256, &mut w2a, stream, "w2_p64_mxf4_bf16").unwrap();
+            });
+            let ms128_w1 = time_ms(10, &|| {
+                let (mut pm, mut x, mut p, mut w, mut pr) = (pm128, px, pp, pw128, ppr);
+                let (mut st, mut xs, mut ms, mut h, mut i, mut tk) = (stride_u64, xsc_u64, msc, hu, iu, tku);
+                let mut w1a = [arg(&mut pm), arg(&mut x), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut xs), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_moe_w1_mxfp4_p128_mxf8_mid4, (i.div_ceil(128), nw128, 1), 256, &mut w1a, stream, "w1_p128_mid4").unwrap();
+            });
+            let ms128_w2 = time_ms(10, &|| {
+                let (mut pm, mut p, mut w, mut pr, mut t) = (pm128, pp, pw128, ppr, pt128);
+                let (mut st, mut ms, mut h, mut i, mut tk) = (stride_u64, msc, hu, iu, tku);
+                let mut w2a = [arg(&mut t), arg(&mut pm), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                b.launch(b.kernels.nemochonk_moe_w2_mxfp4_p128_mxf4_bf16tmp, (h.div_ceil(128), nw128, 1), 256, &mut w2a, stream, "w2_p128_mxf4_bf16").unwrap();
+            });
+            eprintln!(
+                "[wave19a-mxf4-bf16] parity: max_abs={md:.3e} max_rel={mr:.3e} max_val={mv:.2} cos={cos:.8} | p64={ms64:.3}ms ({:.1} TF, w1={ms64_w1:.3} w2={ms64_w2:.3}) | p128={ms128:.3}ms ({:.1} TF, w1={ms128_w1:.3} w2={ms128_w2:.3}) | speedup={:.2}x",
+                flops / (ms64 as f64 * 1e9), flops / (ms128 as f64 * 1e9), ms64 / ms128
+            );
+            assert!(mv > 0.0 && mr <= 1e-3 && cos >= 0.99999, "p128_mxf4 vs p64_mxf4 failed: md={md} mr={mr} mv={mv} cos={cos}");
+        }
+
+        // ------------------------------------------------------------------
+        // Part B: Restored W18A `moe_w2_mxfp4_grouped_bm` sanity check (`np = 1,2,4,5,8,12,16`)
+        // ------------------------------------------------------------------
+        {
+            let np_list = [1usize, 2, 4, 5, 8, 12, 16];
+            let sum_np: usize = np_list.iter().sum();
+            let mut work_h = Vec::with_capacity(np_list.len() * 4);
+            let mut pairs_bm = Vec::with_capacity(sum_np);
+            for (wi, &np) in np_list.iter().enumerate() {
+                let p0 = pairs_bm.len() as u32;
+                let slot = (wi % n_pool) as u32;
+                work_h.extend_from_slice(&[slot, p0, np as u32, 0]);
+                for j in 0..np { pairs_bm.push(p0 + j as u32); }
+            }
+            let nw_bm = np_list.len() as u32;
+            let mut x_h = vec![0u16; sum_np * hidden];
+            for v in &mut x_h { *v = f32_to_f16_bits((next_f32(&mut rng) - 0.5) * 0.4); }
+            let d_x16 = upload_bytes(unsafe { std::slice::from_raw_parts(x_h.as_ptr() as *const u8, x_h.len() * 2) });
+            let d_wbm = upload_bytes(unsafe { std::slice::from_raw_parts(work_h.as_ptr() as *const u8, work_h.len() * 4) });
+            let d_pbm = upload_bytes(unsafe { std::slice::from_raw_parts(pairs_bm.as_ptr() as *const u8, pairs_bm.len() * 4) });
+            let d_mid_bm = b.alloc_device(sum_np * inter * 2).unwrap();
+            let d_bm = b.alloc_device(nw_bm as usize * 512).unwrap();
+            b.zero_f32(d_bm, (nw_bm as usize * 512) / 4, stream).unwrap();
+            let d_tmp_ref = b.alloc_device(sum_np * hidden * 4).unwrap();
+            let d_tmp_bm = b.alloc_device(sum_np * hidden * 4).unwrap();
+            let (mut px16, mut pp_m, mut pwbm, mut ppbm, mut pmid_bm, mut pbm, mut ptref, mut ptbm) = (
+                b.dev_ptr(d_x16).unwrap(), pp, b.dev_ptr(d_wbm).unwrap(), b.dev_ptr(d_pbm).unwrap(),
+                b.dev_ptr(d_mid_bm).unwrap(), b.dev_ptr(d_bm).unwrap(),
+                b.dev_ptr(d_tmp_ref).unwrap(), b.dev_ptr(d_tmp_bm).unwrap(),
+            );
+            let (mut st_m, mut h_m, mut i_m, mut tk1, mut eps0, mut phost0) = (stride_u64, hu, iu, 1u32, 0.0f32, 0u64);
+            let mut w1a = [arg(&mut pmid_bm), arg(&mut px16), arg(&mut pp_m), arg(&mut pwbm), arg(&mut ppbm), arg(&mut pbm), arg(&mut st_m), arg(&mut h_m), arg(&mut i_m), arg(&mut tk1), arg(&mut eps0), arg(&mut phost0)];
+            b.launch(b.kernels.nemochonk_moe_w1_mxfp4_grouped_bm, (nw_bm, i_m.div_ceil(64), 1), 128, &mut w1a, stream, "w1_bm_mixed").unwrap();
+            let mut w2_ref = [arg(&mut ptref), arg(&mut pmid_bm), arg(&mut pp_m), arg(&mut pwbm), arg(&mut ppbm), arg(&mut st_m), arg(&mut h_m), arg(&mut i_m), arg(&mut tk1), arg(&mut phost0)];
+            b.launch(b.kernels.nemochonk_moe_w2_mxfp4_grouped, (nw_bm, h_m.div_ceil(64), 1), 256, &mut w2_ref, stream, "w2_grouped_ref").unwrap();
+            let mut w2_bm = [arg(&mut ptbm), arg(&mut pmid_bm), arg(&mut pp_m), arg(&mut pwbm), arg(&mut ppbm), arg(&mut pbm), arg(&mut st_m), arg(&mut h_m), arg(&mut i_m), arg(&mut tk1), arg(&mut phost0)];
+            b.launch(b.kernels.nemochonk_moe_w2_mxfp4_grouped_bm, (nw_bm, h_m.div_ceil(64), 1), 256, &mut w2_bm, stream, "w2_bm").unwrap();
+            b.sync_stream(stream).unwrap();
+            let ref_f = download_f32(d_tmp_ref, sum_np * hidden);
+            let got_f = download_f32(d_tmp_bm, sum_np * hidden);
+            let (md_all, mr_all, mv_all, cos_all) = diff_stats(&ref_f, &got_f);
+            eprintln!("[wave19a-w2-bm-restored] sm_count={} | mixed_all max_abs={md_all:.3e} max_rel={mr_all:.3e} max_val={mv_all:.2} cos={cos_all:.8}", b.summary.sm_count);
+            assert!(mv_all > 0.0 && md_all == 0.0 && cos_all == 1.0, "w2_bm vs w2_grouped mismatch: md={md_all}");
+
+            for buf in [d_x16, d_wbm, d_pbm, d_mid_bm, d_bm, d_tmp_ref, d_tmp_bm] {
+                b.free_device(buf).unwrap();
+            }
+        }
+
+        // Clean up Part A
+        for buf in [d_pool, d_pairs, d_w64, d_w128, d_x, d_mid64, d_mid128, d_tmp64, d_tmp128] {
+            b.free_device(buf).unwrap();
+        }
+        unsafe {
+            let _ = (b.rt.cu_event_destroy)(ev0);
+            let _ = (b.rt.cu_event_destroy)(ev1);
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave20a_parity_and_bench() {
+        use super::{arg, CuEvent, DeviceBuf};
+        let Ok(b) = CudaBackend::new(0) else {
+            return;
+        };
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+        let raw_s = b.raw_stream(stream).unwrap();
+        let mut ev0: CuEvent = std::ptr::null_mut();
+        let mut ev1: CuEvent = std::ptr::null_mut();
+        unsafe {
+            assert_eq!((b.rt.cu_event_create)(&mut ev0, 0), 0);
+            assert_eq!((b.rt.cu_event_create)(&mut ev1, 0), 0);
+        }
+        let time_ms = |iters: usize, f: &dyn Fn(usize)| -> f32 {
+            f(0);
+            f(1);
+            b.sync_stream(stream).unwrap();
+            unsafe { assert_eq!((b.rt.cu_event_record)(ev0, raw_s), 0); }
+            for i in 0..iters {
+                f(i);
+            }
+            b.flush_stream_id(stream.0).unwrap();
+            unsafe {
+                assert_eq!((b.rt.cu_event_record)(ev1, raw_s), 0);
+                assert_eq!((b.rt.cu_event_synchronize)(ev1), 0);
+            }
+            let mut ms = 0.0f32;
+            unsafe { assert_eq!((b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1), 0); }
+            ms / iters as f32
+        };
+
+        let mut rng: u64 = 0x20A0_BEEF_1234_5678;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *s
+        };
+        let next_f32 = |s: &mut u64| -> f32 {
+            ((next_u64(s) >> 40) as f32) / (1u32 << 24) as f32
+        };
+        let upload_bytes = |data: &[u8]| -> DeviceBuf {
+            let d = b.alloc_device(data.len().max(16)).unwrap();
+            let p = b.alloc_pinned(data.len().max(16)).unwrap();
+            unsafe {
+                let ps = b.pinned_as_mut_slice(p).unwrap();
+                ps[..data.len()].copy_from_slice(data);
+            }
+            b.memcpy_h2d_async(d, 0, p, 0, data.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+            d
+        };
+        let upload_f32 = |vals: &[f32]| -> DeviceBuf {
+            let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) };
+            upload_bytes(bytes)
+        };
+        let download_f32 = |d: DeviceBuf, count: usize| -> Vec<f32> {
+            let mut raw = vec![0u8; count * 4];
+            b.memcpy_d2h_sync(&mut raw, d, 0, stream).unwrap();
+            raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        };
+
+        // ------------------------------------------------------------------
+        // A2: Multi-lane GDP rollback 0-ULP bit-exact parity + bench
+        // ------------------------------------------------------------------
+        {
+            let num_heads = 24usize;
+            let num_hh = 3usize;
+            let n_layers = 32usize;
+            let max_lanes = 8usize;
+            let max_rows = 4usize;
+            let decay_lb = -5.0f32;
+            let state_elems = num_heads * 64 * 128;
+            let qkv_stride = num_heads * 128 + num_heads * num_hh * 128 + num_heads * num_hh * 64;
+            let a_stride = num_heads;
+            let b_stride = num_heads * num_hh;
+
+            let mut shared_w = Vec::with_capacity(n_layers);
+            for _ in 0..n_layers {
+                let al: Vec<f32> = (0..num_heads).map(|_| -1.0 - next_f32(&mut rng) * 2.0).collect();
+                let db: Vec<f32> = (0..num_heads).map(|_| (next_f32(&mut rng) - 0.5) * 0.5).collect();
+                shared_w.push((upload_f32(&al), upload_f32(&db)));
+            }
+
+            let mut init_states = Vec::with_capacity(max_lanes);
+            let mut lane_single = Vec::with_capacity(max_lanes);
+            let mut lane_multi = Vec::with_capacity(max_lanes);
+            let mut lane_rows = Vec::with_capacity(max_lanes);
+            for ln in 0..max_lanes {
+                let r = (ln % max_rows) + 1;
+                lane_rows.push(r);
+                let mut s_init = Vec::with_capacity(n_layers);
+                let mut s_ref = Vec::with_capacity(n_layers);
+                let mut s_got = Vec::with_capacity(n_layers);
+                for _ in 0..n_layers {
+                    let st_h: Vec<f32> = (0..state_elems).map(|_| (next_f32(&mut rng) - 0.5) * 0.1).collect();
+                    let qkv_h: Vec<f32> = (0..r * qkv_stride).map(|_| (next_f32(&mut rng) - 0.5) * 0.2).collect();
+                    let ar_h: Vec<f32> = (0..r * a_stride).map(|_| (next_f32(&mut rng) - 0.5) * 0.5).collect();
+                    let br_h: Vec<f32> = (0..r * b_stride).map(|_| (next_f32(&mut rng) - 0.5) * 0.5).collect();
+                    let d_si = upload_f32(&st_h);
+                    let d_sr = upload_f32(&st_h);
+                    let d_sg = upload_f32(&st_h);
+                    let d_qkv = upload_f32(&qkv_h);
+                    let d_ar = upload_f32(&ar_h);
+                    let d_br = upload_f32(&br_h);
+                    s_init.push(d_si);
+                    s_ref.push((d_sr, d_qkv, d_ar, d_br));
+                    s_got.push((d_sg, d_qkv, d_ar, d_br));
+                }
+                init_states.push(s_init);
+                lane_single.push(s_ref);
+                lane_multi.push(s_got);
+            }
+
+            // Parity check for all 8 lanes (varied keep_rows = 1..4)
+            let mut single_combined = Vec::with_capacity(n_layers);
+            for ln in 0..max_lanes {
+                single_combined.clear();
+                for (&(st, qkv, ar, br), &(al, db)) in lane_single[ln].iter().zip(shared_w.iter()) {
+                    single_combined.push((st, qkv, ar, br, al, db));
+                }
+                b.nemochonk_gdp_recurrent_rollback_batch(
+                    &single_combined, num_heads, num_hh, decay_lb, lane_rows[ln], stream,
+                ).unwrap();
+            }
+            let multi_refs: Vec<(&[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)], usize)> =
+                (0..max_lanes).map(|ln| (lane_multi[ln].as_slice(), lane_rows[ln])).collect();
+            b.nemochonk_gdp_recurrent_rollback_multi(
+                &shared_w, &multi_refs, num_heads, num_hh, decay_lb, stream,
+            ).unwrap();
+            b.sync_stream(stream).unwrap();
+
+            let mut max_abs = 0.0f32;
+            for ln in 0..max_lanes {
+                for li in 0..n_layers {
+                    let ref_v = download_f32(lane_single[ln][li].0, state_elems);
+                    let got_v = download_f32(lane_multi[ln][li].0, state_elems);
+                    for (&rv, &gv) in ref_v.iter().zip(got_v.iter()) {
+                        let d = (rv - gv).abs();
+                        if d > max_abs { max_abs = d; }
+                        assert_eq!(rv.to_bits(), gv.to_bits(), "GDP rollback multi mismatch ln={ln} li={li}: {rv} vs {gv}");
+                    }
+                }
+            }
+            eprintln!("[wave20a-a2-gdp-rollback] 8 lanes x 32 layers parity: max_abs={max_abs:.2e} (BIT-EXACT 0-ULP)");
+
+            // Bench: sequential vs fused multi-lane for n_lanes in [2, 3, 4, 8]
+            for &nl in &[2usize, 3, 4, 8] {
+                let mut per_lane_comb: Vec<Vec<(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)>> = Vec::with_capacity(nl);
+                for ln in 0..nl {
+                    let mut v = Vec::with_capacity(n_layers);
+                    for (&(st, qkv, ar, br), &(al, db)) in lane_single[ln].iter().zip(shared_w.iter()) {
+                        v.push((st, qkv, ar, br, al, db));
+                    }
+                    per_lane_comb.push(v);
+                }
+                let seq_ms = time_ms(20, &|_| {
+                    for ln in 0..nl {
+                        b.nemochonk_gdp_recurrent_rollback_batch(
+                            &per_lane_comb[ln], num_heads, num_hh, decay_lb, lane_rows[ln], stream,
+                        ).unwrap();
+                    }
+                });
+                let sub_refs: Vec<(&[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)], usize)> =
+                    (0..nl).map(|ln| (lane_multi[ln].as_slice(), lane_rows[ln])).collect();
+                let fused_ms = time_ms(20, &|_| {
+                    b.nemochonk_gdp_recurrent_rollback_multi(
+                        &shared_w, &sub_refs, num_heads, num_hh, decay_lb, stream,
+                    ).unwrap();
+                });
+                eprintln!("[wave20a-a2-gdp-bench] lanes={nl} x {n_layers}L | seq={seq_ms:.4}ms | fused={fused_ms:.4}ms | speedup={:.2}x", seq_ms / fused_ms.max(1e-6));
+            }
+
+            for (al, db) in shared_w { b.free_device(al).unwrap(); b.free_device(db).unwrap(); }
+            for ln in 0..max_lanes {
+                for li in 0..n_layers {
+                    b.free_device(init_states[ln][li]).unwrap();
+                    b.free_device(lane_single[ln][li].0).unwrap();
+                    b.free_device(lane_multi[ln][li].0).unwrap();
+                    b.free_device(lane_single[ln][li].1).unwrap();
+                    b.free_device(lane_single[ln][li].2).unwrap();
+                    b.free_device(lane_single[ln][li].3).unwrap();
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // A3: `lmhead_q4_screen` Nemochonk-size (262144 x 3072 = 402 MiB Q4) cold-DRAM bench
+        // ------------------------------------------------------------------
+        {
+            let vocab = 262144usize;
+            let k_cols = 3072usize;
+            let n_blocks64 = k_cols / 64;
+            let q4_w = b.alloc_device(vocab * (k_cols / 2)).unwrap();
+            let q4_meta = b.alloc_device(vocab * n_blocks64 * 4).unwrap();
+            let q4_rn = b.alloc_device(vocab * 8).unwrap();
+            let best_lb = b.alloc_device(4160 * 4 + 16 * k_cols * 2).unwrap();
+            let cert_ub = b.alloc_device(16 * vocab * 4).unwrap();
+            b.zero_f32(q4_w, vocab * (k_cols / 8), stream).unwrap();
+            b.zero_f32(q4_meta, vocab * n_blocks64, stream).unwrap();
+            b.zero_f32(q4_rn, vocab * 2, stream).unwrap();
+            b.zero_f32(best_lb, 4160 + 16 * (k_cols / 2), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            let q4_bytes = (vocab * (k_cols / 2) + vocab * n_blocks64 * 4) as f64;
+            let q4_only_bytes = (vocab * (k_cols / 2)) as f64;
+            for &rows in &[1usize, 4, 8, 16] {
+                let (kfn, kname) = if rows <= 1 {
+                    (b.kernels.lmhead_q4_screen_r1, "lmhead_q4_screen_r1")
+                } else if rows <= 4 {
+                    (b.kernels.lmhead_q4_screen_r4, "lmhead_q4_screen_r4")
+                } else if rows <= 8 {
+                    (b.kernels.lmhead_q4_screen_r8, "lmhead_q4_screen_r8")
+                } else {
+                    (b.kernels.lmhead_q4_screen_r16, "lmhead_q4_screen_r16")
+                };
+                let (pub_p, plb_p, pq_p, pm_p, prn_p) = (
+                    b.dev_ptr(cert_ub).unwrap(), b.dev_ptr(best_lb).unwrap(),
+                    b.dev_ptr(q4_w).unwrap(), b.dev_ptr(q4_meta).unwrap(), b.dev_ptr(q4_rn).unwrap(),
+                );
+                let (mr, nr, kc) = (rows as u32, vocab as u32, k_cols as u32);
+                let grid_x = ((vocab as u32).div_ceil(32)).min(2048);
+                let ms = time_ms(12, &|_| {
+                    let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
+                        (pub_p, plb_p, pq_p, pm_p, prn_p, mr, nr, kc);
+                    let mut args = [arg(&mut a0), arg(&mut a1), arg(&mut a2), arg(&mut a3), arg(&mut a4), arg(&mut a5), arg(&mut a6), arg(&mut a7)];
+                    b.launch(kfn, (grid_x, 1, 1), 128, &mut args, stream, kname).unwrap();
+                });
+                eprintln!(
+                    "[wave20a-a3-lmhead-q4] {vocab}x{k_cols} rows={rows:2} | {kname}: {ms:.4}ms (q4+meta {:.1} GB/s | q4 {:.1} GB/s)",
+                    q4_bytes / (ms as f64 * 1e6),
+                    q4_only_bytes / (ms as f64 * 1e6)
+                );
+            }
+            for buf in [q4_w, q4_meta, q4_rn, best_lb, cert_ub] { b.free_device(buf).unwrap(); }
+        }
+
+        // ------------------------------------------------------------------
+        // A4: `moe_w2` `bm` (N=64) vs `bm128` (N=128) vs `bm256` (N=256) parity & cold-cache bench
+        // ------------------------------------------------------------------
+        if b.kernels.nemochonk_moe_w2_mxfp4_grouped_bm256.is_some()
+            && b.kernels.nemochonk_moe_w2_mxfp4_grouped_bm128.is_some()
+        {
+            let hidden = 768usize;
+            let inter = 4096usize;
+            let w1_w_bytes = inter * (hidden / 2);
+            let w1_s_bytes = inter * (hidden / 32);
+            let w2_w_bytes = inter * (hidden / 2);
+            let w2_s_bytes = (inter / 32) * hidden;
+            let hdr_bytes = 64usize;
+            let w1_w_off = hdr_bytes;
+            let w1_s_off = (w1_w_off + w1_w_bytes).next_multiple_of(256);
+            let w2_w_off = (w1_s_off + w1_s_bytes).next_multiple_of(256);
+            let w2_s_off = (w2_w_off + w2_w_bytes).next_multiple_of(256);
+            let slab_bytes = (w2_s_off + w2_s_bytes).next_multiple_of(256);
+
+            // Allocate pool of 128 distinct experts (~400 MiB > 96 MiB L2 for genuine cold DRAM!).
+            let n_pool = 128usize;
+            let mut pool_host = vec![0u8; n_pool * slab_bytes];
+            let put_u32 = |buf: &mut [u8], off: usize, v: u32| buf[off..off+4].copy_from_slice(&v.to_le_bytes());
+            // Fill template slab once then copy with slight byte variation so slabs are distinct.
+            let mut base_slab = vec![0u8; slab_bytes];
+            put_u32(&mut base_slab, 8, w1_w_off as u32);
+            put_u32(&mut base_slab, 12, w1_s_off as u32);
+            put_u32(&mut base_slab, 16, w2_w_off as u32);
+            put_u32(&mut base_slab, 20, w2_s_off as u32);
+            put_u32(&mut base_slab, 28, 1u32);
+            for i in 0..w1_w_bytes { base_slab[w1_w_off + i] = (next_u64(&mut rng) & 0xFF) as u8; }
+            for i in 0..w1_s_bytes { base_slab[w1_s_off + i] = 123u8 + (next_u64(&mut rng) & 3) as u8; }
+            for i in 0..w2_w_bytes { base_slab[w2_w_off + i] = (next_u64(&mut rng) & 0xFF) as u8; }
+            for i in 0..w2_s_bytes { base_slab[w2_s_off + i] = 123u8 + (next_u64(&mut rng) & 3) as u8; }
+            for s in 0..n_pool {
+                let dst = &mut pool_host[s * slab_bytes..(s + 1) * slab_bytes];
+                dst.copy_from_slice(&base_slab);
+                dst[w2_w_off] ^= s as u8;
+            }
+            let d_pool = upload_bytes(&pool_host);
+            let pp_pool = b.dev_ptr(d_pool).unwrap();
+            let stride_u64 = slab_bytes as u64;
+            let (hu, iu, tk1, eps0, phost0) = (hidden as u32, inter as u32, 1u32, 0.0f32, 0u64);
+
+            // Parity check across np = [1, 2, 4, 5, 8, 12, 16] with realistic ~85% W1 sparsity (ReLU^2 zeros)
+            {
+                let np_list = [1usize, 2, 4, 5, 8, 12, 16];
+                let sum_np: usize = np_list.iter().sum();
+                let mut work_h = Vec::new();
+                let mut pairs_h = Vec::new();
+                for (wi, &np) in np_list.iter().enumerate() {
+                    let p0 = pairs_h.len() as u32;
+                    work_h.extend_from_slice(&[wi as u32, p0, np as u32, 0u32]);
+                    for j in 0..np { pairs_h.push(p0 + j as u32); }
+                }
+                let nw = np_list.len() as u32;
+                let mut x_h = vec![0u16; sum_np * hidden];
+                for v in &mut x_h { *v = f32_to_f16_rne((next_f32(&mut rng) - 0.5) * 0.4); }
+                let d_x16 = upload_bytes(unsafe { std::slice::from_raw_parts(x_h.as_ptr() as *const u8, x_h.len() * 2) });
+                let d_w = upload_bytes(unsafe { std::slice::from_raw_parts(work_h.as_ptr() as *const u8, work_h.len() * 4) });
+                let d_p = upload_bytes(unsafe { std::slice::from_raw_parts(pairs_h.as_ptr() as *const u8, pairs_h.len() * 4) });
+                let d_mid = b.alloc_device(sum_np * inter * 2).unwrap();
+                let d_bm = b.alloc_device(nw as usize * 512).unwrap();
+                b.zero_f32(d_bm, (nw as usize * 512) / 4, stream).unwrap();
+                let d_ref = b.alloc_device(sum_np * hidden * 4).unwrap();
+                let d_128 = b.alloc_device(sum_np * hidden * 4).unwrap();
+                let d_256 = b.alloc_device(sum_np * hidden * 4).unwrap();
+
+                let (mut px16, mut pp, mut pw, mut ppr, mut pmid, mut pbm, mut pref, mut p128, mut p256) = (
+                    b.dev_ptr(d_x16).unwrap(), pp_pool, b.dev_ptr(d_w).unwrap(), b.dev_ptr(d_p).unwrap(),
+                    b.dev_ptr(d_mid).unwrap(), b.dev_ptr(d_bm).unwrap(),
+                    b.dev_ptr(d_ref).unwrap(), b.dev_ptr(d_128).unwrap(), b.dev_ptr(d_256).unwrap(),
+                );
+                let (mut st, mut h, mut i, mut tk, mut ep, mut ph) = (stride_u64, hu, iu, tk1, eps0, phost0);
+                let mut w1a = [arg(&mut pmid), arg(&mut px16), arg(&mut pp), arg(&mut pw), arg(&mut ppr), arg(&mut pbm), arg(&mut st), arg(&mut h), arg(&mut i), arg(&mut tk), arg(&mut ep), arg(&mut ph)];
+                b.launch(b.kernels.nemochonk_moe_w1_mxfp4_grouped_bm, (nw, i.div_ceil(64), 1), 128, &mut w1a, stream, "w1_bm_20a").unwrap();
+                let mut r_args = [arg(&mut pref), arg(&mut pmid), arg(&mut pp), arg(&mut pw), arg(&mut ppr), arg(&mut pbm), arg(&mut st), arg(&mut h), arg(&mut i), arg(&mut tk), arg(&mut ph)];
+                b.launch(b.kernels.nemochonk_moe_w2_mxfp4_grouped_bm, (nw, h.div_ceil(64), 1), 256, &mut r_args, stream, "w2_bm64_20a").unwrap();
+                let mut a128 = [arg(&mut p128), arg(&mut pmid), arg(&mut pp), arg(&mut pw), arg(&mut ppr), arg(&mut pbm), arg(&mut st), arg(&mut h), arg(&mut i), arg(&mut tk), arg(&mut ph)];
+                b.launch(b.kernels.nemochonk_moe_w2_mxfp4_grouped_bm128, (nw, h.div_ceil(128), 1), 256, &mut a128, stream, "w2_bm128_20a").unwrap();
+                let mut a256 = [arg(&mut p256), arg(&mut pmid), arg(&mut pp), arg(&mut pw), arg(&mut ppr), arg(&mut pbm), arg(&mut st), arg(&mut h), arg(&mut i), arg(&mut tk), arg(&mut ph)];
+                b.launch(b.kernels.nemochonk_moe_w2_mxfp4_grouped_bm256, (nw, h.div_ceil(256), 1), 256, &mut a256, stream, "w2_bm256_20a").unwrap();
+                b.sync_stream(stream).unwrap();
+
+                let ref_f = download_f32(d_ref, sum_np * hidden);
+                let v128 = download_f32(d_128, sum_np * hidden);
+                let v256 = download_f32(d_256, sum_np * hidden);
+                for (name, got) in [("bm128", &v128), ("bm256", &v256)] {
+                    let (mut dot, mut na, mut nb, mut md, mut mv) = (0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32);
+                    let mut first_bad: Option<(usize, f32, f32)> = None;
+                    for (idx, (&x, &y)) in ref_f.iter().zip(got.iter()).enumerate() {
+                        assert!(x.is_finite() && y.is_finite());
+                        let d = (x - y).abs();
+                        if d > md { md = d; first_bad = Some((idx, x, y)); }
+                        mv = mv.max(x.abs()).max(y.abs());
+                        dot += (x as f64) * (y as f64);
+                        na += (x as f64) * (x as f64);
+                        nb += (y as f64) * (y as f64);
+                    }
+                    let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+                    eprintln!("[wave20a-a4-w2-parity] {name} vs bm64 (np=1,2,4,5,8,12,16) | max_abs={md:.3e} max_val={mv:.2} cos={cos:.9} worst={first_bad:?}");
+                    assert!(cos > 0.999999, "{name} parity failed: cos={cos} md={md}");
+                }
+                for buf in [d_x16, d_w, d_p, d_mid, d_bm, d_ref, d_128, d_256] { b.free_device(buf).unwrap(); }
+            }
+
+            // Cold-cache microbench simulating real C=1 (1r), C=2 (4r), C=4 (12r), C=8 (16r)
+            // Using 85% sparse mid16 (realistic ReLU^2 sparsity in Nemochonk!) + rotating expert slots!
+            let cases: &[(&str, &[usize])] = &[
+                ("C1_1r(10x1)", &[1; 10]),
+                ("C2_4r(32e)", &[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 2,2,2,2,2,2,2,2, 3,3,3,3, 4,4,4,4]),
+                ("C4_12r(50e)", &[1,1,1,1,1,1,1,1,1,1, 2,2,2,2,2,2,2,2,2,2, 3,3,3,3,3,3, 4,4,4,4,4,4, 5,5,5,5, 6,6,6,6, 8,8,8,8, 10,10, 12,12, 12,12]),
+                ("C8_16r(60e)", &[1,1,1,1,1,1,1,1, 2,2,2,2,2,2,2,2, 3,3,3,3, 4,4,4,4, 5,5,5,5,5,5, 6,6,6,6,6,6, 7,7,7,7, 8,8,8,8,8,8, 10,10,10,10, 12,12,12,12, 14,14, 16,16, 16,16]),
+            ];
+            let n_rot = 4usize; // Rotate through different slices of the 128-expert pool for cold DRAM!
+            for &(label, nps) in cases {
+                let nw = nps.len();
+                let sum_np: usize = nps.iter().sum();
+                let mut pairs_h = Vec::with_capacity(sum_np);
+                let mut work_rots = Vec::with_capacity(n_rot);
+                for rot in 0..n_rot {
+                    let mut wh = Vec::with_capacity(nw * 4);
+                    let mut p0 = 0u32;
+                    for (wi, &np) in nps.iter().enumerate() {
+                        let slot = ((wi + rot * 31) % n_pool) as u32;
+                        wh.extend_from_slice(&[slot, p0, np as u32, 0u32]);
+                        p0 += np as u32;
+                    }
+                    work_rots.push(upload_bytes(unsafe { std::slice::from_raw_parts(wh.as_ptr() as *const u8, wh.len() * 4) }));
+                }
+                for j in 0..sum_np { pairs_h.push(j as u32); }
+                let d_p = upload_bytes(unsafe { std::slice::from_raw_parts(pairs_h.as_ptr() as *const u8, pairs_h.len() * 4) });
+                // Build realistic 85%-sparse mid16 & matching nz_bm16
+                let mut mid_h = vec![0u16; sum_np * inter];
+                let mut bm_h = vec![0u16; nw * 256];
+                let mut p_cur = 0usize;
+                for (wi, &np) in nps.iter().enumerate() {
+                    for k in 0..inter {
+                        let active = (next_u64(&mut rng) % 100) < 15;
+                        if active {
+                            bm_h[wi * 256 + (k / 16)] |= 1u16 << (k % 16);
+                            for j in 0..np {
+                                mid_h[(p_cur + j) * inter + k] = f32_to_f16_rne((next_f32(&mut rng) + 0.1) * 0.5);
+                            }
+                        }
+                    }
+                    p_cur += np;
+                }
+                let d_mid = upload_bytes(unsafe { std::slice::from_raw_parts(mid_h.as_ptr() as *const u8, mid_h.len() * 2) });
+                let d_bm = upload_bytes(unsafe { std::slice::from_raw_parts(bm_h.as_ptr() as *const u8, bm_h.len() * 2) });
+                let d_tmp = b.alloc_device(sum_np * hidden * 4).unwrap();
+                let (pmid, ppr, pbm, ptmp) = (b.dev_ptr(d_mid).unwrap(), b.dev_ptr(d_p).unwrap(), b.dev_ptr(d_bm).unwrap(), b.dev_ptr(d_tmp).unwrap());
+                let w_ptrs: Vec<u64> = work_rots.iter().map(|w| b.dev_ptr(*w).unwrap()).collect();
+
+                let run_k = |kfn: Option<super::CuFunction>, kname: &'static str, tile: u32| -> f32 {
+                    time_ms(24, &|it| {
+                        let (mut pt, mut pm, mut pp, mut pw, mut ppr_m, mut pbm_m) =
+                            (ptmp, pmid, pp_pool, w_ptrs[it % n_rot], ppr, pbm);
+                        let (mut st, mut h, mut i, mut tk, mut ph) = (stride_u64, hu, iu, tk1, phost0);
+                        let mut a = [arg(&mut pt), arg(&mut pm), arg(&mut pp), arg(&mut pw), arg(&mut ppr_m), arg(&mut pbm_m), arg(&mut st), arg(&mut h), arg(&mut i), arg(&mut tk), arg(&mut ph)];
+                        b.launch(kfn, (nw as u32, h.div_ceil(tile), 1), 256, &mut a, stream, kname).unwrap();
+                    })
+                };
+                let t64 = run_k(b.kernels.nemochonk_moe_w2_mxfp4_grouped_bm, "w2_bm64", 64);
+                let t128 = run_k(b.kernels.nemochonk_moe_w2_mxfp4_grouped_bm128, "w2_bm128", 128);
+                let t256 = run_k(b.kernels.nemochonk_moe_w2_mxfp4_grouped_bm256, "w2_bm256", 256);
+                eprintln!(
+                    "[wave20a-a4-w2-bench] {label:12} (nw={nw:2}, sum_np={sum_np:3}) | bm64={t64:.4}ms | bm128={t128:.4}ms ({:.2}x) | bm256={t256:.4}ms ({:.2}x)",
+                    t64 / t128.max(1e-6), t64 / t256.max(1e-6)
+                );
+                for w in work_rots { b.free_device(w).unwrap(); }
+                for buf in [d_p, d_mid, d_bm, d_tmp] { b.free_device(buf).unwrap(); }
+            }
+            b.free_device(d_pool).unwrap();
+        }
+
+        unsafe {
+            let _ = (b.rt.cu_event_destroy)(ev0);
+            let _ = (b.rt.cu_event_destroy)(ev1);
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave20b_fp8_prefill_parity_and_bench() {
+        use super::{arg, CuEvent, CuFunction, DeviceBuf};
+        let Ok(b) = CudaBackend::new(0) else {
+            return;
+        };
+        assert!(b.kernels.nemochonk_dsa_mqa_attn_wmma_fp8_h16_dense_pair_f32.is_some());
+        assert!(b.kernels.nemochonk_dsa_mqa_attn_wmma_fp8_h16_sparse_t32_f32.is_some());
+
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+        let raw_s = b.raw_stream(stream).unwrap();
+        let mut ev0: CuEvent = std::ptr::null_mut();
+        let mut ev1: CuEvent = std::ptr::null_mut();
+        unsafe {
+            assert_eq!((b.rt.cu_event_create)(&mut ev0, 0), 0);
+            assert_eq!((b.rt.cu_event_create)(&mut ev1, 0), 0);
+        }
+        let time_ms = |iters: usize, f: &dyn Fn()| -> f32 {
+            for _ in 0..3 { f(); }
+            b.sync_stream(stream).unwrap();
+            unsafe { assert_eq!((b.rt.cu_event_record)(ev0, raw_s), 0); }
+            for _ in 0..iters { f(); }
+            b.flush_stream_id(stream.0).unwrap();
+            unsafe {
+                assert_eq!((b.rt.cu_event_record)(ev1, raw_s), 0);
+                assert_eq!((b.rt.cu_event_synchronize)(ev1), 0);
+            }
+            let mut ms = 0.0f32;
+            unsafe { assert_eq!((b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1), 0); }
+            ms / iters as f32
+        };
+
+        let mut rng: u64 = 0x20B0_C0DE_5EED_CAFE;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *s
+        };
+        let next_f = |s: &mut u64| -> f32 {
+            ((next_u64(s) >> 40) as f32) / (1u32 << 24) as f32 * 2.0 - 1.0
+        };
+        let upload_bytes = |data: &[u8]| -> DeviceBuf {
+            let d = b.alloc_device(data.len().max(16)).unwrap();
+            let p = b.alloc_pinned(data.len().max(16)).unwrap();
+            unsafe {
+                let ps = b.pinned_as_mut_slice(p).unwrap();
+                ps[..data.len()].copy_from_slice(data);
+            }
+            b.memcpy_h2d_async(d, 0, p, 0, data.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+            d
+        };
+        let upload_f32 = |v: &[f32]| -> DeviceBuf {
+            upload_bytes(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) })
+        };
+        let upload_u32 = |v: &[u32]| -> DeviceBuf {
+            upload_bytes(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) })
+        };
+        let download_f32 = |d: DeviceBuf, count: usize| -> Vec<f32> {
+            let mut raw = vec![0u8; count * 4];
+            b.memcpy_d2h_sync(&mut raw, d, 0, stream).unwrap();
+            raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        };
+        let diff_stats = |a: &[f32], c: &[f32]| -> (f32, f64, f64) {
+            assert_eq!(a.len(), c.len());
+            let mut mx = 0.0f32;
+            let (mut sum_d, mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(c.iter()) {
+                assert!(x.is_finite() && y.is_finite(), "non-finite: {x} vs {y}");
+                let d = (x - y).abs();
+                mx = mx.max(d);
+                sum_d += d as f64;
+                let (xd, yd) = (x as f64, y as f64);
+                dot += xd * yd;
+                na += xd * xd;
+                nb += yd * yd;
+            }
+            let cos = if na == 0.0 && nb == 0.0 { 1.0 } else { dot / (na.sqrt() * nb.sqrt()).max(1e-30) };
+            (mx, sum_d / a.len() as f64, cos)
+        };
+
+        // ------------------------------------------------------------------
+        // B1: FP8-KV h16_dense_pair & h16_sparse_t32 parity + microbench
+        // ------------------------------------------------------------------
+        {
+            let h16 = 16usize;
+            let head_dim = 256usize;
+            let topk = 2048usize;
+            let kv_len = 34_816usize; // covers pos0=32768 + rows=2048!
+            let page_size = 64usize;
+            let n_pages = kv_len.div_ceil(page_size);
+            let mut page_table: Vec<u32> = (0..n_pages as u32).collect();
+            for i in (1..n_pages).rev() {
+                let j = (next_u64(&mut rng) as usize) % (i + 1);
+                page_table.swap(i, j);
+            }
+            let n_phys = n_pages * page_size;
+            let mut kc_h = vec![0u8; n_phys * head_dim];
+            let mut vc_h = vec![0u8; n_phys * head_dim];
+            for i in 0..kc_h.len() {
+                let c = (next_u64(&mut rng) % 0x70) as u8;
+                let s = ((next_u64(&mut rng) & 1) as u8) << 7;
+                kc_h[i] = c | s;
+                let c2 = (next_u64(&mut rng) % 0x70) as u8;
+                let s2 = ((next_u64(&mut rng) & 1) as u8) << 7;
+                vc_h[i] = c2 | s2;
+            }
+            let ksc_h: Vec<f32> = (0..n_phys).map(|_| 0.01 + (next_f(&mut rng).abs() * 0.04)).collect();
+            let vsc_h: Vec<f32> = (0..n_phys).map(|_| 0.01 + (next_f(&mut rng).abs() * 0.04)).collect();
+            let rows_max = 2048usize;
+            let q_h: Vec<f32> = (0..rows_max * h16 * head_dim).map(|_| next_f(&mut rng) * 1.2).collect();
+            let mut tk_h = vec![0u32; rows_max * topk];
+            for r in 0..rows_max {
+                let base = (r * 37) % 30000;
+                for k in 0..topk {
+                    tk_h[r * topk + k] = ((base + k * 13 + (next_u64(&mut rng) as usize % 7)) % 32768) as u32;
+                }
+            }
+            let d_pt = upload_u32(&page_table);
+            let d_kc = upload_bytes(&kc_h);
+            let d_vc = upload_bytes(&vc_h);
+            let d_ksc = upload_f32(&ksc_h);
+            let d_vsc = upload_f32(&vsc_h);
+            let d_q = upload_f32(&q_h);
+            let d_tk = upload_u32(&tk_h);
+            let d_o_ref = b.alloc_device(rows_max * h16 * head_dim * 4).unwrap();
+            let d_o_new = b.alloc_device(rows_max * h16 * head_dim * 4).unwrap();
+            let d_dum = b.alloc_device(4096).unwrap();
+
+            // 1. Dense (odd rows=65, rows=2048)
+            for &(r_test, bench_it) in &[(65usize, false), (2048usize, true)] {
+                let run_ref = || {
+                    let (mut po, mut pd, mut pq) = (b.dev_ptr(d_o_ref).unwrap(), b.dev_ptr(d_dum).unwrap(), b.dev_ptr(d_q).unwrap());
+                    let (mut pkc, mut pks, mut pvc, mut pvs, mut ppt, mut ptk) = (
+                        b.dev_ptr(d_kc).unwrap(), b.dev_ptr(d_ksc).unwrap(), b.dev_ptr(d_vc).unwrap(), b.dev_ptr(d_vsc).unwrap(), b.dev_ptr(d_pt).unwrap(), 0u64,
+                    );
+                    let (mut nq, mut p0, mut r, mut tk, mut ns) = (16u32, 0u32, r_test as u32, topk as u32, 1u32);
+                    let mut args = [arg(&mut po), arg(&mut pd), arg(&mut pd), arg(&mut pd), arg(&mut pq), arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs), arg(&mut ppt), arg(&mut ptk), arg(&mut nq), arg(&mut p0), arg(&mut r), arg(&mut tk), arg(&mut ns)];
+                    b.launch(b.kernels.nemochonk_dsa_mqa_attn_wmma_f32, (r, 1, 1), 128, &mut args, stream, "fp8_d_ref").unwrap();
+                };
+                let run_new = || {
+                    let (mut po, mut pq) = (b.dev_ptr(d_o_new).unwrap(), b.dev_ptr(d_q).unwrap());
+                    let (mut pkc, mut pks, mut pvc, mut pvs, mut ppt) = (
+                        b.dev_ptr(d_kc).unwrap(), b.dev_ptr(d_ksc).unwrap(), b.dev_ptr(d_vc).unwrap(), b.dev_ptr(d_vsc).unwrap(), b.dev_ptr(d_pt).unwrap(),
+                    );
+                    let (mut p0, mut r) = (0u32, r_test as u32);
+                    let mut args = [arg(&mut po), arg(&mut pq), arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs), arg(&mut ppt), arg(&mut p0), arg(&mut r)];
+                    b.launch(b.kernels.nemochonk_dsa_mqa_attn_wmma_fp8_h16_dense_pair_f32, (r.div_ceil(2), 1, 1), 256, &mut args, stream, "fp8_d_pair").unwrap();
+                };
+                run_ref();
+                run_new();
+                let n = r_test * h16 * head_dim;
+                let (mx, mn, cos) = diff_stats(&download_f32(d_o_ref, n), &download_f32(d_o_new, n));
+                assert!(mx <= 5e-4 && mn <= 2e-5 && cos >= 0.999999, "fp8_h16_dense_{r_test}: mx={mx:.3e} mn={mn:.3e} cos={cos:.8}");
+                if bench_it {
+                    let mr = time_ms(10, &run_ref);
+                    let mnew = time_ms(10, &run_new);
+                    let flops = 4.0 * ((r_test as f64) * ((r_test + 1) as f64) * 0.5) * 16.0 * 256.0;
+                    eprintln!(
+                        "[wave20b-b1] fp8_dense_{r_test:<5} | max={mx:.2e} mean={mn:.2e} cos={cos:.8} | REF: {mr:.3}ms ({:.1} TF) | h16_pair: {mnew:.3}ms ({:.1} TF) | speedup={:.2}x",
+                        flops / (mr as f64 * 1e9), flops / (mnew as f64 * 1e9), mr / mnew
+                    );
+                } else {
+                    eprintln!("[wave20b-b1] fp8_dense_{r_test:<5} | max={mx:.2e} mean={mn:.2e} cos={cos:.8} | PASS");
+                }
+            }
+
+            // 2. Sparse t32 (odd rows=65, rows=2048 at pos0=8192 and pos0=32768)
+            for &(pos0_t, r_test, bench_it) in &[(8192usize, 65usize, false), (8192usize, 2048usize, true), (32768usize, 2048usize, true)] {
+                let run_ref = || {
+                    let (mut po, mut pd, mut pq) = (b.dev_ptr(d_o_ref).unwrap(), b.dev_ptr(d_dum).unwrap(), b.dev_ptr(d_q).unwrap());
+                    let (mut pkc, mut pks, mut pvc, mut pvs, mut ppt, mut ptk) = (
+                        b.dev_ptr(d_kc).unwrap(), b.dev_ptr(d_ksc).unwrap(), b.dev_ptr(d_vc).unwrap(), b.dev_ptr(d_vsc).unwrap(), b.dev_ptr(d_pt).unwrap(), b.dev_ptr(d_tk).unwrap(),
+                    );
+                    let (mut nq, mut p0, mut r, mut tk, mut ns) = (16u32, pos0_t as u32, r_test as u32, topk as u32, 1u32);
+                    let mut args = [arg(&mut po), arg(&mut pd), arg(&mut pd), arg(&mut pd), arg(&mut pq), arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs), arg(&mut ppt), arg(&mut ptk), arg(&mut nq), arg(&mut p0), arg(&mut r), arg(&mut tk), arg(&mut ns)];
+                    b.launch(b.kernels.nemochonk_dsa_mqa_attn_wmma_f32, (r, 1, 1), 128, &mut args, stream, "fp8_s_ref").unwrap();
+                };
+                let run_new = || {
+                    let (mut po, mut pq) = (b.dev_ptr(d_o_new).unwrap(), b.dev_ptr(d_q).unwrap());
+                    let (mut pkc, mut pks, mut pvc, mut pvs, mut ppt, mut ptk) = (
+                        b.dev_ptr(d_kc).unwrap(), b.dev_ptr(d_ksc).unwrap(), b.dev_ptr(d_vc).unwrap(), b.dev_ptr(d_vsc).unwrap(), b.dev_ptr(d_pt).unwrap(), b.dev_ptr(d_tk).unwrap(),
+                    );
+                    let (mut p0, mut r, mut tk) = (pos0_t as u32, r_test as u32, topk as u32);
+                    let mut args = [arg(&mut po), arg(&mut pq), arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs), arg(&mut ppt), arg(&mut ptk), arg(&mut p0), arg(&mut r), arg(&mut tk)];
+                    b.launch(b.kernels.nemochonk_dsa_mqa_attn_wmma_fp8_h16_sparse_t32_f32, (r, 1, 1), 128, &mut args, stream, "fp8_s_t32").unwrap();
+                };
+                run_ref();
+                run_new();
+                let n = r_test * h16 * head_dim;
+                let (mx, mn, cos) = diff_stats(&download_f32(d_o_ref, n), &download_f32(d_o_new, n));
+                assert!(mx <= 5e-4 && mn <= 2e-5 && cos >= 0.999999, "fp8_h16_sparse_{pos0_t}_{r_test}: mx={mx:.3e} mn={mn:.3e} cos={cos:.8}");
+                if bench_it {
+                    let mr = time_ms(10, &run_ref);
+                    let mnew = time_ms(10, &run_new);
+                    let flops = 4.0 * (r_test * topk) as f64 * 16.0 * 256.0;
+                    eprintln!(
+                        "[wave20b-b1] fp8_sparse_{pos0_t:<5}_{r_test:<4} | max={mx:.2e} mean={mn:.2e} cos={cos:.8} | REF: {mr:.3}ms ({:.1} TF) | h16_t32: {mnew:.3}ms ({:.1} TF) | speedup={:.2}x",
+                        flops / (mr as f64 * 1e9), flops / (mnew as f64 * 1e9), mr / mnew
+                    );
+                } else {
+                    eprintln!("[wave20b-b1] fp8_sparse_{pos0_t:<5}_{r_test:<4} | max={mx:.2e} mean={mn:.2e} cos={cos:.8} | PASS");
+                }
+            }
+
+            // 3. Mixed boundary dispatch test via `nemochonk_dsa_mqa_attn`: pos0=2000, rows=96
+            {
+                let pos0_m = 2000usize;
+                let r_m = 96usize;
+                let (mut po, mut pd, mut pq) = (b.dev_ptr(d_o_ref).unwrap(), b.dev_ptr(d_dum).unwrap(), b.dev_ptr(d_q).unwrap());
+                let (mut pkc, mut pks, mut pvc, mut pvs, mut ppt, mut ptk) = (
+                    b.dev_ptr(d_kc).unwrap(), b.dev_ptr(d_ksc).unwrap(), b.dev_ptr(d_vc).unwrap(), b.dev_ptr(d_vsc).unwrap(), b.dev_ptr(d_pt).unwrap(), b.dev_ptr(d_tk).unwrap(),
+                );
+                let (mut nq, mut p0, mut r, mut tk, mut ns) = (16u32, pos0_m as u32, r_m as u32, topk as u32, 1u32);
+                let mut args = [arg(&mut po), arg(&mut pd), arg(&mut pd), arg(&mut pd), arg(&mut pq), arg(&mut pkc), arg(&mut pks), arg(&mut pvc), arg(&mut pvs), arg(&mut ppt), arg(&mut ptk), arg(&mut nq), arg(&mut p0), arg(&mut r), arg(&mut tk), arg(&mut ns)];
+                b.launch(b.kernels.nemochonk_dsa_mqa_attn_wmma_f32, (r, 1, 1), 128, &mut args, stream, "fp8_m_ref").unwrap();
+                b.nemochonk_dsa_mqa_attn(d_o_new, d_dum, d_dum, d_dum, d_q, d_kc, d_ksc, d_vc, d_vsc, d_pt, Some(d_tk), 16, pos0_m, r_m, topk, 1, stream).unwrap();
+                let n = r_m * h16 * head_dim;
+                let (mx, mn, cos) = diff_stats(&download_f32(d_o_ref, n), &download_f32(d_o_new, n));
+                assert!(mx <= 5e-4 && mn <= 2e-5 && cos >= 0.999999, "fp8_h16_mixed: mx={mx:.3e} mn={mn:.3e} cos={cos:.8}");
+                eprintln!("[wave20b-b1] fp8_mixed_2000_96 | max={mx:.2e} mean={mn:.2e} cos={cos:.8} | PASS");
+            }
+
+            for buf in [d_pt, d_kc, d_vc, d_ksc, d_vsc, d_q, d_tk, d_o_ref, d_o_new, d_dum] {
+                b.free_device(buf).unwrap();
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // B2: MoE Prefill W1 (`p64` vs `p128` vs `p128_3cta`) + W2 parity & bench
+        // ------------------------------------------------------------------
+        {
+            let hidden = 768usize;
+            let inter = 4096usize;
+            let top_k = 10usize;
+            let n_experts = 512usize;
+            let align256 = |v: usize| (v + 255) & !255;
+            let w1_w_bytes = inter * (hidden / 2);
+            let w1_s_bytes = inter * (hidden / 32);
+            let w2_w_bytes = inter * (hidden / 2);
+            let w2_s_bytes = (inter / 32) * hidden;
+            let w1_w_off = 64usize;
+            let w1_s_off = align256(w1_w_off + w1_w_bytes);
+            let w2_w_off = align256(w1_s_off + w1_s_bytes);
+            let w2_s_off = align256(w2_w_off + w2_w_bytes);
+            let slab_bytes = align256(w2_s_off + w2_s_bytes);
+
+            let n_pool = 512usize; // REAL 512 distinct experts (1.71 GB >> L2!)
+            let mut pool_h = vec![0u8; n_pool * slab_bytes];
+            for e in 0..n_pool {
+                let buf = &mut pool_h[e * slab_bytes..(e + 1) * slab_bytes];
+                buf[8..12].copy_from_slice(&(w1_w_off as u32).to_le_bytes());
+                buf[12..16].copy_from_slice(&(w1_s_off as u32).to_le_bytes());
+                buf[16..20].copy_from_slice(&(w2_w_off as u32).to_le_bytes());
+                buf[20..24].copy_from_slice(&(w2_s_off as u32).to_le_bytes());
+                buf[28..32].copy_from_slice(&1u32.to_le_bytes());
+                for i in 0..w1_w_bytes { buf[w1_w_off + i] = (next_u64(&mut rng) & 0xFF) as u8; }
+                for i in 0..w1_s_bytes { buf[w1_s_off + i] = 123 + ((next_u64(&mut rng) % 4) as u8); }
+                for i in 0..w2_w_bytes { buf[w2_w_off + i] = (next_u64(&mut rng) & 0xFF) as u8; }
+                for i in 0..w2_s_bytes { buf[w2_s_off + i] = 123 + ((next_u64(&mut rng) % 4) as u8); }
+            }
+            let d_pool = upload_bytes(&pool_h);
+
+            let rows = 8192usize;
+            let total_pairs = rows * top_k;
+            let mut cdf = vec![0.0f64; n_experts];
+            let mut acc_w = 0.0f64;
+            for e in 0..n_experts {
+                acc_w += 1.0 / ((e + 1) as f64).powf(0.85);
+                cdf[e] = acc_w;
+            }
+            for v in &mut cdf { *v /= acc_w; }
+            let mut route_pairs: Vec<Vec<u32>> = vec![Vec::new(); n_experts];
+            for q in 0..total_pairs {
+                let u = ((next_u64(&mut rng) >> 40) as f64) / (1u32 << 24) as f64;
+                let e = cdf.partition_point(|&c| c < u).min(n_experts - 1);
+                route_pairs[e].push(q as u32);
+            }
+            let mut pairs_h = Vec::with_capacity(total_pairs);
+            let mut work64_h = Vec::<u32>::new();
+            let mut work128_h = Vec::<u32>::new();
+            for e in 0..n_experts {
+                let c = route_pairs[e].len();
+                if c == 0 { continue; }
+                let slot = (e % n_pool) as u32;
+                let off = pairs_h.len() as u32;
+                pairs_h.extend_from_slice(&route_pairs[e]);
+                let mut p = 0usize;
+                while p < c {
+                    work64_h.extend_from_slice(&[slot, off + p as u32, (c - p).min(64) as u32, 0]);
+                    p += 64;
+                }
+                let mut p = 0usize;
+                while p < c {
+                    work128_h.extend_from_slice(&[slot, off + p as u32, (c - p).min(128) as u32, 0]);
+                    p += 128;
+                }
+            }
+            let x_sc_off = (rows * hidden) as u64;
+            let mut x_buf = vec![0u8; rows * hidden + rows * (hidden / 32)];
+            for i in 0..(rows * hidden) {
+                let code = (next_u64(&mut rng) % 0x78) as u8;
+                let sign = ((next_u64(&mut rng) & 1) as u8) << 7;
+                x_buf[i] = code | sign;
+            }
+            for i in 0..(rows * (hidden / 32)) {
+                x_buf[rows * hidden + i] = 123 + ((next_u64(&mut rng) % 4) as u8);
+            }
+            let d_x = upload_bytes(&x_buf);
+            let msc = (((total_pairs * (inter / 2)) + 255) & !255) as u64;
+            let mid_bytes = (msc as usize) + total_pairs * (inter / 32) + 256;
+            let d_mid_ref = b.alloc_device(mid_bytes).unwrap();
+            let d_mid_new = b.alloc_device(mid_bytes).unwrap();
+            let d_tmp_ref = b.alloc_device(total_pairs * hidden * 2).unwrap();
+            let d_tmp_new = b.alloc_device(total_pairs * hidden * 2).unwrap();
+            let (px, pp, pmr, pmn, ptr, ptn) = (
+                b.dev_ptr(d_x).unwrap(), b.dev_ptr(d_pool).unwrap(),
+                b.dev_ptr(d_mid_ref).unwrap(), b.dev_ptr(d_mid_new).unwrap(),
+                b.dev_ptr(d_tmp_ref).unwrap(), b.dev_ptr(d_tmp_new).unwrap(),
+            );
+            let (st_u64, hu, iu, tku) = (slab_bytes as u64, hidden as u32, inter as u32, top_k as u32);
+
+            // Compare Zipfian AND uniform (81920 / 512 = 160 tokens/expert) distributions!
+            let bench_dist = |label: &str, pairs_h: &[u32], work64_h: &[u32], work128_h: &[u32]| {
+                let nw64 = (work64_h.len() / 4) as u32;
+                let nw128 = (work128_h.len() / 4) as u32;
+                let d_pairs = upload_u32(pairs_h);
+                let d_w64 = upload_u32(work64_h);
+                let d_w128 = upload_u32(work128_h);
+                let (ppr, pw64, pw128) = (b.dev_ptr(d_pairs).unwrap(), b.dev_ptr(d_w64).unwrap(), b.dev_ptr(d_w128).unwrap());
+                let run_w1 = |kfn: Option<CuFunction>, grid: (u32, u32, u32), pm: u64, pw: u64, name: &'static str| {
+                    let (mut pm, mut x, mut p, mut w, mut pr) = (pm, px, pp, pw, ppr);
+                    let (mut st, mut xs, mut ms, mut h, mut i, mut tk) = (st_u64, x_sc_off, msc, hu, iu, tku);
+                    let mut a = [arg(&mut pm), arg(&mut x), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut xs), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                    b.launch(kfn, grid, 256, &mut a, stream, name).unwrap();
+                };
+                let run_w2 = |kfn: Option<CuFunction>, grid: (u32, u32, u32), pt: u64, pm: u64, pw: u64, name: &'static str| {
+                    let (mut t, mut pm, mut p, mut w, mut pr) = (pt, pm, pp, pw, ppr);
+                    let (mut st, mut ms, mut h, mut i, mut tk) = (st_u64, msc, hu, iu, tku);
+                    let mut a = [arg(&mut t), arg(&mut pm), arg(&mut p), arg(&mut w), arg(&mut pr), arg(&mut st), arg(&mut ms), arg(&mut h), arg(&mut i), arg(&mut tk)];
+                    b.launch(kfn, grid, 256, &mut a, stream, name).unwrap();
+                };
+
+                // Verify bit-exact parity of `w1_p128` vs `w1_p64` (mid4 + mid_sc!)
+                run_w1(b.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8_mid4, (nw64, iu.div_ceil(128), 1), pmr, pw64, "w1_p64_mid4");
+                run_w1(b.kernels.nemochonk_moe_w1_mxfp4_p128_mxf8_mid4, (iu.div_ceil(128), nw128, 1), pmn, pw128, "w1_p128_mid4");
+                b.sync_stream(stream).unwrap();
+                let mut mr_bytes = vec![0u8; mid_bytes];
+                let mut mn_bytes = vec![0u8; mid_bytes];
+                b.memcpy_d2h_sync(&mut mr_bytes, d_mid_ref, 0, stream).unwrap();
+                b.memcpy_d2h_sync(&mut mn_bytes, d_mid_new, 0, stream).unwrap();
+                let end_data = total_pairs * (inter / 2);
+                let end_sc = (msc as usize) + total_pairs * (inter / 32);
+                assert_eq!(&mr_bytes[..end_data], &mn_bytes[..end_data], "w1_p128 mid4 mismatch vs w1_p64!");
+                assert_eq!(&mr_bytes[(msc as usize)..end_sc], &mn_bytes[(msc as usize)..end_sc], "w1_p128 mid_sc mismatch vs w1_p64!");
+
+                let t_w1_64 = time_ms(10, &|| run_w1(b.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8_mid4, (nw64, iu.div_ceil(128), 1), pmr, pw64, "w1_p64"));
+                let t_w1_128 = time_ms(10, &|| run_w1(b.kernels.nemochonk_moe_w1_mxfp4_p128_mxf8_mid4, (iu.div_ceil(128), nw128, 1), pmn, pw128, "w1_p128"));
+                let t_w2_64 = time_ms(10, &|| run_w2(b.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4_bf16tmp, (hu.div_ceil(256), nw64, 1), ptr, pmr, pw64, "w2_p64"));
+                let t_w2_128 = time_ms(10, &|| run_w2(b.kernels.nemochonk_moe_w2_mxfp4_p128_mxf4_bf16tmp, (hu.div_ceil(128), nw128, 1), ptn, pmn, pw128, "w2_p128"));
+                let t_b2b_64 = time_ms(10, &|| {
+                    run_w1(b.kernels.nemochonk_moe_w1_mxfp4_p64_mxf8_mid4, (nw64, iu.div_ceil(128), 1), pmr, pw64, "w1_p64");
+                    run_w2(b.kernels.nemochonk_moe_w2_mxfp4_p64_mxf4_bf16tmp, (hu.div_ceil(256), nw64, 1), ptr, pmr, pw64, "w2_p64");
+                });
+                let t_b2b_128 = time_ms(10, &|| {
+                    run_w1(b.kernels.nemochonk_moe_w1_mxfp4_p128_mxf8_mid4, (iu.div_ceil(128), nw128, 1), pmn, pw128, "w1_p128");
+                    run_w2(b.kernels.nemochonk_moe_w2_mxfp4_p128_mxf4_bf16tmp, (hu.div_ceil(128), nw128, 1), ptn, pmn, pw128, "w2_p128");
+                });
+                eprintln!(
+                    "[wave20b-b2] {label:<7} (512 exp, nw64={nw64} nw128={nw128}) | w1: p64={t_w1_64:.3} p128={t_w1_128:.3} | w2: p64={t_w2_64:.3} p128={t_w2_128:.3} | b2b: p64={t_b2b_64:.3} p128={t_b2b_128:.3}"
+                );
+                for buf in [d_pairs, d_w64, d_w128] { b.free_device(buf).unwrap(); }
+            };
+
+            bench_dist("zipf", &pairs_h, &work64_h, &work128_h);
+
+            // Uniform 160 tokens/expert across all 512 distinct experts (worst case for weight reuse!)
+            let mut u_pairs = Vec::with_capacity(total_pairs);
+            let mut u_w64 = Vec::<u32>::new();
+            let mut u_w128 = Vec::<u32>::new();
+            for e in 0..n_experts {
+                let c = total_pairs / n_experts;
+                let off = u_pairs.len() as u32;
+                for j in 0..c {
+                    u_pairs.push(((e + j * n_experts) % total_pairs) as u32);
+                }
+                let mut p = 0usize;
+                while p < c {
+                    u_w64.extend_from_slice(&[e as u32, off + p as u32, (c - p).min(64) as u32, 0]);
+                    p += 64;
+                }
+                let mut p = 0usize;
+                while p < c {
+                    u_w128.extend_from_slice(&[e as u32, off + p as u32, (c - p).min(128) as u32, 0]);
+                    p += 128;
+                }
+            }
+            bench_dist("uniform", &u_pairs, &u_w64, &u_w128);
+
+            for buf in [d_pool, d_x, d_mid_ref, d_mid_new, d_tmp_ref, d_tmp_new] {
+                b.free_device(buf).unwrap();
+            }
+        }
+
+        unsafe {
+            let _ = (b.rt.cu_event_destroy)(ev0);
+            let _ = (b.rt.cu_event_destroy)(ev1);
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave20f1_lmhead_q4_cert_overflow_batch_exact() {
+        use super::{arg, DeviceBuf};
+        let Ok(b) = CudaBackend::new(0) else {
+            return;
+        };
+        if !b.supports_lmhead_q4_cert() || !b.supports_lmhead_q4_cert_bf16() {
+            return;
+        }
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+        let mut rng: u64 = 0x20F1_C0DE_5EED_CAFE;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *s
+        };
+        let next_f32 = |s: &mut u64| -> f32 { ((next_u64(s) >> 40) as f32) / (1u32 << 24) as f32 - 0.5 };
+        let f32_to_bf16 = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let round = 0x7fffu32 + ((bits >> 16) & 1);
+            ((bits.wrapping_add(round)) >> 16) as u16
+        };
+        let fp8_to_f32 = |byte: u8| -> f32 {
+            let s = if (byte & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+            let e = ((byte >> 3) & 0x0F) as i32;
+            let m = (byte & 0x07) as u32;
+            if e == 0 {
+                s * (m as f32) * 2.0f32.powi(-9)
+            } else if e == 15 && m == 7 {
+                f32::NAN
+            } else {
+                s * (1.0f32 + (m as f32) / 8.0f32) * 2.0f32.powi(e - 7)
+            }
+        };
+        let upload_bytes = |data: &[u8]| -> DeviceBuf {
+            let d = b.alloc_device(data.len().max(16)).unwrap();
+            let p = b.alloc_pinned(data.len().max(16)).unwrap();
+            unsafe {
+                let ps = b.pinned_as_mut_slice(p).unwrap();
+                ps[..data.len()].copy_from_slice(data);
+            }
+            b.memcpy_h2d_async(d, 0, p, 0, data.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+            d
+        };
+        let download_bytes = |d: DeviceBuf, n: usize| -> Vec<u8> {
+            let p = b.alloc_pinned(n.max(16)).unwrap();
+            let mut out = vec![0u8; n];
+            b.memcpy_d2h_async(p, 0, d, 0, n, stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            unsafe {
+                let ps = b.pinned_as_mut_slice(p).unwrap();
+                out.copy_from_slice(&ps[..n]);
+            }
+            b.free_pinned(p).unwrap();
+            out
+        };
+        let exact_fp8_dot = |w_row: &[u8], sc: f32, x_row: &[f32]| -> f32 {
+            let k16 = w_row.len() / 16;
+            let mut a0 = [0.0f32; 32];
+            let mut a1 = [0.0f32; 32];
+            let mut a2 = [0.0f32; 32];
+            let mut a3 = [0.0f32; 32];
+            for c in 0..k16 {
+                let lane = c & 31;
+                let base = c * 16;
+                for j in 0..4 {
+                    a0[lane] = fp8_to_f32(w_row[base + j]).mul_add(x_row[base + j], a0[lane]);
+                    a1[lane] = fp8_to_f32(w_row[base + 4 + j]).mul_add(x_row[base + 4 + j], a1[lane]);
+                    a2[lane] = fp8_to_f32(w_row[base + 8 + j]).mul_add(x_row[base + 8 + j], a2[lane]);
+                    a3[lane] = fp8_to_f32(w_row[base + 12 + j]).mul_add(x_row[base + 12 + j], a3[lane]);
+                }
+            }
+            let mut ls = [0.0f32; 32];
+            for lane in 0..32 {
+                ls[lane] = (a0[lane] + a1[lane]) + (a2[lane] + a3[lane]);
+            }
+            for off in [16usize, 8, 4, 2, 1] {
+                let prev = ls;
+                for lane in 0..32 {
+                    ls[lane] = prev[lane] + prev[lane ^ off];
+                }
+            }
+            ls[0] * sc
+        };
+        let exact_bf16_dot = |w_row: &[u16], x_row: &[f32]| -> f32 {
+            let k8 = w_row.len() / 8;
+            let mut a0 = [0.0f32; 32];
+            let mut a1 = [0.0f32; 32];
+            for c in 0..k8 {
+                let lane = c & 31;
+                let base = c * 8;
+                for j in 0..4 {
+                    let wf = f32::from_bits((w_row[base + j] as u32) << 16);
+                    a0[lane] = wf.mul_add(x_row[base + j], a0[lane]);
+                }
+                for j in 4..8 {
+                    let wf = f32::from_bits((w_row[base + j] as u32) << 16);
+                    a1[lane] = wf.mul_add(x_row[base + j], a1[lane]);
+                }
+            }
+            let mut ls = [0.0f32; 32];
+            for lane in 0..32 {
+                ls[lane] = a0[lane] + a1[lane];
+            }
+            for off in [16usize, 8, 4, 2, 1] {
+                let prev = ls;
+                for lane in 0..32 {
+                    ls[lane] = prev[lane] + prev[lane ^ off];
+                }
+            }
+            ls[0]
+        };
+
+        // Test both the 256-bit EFL2 path (k_cols = 1024) and the fallback path (k_cols = 128/512)
+        // across 0, 1, 3, and all rows overflowing `max_cand = 1`!
+        let vocab = 512usize;
+        let m_rows = 8usize;
+        for &k_cols in &[128usize, 1024usize] {
+            let mut h_w_fp8 = vec![0u8; vocab * k_cols];
+            let mut h_sc = vec![0.0f32; vocab];
+            let mut h_w_bf16 = vec![0u16; vocab * k_cols];
+            let mut h_x = vec![0.0f32; m_rows * k_cols];
+            for v in 0..vocab {
+                h_sc[v] = 0.02 + 0.01 * (next_f32(&mut rng) + 0.5);
+                for k in 0..k_cols {
+                    // Use normal FP8 bytes (avoid NaN 0x7F/0xFF)
+                    let mut byte = (next_u64(&mut rng) & 0xFF) as u8;
+                    if (byte & 0x7F) == 0x7F {
+                        byte &= 0xFE;
+                    }
+                    h_w_fp8[v * k_cols + k] = byte;
+                    h_w_bf16[v * k_cols + k] = f32_to_bf16(next_f32(&mut rng) * 0.1);
+                }
+            }
+            for i in 0..h_x.len() {
+                h_x[i] = next_f32(&mut rng) * 2.0;
+            }
+
+            let d_w_fp8 = upload_bytes(&h_w_fp8);
+            let d_sc = upload_bytes(unsafe {
+                std::slice::from_raw_parts(h_sc.as_ptr() as *const u8, h_sc.len() * 4)
+            });
+            let d_w_bf16 = upload_bytes(unsafe {
+                std::slice::from_raw_parts(h_w_bf16.as_ptr() as *const u8, h_w_bf16.len() * 2)
+            });
+            let d_x = upload_bytes(unsafe {
+                std::slice::from_raw_parts(h_x.as_ptr() as *const u8, h_x.len() * 4)
+            });
+            let d_logits = b.alloc_device(m_rows * vocab * 4).unwrap();
+            let d_cand_ids = b.alloc_device(m_rows * 16 * 4).unwrap();
+            let d_cand_cnt = b.alloc_device(m_rows * 4).unwrap();
+            let d_q4_w = b.alloc_device(vocab * (k_cols / 2)).unwrap();
+            let d_q4_meta = b.alloc_device(vocab * (k_cols / 64) * 4).unwrap();
+            let d_q4_norms = b.alloc_device(vocab * 8).unwrap();
+            let d_best_lb = b.alloc_device(256 + m_rows * 64 * 16 + m_rows * 8192 * 2).unwrap();
+
+            let max_cand = 2u32;
+            let ov_cases: &[(&str, Vec<u32>)] = &[
+                ("0_ov", vec![0, 0, 0, 0, 0, 0, 0, 0]),
+                ("1_ov", vec![0, 0, 9, 0, 0, 0, 0, 0]),
+                ("3_ov", vec![5, 0, 0, 3, 0, 0, 7, 0]),
+                ("all_ov", vec![9, 8, 7, 6, 5, 4, 3, 2]),
+            ];
+
+            for (name, cnts) in ov_cases {
+                let d_cnt = upload_bytes(unsafe {
+                    std::slice::from_raw_parts(cnts.as_ptr() as *const u8, cnts.len() * 4)
+                });
+                let sentinel = vec![f32::from_bits(0xDEAD_BEEF); m_rows * vocab];
+                let sentinel_b = unsafe {
+                    std::slice::from_raw_parts(sentinel.as_ptr() as *const u8, sentinel.len() * 4)
+                };
+
+                // --- FP8 overflow batch ---
+                let p_sent = b.alloc_pinned(sentinel_b.len()).unwrap();
+                unsafe { b.pinned_as_mut_slice(p_sent).unwrap()[..sentinel_b.len()].copy_from_slice(sentinel_b); }
+                b.memcpy_h2d_async(d_logits, 0, p_sent, 0, sentinel_b.len(), stream).unwrap();
+                b.sync_stream(stream).unwrap();
+                b.free_pinned(p_sent).unwrap();
+                let (mut pl, mut px, mut pw, mut ps, mut pcnt) = (
+                    b.dev_ptr(d_logits).unwrap(),
+                    b.dev_ptr(d_x).unwrap(),
+                    b.dev_ptr(d_w_fp8).unwrap(),
+                    b.dev_ptr(d_sc).unwrap(),
+                    b.dev_ptr(d_cnt).unwrap(),
+                );
+                let (mut mr, mut nr, mut kc, mut mc) = (m_rows as u32, vocab as u32, k_cols as u32, max_cand);
+                let ov_grid_x = (vocab.div_ceil(4) as u32).min(192).max(1);
+                let mut args_fp8 = [
+                    arg(&mut pl), arg(&mut px), arg(&mut pw), arg(&mut ps), arg(&mut pcnt),
+                    arg(&mut mr), arg(&mut nr), arg(&mut kc), arg(&mut mc),
+                ];
+                b.launch(
+                    b.kernels.lmhead_fp8_rescore_overflow_batch,
+                    (ov_grid_x, 1, 1),
+                    128,
+                    &mut args_fp8,
+                    stream,
+                    "lmhead_fp8_rescore_overflow_batch",
+                ).unwrap();
+                let got_b = download_bytes(d_logits, m_rows * vocab * 4);
+                let mut got = vec![0.0f32; m_rows * vocab];
+                unsafe { std::ptr::copy_nonoverlapping(got_b.as_ptr(), got.as_mut_ptr() as *mut u8, got_b.len()); }
+                for r in 0..m_rows {
+                    let is_ov = cnts[r] > max_cand;
+                    for v in 0..vocab {
+                        let g = got[r * vocab + v];
+                        if is_ov {
+                            let ex = exact_fp8_dot(&h_w_fp8[v * k_cols..(v + 1) * k_cols], h_sc[v], &h_x[r * k_cols..(r + 1) * k_cols]);
+                            assert_eq!(g.to_bits(), ex.to_bits(), "FP8 overflow 0-ULP mismatch k={k_cols} case={name} r={r} v={v}: got={g:?} exact={ex:?}");
+                        } else {
+                            assert_eq!(g.to_bits(), 0xDEAD_BEEF, "FP8 non-overflow row modified k={k_cols} case={name} r={r} v={v}");
+                        }
+                    }
+                }
+
+                // --- BF16 overflow batch ---
+                let p_sent = b.alloc_pinned(sentinel_b.len()).unwrap();
+                unsafe { b.pinned_as_mut_slice(p_sent).unwrap()[..sentinel_b.len()].copy_from_slice(sentinel_b); }
+                b.memcpy_h2d_async(d_logits, 0, p_sent, 0, sentinel_b.len(), stream).unwrap();
+                b.sync_stream(stream).unwrap();
+                b.free_pinned(p_sent).unwrap();
+                let (mut pl, mut px, mut pw, mut pcnt) = (
+                    b.dev_ptr(d_logits).unwrap(),
+                    b.dev_ptr(d_x).unwrap(),
+                    b.dev_ptr(d_w_bf16).unwrap(),
+                    b.dev_ptr(d_cnt).unwrap(),
+                );
+                let mut args_bf16 = [
+                    arg(&mut pl), arg(&mut px), arg(&mut pw), arg(&mut pcnt),
+                    arg(&mut mr), arg(&mut nr), arg(&mut kc), arg(&mut mc),
+                ];
+                b.launch(
+                    b.kernels.lmhead_bf16_rescore_overflow_batch,
+                    (ov_grid_x, 1, 1),
+                    128,
+                    &mut args_bf16,
+                    stream,
+                    "lmhead_bf16_rescore_overflow_batch",
+                ).unwrap();
+                let got_b = download_bytes(d_logits, m_rows * vocab * 4);
+                unsafe { std::ptr::copy_nonoverlapping(got_b.as_ptr(), got.as_mut_ptr() as *mut u8, got_b.len()); }
+                for r in 0..m_rows {
+                    let is_ov = cnts[r] > max_cand;
+                    for v in 0..vocab {
+                        let g = got[r * vocab + v];
+                        if is_ov {
+                            let ex = exact_bf16_dot(&h_w_bf16[v * k_cols..(v + 1) * k_cols], &h_x[r * k_cols..(r + 1) * k_cols]);
+                            assert_eq!(g.to_bits(), ex.to_bits(), "BF16 overflow 0-ULP mismatch k={k_cols} case={name} r={r} v={v}: got={g:?} exact={ex:?}");
+                        } else {
+                            assert_eq!(g.to_bits(), 0xDEAD_BEEF, "BF16 non-overflow row modified k={k_cols} case={name} r={r} v={v}");
+                        }
+                    }
+                }
+                b.free_device(d_cnt).unwrap();
+            }
+
+            // Full end-to-end `lmhead_q4_cert_rows` + `lmhead_q4_cert_rows_bf16` with tiny `max_cand = 1`
+            // (so every row overflows end-to-end with zero host sync and exact 0-ULP logits!).
+            b.lmhead_q4_cert_pack(d_q4_w, d_q4_meta, d_q4_norms, d_w_fp8, d_sc, vocab, k_cols, stream).unwrap();
+            b.lmhead_q4_cert_rows(
+                d_logits, d_x, d_w_fp8, d_sc, d_q4_w, d_q4_meta, d_q4_norms,
+                d_cand_ids, d_cand_cnt, d_best_lb, m_rows, vocab, k_cols, 1, 0.0, stream,
+            ).unwrap();
+            let got_b = download_bytes(d_logits, m_rows * vocab * 4);
+            let mut got = vec![0.0f32; m_rows * vocab];
+            unsafe { std::ptr::copy_nonoverlapping(got_b.as_ptr(), got.as_mut_ptr() as *mut u8, got_b.len()); }
+            for r in 0..m_rows {
+                let mut best_ref = f32::NEG_INFINITY;
+                let mut best_v_ref = 0usize;
+                let mut best_got = f32::NEG_INFINITY;
+                let mut best_v_got = 0usize;
+                for v in 0..vocab {
+                    let ex = exact_fp8_dot(&h_w_fp8[v * k_cols..(v + 1) * k_cols], h_sc[v], &h_x[r * k_cols..(r + 1) * k_cols]);
+                    if ex > best_ref { best_ref = ex; best_v_ref = v; }
+                    if got[r * vocab + v] > best_got { best_got = got[r * vocab + v]; best_v_got = v; }
+                }
+                assert_eq!(best_v_got, best_v_ref, "E2E FP8 overflow argmax mismatch k={k_cols} r={r}");
+                assert_eq!(best_got.to_bits(), best_ref.to_bits(), "E2E FP8 overflow 0-ULP mismatch k={k_cols} r={r}");
+            }
+
+            b.lmhead_q4_cert_pack_bf16(d_q4_w, d_q4_meta, d_q4_norms, d_w_bf16, vocab, k_cols, stream).unwrap();
+            b.lmhead_q4_cert_rows_bf16(
+                d_logits, d_x, d_w_bf16, d_q4_w, d_q4_meta, d_q4_norms,
+                d_cand_ids, d_cand_cnt, d_best_lb, m_rows, vocab, k_cols, 1, 0.0, stream,
+            ).unwrap();
+            let got_b = download_bytes(d_logits, m_rows * vocab * 4);
+            unsafe { std::ptr::copy_nonoverlapping(got_b.as_ptr(), got.as_mut_ptr() as *mut u8, got_b.len()); }
+            for r in 0..m_rows {
+                let mut best_ref = f32::NEG_INFINITY;
+                let mut best_v_ref = 0usize;
+                let mut best_got = f32::NEG_INFINITY;
+                let mut best_v_got = 0usize;
+                for v in 0..vocab {
+                    let ex = exact_bf16_dot(&h_w_bf16[v * k_cols..(v + 1) * k_cols], &h_x[r * k_cols..(r + 1) * k_cols]);
+                    if ex > best_ref { best_ref = ex; best_v_ref = v; }
+                    if got[r * vocab + v] > best_got { best_got = got[r * vocab + v]; best_v_got = v; }
+                }
+                assert_eq!(best_v_got, best_v_ref, "E2E BF16 overflow argmax mismatch k={k_cols} r={r}");
+                assert_eq!(best_got.to_bits(), best_ref.to_bits(), "E2E BF16 overflow 0-ULP mismatch k={k_cols} r={r}");
+            }
+
+            eprintln!("[wave20f1-overflow-exact] k_cols={k_cols} FP8+BF16 0-ULP PASSED (0,1,3,all + E2E max_cand=1)");
+            for buf in [d_w_fp8, d_sc, d_w_bf16, d_x, d_logits, d_cand_ids, d_cand_cnt, d_q4_w, d_q4_meta, d_q4_norms, d_best_lb] {
+                b.free_device(buf).unwrap();
+            }
+        }
+        b.destroy_stream(stream).unwrap();
+    }
+
+    #[test]
+    fn wave20f2_gdp_and_w1_bench() {
+        use super::{CuEvent, DeviceBuf};
+        let Ok(b) = CudaBackend::new_auto() else {
+            return;
+        };
+        let stream = b.create_stream(QueueKind::Compute).unwrap();
+        let raw_s = b.raw_stream(stream).unwrap();
+        let mut ev0: CuEvent = std::ptr::null_mut();
+        let mut ev1: CuEvent = std::ptr::null_mut();
+        unsafe {
+            assert_eq!((b.rt.cu_event_create)(&mut ev0, 0), 0);
+            assert_eq!((b.rt.cu_event_create)(&mut ev1, 0), 0);
+        }
+        let time_ms = |iters: usize, f: &dyn Fn(usize)| -> f32 {
+            for i in 0..3 { f(i); }
+            b.sync_stream(stream).unwrap();
+            unsafe { assert_eq!((b.rt.cu_event_record)(ev0, raw_s), 0); }
+            for i in 0..iters { f(i); }
+            b.flush_stream_id(stream.0).unwrap();
+            unsafe {
+                assert_eq!((b.rt.cu_event_record)(ev1, raw_s), 0);
+                assert_eq!((b.rt.cu_event_synchronize)(ev1), 0);
+            }
+            let mut ms = 0.0f32;
+            unsafe { assert_eq!((b.rt.cu_event_elapsed_time)(&mut ms, ev0, ev1), 0); }
+            ms / iters as f32
+        };
+
+        let mut rng: u64 = 0x20F2_CAFE_1357_9BDF;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *s
+        };
+        let next_f32 = |s: &mut u64| -> f32 {
+            ((next_u64(s) >> 40) as f32) / (1u32 << 24) as f32
+        };
+        let upload_bytes = |data: &[u8]| -> DeviceBuf {
+            let d = b.alloc_device(data.len().max(16)).unwrap();
+            let p = b.alloc_pinned(data.len().max(16)).unwrap();
+            unsafe {
+                let ps = b.pinned_as_mut_slice(p).unwrap();
+                ps[..data.len()].copy_from_slice(data);
+            }
+            b.memcpy_h2d_async(d, 0, p, 0, data.len(), stream).unwrap();
+            b.sync_stream(stream).unwrap();
+            b.free_pinned(p).unwrap();
+            d
+        };
+        let upload_f32 = |vals: &[f32]| -> DeviceBuf {
+            let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) };
+            upload_bytes(bytes)
+        };
+        let download_bytes = |d: DeviceBuf, n: usize| -> Vec<u8> {
+            let mut raw = vec![0u8; n];
+            b.memcpy_d2h_sync(&mut raw, d, 0, stream).unwrap();
+            raw
+        };
+        let download_f32 = |d: DeviceBuf, count: usize| -> Vec<f32> {
+            let raw = download_bytes(d, count * 4);
+            raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        };
+        let f32_to_bf16 = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let round = 0x7FFFu32.wrapping_add((bits >> 16) & 1);
+            (bits.wrapping_add(round) >> 16) as u16
+        };
+        let cos_and_max = |a: &[f32], c: &[f32]| -> (f64, f32) {
+            let (mut dot, mut na, mut nb, mut md) = (0.0f64, 0.0f64, 0.0f64, 0.0f32);
+            for (&x, &y) in a.iter().zip(c.iter()) {
+                assert!(x.is_finite() && y.is_finite());
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+                md = md.max((x - y).abs());
+            }
+            let cos = if na == 0.0 && nb == 0.0 { 1.0 } else { dot / (na.sqrt() * nb.sqrt()).max(1e-30) };
+            (cos, md)
+        };
+
+        // ------------------------------------------------------------------
+        // Win A: GDP conv_fused v32 vs v16 vs v16_w8 vs v8 (rows=8192)
+        // ------------------------------------------------------------------
+        {
+            const H: usize = 24;
+            const NP: usize = 3;
+            const DK: usize = 128;
+            const DV: usize = 64;
+            const QKV_STRIDE: usize = H * DK + H * NP * DK + H * NP * DV;
+            const STATE_ELEMS: usize = H * DV * DK;
+            const CONV_STATE_ELEMS: usize = 3 * QKV_STRIDE;
+            const DECAY_LB: f32 = -5.0;
+            let max_rows = 8192usize;
+
+            let state_init: Vec<f32> = (0..STATE_ELEMS).map(|_| (next_f32(&mut rng) - 0.5) * 0.1).collect();
+            let cstate_init: Vec<f32> = (0..CONV_STATE_ELEMS).map(|_| (next_f32(&mut rng) - 0.5) * 0.2).collect();
+            let conv_w: Vec<f32> = (0..QKV_STRIDE * 4).map(|_| (next_f32(&mut rng) - 0.5) * 0.4).collect();
+            let qkv_bf16: Vec<u16> = (0..max_rows * QKV_STRIDE).map(|_| f32_to_bf16((next_f32(&mut rng) - 0.5) * 0.4)).collect();
+            let a_raw: Vec<f32> = (0..max_rows * H).map(|_| (next_f32(&mut rng) - 0.5) * 0.5).collect();
+            let b_raw: Vec<f32> = (0..max_rows * H * NP).map(|_| (next_f32(&mut rng) - 0.5) * 0.5).collect();
+            let a_log: Vec<f32> = (0..H).map(|_| -1.0 - next_f32(&mut rng) * 2.0).collect();
+            let dt_bias: Vec<f32> = (0..H).map(|_| (next_f32(&mut rng) - 0.5) * 0.5).collect();
+
+            let d_si = upload_f32(&state_init);
+            let d_sr = b.alloc_device(STATE_ELEMS * 4).unwrap();
+            let d_sg = b.alloc_device(STATE_ELEMS * 4).unwrap();
+            let d_ci = upload_f32(&cstate_init);
+            let d_cr = b.alloc_device(CONV_STATE_ELEMS * 4).unwrap();
+            let d_cg = b.alloc_device(CONV_STATE_ELEMS * 4).unwrap();
+            let d_cw = upload_f32(&conv_w);
+            let d_qkv = upload_bytes(unsafe { std::slice::from_raw_parts(qkv_bf16.as_ptr() as *const u8, qkv_bf16.len() * 2) });
+            let d_a = upload_f32(&a_raw);
+            let d_b = upload_f32(&b_raw);
+            let d_al = upload_f32(&a_log);
+            let d_db = upload_f32(&dt_bias);
+            let d_or = b.alloc_device(max_rows * H * DV * 4).unwrap();
+            let d_og = b.alloc_device(max_rows * H * DV * 4).unwrap();
+
+            // Parity at rows = 1133 (odd tail) & 8192 against v32
+            for &rows in &[1133usize, 8192] {
+                let out_elems = rows * H * DV;
+                let o_r = d_or.slice(0, out_elems * 4);
+                let o_g = d_og.slice(0, out_elems * 4);
+                assert!(b.launch_nemochonk_gdp_conv_fused_bf16_variant(
+                    o_r, d_sr, d_si, d_cr, d_ci, d_qkv, d_cw, d_a, d_b, d_al, d_db, DECAY_LB, rows, 32, stream,
+                ).unwrap());
+                let ref_o = download_f32(o_r, out_elems);
+                let ref_s = download_f32(d_sr, STATE_ELEMS);
+                let ref_c = download_f32(d_cr, CONV_STATE_ELEMS);
+                for &(var, name) in &[(3216u32, "v32_w16")] {
+                    assert!(b.launch_nemochonk_gdp_conv_fused_bf16_variant(
+                        o_g, d_sg, d_si, d_cg, d_ci, d_qkv, d_cw, d_a, d_b, d_al, d_db, DECAY_LB, rows, var, stream,
+                    ).unwrap());
+                    let (oc, om) = cos_and_max(&ref_o, &download_f32(o_g, out_elems));
+                    let (sc, sm) = cos_and_max(&ref_s, &download_f32(d_sg, STATE_ELEMS));
+                    let (_, cm) = cos_and_max(&ref_c, &download_f32(d_cg, CONV_STATE_ELEMS));
+                    eprintln!("[wave20f2-gdp-parity] {name:6} rows={rows:4} | out cos={oc:.9} max={om:.3e} | state cos={sc:.9} max={sm:.3e} | cstate max={cm:.3e}");
+                    assert!(cm == 0.0 && oc >= 0.999999 && sc >= 0.999999, "{name} parity failed");
+                }
+            }
+
+            // Benchmark rows = 8192 (both 1-launch non-aliasing and 2-launch inplace conv_state)
+            let rows = 8192usize;
+            let o_g = d_og.slice(0, rows * H * DV * 4);
+            let mut v32_ms = 0.0f32;
+            for &(var, name) in &[(32u32, "v32"), (3216u32, "v32_w16")] {
+                let ms_1l = time_ms(20, &|_| {
+                    b.launch_nemochonk_gdp_conv_fused_bf16_variant(
+                        o_g, d_sg, d_si, d_cg, d_ci, d_qkv, d_cw, d_a, d_b, d_al, d_db, DECAY_LB, rows, var, stream,
+                    ).unwrap();
+                });
+                let ms_ip = time_ms(20, &|_| {
+                    b.launch_nemochonk_gdp_conv_fused_bf16_variant(
+                        o_g, d_sg, d_si, d_cg, d_cg, d_qkv, d_cw, d_a, d_b, d_al, d_db, DECAY_LB, rows, var, stream,
+                    ).unwrap();
+                });
+                if var == 32 { v32_ms = ms_1l; }
+                eprintln!(
+                    "[wave20f2-gdp-bench] sm_count={} {name:6} rows=8192 | 1L={ms_1l:.4} ms ({:.2}x vs v32, 32L={:.1} ms) | inplace={ms_ip:.4} ms (32L={:.1} ms)",
+                    b.summary.sm_count, v32_ms / ms_1l.max(1e-6), ms_1l * 32.0, ms_ip * 32.0
+                );
+            }
+            let ms_noconv = time_ms(20, &|_| {
+                b.launch_nemochonk_gdp_fused_bf16(
+                    o_g, d_sg, d_si, d_qkv, d_a, d_b, d_al, d_db, DECAY_LB, rows, 32, stream,
+                ).unwrap();
+            });
+            eprintln!("[wave20f2-gdp-bench] sm_count={} noconv_v32 rows=8192 | 1L={ms_noconv:.4} ms (32L={:.1} ms)", b.summary.sm_count, ms_noconv * 32.0);
+            for buf in [d_si, d_sr, d_sg, d_ci, d_cr, d_cg, d_cw, d_qkv, d_a, d_b, d_al, d_db, d_or, d_og] {
+                b.free_device(buf).unwrap();
+            }
+        }
+
+        unsafe {
+            (b.rt.cu_event_destroy)(ev0);
+            (b.rt.cu_event_destroy)(ev1);
+        }
         b.destroy_stream(stream).unwrap();
     }
 }
