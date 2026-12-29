@@ -170,6 +170,119 @@ fn nemochonk_wide_write_read_rmsnorm_and_dual_parity() {
     b.destroy_stream(stream).unwrap();
 }
 
+fn bf16_rne(v: f32) -> f32 {
+    let b = v.to_bits().wrapping_add(0x7FFF + ((v.to_bits() >> 16) & 1));
+    f32::from_bits(b & 0xFFFF_0000)
+}
+
+fn download_u16(b: &HipBackend, src: DeviceBuf, n: usize, stream: Stream) -> Vec<u16> {
+    let mut out = vec![0u16; n];
+    b.memcpy_d2h_sync(as_bytes_mut(&mut out), src, 0, stream).unwrap();
+    out
+}
+
+#[test]
+fn nemochonk_wide_bf16s_parity_vs_f32() {
+    let Some(b) = try_hip_rdna4() else { return; };
+    let stream = b.create_stream(QueueKind::Compute).unwrap();
+
+    let rows = 4usize;
+    let h = 3072usize;
+    // BF16-rounded stream values: the f32 reference kernels run on exactly these
+    // values, so their arithmetic matches the bf16s kernels bit-for-bit; only the
+    // stored streams differ (by the RNE rounding). Mirrors nemochonk_ops.cuh semantics
+    // (mixed value taken from pre-rounding FP32 registers).
+    let streams_raw: Vec<f32> = (0..rows * 3 * h).map(|i| ((i * 17 % 101) as f32 - 50.0) * 0.03).collect();
+    let streams_r: Vec<f32> = streams_raw.iter().map(|&v| bf16_rne(v)).collect();
+    let streams_bf16: Vec<u16> = streams_r.iter().map(|&v| (v.to_bits() >> 16) as u16).collect();
+    let u1: Vec<f32> = (0..rows * h).map(|i| ((i * 31 % 89) as f32 - 44.0) * 0.02).collect();
+    let u2: Vec<f32> = (0..rows * h).map(|i| ((i * 23 % 97) as f32 - 48.0) * 0.015).collect();
+    let nw_a: Vec<f32> = (0..h).map(|i| 0.8 + (i % 13) as f32 * 0.03).collect();
+    let nw_b: Vec<f32> = (0..h).map(|i| 1.1 - (i % 11) as f32 * 0.02).collect();
+    let gamma = [0.95f32, 0.92, 0.98];
+    let ww = [0.4f32, -0.25, 0.6];
+    let aa = [0.5f32, 0.3, 0.2];
+    let ab = [0.2f32, 0.5, 0.3];
+
+    let d_s_ref = b.alloc_device(rows * 3 * h * 4).unwrap();
+    let d_s_bf = b.alloc_device(rows * 3 * h * 2).unwrap();
+    let d_u1 = b.alloc_device(rows * h * 4).unwrap();
+    let d_u2 = b.alloc_device(rows * h * 4).unwrap();
+    let d_nwa = b.alloc_device(h * 4).unwrap();
+    let d_nwb = b.alloc_device(h * 4).unwrap();
+    let d_oa_ref = b.alloc_device(rows * h * 4).unwrap();
+    let d_ob_ref = b.alloc_device(rows * h * 4).unwrap();
+    let d_oa_bf = b.alloc_device(rows * h * 4).unwrap();
+    let d_ob_bf = b.alloc_device(rows * h * 4).unwrap();
+    upload_f32(&b, d_u1, &u1, stream);
+    upload_f32(&b, d_u2, &u2, stream);
+    upload_f32(&b, d_nwa, &nw_a, stream);
+    upload_f32(&b, d_nwb, &nw_b, stream);
+    assert!(b.supports_nemochonk_bf16_streams(), "HIP must report BF16 streams support");
+
+    // 0. repeat_hc_bf16: FP32 embedding -> 3 BF16 copies, exact bits.
+    let d_rep = b.alloc_device(rows * 3 * h * 2).unwrap();
+    b.nemochonk_repeat_hc_bf16(d_rep, d_u1, rows, 3, h, stream).unwrap();
+    b.sync_stream(stream).unwrap();
+    let rep = download_u16(&b, d_rep, rows * 3 * h, stream);
+    let mut rep_exp = vec![0u16; rows * 3 * h];
+    for r in 0..rows {
+        for s in 0..3 {
+            for d in 0..h {
+                rep_exp[((r * 3) + s) * h + d] = (bf16_rne(u1[r * h + d]).to_bits() >> 16) as u16;
+            }
+        }
+    }
+    let rep_mismatch = rep.iter().zip(&rep_exp).filter(|(g, e)| g != e).count();
+    assert_eq!(rep_mismatch, 0, "repeat_hc_bf16 bits mismatch count={rep_mismatch}");
+    b.free_device(d_rep).unwrap();
+
+    // 1. Fused write+read (single): outputs identical, stored streams = RNE(f32 streams).
+    upload_f32(&b, d_s_ref, &streams_r, stream);
+    upload(&b, d_s_bf, as_bytes(&streams_bf16), stream);
+    b.nemochonk_wide_write_read_rmsnorm(d_oa_ref, d_s_ref, d_u1, Some(d_u2), gamma, ww, aa, Some(d_nwa), rows, h, 1e-5, stream).unwrap();
+    b.nemochonk_wide_write_read_rmsnorm_bf16s(d_oa_bf, d_s_bf, d_u1, Some(d_u2), gamma, ww, aa, Some(d_nwa), rows, h, 1e-5, stream).unwrap();
+    b.sync_stream(stream).unwrap();
+    let (md, cos) = metrics("bf16s_write_read(out)", &download_f32(&b, d_oa_bf, rows * h, stream), &download_f32(&b, d_oa_ref, rows * h, stream));
+    assert!(md < 1e-5 && cos > 0.999999, "bf16s write_read out mismatch md={md} cos={cos}");
+    let s_ref = download_f32(&b, d_s_ref, rows * 3 * h, stream);
+    let s_exp: Vec<f32> = s_ref.iter().map(|&v| bf16_rne(v)).collect();
+    let s_got = download_u16(&b, d_s_bf, rows * 3 * h, stream);
+    let s_got_f: Vec<f32> = s_got.iter().map(|&w| f32::from_bits((w as u32) << 16)).collect();
+    let (md, cos) = metrics("bf16s_write_read(streams_rne)", &s_got_f, &s_exp);
+    assert!(md == 0.0 && cos > 0.999999, "bf16s streams must equal RNE(f32 streams) exactly md={md}");
+
+    // 2. Fused write+read (dual) + plain dual read on the rounded streams.
+    upload_f32(&b, d_s_ref, &streams_r, stream);
+    upload(&b, d_s_bf, as_bytes(&streams_bf16), stream);
+    b.nemochonk_wide_write_read_dual_rmsnorm(d_oa_ref, d_ob_ref, d_s_ref, d_u1, Some(d_u2), gamma, ww, aa, d_nwa, ab, d_nwb, rows, h, 1e-5, stream).unwrap();
+    b.nemochonk_wide_write_read_dual_rmsnorm_bf16s(d_oa_bf, d_ob_bf, d_s_bf, d_u1, Some(d_u2), gamma, ww, aa, d_nwa, ab, d_nwb, rows, h, 1e-5, stream).unwrap();
+    b.sync_stream(stream).unwrap();
+    let (md, cos) = metrics("bf16s_write_read_dual(out_a)", &download_f32(&b, d_oa_bf, rows * h, stream), &download_f32(&b, d_oa_ref, rows * h, stream));
+    assert!(md < 1e-5 && cos > 0.999999, "bf16s dual out_a mismatch md={md} cos={cos}");
+    let (md, cos) = metrics("bf16s_write_read_dual(out_b)", &download_f32(&b, d_ob_bf, rows * h, stream), &download_f32(&b, d_ob_ref, rows * h, stream));
+    assert!(md < 1e-5 && cos > 0.999999, "bf16s dual out_b mismatch md={md} cos={cos}");
+
+    // 3. Plain single read (no write) on the bf16 streams from step 2 vs f32 read.
+    let s_now = download_u16(&b, d_s_bf, rows * 3 * h, stream);
+    let s_now_f: Vec<f32> = s_now.iter().map(|&w| f32::from_bits((w as u32) << 16)).collect();
+    upload_f32(&b, d_s_ref, &s_now_f, stream);
+    b.nemochonk_wide_read_rmsnorm(d_oa_ref, d_s_ref, aa, Some(d_nwa), rows, h, 1e-5, stream).unwrap();
+    b.nemochonk_wide_read_rmsnorm_bf16s(d_oa_bf, d_s_bf, aa, Some(d_nwa), rows, h, 1e-5, stream).unwrap();
+    b.nemochonk_wide_read_dual_rmsnorm(d_oa_ref, d_ob_ref, d_s_ref, aa, d_nwa, ab, d_nwb, rows, h, 1e-5, stream).unwrap();
+    b.nemochonk_wide_read_dual_rmsnorm_bf16s(d_oa_bf, d_ob_bf, d_s_bf, aa, d_nwa, ab, d_nwb, rows, h, 1e-5, stream).unwrap();
+    b.sync_stream(stream).unwrap();
+    let (md, cos) = metrics("bf16s_read_single(out)", &download_f32(&b, d_oa_bf, rows * h, stream), &download_f32(&b, d_oa_ref, rows * h, stream));
+    assert!(md < 1e-5 && cos > 0.999999, "bf16s single read mismatch md={md} cos={cos}");
+    let (md, cos) = metrics("bf16s_read_dual(out_b)", &download_f32(&b, d_ob_bf, rows * h, stream), &download_f32(&b, d_ob_ref, rows * h, stream));
+    assert!(md < 1e-5 && cos > 0.999999, "bf16s dual read mismatch md={md} cos={cos}");
+
+    for buf in [d_s_ref, d_s_bf, d_u1, d_u2, d_nwa, d_nwb, d_oa_ref, d_ob_ref, d_oa_bf, d_ob_bf] {
+        b.free_device(buf).unwrap();
+    }
+    b.destroy_stream(stream).unwrap();
+}
+
 #[test]
 fn nemochonk_gdp_prefill_wy_parity_and_bench() {
     let Some(b) = try_hip_rdna4() else { return; };

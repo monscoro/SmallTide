@@ -660,6 +660,575 @@ extern "C" __global__ void smalltide_nemochonk_wide_write_read_dual_rmsnorm_f32(
 }
 
 // ---------------------------------------------------------------------------
+// 1b. 3-Stream Wide Residual with BF16 `streams` (Phase 1.1: HIP parity with the
+//     CUDA `*_bf16s` kernels). `streams` are uint16 BF16 packed [rows, 3, hidden];
+//     all arithmetic stays FP32 in registers, values are rounded (RNE) only on store,
+//     and the mixed `m` for the read/norm epilogue comes from the pre-rounding
+//     registers — identical semantics to `nemochonk_ops.cuh` (NcStreamTraits<true>).
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ uint32_t nc_pack_bf16x2_rne(float a, float b) {
+    return static_cast<uint32_t>(static_cast<uint16_t>(f32_to_bf16_rne(a)))
+        | (static_cast<uint32_t>(static_cast<uint16_t>(f32_to_bf16_rne(b))) << 16);
+}
+
+__device__ __forceinline__ float nc_bf16_load1(const uint16_t* p, uint32_t i) {
+    return __uint_as_float(static_cast<uint32_t>(p[i]) << 16);
+}
+
+__device__ __forceinline__ void nc_bf16_store1(uint16_t* p, uint32_t i, float v) {
+    p[i] = static_cast<uint16_t>(f32_to_bf16_rne(v));
+}
+
+// Grid: ((hidden/4 + 255)/256, rows, 1), Block: 256. `emb` is FP32 [rows, hidden].
+extern "C" __global__ void smalltide_nemochonk_repeat_hc_bf16(
+    uint16_t* __restrict__ out_bf16,
+    const float* __restrict__ emb,
+    uint32_t rows,
+    uint32_t hc_count,
+    uint32_t hidden
+) {
+    uint32_t d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t r = blockIdx.y;
+    uint32_t h4 = hidden >> 2;
+    if (r >= rows || d4 >= h4) return;
+    float4 v = reinterpret_cast<const float4*>(emb + static_cast<size_t>(r) * hidden)[d4];
+    uint2 b = make_uint2(nc_pack_bf16x2_rne(v.x, v.y), nc_pack_bf16x2_rne(v.z, v.w));
+    uint2* dst = reinterpret_cast<uint2*>(out_bf16 + static_cast<size_t>(r) * hc_count * hidden);
+    for (uint32_t s = 0u; s < hc_count; ++s) {
+        dst[static_cast<size_t>(s) * h4 + d4] = b;
+    }
+}
+
+// Grid: (rows, 1, 1), Block: 256.
+extern "C" __global__ void smalltide_nemochonk_wide_read_rmsnorm_bf16s(
+    float* __restrict__ out,
+    const uint16_t* __restrict__ streams,
+    float a0,
+    float a1,
+    float a2,
+    const float* __restrict__ norm_w,
+    uint32_t rows,
+    uint32_t hidden,
+    float eps
+) {
+    uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    uint32_t tid = threadIdx.x;
+
+    const uint16_t* s0 = streams + static_cast<size_t>(r) * 3u * hidden;
+    const uint16_t* s1 = s0 + hidden;
+    const uint16_t* s2 = s1 + hidden;
+    float* dst = out + static_cast<size_t>(r) * hidden;
+
+    bool aligned4 = ((hidden & 3u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(streams) & 7u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u)
+        && (norm_w == nullptr || (reinterpret_cast<uintptr_t>(norm_w) & 15u) == 0u);
+
+    if (norm_w == nullptr) {
+        if (aligned4) {
+            uint32_t h4 = hidden >> 2;
+            const uint2* p0 = reinterpret_cast<const uint2*>(s0);
+            const uint2* p1 = reinterpret_cast<const uint2*>(s1);
+            const uint2* p2 = reinterpret_cast<const uint2*>(s2);
+            float4* po = reinterpret_cast<float4*>(dst);
+            for (uint32_t i = tid; i < h4; i += blockDim.x) {
+                float4 x0 = decode_bf16x4(p0[i]), x1 = decode_bf16x4(p1[i]), x2 = decode_bf16x4(p2[i]);
+                po[i] = make_float4(
+                    fmaf(a0, x0.x, fmaf(a1, x1.x, a2 * x2.x)),
+                    fmaf(a0, x0.y, fmaf(a1, x1.y, a2 * x2.y)),
+                    fmaf(a0, x0.z, fmaf(a1, x1.z, a2 * x2.z)),
+                    fmaf(a0, x0.w, fmaf(a1, x1.w, a2 * x2.w))
+                );
+            }
+        } else {
+            for (uint32_t d = tid; d < hidden; d += blockDim.x) {
+                dst[d] = fmaf(a0, nc_bf16_load1(s0, d), fmaf(a1, nc_bf16_load1(s1, d), a2 * nc_bf16_load1(s2, d)));
+            }
+        }
+        return;
+    }
+
+    __shared__ float s_w[8];
+    if (aligned4 && hidden <= 3072u) {
+        uint32_t h4 = hidden >> 2;
+        const uint2* p0 = reinterpret_cast<const uint2*>(s0);
+        const uint2* p1 = reinterpret_cast<const uint2*>(s1);
+        const uint2* p2 = reinterpret_cast<const uint2*>(s2);
+        const float4* pw = reinterpret_cast<const float4*>(norm_w);
+        float4* po = reinterpret_cast<float4*>(dst);
+
+        float4 vreg[3];
+        float sq = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            uint32_t i = tid + k * 256u;
+            if (i < h4) {
+                float4 x0 = decode_bf16x4(p0[i]), x1 = decode_bf16x4(p1[i]), x2 = decode_bf16x4(p2[i]);
+                float4 v = make_float4(
+                    fmaf(a0, x0.x, fmaf(a1, x1.x, a2 * x2.x)),
+                    fmaf(a0, x0.y, fmaf(a1, x1.y, a2 * x2.y)),
+                    fmaf(a0, x0.z, fmaf(a1, x1.z, a2 * x2.z)),
+                    fmaf(a0, x0.w, fmaf(a1, x1.w, a2 * x2.w))
+                );
+                vreg[k] = v;
+                sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
+            }
+        }
+        float tot = nc_block256_sum(sq, s_w);
+        float inv = rsqrtf(tot / static_cast<float>(hidden) + eps);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            uint32_t i = tid + k * 256u;
+            if (i < h4) {
+                float4 w4 = pw[i];
+                float4 v = vreg[k];
+                po[i] = make_float4(
+                    v.x * inv * w4.x,
+                    v.y * inv * w4.y,
+                    v.z * inv * w4.z,
+                    v.w * inv * w4.w
+                );
+            }
+        }
+        return;
+    }
+
+    float sq = 0.0f;
+    for (uint32_t d = tid; d < hidden; d += blockDim.x) {
+        float v = fmaf(a0, nc_bf16_load1(s0, d), fmaf(a1, nc_bf16_load1(s1, d), a2 * nc_bf16_load1(s2, d)));
+        sq = fmaf(v, v, sq);
+    }
+    float tot = nc_block256_sum(sq, s_w);
+    float inv = rsqrtf(tot / static_cast<float>(hidden) + eps);
+    for (uint32_t d = tid; d < hidden; d += blockDim.x) {
+        float v = fmaf(a0, nc_bf16_load1(s0, d), fmaf(a1, nc_bf16_load1(s1, d), a2 * nc_bf16_load1(s2, d)));
+        dst[d] = v * inv * norm_w[d];
+    }
+}
+
+// Grid: (rows, 1, 1), Block: 256.
+extern "C" __global__ void smalltide_nemochonk_wide_read_dual_rmsnorm_bf16s(
+    float* __restrict__ out_a,
+    float* __restrict__ out_b,
+    const uint16_t* __restrict__ streams,
+    float aa0,
+    float aa1,
+    float aa2,
+    const float* __restrict__ norm_w_a,
+    float ab0,
+    float ab1,
+    float ab2,
+    const float* __restrict__ norm_w_b,
+    uint32_t rows,
+    uint32_t hidden,
+    float eps
+) {
+    uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+
+    const uint16_t* s0 = streams + static_cast<size_t>(r) * 3u * hidden;
+    const uint16_t* s1 = s0 + hidden;
+    const uint16_t* s2 = s1 + hidden;
+    float* dst_a = out_a + static_cast<size_t>(r) * hidden;
+    float* dst_b = out_b + static_cast<size_t>(r) * hidden;
+
+    __shared__ float s_red[2][8];
+    __shared__ float s_inv[2];
+
+    bool aligned4 = ((hidden & 3u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(streams) & 7u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(out_a) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(out_b) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(norm_w_a) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(norm_w_b) & 15u) == 0u);
+
+    if (aligned4 && hidden <= 3072u) {
+        uint32_t h4 = hidden >> 2;
+        const uint2* p0 = reinterpret_cast<const uint2*>(s0);
+        const uint2* p1 = reinterpret_cast<const uint2*>(s1);
+        const uint2* p2 = reinterpret_cast<const uint2*>(s2);
+        const float4* pwa = reinterpret_cast<const float4*>(norm_w_a);
+        const float4* pwb = reinterpret_cast<const float4*>(norm_w_b);
+        float4* poa = reinterpret_cast<float4*>(dst_a);
+        float4* pob = reinterpret_cast<float4*>(dst_b);
+
+        float4 va[3], vb[3];
+        float sq_a = 0.0f, sq_b = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            uint32_t i = tid + k * 256u;
+            if (i < h4) {
+                float4 x0 = decode_bf16x4(p0[i]), x1 = decode_bf16x4(p1[i]), x2 = decode_bf16x4(p2[i]);
+                float4 a = make_float4(
+                    fmaf(aa0, x0.x, fmaf(aa1, x1.x, aa2 * x2.x)),
+                    fmaf(aa0, x0.y, fmaf(aa1, x1.y, aa2 * x2.y)),
+                    fmaf(aa0, x0.z, fmaf(aa1, x1.z, aa2 * x2.z)),
+                    fmaf(aa0, x0.w, fmaf(aa1, x1.w, aa2 * x2.w))
+                );
+                float4 b = make_float4(
+                    fmaf(ab0, x0.x, fmaf(ab1, x1.x, ab2 * x2.x)),
+                    fmaf(ab0, x0.y, fmaf(ab1, x1.y, ab2 * x2.y)),
+                    fmaf(ab0, x0.z, fmaf(ab1, x1.z, ab2 * x2.z)),
+                    fmaf(ab0, x0.w, fmaf(ab1, x1.w, ab2 * x2.w))
+                );
+                va[k] = a;
+                vb[k] = b;
+                sq_a = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, sq_a))));
+                sq_b = fmaf(b.x, b.x, fmaf(b.y, b.y, fmaf(b.z, b.z, fmaf(b.w, b.w, sq_b))));
+            }
+        }
+        float wa = wave32_sum(sq_a);
+        float wb = wave32_sum(sq_b);
+        if (lane == 0u) {
+            s_red[0][wid] = wa;
+            s_red[1][wid] = wb;
+        }
+        __syncthreads();
+        if (wid < 2u) {
+            float v = (lane < 8u) ? s_red[wid][lane] : 0.0f;
+            float tot = wave32_sum(v);
+            if (lane == 0u) s_inv[wid] = rsqrtf(tot / static_cast<float>(hidden) + eps);
+        }
+        __syncthreads();
+
+        float ia = s_inv[0];
+        float ib = s_inv[1];
+        #pragma unroll
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            uint32_t i = tid + k * 256u;
+            if (i < h4) {
+                float4 w4a = pwa[i];
+                float4 w4b = pwb[i];
+                float4 a = va[k];
+                float4 b = vb[k];
+                poa[i] = make_float4(a.x * ia * w4a.x, a.y * ia * w4a.y, a.z * ia * w4a.z, a.w * ia * w4a.w);
+                pob[i] = make_float4(b.x * ib * w4b.x, b.y * ib * w4b.y, b.z * ib * w4b.z, b.w * ib * w4b.w);
+            }
+        }
+        return;
+    }
+
+    float sq_a = 0.0f, sq_b = 0.0f;
+    for (uint32_t d = tid; d < hidden; d += blockDim.x) {
+        float x0 = nc_bf16_load1(s0, d), x1 = nc_bf16_load1(s1, d), x2 = nc_bf16_load1(s2, d);
+        float a = fmaf(aa0, x0, fmaf(aa1, x1, aa2 * x2));
+        float b = fmaf(ab0, x0, fmaf(ab1, x1, ab2 * x2));
+        sq_a = fmaf(a, a, sq_a);
+        sq_b = fmaf(b, b, sq_b);
+    }
+    float wa = wave32_sum(sq_a);
+    float wb = wave32_sum(sq_b);
+    if (lane == 0u) {
+        s_red[0][wid] = wa;
+        s_red[1][wid] = wb;
+    }
+    __syncthreads();
+    if (wid < 2u) {
+        float v = (lane < 8u) ? s_red[wid][lane] : 0.0f;
+        float tot = wave32_sum(v);
+        if (lane == 0u) s_inv[wid] = rsqrtf(tot / static_cast<float>(hidden) + eps);
+    }
+    __syncthreads();
+    float ia = s_inv[0], ib = s_inv[1];
+    for (uint32_t d = tid; d < hidden; d += blockDim.x) {
+        float x0 = nc_bf16_load1(s0, d), x1 = nc_bf16_load1(s1, d), x2 = nc_bf16_load1(s2, d);
+        float a = fmaf(aa0, x0, fmaf(aa1, x1, aa2 * x2));
+        float b = fmaf(ab0, x0, fmaf(ab1, x1, ab2 * x2));
+        dst_a[d] = a * ia * norm_w_a[d];
+        dst_b[d] = b * ib * norm_w_b[d];
+    }
+}
+
+// Grid: (rows, 1, 1), Block: 256.
+extern "C" __global__ void smalltide_nemochonk_wide_write_read_rmsnorm_bf16s(
+    float* __restrict__ out,
+    uint16_t* __restrict__ streams,
+    const float* __restrict__ update,
+    const float* __restrict__ add_update2,
+    float g0,
+    float g1,
+    float g2,
+    float w0,
+    float w1,
+    float w2,
+    float a0,
+    float a1,
+    float a2,
+    const float* __restrict__ norm_w,
+    uint32_t rows,
+    uint32_t hidden,
+    float eps
+) {
+    uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    uint32_t tid = threadIdx.x;
+
+    uint16_t* s0 = streams + static_cast<size_t>(r) * 3u * hidden;
+    uint16_t* s1 = s0 + hidden;
+    uint16_t* s2 = s1 + hidden;
+    const float* u1 = update + static_cast<size_t>(r) * hidden;
+    const float* u2 = (add_update2 != nullptr) ? (add_update2 + static_cast<size_t>(r) * hidden) : nullptr;
+    float* dst = out + static_cast<size_t>(r) * hidden;
+    __shared__ float s_warp[8];
+
+    bool aligned4 = ((hidden & 3u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(streams) & 7u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(update) & 15u) == 0u)
+        && (add_update2 == nullptr || (reinterpret_cast<uintptr_t>(add_update2) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u)
+        && (norm_w == nullptr || (reinterpret_cast<uintptr_t>(norm_w) & 15u) == 0u);
+
+    if (aligned4 && hidden <= 3072u) {
+        uint32_t h4 = hidden >> 2;
+        uint2* p0 = reinterpret_cast<uint2*>(s0);
+        uint2* p1 = reinterpret_cast<uint2*>(s1);
+        uint2* p2 = reinterpret_cast<uint2*>(s2);
+        const float4* pu1 = reinterpret_cast<const float4*>(u1);
+        const float4* pu2 = reinterpret_cast<const float4*>(u2);
+        float4* po = reinterpret_cast<float4*>(dst);
+
+        float4 vreg[3];
+        float sq = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            uint32_t i = tid + k * 256u;
+            if (i < h4) {
+                float4 uv = pu1[i];
+                if (pu2 != nullptr) {
+                    float4 uv2 = pu2[i];
+                    uv.x += uv2.x; uv.y += uv2.y; uv.z += uv2.z; uv.w += uv2.w;
+                }
+                float4 x0 = decode_bf16x4(p0[i]);
+                float4 x1 = decode_bf16x4(p1[i]);
+                float4 x2 = decode_bf16x4(p2[i]);
+                float4 nx0 = make_float4(fmaf(g0, x0.x, w0 * uv.x), fmaf(g0, x0.y, w0 * uv.y), fmaf(g0, x0.z, w0 * uv.z), fmaf(g0, x0.w, w0 * uv.w));
+                float4 nx1 = make_float4(fmaf(g1, x1.x, w1 * uv.x), fmaf(g1, x1.y, w1 * uv.y), fmaf(g1, x1.z, w1 * uv.z), fmaf(g1, x1.w, w1 * uv.w));
+                float4 nx2 = make_float4(fmaf(g2, x2.x, w2 * uv.x), fmaf(g2, x2.y, w2 * uv.y), fmaf(g2, x2.z, w2 * uv.z), fmaf(g2, x2.w, w2 * uv.w));
+                p0[i] = make_uint2(nc_pack_bf16x2_rne(nx0.x, nx0.y), nc_pack_bf16x2_rne(nx0.z, nx0.w));
+                p1[i] = make_uint2(nc_pack_bf16x2_rne(nx1.x, nx1.y), nc_pack_bf16x2_rne(nx1.z, nx1.w));
+                p2[i] = make_uint2(nc_pack_bf16x2_rne(nx2.x, nx2.y), nc_pack_bf16x2_rne(nx2.z, nx2.w));
+                float4 m = make_float4(
+                    fmaf(a0, nx0.x, fmaf(a1, nx1.x, a2 * nx2.x)),
+                    fmaf(a0, nx0.y, fmaf(a1, nx1.y, a2 * nx2.y)),
+                    fmaf(a0, nx0.z, fmaf(a1, nx1.z, a2 * nx2.z)),
+                    fmaf(a0, nx0.w, fmaf(a1, nx1.w, a2 * nx2.w))
+                );
+                vreg[k] = m;
+                if (norm_w != nullptr) {
+                    sq = fmaf(m.x, m.x, fmaf(m.y, m.y, fmaf(m.z, m.z, fmaf(m.w, m.w, sq))));
+                } else {
+                    po[i] = m;
+                }
+            }
+        }
+        if (norm_w == nullptr) return;
+
+        float tot = nc_block256_sum(sq, s_warp);
+        float inv = rsqrtf(tot / static_cast<float>(hidden) + eps);
+        const float4* pw = reinterpret_cast<const float4*>(norm_w);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            uint32_t i = tid + k * 256u;
+            if (i < h4) {
+                float4 w4 = pw[i];
+                float4 m = vreg[k];
+                po[i] = make_float4(m.x * inv * w4.x, m.y * inv * w4.y, m.z * inv * w4.z, m.w * inv * w4.w);
+            }
+        }
+        return;
+    }
+
+    float sq = 0.0f;
+    for (uint32_t d = tid; d < hidden; d += blockDim.x) {
+        float u = u1[d] + ((u2 != nullptr) ? u2[d] : 0.0f);
+        float nx0 = fmaf(g0, nc_bf16_load1(s0, d), w0 * u);
+        float nx1 = fmaf(g1, nc_bf16_load1(s1, d), w1 * u);
+        float nx2 = fmaf(g2, nc_bf16_load1(s2, d), w2 * u);
+        nc_bf16_store1(s0, d, nx0); nc_bf16_store1(s1, d, nx1); nc_bf16_store1(s2, d, nx2);
+        float m = fmaf(a0, nx0, fmaf(a1, nx1, a2 * nx2));
+        if (norm_w != nullptr) {
+            sq = fmaf(m, m, sq);
+        } else {
+            dst[d] = m;
+        }
+    }
+    if (norm_w == nullptr) return;
+    float tot = nc_block256_sum(sq, s_warp);
+    float inv = rsqrtf(tot / static_cast<float>(hidden) + eps);
+    for (uint32_t d = tid; d < hidden; d += blockDim.x) {
+        float m = fmaf(a0, nc_bf16_load1(s0, d), fmaf(a1, nc_bf16_load1(s1, d), a2 * nc_bf16_load1(s2, d)));
+        dst[d] = m * inv * norm_w[d];
+    }
+}
+
+// Grid: (rows, 1, 1), Block: 256.
+extern "C" __global__ void smalltide_nemochonk_wide_write_read_dual_rmsnorm_bf16s(
+    float* __restrict__ out_a,
+    float* __restrict__ out_b,
+    uint16_t* __restrict__ streams,
+    const float* __restrict__ update,
+    const float* __restrict__ add_update2,
+    float g0,
+    float g1,
+    float g2,
+    float w0,
+    float w1,
+    float w2,
+    float aa0,
+    float aa1,
+    float aa2,
+    const float* __restrict__ norm_w_a,
+    float ab0,
+    float ab1,
+    float ab2,
+    const float* __restrict__ norm_w_b,
+    uint32_t rows,
+    uint32_t hidden,
+    float eps
+) {
+    uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+
+    uint16_t* s0 = streams + static_cast<size_t>(r) * 3u * hidden;
+    uint16_t* s1 = s0 + hidden;
+    uint16_t* s2 = s1 + hidden;
+    const float* u1 = update + static_cast<size_t>(r) * hidden;
+    const float* u2 = (add_update2 != nullptr) ? (add_update2 + static_cast<size_t>(r) * hidden) : nullptr;
+    float* dst_a = out_a + static_cast<size_t>(r) * hidden;
+    float* dst_b = out_b + static_cast<size_t>(r) * hidden;
+
+    __shared__ float s_red[2][8];
+    __shared__ float s_inv[2];
+
+    bool aligned4 = ((hidden & 3u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(streams) & 7u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(update) & 15u) == 0u)
+        && (add_update2 == nullptr || (reinterpret_cast<uintptr_t>(add_update2) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(out_a) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(out_b) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(norm_w_a) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(norm_w_b) & 15u) == 0u);
+
+    if (aligned4 && hidden <= 3072u) {
+        uint32_t h4 = hidden >> 2;
+        uint2* p0 = reinterpret_cast<uint2*>(s0);
+        uint2* p1 = reinterpret_cast<uint2*>(s1);
+        uint2* p2 = reinterpret_cast<uint2*>(s2);
+        const float4* pu1 = reinterpret_cast<const float4*>(u1);
+        const float4* pu2 = reinterpret_cast<const float4*>(u2);
+        const float4* pwa = reinterpret_cast<const float4*>(norm_w_a);
+        const float4* pwb = reinterpret_cast<const float4*>(norm_w_b);
+        float4* poa = reinterpret_cast<float4*>(dst_a);
+        float4* pob = reinterpret_cast<float4*>(dst_b);
+
+        float4 va[3], vb[3];
+        float sq_a = 0.0f, sq_b = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            uint32_t i = tid + k * 256u;
+            if (i < h4) {
+                float4 uv = pu1[i];
+                if (pu2 != nullptr) {
+                    float4 uv2 = pu2[i];
+                    uv.x += uv2.x; uv.y += uv2.y; uv.z += uv2.z; uv.w += uv2.w;
+                }
+                float4 x0 = decode_bf16x4(p0[i]);
+                float4 x1 = decode_bf16x4(p1[i]);
+                float4 x2 = decode_bf16x4(p2[i]);
+                float4 nx0 = make_float4(fmaf(g0, x0.x, w0 * uv.x), fmaf(g0, x0.y, w0 * uv.y), fmaf(g0, x0.z, w0 * uv.z), fmaf(g0, x0.w, w0 * uv.w));
+                float4 nx1 = make_float4(fmaf(g1, x1.x, w1 * uv.x), fmaf(g1, x1.y, w1 * uv.y), fmaf(g1, x1.z, w1 * uv.z), fmaf(g1, x1.w, w1 * uv.w));
+                float4 nx2 = make_float4(fmaf(g2, x2.x, w2 * uv.x), fmaf(g2, x2.y, w2 * uv.y), fmaf(g2, x2.z, w2 * uv.z), fmaf(g2, x2.w, w2 * uv.w));
+                p0[i] = make_uint2(nc_pack_bf16x2_rne(nx0.x, nx0.y), nc_pack_bf16x2_rne(nx0.z, nx0.w));
+                p1[i] = make_uint2(nc_pack_bf16x2_rne(nx1.x, nx1.y), nc_pack_bf16x2_rne(nx1.z, nx1.w));
+                p2[i] = make_uint2(nc_pack_bf16x2_rne(nx2.x, nx2.y), nc_pack_bf16x2_rne(nx2.z, nx2.w));
+                float4 a = make_float4(
+                    fmaf(aa0, nx0.x, fmaf(aa1, nx1.x, aa2 * nx2.x)),
+                    fmaf(aa0, nx0.y, fmaf(aa1, nx1.y, aa2 * nx2.y)),
+                    fmaf(aa0, nx0.z, fmaf(aa1, nx1.z, aa2 * nx2.z)),
+                    fmaf(aa0, nx0.w, fmaf(aa1, nx1.w, aa2 * nx2.w))
+                );
+                float4 b = make_float4(
+                    fmaf(ab0, nx0.x, fmaf(ab1, nx1.x, ab2 * nx2.x)),
+                    fmaf(ab0, nx0.y, fmaf(ab1, nx1.y, ab2 * nx2.y)),
+                    fmaf(ab0, nx0.z, fmaf(ab1, nx1.z, ab2 * nx2.z)),
+                    fmaf(ab0, nx0.w, fmaf(ab1, nx1.w, ab2 * nx2.w))
+                );
+                va[k] = a;
+                vb[k] = b;
+                sq_a = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, sq_a))));
+                sq_b = fmaf(b.x, b.x, fmaf(b.y, b.y, fmaf(b.z, b.z, fmaf(b.w, b.w, sq_b))));
+            }
+        }
+        float wa = wave32_sum(sq_a);
+        float wb = wave32_sum(sq_b);
+        if (lane == 0u) {
+            s_red[0][wid] = wa;
+            s_red[1][wid] = wb;
+        }
+        __syncthreads();
+        float tot_a = wave32_sum((lane < 8u) ? s_red[0][lane] : 0.0f);
+        float tot_b = wave32_sum((lane < 8u) ? s_red[1][lane] : 0.0f);
+        float ia = rsqrtf(tot_a / static_cast<float>(hidden) + eps);
+        float ib = rsqrtf(tot_b / static_cast<float>(hidden) + eps);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            uint32_t i = tid + k * 256u;
+            if (i < h4) {
+                float4 w4a = pwa[i];
+                float4 w4b = pwb[i];
+                float4 a = va[k];
+                float4 b = vb[k];
+                poa[i] = make_float4(a.x * ia * w4a.x, a.y * ia * w4a.y, a.z * ia * w4a.z, a.w * ia * w4a.w);
+                pob[i] = make_float4(b.x * ib * w4b.x, b.y * ib * w4b.y, b.z * ib * w4b.z, b.w * ib * w4b.w);
+            }
+        }
+        return;
+    }
+
+    float sq_a = 0.0f, sq_b = 0.0f;
+    for (uint32_t d = tid; d < hidden; d += blockDim.x) {
+        float u = u1[d] + ((u2 != nullptr) ? u2[d] : 0.0f);
+        float nx0 = fmaf(g0, nc_bf16_load1(s0, d), w0 * u);
+        float nx1 = fmaf(g1, nc_bf16_load1(s1, d), w1 * u);
+        float nx2 = fmaf(g2, nc_bf16_load1(s2, d), w2 * u);
+        nc_bf16_store1(s0, d, nx0); nc_bf16_store1(s1, d, nx1); nc_bf16_store1(s2, d, nx2);
+        float a = fmaf(aa0, nx0, fmaf(aa1, nx1, aa2 * nx2));
+        float b = fmaf(ab0, nx0, fmaf(ab1, nx1, ab2 * nx2));
+        sq_a = fmaf(a, a, sq_a);
+        sq_b = fmaf(b, b, sq_b);
+    }
+    float wa = wave32_sum(sq_a);
+    float wb = wave32_sum(sq_b);
+    if (lane == 0u) {
+        s_red[0][wid] = wa;
+        s_red[1][wid] = wb;
+    }
+    __syncthreads();
+    if (wid < 2u) {
+        float v = (lane < 8u) ? s_red[wid][lane] : 0.0f;
+        float tot = wave32_sum(v);
+        if (lane == 0u) s_inv[wid] = rsqrtf(tot / static_cast<float>(hidden) + eps);
+    }
+    __syncthreads();
+    float ia = s_inv[0], ib = s_inv[1];
+    for (uint32_t d = tid; d < hidden; d += blockDim.x) {
+        float x0 = nc_bf16_load1(s0, d), x1 = nc_bf16_load1(s1, d), x2 = nc_bf16_load1(s2, d);
+        float a = fmaf(aa0, x0, fmaf(aa1, x1, aa2 * x2));
+        float b = fmaf(ab0, x0, fmaf(ab1, x1, ab2 * x2));
+        dst_a[d] = a * ia * norm_w_a[d];
+        dst_b[d] = b * ib * norm_w_b[d];
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 2. Clamped ReLU^2 (`out` may alias `x`)
 // ---------------------------------------------------------------------------
 // Grid: (ceil(n / (256 * 4)), 1, 1), Block: 256.
