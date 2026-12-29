@@ -251,6 +251,182 @@ extern "C" __global__ void smalltide_gemv_fp8_e4m3_f32(
     }
 }
 
+// Phase 2.1 experiment V2: same math/order as smalltide_gemv_fp8_e4m3_f32, but
+// four uint4 weight loads in flight per lane per iteration (latency hiding).
+extern "C" __global__ void smalltide_gemv_fp8_e4m3_f32_v2(
+    float* __restrict__ y,
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scale,
+    uint32_t n_rows,
+    uint32_t k_cols
+) {
+    uint32_t warp_in_block = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * 4u + warp_in_block;
+    if (row >= n_rows) return;
+
+    const uint4* w_vec = reinterpret_cast<const uint4*>(w_fp8 + static_cast<size_t>(row) * k_cols);
+    const float4* x_vec = reinterpret_cast<const float4*>(x);
+    uint32_t k_chunks16 = k_cols >> 4;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    auto dot16 = [&](uint4 w16, uint32_t c) {
+        uint32_t base4 = c << 2;
+        float4 x0 = x_vec[base4 + 0], x1 = x_vec[base4 + 1], x2 = x_vec[base4 + 2], x3 = x_vec[base4 + 3];
+        float4 d0 = decode_fp8x4(w16.x), d1 = decode_fp8x4(w16.y), d2 = decode_fp8x4(w16.z), d3 = decode_fp8x4(w16.w);
+        a0 = fmaf(d0.x, x0.x, a0); a0 = fmaf(d0.y, x0.y, a0); a0 = fmaf(d0.z, x0.z, a0); a0 = fmaf(d0.w, x0.w, a0);
+        a1 = fmaf(d1.x, x1.x, a1); a1 = fmaf(d1.y, x1.y, a1); a1 = fmaf(d1.z, x1.z, a1); a1 = fmaf(d1.w, x1.w, a1);
+        a2 = fmaf(d2.x, x2.x, a2); a2 = fmaf(d2.y, x2.y, a2); a2 = fmaf(d2.z, x2.z, a2); a2 = fmaf(d2.w, x2.w, a2);
+        a3 = fmaf(d3.x, x3.x, a3); a3 = fmaf(d3.y, x3.y, a3); a3 = fmaf(d3.z, x3.z, a3); a3 = fmaf(d3.w, x3.w, a3);
+    };
+    uint32_t c = lane;
+    for (; c + 96u < k_chunks16; c += 128u) {
+        uint4 w0 = w_vec[c], w1 = w_vec[c + 32u], w2 = w_vec[c + 64u], w3 = w_vec[c + 96u];
+        dot16(w0, c); dot16(w1, c + 32u); dot16(w2, c + 64u); dot16(w3, c + 96u);
+    }
+    for (; c + 32u < k_chunks16; c += 64u) {
+        uint4 wa = w_vec[c], wb = w_vec[c + 32u];
+        dot16(wa, c); dot16(wb, c + 32u);
+    }
+    if (c < k_chunks16) dot16(w_vec[c], c);
+    float acc = (a0 + a1) + (a2 + a3);
+
+    float sum = wave32_sum(acc);
+    if (lane == 0u) {
+        float sc = (row_scale != nullptr) ? row_scale[row] : 1.0f;
+        y[row] = sum * sc;
+    }
+}
+
+// Phase 2.1 experiment V3: x tile staged in LDS once per block (4 warps share it),
+// weights streamed as in V1. Bit-identical math/order to V1. No per-warp early
+// return (all warps must reach the barriers).
+extern "C" __global__ void smalltide_gemv_fp8_e4m3_f32_v3(
+    float* __restrict__ y,
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scale,
+    uint32_t n_rows,
+    uint32_t k_cols
+) {
+    __shared__ float4 xs4[256];
+    uint32_t warp_in_block = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t tid = threadIdx.x;
+    uint32_t row = blockIdx.x * 4u + warp_in_block;
+    bool b_ok = row < n_rows;
+
+    const uint4* w_vec = reinterpret_cast<const uint4*>(w_fp8 + static_cast<size_t>(b_ok ? row : 0u) * k_cols);
+    const float4* x_vec = reinterpret_cast<const float4*>(x);
+    uint32_t k_chunks16 = k_cols >> 4;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    auto dot16 = [&](uint4 w16, uint32_t lc) {
+        float4 x0 = xs4[lc * 4 + 0], x1 = xs4[lc * 4 + 1], x2 = xs4[lc * 4 + 2], x3 = xs4[lc * 4 + 3];
+        float4 d0 = decode_fp8x4(w16.x), d1 = decode_fp8x4(w16.y), d2 = decode_fp8x4(w16.z), d3 = decode_fp8x4(w16.w);
+        a0 = fmaf(d0.x, x0.x, a0); a0 = fmaf(d0.y, x0.y, a0); a0 = fmaf(d0.z, x0.z, a0); a0 = fmaf(d0.w, x0.w, a0);
+        a1 = fmaf(d1.x, x1.x, a1); a1 = fmaf(d1.y, x1.y, a1); a1 = fmaf(d1.z, x1.z, a1); a1 = fmaf(d1.w, x1.w, a1);
+        a2 = fmaf(d2.x, x2.x, a2); a2 = fmaf(d2.y, x2.y, a2); a2 = fmaf(d2.z, x2.z, a2); a2 = fmaf(d2.w, x2.w, a2);
+        a3 = fmaf(d3.x, x3.x, a3); a3 = fmaf(d3.y, x3.y, a3); a3 = fmaf(d3.z, x3.z, a3); a3 = fmaf(d3.w, x3.w, a3);
+    };
+    // x is consumed in 1024-wide tiles (64 chunks16); lanes stride chunks within the tile.
+    for (uint32_t base = 0u; base < k_cols; base += 1024u) {
+        uint32_t tile4 = (k_cols - base) >> 2;
+        if (tile4 > 256u) tile4 = 256u;
+        if (tid < tile4) xs4[tid] = x_vec[(base >> 2) + tid];
+        __syncthreads();
+        uint32_t tile_chunks = (k_cols - base) >> 4;
+        if (tile_chunks > 64u) tile_chunks = 64u;
+        uint32_t c = lane;
+        for (; c + 32u < tile_chunks; c += 64u) {
+            uint4 wa = w_vec[(base >> 4) + c], wb = w_vec[(base >> 4) + c + 32u];
+            dot16(wa, c); dot16(wb, c + 32u);
+        }
+        if (c < tile_chunks) dot16(w_vec[(base >> 4) + c], c);
+        __syncthreads();
+    }
+    float acc = (a0 + a1) + (a2 + a3);
+
+    float sum = wave32_sum(acc);
+    if (b_ok && lane == 0u) {
+        float sc = (row_scale != nullptr) ? row_scale[row] : 1.0f;
+        y[row] = sum * sc;
+    }
+}
+
+// Phase 2.1 experiment V4: one warp computes 4 consecutive output rows; the
+// activation chunk is register-loaded once and reused for all 4 rows (cuts x-load
+// instructions 4x). Per-row accumulation order identical to V1 (bit-exact).
+// Grid: (ceil(N / 16), 1, 1), Block: (128, 1, 1) -> 4 warps x 4 rows.
+extern "C" __global__ void smalltide_gemv_fp8_e4m3_f32_v4(
+    float* __restrict__ y,
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scale,
+    uint32_t n_rows,
+    uint32_t k_cols
+) {
+    uint32_t warp_in_block = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row0 = blockIdx.x * 16u + warp_in_block * 4u;
+    if (row0 >= n_rows) return;
+
+    const float4* x_vec = reinterpret_cast<const float4*>(x);
+    uint32_t k_chunks16 = k_cols >> 4;
+
+    float acc[4][4];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
+    }
+    const uint4* wv[4];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        uint32_t r = min(row0 + i, n_rows - 1u);
+        wv[i] = reinterpret_cast<const uint4*>(w_fp8 + static_cast<size_t>(r) * k_cols);
+    }
+    uint32_t c = lane;
+    for (; c + 32u < k_chunks16; c += 64u) {
+        #pragma unroll
+        for (uint32_t half = 0u; half < 2u; ++half) {
+            uint32_t cc = c + half * 32u;
+            uint32_t base4 = cc << 2;
+            float4 x0 = x_vec[base4 + 0], x1 = x_vec[base4 + 1], x2 = x_vec[base4 + 2], x3 = x_vec[base4 + 3];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                uint4 w16 = wv[i][cc];
+                float4 d0 = decode_fp8x4(w16.x), d1 = decode_fp8x4(w16.y), d2 = decode_fp8x4(w16.z), d3 = decode_fp8x4(w16.w);
+                acc[i][0] = fmaf(d0.x, x0.x, acc[i][0]); acc[i][0] = fmaf(d0.y, x0.y, acc[i][0]); acc[i][0] = fmaf(d0.z, x0.z, acc[i][0]); acc[i][0] = fmaf(d0.w, x0.w, acc[i][0]);
+                acc[i][1] = fmaf(d1.x, x1.x, acc[i][1]); acc[i][1] = fmaf(d1.y, x1.y, acc[i][1]); acc[i][1] = fmaf(d1.z, x1.z, acc[i][1]); acc[i][1] = fmaf(d1.w, x1.w, acc[i][1]);
+                acc[i][2] = fmaf(d2.x, x2.x, acc[i][2]); acc[i][2] = fmaf(d2.y, x2.y, acc[i][2]); acc[i][2] = fmaf(d2.z, x2.z, acc[i][2]); acc[i][2] = fmaf(d2.w, x2.w, acc[i][2]);
+                acc[i][3] = fmaf(d3.x, x3.x, acc[i][3]); acc[i][3] = fmaf(d3.y, x3.y, acc[i][3]); acc[i][3] = fmaf(d3.z, x3.z, acc[i][3]); acc[i][3] = fmaf(d3.w, x3.w, acc[i][3]);
+            }
+        }
+    }
+    if (c < k_chunks16) {
+        uint32_t base4 = c << 2;
+        float4 x0 = x_vec[base4 + 0], x1 = x_vec[base4 + 1], x2 = x_vec[base4 + 2], x3 = x_vec[base4 + 3];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            uint4 w16 = wv[i][c];
+            float4 d0 = decode_fp8x4(w16.x), d1 = decode_fp8x4(w16.y), d2 = decode_fp8x4(w16.z), d3 = decode_fp8x4(w16.w);
+            acc[i][0] = fmaf(d0.x, x0.x, acc[i][0]); acc[i][0] = fmaf(d0.y, x0.y, acc[i][0]); acc[i][0] = fmaf(d0.z, x0.z, acc[i][0]); acc[i][0] = fmaf(d0.w, x0.w, acc[i][0]);
+            acc[i][1] = fmaf(d1.x, x1.x, acc[i][1]); acc[i][1] = fmaf(d1.y, x1.y, acc[i][1]); acc[i][1] = fmaf(d1.z, x1.z, acc[i][1]); acc[i][1] = fmaf(d1.w, x1.w, acc[i][1]);
+            acc[i][2] = fmaf(d2.x, x2.x, acc[i][2]); acc[i][2] = fmaf(d2.y, x2.y, acc[i][2]); acc[i][2] = fmaf(d2.z, x2.z, acc[i][2]); acc[i][2] = fmaf(d2.w, x2.w, acc[i][2]);
+            acc[i][3] = fmaf(d3.x, x3.x, acc[i][3]); acc[i][3] = fmaf(d3.y, x3.y, acc[i][3]); acc[i][3] = fmaf(d3.z, x3.z, acc[i][3]); acc[i][3] = fmaf(d3.w, x3.w, acc[i][3]);
+        }
+    }
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        float s = wave32_sum((acc[i][0] + acc[i][1]) + (acc[i][2] + acc[i][3]));
+        if (row0 + i < n_rows && lane == 0u) {
+            float sc = (row_scale != nullptr) ? row_scale[row0 + i] : 1.0f;
+            y[row0 + i] = s * sc;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3b. Native BF16 GEMV (Batch = 1 decode / unembed):
 //    y[n] = sum_k bf16(W[n, k]) * x[k]
@@ -523,6 +699,79 @@ extern "C" __global__ void smalltide_gemv_multi(GemvMultiArgs a) {
         uint4 wb = w_vec[c + 32u];
         dot16(wa, c);
         dot16(wb, c + 32u);
+    }
+    if (c < k16) dot16(w_vec[c], c);
+    float s = wave32_sum((a0 + a1) + (a2 + a3));
+    if (lane == 0u) sg.y[row] = s * sg.scale[row];
+}
+
+// Phase 2.1 experiment V2 of gemv_multi: identical except the FP8 segment loop
+// keeps four uint4 weight loads in flight per lane.
+extern "C" __global__ void smalltide_gemv_multi_v2(GemvMultiArgs a) {
+    uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    uint32_t grow = blockIdx.x * 4u + warp;
+    if (grow >= a.total_rows) return;
+    uint32_t si = 0u;
+    #pragma unroll
+    for (uint32_t i = 1u; i < 8u; ++i) {
+        if (i < a.n_seg && grow >= a.seg[i].row_start) si = i;
+    }
+    const GemvSeg sg = a.seg[si];
+    uint32_t row = grow - sg.row_start;
+    const float4* xv = reinterpret_cast<const float4*>(sg.x);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    if (sg.is_f32 == 1u) {
+        const float4* wv = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(sg.w) + static_cast<size_t>(row) * sg.k_cols);
+        for (uint32_t i = lane; i < (sg.k_cols >> 2); i += 32u) {
+            float4 w4 = wv[i], x4 = xv[i];
+            a0 = fmaf(w4.x, x4.x, a0); a1 = fmaf(w4.y, x4.y, a1); a2 = fmaf(w4.z, x4.z, a2); a3 = fmaf(w4.w, x4.w, a3);
+        }
+        float s = wave32_sum((a0 + a1) + (a2 + a3));
+        if (lane == 0u) sg.y[row] = s;
+        return;
+    }
+    if (sg.is_f32 == 2u) {
+        const uint4* w_vec = reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(sg.w) + static_cast<size_t>(row) * sg.k_cols);
+        uint32_t k8 = sg.k_cols >> 3;
+        auto dot8 = [&](uint4 w8, uint32_t c) {
+            uint32_t b4 = c << 1;
+            float4 x0 = xv[b4 + 0], x1 = xv[b4 + 1];
+            float4 d0 = decode_bf16x4(make_uint2(w8.x, w8.y));
+            float4 d1 = decode_bf16x4(make_uint2(w8.z, w8.w));
+            a0 = fmaf(d0.x, x0.x, a0); a1 = fmaf(d0.y, x0.y, a1);
+            a2 = fmaf(d0.z, x0.z, a2); a3 = fmaf(d0.w, x0.w, a3);
+            a0 = fmaf(d1.x, x1.x, a0); a1 = fmaf(d1.y, x1.y, a1);
+            a2 = fmaf(d1.z, x1.z, a2); a3 = fmaf(d1.w, x1.w, a3);
+        };
+        uint32_t c = lane;
+        for (; c + 32u < k8; c += 64u) {
+            uint4 wa = w_vec[c], wb = w_vec[c + 32u];
+            dot8(wa, c); dot8(wb, c + 32u);
+        }
+        if (c < k8) dot8(w_vec[c], c);
+        float s = wave32_sum((a0 + a1) + (a2 + a3));
+        if (lane == 0u) sg.y[row] = s;
+        return;
+    }
+    const uint4* w_vec = reinterpret_cast<const uint4*>(sg.w + static_cast<size_t>(row) * sg.k_cols);
+    uint32_t k16 = sg.k_cols >> 4;
+    auto dot16 = [&](uint4 w16, uint32_t c) {
+        uint32_t b4 = c << 2;
+        float4 x0 = xv[b4 + 0], x1 = xv[b4 + 1], x2 = xv[b4 + 2], x3 = xv[b4 + 3];
+        float4 d0 = decode_fp8x4(w16.x), d1 = decode_fp8x4(w16.y), d2 = decode_fp8x4(w16.z), d3 = decode_fp8x4(w16.w);
+        a0 = fmaf(d0.x, x0.x, a0); a0 = fmaf(d0.y, x0.y, a0); a0 = fmaf(d0.z, x0.z, a0); a0 = fmaf(d0.w, x0.w, a0);
+        a1 = fmaf(d1.x, x1.x, a1); a1 = fmaf(d1.y, x1.y, a1); a1 = fmaf(d1.z, x1.z, a1); a1 = fmaf(d1.w, x1.w, a1);
+        a2 = fmaf(d2.x, x2.x, a2); a2 = fmaf(d2.y, x2.y, a2); a2 = fmaf(d2.z, x2.z, a2); a2 = fmaf(d2.w, x2.w, a2);
+        a3 = fmaf(d3.x, x3.x, a3); a3 = fmaf(d3.y, x3.y, a3); a3 = fmaf(d3.z, x3.z, a3); a3 = fmaf(d3.w, x3.w, a3);
+    };
+    uint32_t c = lane;
+    for (; c + 96u < k16; c += 128u) {
+        uint4 w0 = w_vec[c], w1 = w_vec[c + 32u], w2 = w_vec[c + 64u], w3 = w_vec[c + 96u];
+        dot16(w0, c); dot16(w1, c + 32u); dot16(w2, c + 64u); dot16(w3, c + 96u);
+    }
+    for (; c + 32u < k16; c += 64u) {
+        uint4 wa = w_vec[c], wb = w_vec[c + 32u];
+        dot16(wa, c); dot16(wb, c + 32u);
     }
     if (c < k16) dot16(w_vec[c], c);
     float s = wave32_sum((a0 + a1) + (a2 + a3));
