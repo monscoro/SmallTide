@@ -311,10 +311,13 @@ impl HipBackend {
                     let mut rr = r;
                     let mut args = [p(&mut a), p(&mut rr)];
                     let no_wmma = std::env::var_os("SMALLTIDE_NO_WMMA_MULTI").is_some();
-                    let can_wmma_fp8 = r >= 2
+                    // Phase 2 A/B: opt-in WMMA at rows=1 (kernels mask m_rows==1).
+                    let wmma1 = r == 1
+                        && env_cached("SMALLTIDE_NC_WMMA1").map_or(false, |v| v.trim() != "0");
+                    let can_wmma_fp8 = (r >= 2 || wmma1)
                         && !no_wmma
                         && chunk.iter().all(|sg| !sg.is_bf16 && sg.row_scales.is_some() && sg.n_rows % 16 == 0 && sg.k_cols % 32 == 0);
-                    let can_wmma_bf16 = r >= 2
+                    let can_wmma_bf16 = (r >= 2 || wmma1)
                         && !no_wmma
                         && chunk.iter().all(|sg| sg.is_bf16 && sg.n_rows % 16 == 0 && sg.k_cols % 32 == 0);
                     if can_wmma_fp8 {
@@ -3066,7 +3069,9 @@ impl ComputeBackend for HipBackend {
         if rows > 8 || k_cols % 16 != 0 {
             return self.gemm_fp8_rows(y, x, w_fp8, row_scales, rows, n_rows, k_cols, stream);
         }
-        if rows >= 2
+        if (rows >= 2
+            || (rows == 1
+                && env_cached("SMALLTIDE_NC_WMMA1").map_or(false, |v| v.trim() != "0")))
             && n_rows % 16 == 0
             && k_cols % 32 == 0
             && std::env::var_os("SMALLTIDE_NO_WMMA_DECODE").is_none()

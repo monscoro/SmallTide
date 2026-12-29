@@ -22,6 +22,19 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Opt-in (Phase 2 A/B): route 1-row decode projections through the WMMA
+/// multi-row kernels (which mask `m_rows == 1`) instead of the scalar GEMV
+/// kernels. Default off until measured; `SMALLTIDE_NC_WMMA1=1` enables.
+#[inline]
+pub fn nc_wmma1_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SMALLTIDE_NC_WMMA1")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(false)
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DensePrecision {
     /// Per-row FP8 E4M3FN (~4.02 GiB VRAM total — recommended for 32 GB cards & max throughput).
@@ -295,7 +308,7 @@ impl NemoChonkLinearWeight {
     ) -> Result<()> {
         match *self {
             Self::Fp8 { w, scales, n_rows, k_cols } => {
-                if rows == 1 {
+                if rows == 1 && !nc_wmma1_enabled() {
                     backend.gemv_fp8(y, x, w, scales, n_rows, k_cols, stream)
                 } else if rows <= 16 {
                     backend.gemm_fp8_rows_decode(y, x, w, scales, rows, n_rows, k_cols, stream)
@@ -349,7 +362,9 @@ impl NemoChonkLinearWeight {
         stream: Stream,
     ) -> Result<()> {
         match *self {
-            Self::Fp8 { w, scales, n_rows, k_cols } if (2..=16).contains(&rows) => {
+            Self::Fp8 { w, scales, n_rows, k_cols }
+                if (2..=16).contains(&rows) || (rows == 1 && nc_wmma1_enabled()) =>
+            {
                 backend.gemm_fp8_rows_decode_relu2(
                     y, x, w, scales, rows, n_rows, k_cols, clamp_scale, stream,
                 )
@@ -467,7 +482,7 @@ pub fn matmul_multi_rows<B: ComputeBackend>(
     if items.is_empty() {
         return Ok(());
     }
-    if rows == 1 {
+    if rows == 1 && !nc_wmma1_enabled() {
         let mut p12 = Vec::new();
         let mut segs = Vec::new();
         for &(w, x, y) in items {
