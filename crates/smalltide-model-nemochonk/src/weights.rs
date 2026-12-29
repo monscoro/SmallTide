@@ -24,15 +24,27 @@ use std::time::Instant;
 
 /// Opt-in (Phase 2 A/B): route 1-row decode projections through the WMMA
 /// multi-row kernels (which mask `m_rows == 1`) instead of the scalar GEMV
-/// kernels. Default off until measured; `SMALLTIDE_NC_WMMA1=1` enables.
+/// kernels. Default off; `SMALLTIDE_NC_WMMA1=1` requests it.
+///
+/// **Backend rule (review 2026-12-29):** this crate is backend-agnostic, so the env var alone
+/// must not re-route dispatch on a backend where the path was never measured. The request is
+/// therefore additionally gated on [`ComputeBackend::supports_nemochonk_wmma_rows1`], which only
+/// the measuring backend (RDNA4/HIP) reports as `true`. On every other backend the flag is a
+/// no-op instead of an unmeasured code path.
 #[inline]
-pub fn nc_wmma1_enabled() -> bool {
+pub fn nc_wmma1_requested() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("SMALLTIDE_NC_WMMA1")
             .map(|v| v.trim() != "0")
             .unwrap_or(false)
     })
+}
+
+/// True when the 1-row WMMA route is both requested *and* a measured path on this backend.
+#[inline]
+pub fn nc_wmma1_enabled<B: ComputeBackend>(backend: &B) -> bool {
+    nc_wmma1_requested() && backend.supports_nemochonk_wmma_rows1()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,7 +320,7 @@ impl NemoChonkLinearWeight {
     ) -> Result<()> {
         match *self {
             Self::Fp8 { w, scales, n_rows, k_cols } => {
-                if rows == 1 && !nc_wmma1_enabled() {
+                if rows == 1 && !nc_wmma1_enabled(backend) {
                     backend.gemv_fp8(y, x, w, scales, n_rows, k_cols, stream)
                 } else if rows <= 16 {
                     backend.gemm_fp8_rows_decode(y, x, w, scales, rows, n_rows, k_cols, stream)
@@ -363,7 +375,7 @@ impl NemoChonkLinearWeight {
     ) -> Result<()> {
         match *self {
             Self::Fp8 { w, scales, n_rows, k_cols }
-                if (2..=16).contains(&rows) || (rows == 1 && nc_wmma1_enabled()) =>
+                if (2..=16).contains(&rows) || (rows == 1 && nc_wmma1_enabled(backend)) =>
             {
                 backend.gemm_fp8_rows_decode_relu2(
                     y, x, w, scales, rows, n_rows, k_cols, clamp_scale, stream,
@@ -482,7 +494,7 @@ pub fn matmul_multi_rows<B: ComputeBackend>(
     if items.is_empty() {
         return Ok(());
     }
-    if rows == 1 && !nc_wmma1_enabled() {
+    if rows == 1 && !nc_wmma1_enabled(backend) {
         let mut p12 = Vec::new();
         let mut segs = Vec::new();
         for &(w, x, y) in items {

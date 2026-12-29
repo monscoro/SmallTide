@@ -27,6 +27,20 @@ use smalltide_core::{ComputeBackend, DeviceBuf, Result, Stream};
 use smalltide_tide::fp8_kv_pool::Fp8KvPool;
 use smalltide_tide::moe_pager::{StagedRescues, TideExpertPager};
 
+/// BF16 wide-residual streams (`*_bf16s` kernels): streams are stored as BF16 in memory,
+/// the arithmetic stays FP32 in registers with RNE rounding on store.
+///
+/// **Numerical class (review 2026-12-29): B — bounded rounding change, NOT bit-exact.**
+/// Each store rounds the residual stream to BF16 (8 mantissa bits), so the production path is
+/// numerically different from the f32-stream path. The exact statement, verified by
+/// `nemochonk_wide_bf16s_parity_vs_f32` and `nemochonk_wide_bf16s_production_drift_bound`:
+///   * on *pre-rounded* inputs the BF16 and f32 kernels agree to `md < 1e-5` (outputs) and the
+///     stored streams are bit-identical to `RNE(f32 stream)`;
+///   * in production the stream is re-rounded on every write, and the accumulated drift over a
+///     layer chain is bounded by the second test (asserted there, printed on every run).
+/// This matches the CUDA reference (`nemochonk_ops.cuh` semantics, enabled on CUDA since
+/// `d300bed`) and the checkpoint's native BF16 wide-residual dtype; it is *not* a claim of
+/// bit-exactness against the previous f32-stream behaviour.
 #[inline]
 fn nc_bf16_streams_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

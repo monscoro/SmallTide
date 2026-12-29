@@ -10631,6 +10631,13 @@ impl ComputeBackend for CudaBackend {
             && self.kernels.nemochonk_wide_write_read_dual_rmsnorm_bf16s.is_some()
     }
 
+    /// Deliberately `false`: the `SMALLTIDE_NC_WMMA1` rows==1 WMMA route was only measured on
+    /// RDNA4/HIP (33% slower there) and never on CUDA. The model crate is backend-agnostic, so
+    /// this override keeps the env flag from re-routing CUDA dispatch into an unmeasured path.
+    fn supports_nemochonk_wmma_rows1(&self) -> bool {
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn nemochonk_repeat_hc_bf16(
         &self,

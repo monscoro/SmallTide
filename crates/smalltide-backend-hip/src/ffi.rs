@@ -208,9 +208,6 @@ pub struct CoreKernels {
     pub noop: HipFunction,
     pub rmsnorm_f32: HipFunction,
     pub gemv_fp8_e4m3_f32: HipFunction,
-    pub gemv_fp8_e4m3_f32_v2: HipFunction,
-    pub gemv_fp8_e4m3_f32_v3: HipFunction,
-    pub gemv_fp8_e4m3_f32_v4: HipFunction,
     pub gemv_nvfp4_f32: HipFunction,
     pub gemv_mxfp8_f32: HipFunction,
     pub moe_w13_swiglu_indirect: HipFunction,
@@ -255,7 +252,6 @@ pub struct CoreKernels {
     pub moe_w13_decode3: HipFunction,
     pub moe_w2_decode3: HipFunction,
     pub gemv_multi: HipFunction,
-    pub gemv_multi_v2: HipFunction,
     pub attn_prep_decode: HipFunction,
     pub fused_mix_decode: HipFunction,
     pub moe_w13_rows: HipFunction,
@@ -388,11 +384,15 @@ pub struct CoreKernels {
     pub nemochonk_wide_write_f32: HipFunction,
     pub nemochonk_wide_write_read_rmsnorm_f32: HipFunction,
     pub nemochonk_wide_write_read_dual_rmsnorm_f32: HipFunction,
-    pub nemochonk_repeat_hc_bf16: HipFunction,
-    pub nemochonk_wide_read_rmsnorm_bf16s: HipFunction,
-    pub nemochonk_wide_read_dual_rmsnorm_bf16s: HipFunction,
-    pub nemochonk_wide_write_read_rmsnorm_bf16s: HipFunction,
-    pub nemochonk_wide_write_read_dual_rmsnorm_bf16s: HipFunction,
+    // Optional: the BF16 wide-residual stream kernels. Loaded via `get_fn_opt` so a
+    // `.hsaco` built without these symbols (older arch build, partial build, stale file)
+    // degrades to the f32-stream path instead of failing the whole backend initialisation.
+    // `supports_nemochonk_bf16_streams()` derives its answer from these handles.
+    pub nemochonk_repeat_hc_bf16: Option<HipFunction>,
+    pub nemochonk_wide_read_rmsnorm_bf16s: Option<HipFunction>,
+    pub nemochonk_wide_read_dual_rmsnorm_bf16s: Option<HipFunction>,
+    pub nemochonk_wide_write_read_rmsnorm_bf16s: Option<HipFunction>,
+    pub nemochonk_wide_write_read_dual_rmsnorm_bf16s: Option<HipFunction>,
     pub nemochonk_clamped_relu2_f32: HipFunction,
     pub nemochonk_gdp_recurrent_f32: HipFunction,
     pub nemochonk_gdp_chunk_wy_f32: HipFunction,
@@ -713,14 +713,28 @@ impl HipRuntime {
             }
             Ok(f)
         };
+        // Optional variant for additive kernels (see the `Option<HipFunction>` fields above):
+        // a missing symbol must not take the whole backend down, it only disables the
+        // capability that depends on it. One warning per symbol, then the caller falls back.
+        let get_fn_opt = |name: &str| -> Option<HipFunction> {
+            let c = CString::new(name).ok()?;
+            let mut f: HipFunction = ptr::null_mut();
+            let rc = unsafe { (self.hip_module_get_function)(&mut f, module, c.as_ptr()) };
+            if rc != 0 || f.is_null() {
+                eprintln!(
+                    "[smalltide-hip] optional kernel symbol '{name}' not present in the loaded code object \
+                     (hipError_t={rc}); the feature that needs it stays disabled"
+                );
+                None
+            } else {
+                Some(f)
+            }
+        };
         Ok(CoreKernels {
             module,
             noop: get_fn("smalltide_noop")?,
             rmsnorm_f32: get_fn("smalltide_rmsnorm_f32")?,
             gemv_fp8_e4m3_f32: get_fn("smalltide_gemv_fp8_e4m3_f32")?,
-            gemv_fp8_e4m3_f32_v2: get_fn("smalltide_gemv_fp8_e4m3_f32_v2")?,
-            gemv_fp8_e4m3_f32_v3: get_fn("smalltide_gemv_fp8_e4m3_f32_v3")?,
-            gemv_fp8_e4m3_f32_v4: get_fn("smalltide_gemv_fp8_e4m3_f32_v4")?,
             gemv_nvfp4_f32: get_fn("smalltide_gemv_nvfp4_f32")?,
             gemv_mxfp8_f32: get_fn("smalltide_gemv_mxfp8_f32")?,
             moe_w13_swiglu_indirect: get_fn("smalltide_moe_w13_swiglu_indirect")?,
@@ -765,7 +779,6 @@ impl HipRuntime {
             moe_w13_decode3: get_fn("smalltide_moe_w13_decode3")?,
             moe_w2_decode3: get_fn("smalltide_moe_w2_decode3")?,
             gemv_multi: get_fn("smalltide_gemv_multi")?,
-            gemv_multi_v2: get_fn("smalltide_gemv_multi_v2")?,
             attn_prep_decode: get_fn("smalltide_attn_prep_decode")?,
             fused_mix_decode: get_fn("smalltide_fused_mix_decode")?,
             moe_w13_rows: get_fn("smalltide_moe_w13_rows")?,
@@ -896,11 +909,11 @@ impl HipRuntime {
             nemochonk_wide_write_f32: get_fn("smalltide_nemochonk_wide_write_f32")?,
             nemochonk_wide_write_read_rmsnorm_f32: get_fn("smalltide_nemochonk_wide_write_read_rmsnorm_f32")?,
             nemochonk_wide_write_read_dual_rmsnorm_f32: get_fn("smalltide_nemochonk_wide_write_read_dual_rmsnorm_f32")?,
-            nemochonk_repeat_hc_bf16: get_fn("smalltide_nemochonk_repeat_hc_bf16")?,
-            nemochonk_wide_read_rmsnorm_bf16s: get_fn("smalltide_nemochonk_wide_read_rmsnorm_bf16s")?,
-            nemochonk_wide_read_dual_rmsnorm_bf16s: get_fn("smalltide_nemochonk_wide_read_dual_rmsnorm_bf16s")?,
-            nemochonk_wide_write_read_rmsnorm_bf16s: get_fn("smalltide_nemochonk_wide_write_read_rmsnorm_bf16s")?,
-            nemochonk_wide_write_read_dual_rmsnorm_bf16s: get_fn("smalltide_nemochonk_wide_write_read_dual_rmsnorm_bf16s")?,
+            nemochonk_repeat_hc_bf16: get_fn_opt("smalltide_nemochonk_repeat_hc_bf16"),
+            nemochonk_wide_read_rmsnorm_bf16s: get_fn_opt("smalltide_nemochonk_wide_read_rmsnorm_bf16s"),
+            nemochonk_wide_read_dual_rmsnorm_bf16s: get_fn_opt("smalltide_nemochonk_wide_read_dual_rmsnorm_bf16s"),
+            nemochonk_wide_write_read_rmsnorm_bf16s: get_fn_opt("smalltide_nemochonk_wide_write_read_rmsnorm_bf16s"),
+            nemochonk_wide_write_read_dual_rmsnorm_bf16s: get_fn_opt("smalltide_nemochonk_wide_write_read_dual_rmsnorm_bf16s"),
             nemochonk_clamped_relu2_f32: get_fn("smalltide_nemochonk_clamped_relu2_f32")?,
             nemochonk_gdp_recurrent_f32: get_fn("smalltide_nemochonk_gdp_recurrent_f32")?,
             nemochonk_gdp_chunk_wy_f32: get_fn("smalltide_nemochonk_gdp_chunk_wy_f32")?,

@@ -283,6 +283,98 @@ fn nemochonk_wide_bf16s_parity_vs_f32() {
     b.destroy_stream(stream).unwrap();
 }
 
+/// Numerical class B (bounded rounding change) for the BF16 wide-residual streams.
+///
+/// The existing `nemochonk_wide_bf16s_parity_vs_f32` compares the two kernel families on
+/// *pre-rounded* inputs, which is why it can assert `md == 0` on the stored streams. Production
+/// does not look like that: there the residual stream keeps getting re-rounded to BF16 on every
+/// write, so the BF16 path and the former f32 path drift apart. This test measures that drift
+/// over a production-shaped chain (one write+read per layer, streams carried across layers,
+/// unrounded f32 inputs) and asserts an explicit bound instead of claiming bit-exactness.
+///
+/// The bound is deliberately two-sided: it fails if the drift grows (a regression in the BF16
+/// path) and it fails if the drift vanishes (which would mean the test no longer measures the
+/// production situation, e.g. because someone pre-rounded the inputs again).
+#[test]
+fn nemochonk_wide_bf16s_production_drift_bound() {
+    let Some(b) = try_hip_rdna4() else { return; };
+    if !b.supports_nemochonk_bf16_streams() {
+        // Capability rule: without the loaded kernels the BF16 path must be off, and then
+        // there is no drift to bound. Report instead of failing so a partial code object
+        // does not turn this into a false alarm.
+        eprintln!("[bf16s-drift] BF16-stream kernels not loaded on this code object - skipped");
+        return;
+    }
+    let stream = b.create_stream(QueueKind::Compute).unwrap();
+
+    // Production-shaped shapes: one decode row, real hidden size, several layers in a chain.
+    let rows = 1usize;
+    let h = 3072usize;
+    let layers = 8usize;
+    let streams_init: Vec<f32> = (0..rows * 3 * h)
+        .map(|i| ((i * 17 % 101) as f32 - 50.0) * 0.03)
+        .collect();
+    let u1: Vec<f32> = (0..rows * h).map(|i| ((i * 31 % 89) as f32 - 44.0) * 0.02).collect();
+    let u2: Vec<f32> = (0..rows * h).map(|i| ((i * 23 % 97) as f32 - 48.0) * 0.015).collect();
+    let nw_a: Vec<f32> = (0..h).map(|i| 0.8 + (i % 13) as f32 * 0.03).collect();
+    let gamma = [0.95f32, 0.92, 0.98];
+    let ww = [0.4f32, -0.25, 0.6];
+    let aa = [0.5f32, 0.3, 0.2];
+
+    let d_s_f32 = b.alloc_device(rows * 3 * h * 4).unwrap();
+    let d_s_bf16 = b.alloc_device(rows * 3 * h * 2).unwrap();
+    let d_u1 = b.alloc_device(rows * h * 4).unwrap();
+    let d_u2 = b.alloc_device(rows * h * 4).unwrap();
+    let d_nwa = b.alloc_device(h * 4).unwrap();
+    let d_o_f32 = b.alloc_device(rows * h * 4).unwrap();
+    let d_o_bf16 = b.alloc_device(rows * h * 4).unwrap();
+    upload_f32(&b, d_u1, &u1, stream);
+    upload_f32(&b, d_u2, &u2, stream);
+    upload_f32(&b, d_nwa, &nw_a, stream);
+    upload_f32(&b, d_s_f32, &streams_init, stream);
+    // Same starting values, but stored as BF16 (exactly what `repeat_hc_bf16` does in production).
+    let streams_bf16: Vec<u16> = streams_init.iter().map(|&v| (bf16_rne(v).to_bits() >> 16) as u16).collect();
+    upload(&b, d_s_bf16, as_bytes(&streams_bf16), stream);
+
+    let mut max_md = 0.0f32;
+    let mut min_cos = 1.0f64;
+    for layer in 0..layers {
+        // f32 reference chain: streams stay f32 across layers.
+        b.nemochonk_wide_write_read_rmsnorm(d_o_f32, d_s_f32, d_u1, Some(d_u2), gamma, ww, aa, Some(d_nwa), rows, h, 1e-5, stream).unwrap();
+        // BF16 production chain: streams are re-rounded to BF16 on every write.
+        b.nemochonk_wide_write_read_rmsnorm_bf16s(d_o_bf16, d_s_bf16, d_u1, Some(d_u2), gamma, ww, aa, Some(d_nwa), rows, h, 1e-5, stream).unwrap();
+        b.sync_stream(stream).unwrap();
+        let (md, cos) = metrics(
+            "bf16s_production_chain(out)",
+            &download_f32(&b, d_o_bf16, rows * h, stream),
+            &download_f32(&b, d_o_f32, rows * h, stream),
+        );
+        max_md = max_md.max(md);
+        min_cos = min_cos.min(cos);
+        if layer == 0 || layer + 1 == layers {
+            eprintln!("[bf16s-drift] layer {layer}: md={md:.3e} cos={cos:.9}");
+        }
+    }
+
+    // Documented bound for class B, derived from measurement, not from taste.
+    // Measured 2026-12-29 on RX 9060 XT (gfx1200): max_md = 1.54e-2, min_cos = 0.9999971 over the
+    // 8-layer chain, i.e. ~1% relative drift on stream values of order 1.5 -- exactly what
+    // per-store BF16 rounding (relative eps 2^-8 ~ 0.4%) accumulates to over 8 layers. The
+    // asserted bound keeps ~3x headroom over the measurement and still trips if the drift grows
+    // by an order of magnitude.
+    const MAX_MD_BOUND: f32 = 5e-2;
+    const MIN_COS_BOUND: f64 = 0.9999;
+    eprintln!("[bf16s-drift] over {layers} layers: max_md={max_md:.3e} min_cos={min_cos:.9}");
+    assert!(max_md < MAX_MD_BOUND, "BF16-stream drift grew beyond the documented bound: max_md={max_md} (bound {MAX_MD_BOUND})");
+    assert!(min_cos > MIN_COS_BOUND, "BF16-stream cosine below the documented bound: min_cos={min_cos} (bound {MIN_COS_BOUND})");
+    assert!(max_md > 0.0, "BF16 path is bit-identical to the f32 path - inputs look pre-rounded, the test no longer measures production drift");
+
+    for buf in [d_s_f32, d_s_bf16, d_u1, d_u2, d_nwa, d_o_f32, d_o_bf16] {
+        b.free_device(buf).unwrap();
+    }
+    b.destroy_stream(stream).unwrap();
+}
+
 #[test]
 fn nemochonk_gdp_prefill_wy_parity_and_bench() {
     let Some(b) = try_hip_rdna4() else { return; };

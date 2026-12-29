@@ -2427,7 +2427,22 @@ pub trait ComputeBackend: Send + Sync {
     }
 
     /// True when the backend supports BF16 `streams` residual buffers for NemoChonk.
+    ///
+    /// Capability rule: a backend may only report `true` when the kernels behind the
+    /// BF16-stream path are actually loaded (mirror the CUDA implementation, which checks
+    /// `is_some()` on each of the five kernel handles). Hard-coding `true` turns a missing
+    /// kernel symbol into a launch failure instead of a clean fallback to the f32 streams.
     fn supports_nemochonk_bf16_streams(&self) -> bool {
+        false
+    }
+
+    /// True when routing NemoChonk `rows == 1` projections through the multi-row WMMA
+    /// kernels (`SMALLTIDE_NC_WMMA1`) is a *measured* path on this backend.
+    ///
+    /// Capability rule: the env gate lives in the backend-agnostic model crate, so without
+    /// this capability an env var measured on one backend silently re-routes dispatch on
+    /// every other backend. Only the backend that measured the path may report `true`.
+    fn supports_nemochonk_wmma_rows1(&self) -> bool {
         false
     }
 

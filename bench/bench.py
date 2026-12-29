@@ -198,17 +198,33 @@ def resolve_base(args):
         return candidate[0], f"--env-file {path}"
 
     names = ([os.environ["SMALLTIDE_ENV"]] if os.environ.get("SMALLTIDE_ENV") else []) + [".env", ".env.qwen4", ".env.nemochonk"]
-    candidates, seen = [], set()
+    # Several profiles can point at the same base (e.g. `.env.qwen4` and `.env.nemochonk`
+    # both using 7606). Keep *all* sources per base so the provenance note stays truthful:
+    # deduping to the first file would credit a profile that is not the one serving.
+    sources_by_base, order = {}, []
     for name in names:
         candidate = _candidate_from_env_file(_resolve_env_path(name))
-        if candidate and candidate[0] not in seen:
-            seen.add(candidate[0])
-            candidates.append(candidate)
-    if not candidates:
+        if not candidate:
+            continue
+        base, source = candidate
+        if base not in sources_by_base:
+            sources_by_base[base] = []
+            order.append(base)
+        if source not in sources_by_base[base]:
+            sources_by_base[base].append(source)
+    if not order:
         return "http://127.0.0.1:8000", "default"
+    candidates = [(b, " + ".join(sources_by_base[b])) for b in order]
+    answered = []
     for base, source in candidates:
         if is_smalltide_server(base, args.api_key):
-            return base, source
+            answered.append((base, source))
+    if answered:
+        base, source = answered[0]
+        if len(answered) > 1:
+            extra = ", ".join(f"{b} (from {s})" for b, s in answered[1:])
+            source = f"{source} [also answering: {extra}]"
+        return base, source
     # Candidates existed but none positively identified as SmallTide: fail
     # loudly instead of silently benching against whatever else happens to
     # listen on the first port (or a dead address).

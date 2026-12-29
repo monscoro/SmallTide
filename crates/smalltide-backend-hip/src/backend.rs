@@ -4,7 +4,7 @@
 //! internal to this crate behind opaque integer handles (`DeviceBuf`, `PinnedBuf`, `Stream`, `Event`, `Graph`).
 
 use crate::ffi::{
-    check_hip, CoreKernels, HipEvent, HipGraph, HipGraphExec, HipGraphNode, HipKernelNodeParams,
+    check_hip, CoreKernels, HipEvent, HipFunction, HipGraph, HipGraphExec, HipGraphNode, HipKernelNodeParams,
     HipRuntime, HipStream,
     HIP_ERROR_NOT_READY, HIP_EVENT_DISABLE_TIMING, HIP_HOST_MALLOC_DEFAULT,
     HIP_MEMCPY_DEVICE_TO_DEVICE, HIP_MEMCPY_DEVICE_TO_HOST,
@@ -26,17 +26,6 @@ fn env_cached(name: &'static str) -> Option<&'static str> {
     let mut g = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
     *g.entry(name)
         .or_insert_with(|| std::env::var(name).ok().map(|v| &*Box::leak(v.into_boxed_str())))
-}
-
-/// Phase 2.1 scalar-GEMV experiment selector (`SMALLTIDE_NC_GEMV_VARIANT`):
-/// 0 = upstream kernels, 2 = 4-loads-in-flight, 3 = LDS x-tile (standalone FP8 only).
-fn nc_gemv_variant() -> u8 {
-    match env_cached("SMALLTIDE_NC_GEMV_VARIANT") {
-        Some("2") => 2,
-        Some("3") => 3,
-        Some("4") => 4,
-        _ => 0,
-    }
 }
 
 fn sparse_w2_eps() -> f32 {
@@ -316,12 +305,7 @@ impl HipBackend {
             match rows {
                 None => {
                     let mut args = [p(&mut a)];
-                    let kfn = if nc_gemv_variant() == 2 {
-                        self.kernels.gemv_multi_v2
-                    } else {
-                        self.kernels.gemv_multi
-                    };
-                    self.launch(kfn, (a.total_rows.div_ceil(4), 1, 1), 128, &mut args, stream, "launch(gemv_multi)")?;
+                    self.launch(self.kernels.gemv_multi, (a.total_rows.div_ceil(4), 1, 1), 128, &mut args, stream, "launch(gemv_multi)")?;
                 }
                 Some(r) => {
                     let mut rr = r;
@@ -606,12 +590,31 @@ impl HipBackend {
         v
     }
 
+    /// Resolves an optional kernel handle (see `CoreKernels`): the symbol may be absent
+    /// from the loaded code object, in which case the caller gets a descriptive error instead
+    /// of a null launch.
+    #[inline]
+    fn require_kernel(&self, f: Option<HipFunction>, symbol: &'static str) -> Result<HipFunction> {
+        f.ok_or_else(|| SmallTideError::Backend {
+            backend: "hip",
+            message: format!("kernel symbol '{symbol}' is not loaded in this code object"),
+        })
+    }
+
     fn kernel_name(&self, f: crate::ffi::HipFunction) -> &'static str {
         let k = &self.kernels;
+        // Plain handles compare directly. Additive kernels are stored as `Option<HipFunction>`
+        // (see `CoreKernels`), so they are compared against their resolved value -- that keeps
+        // the ktiming breakdown naming the BF16-stream kernels whenever they are loaded.
         macro_rules! names {
-            ($($field:ident),*) => {{ $( if f == k.$field { return stringify!($field); } )* "unknown" }};
+            ($($field:ident),*) => {{ $( if f == k.$field { return stringify!($field); } )* }};
         }
-        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_fp8_e4m3_f32_v2, gemv_fp8_e4m3_f32_v3, gemv_fp8_e4m3_f32_v4, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, gemv_multi_v2, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_rope_neox, vit_attn, vit_attn_hd72, vit_rms, vit_rope_il, vit_attn_hd128, qwen4_hc_up_mix_reduce_fp8_wmma, gemv_fp8_swiglu_wmma, qwen4_gdn_conv1d_silu_gate_f32, qwen4_hc_inject_moe_f32, qwen4_router_topk8_group_256, vec_copy_batch_f32, qwen4_gdn_recurrent_rollback_batch_f32, argmax_rows_reduce_max, logits_filter_rows, gemv_bf16_f32, gemv_bf16_rows, gemm_bf16_rows_wmma_small, gemm_bf16_rows_wmma_m32, gemm_bf16_rows_wmma_m64, gemv_multi_wmma_bf16, gemv_multi_wmma_bf16_m32, gemv_multi_wmma_bf16_m64, qwen4_rmsnorm_1plus_f32, qwen4_repeat_hc_f32, qwen4_scale_silu_f32, qwen4_hc_mix_reduce_f32, qwen4_hc_inject_f32, qwen4_ple_gate_f32, qwen4_ple_conv_add_f32, qwen4_gdn_conv1d_silu_f32, qwen4_gdn_gate_f32, qwen4_gdn_recurrent_f32, qwen4_rmsnorm_gated_f32, qwen4_qsa_prep_f32, qwen4_qsa_indexer_q_f32, qwen4_qsa_indexer_k_f32, qwen4_qsa_indexer_score_f32, qwen4_qsa_topk_groups_f32, qwen4_qsa_attn_split_f32, qwen4_qsa_attn_reduce_f32, qwen4_router_softmax_topk8_f32, qwen4_moe_group_rows_256, qwen4_shared_gate_add_f32, qwen4_moe_group_prefill_256, qwen4_hc_up_mix_reduce_fp8_f32, qwen4_gdn_conv1d_silu_prefill_f32, qwen4_hc_down_inj_fp8_f32, qwen4_lmhead_argmax_f32, qwen4_argmax_reduce_f32, qwen4_route_publish_f32, qwen4_token_publish_f32, qwen4_doorbell_publish_f32, qwen4_router_doorbell_group_256, qwen4_doorbell_wait_scatter_f32, inkling2_router_doorbell_group_128, inkling2_doorbell_wait_group_128, nemochonk_wide_read_rmsnorm_f32, nemochonk_wide_read_dual_rmsnorm_f32, nemochonk_wide_write_f32, nemochonk_wide_write_read_rmsnorm_f32, nemochonk_wide_write_read_dual_rmsnorm_f32, nemochonk_repeat_hc_bf16, nemochonk_wide_read_rmsnorm_bf16s, nemochonk_wide_read_dual_rmsnorm_bf16s, nemochonk_wide_write_read_rmsnorm_bf16s, nemochonk_wide_write_read_dual_rmsnorm_bf16s, nemochonk_clamped_relu2_f32, nemochonk_gdp_recurrent_f32, nemochonk_gdp_chunk_wy_f32, nemochonk_gdp_chunk_recur_f32, nemochonk_gdp_recurrent_rollback_batch_f32, nemochonk_gdp_rmsnorm_gated_f32, nemochonk_layernorm_warp_f32, nemochonk_layernorm_f32, nemochonk_dsa_kv_store_f32, nemochonk_dsa_indexer_score_f32, nemochonk_dsa_indexer_topk_f32, nemochonk_dsa_mqa_attn_wmma_f32, nemochonk_dsa_mqa_attn_reduce_f32, nemochonk_router_topk10_f32, nemochonk_doorbell_publish_f32, nemochonk_doorbell_wait_scatter_f32, nemochonk_moe_group_512, nemochonk_moe_group_512_p32, nemochonk_router_topk10_group_512_f32, nemochonk_moe_w1_mxfp4_grouped, nemochonk_moe_w1_mxfp4_grouped_bm, nemochonk_moe_w1_mxfp4_p32, nemochonk_moe_w2_mxfp4_grouped, nemochonk_moe_w2_mxfp4_grouped_bm, nemochonk_moe_w2_mxfp4_p32, nemochonk_moe_reduce_norm_f32, nemochonk_mtp_input_norm_cat_f32, nemochonk_embed_from_dev_id_bf16, nemochonk_sample_filtered_topp_minp, nemochonk_fp8_w1_relu2_idx, nemochonk_fp8_w2_sparse_r1, nemochonk_fp8_w2_sparse_r4, nemochonk_fp8_w2_sparse_r8, nemochonk_fp8_nt_rows_wmma)
+        macro_rules! names_opt {
+            ($($field:ident),*) => {{ $( if k.$field == Some(f) { return stringify!($field); } )* }};
+        }
+        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_rope_neox, vit_attn, vit_attn_hd72, vit_rms, vit_rope_il, vit_attn_hd128, qwen4_hc_up_mix_reduce_fp8_wmma, gemv_fp8_swiglu_wmma, qwen4_gdn_conv1d_silu_gate_f32, qwen4_hc_inject_moe_f32, qwen4_router_topk8_group_256, vec_copy_batch_f32, qwen4_gdn_recurrent_rollback_batch_f32, argmax_rows_reduce_max, logits_filter_rows, gemv_bf16_f32, gemv_bf16_rows, gemm_bf16_rows_wmma_small, gemm_bf16_rows_wmma_m32, gemm_bf16_rows_wmma_m64, gemv_multi_wmma_bf16, gemv_multi_wmma_bf16_m32, gemv_multi_wmma_bf16_m64, qwen4_rmsnorm_1plus_f32, qwen4_repeat_hc_f32, qwen4_scale_silu_f32, qwen4_hc_mix_reduce_f32, qwen4_hc_inject_f32, qwen4_ple_gate_f32, qwen4_ple_conv_add_f32, qwen4_gdn_conv1d_silu_f32, qwen4_gdn_gate_f32, qwen4_gdn_recurrent_f32, qwen4_rmsnorm_gated_f32, qwen4_qsa_prep_f32, qwen4_qsa_indexer_q_f32, qwen4_qsa_indexer_k_f32, qwen4_qsa_indexer_score_f32, qwen4_qsa_topk_groups_f32, qwen4_qsa_attn_split_f32, qwen4_qsa_attn_reduce_f32, qwen4_router_softmax_topk8_f32, qwen4_moe_group_rows_256, qwen4_shared_gate_add_f32, qwen4_moe_group_prefill_256, qwen4_hc_up_mix_reduce_fp8_f32, qwen4_gdn_conv1d_silu_prefill_f32, qwen4_hc_down_inj_fp8_f32, qwen4_lmhead_argmax_f32, qwen4_argmax_reduce_f32, qwen4_route_publish_f32, qwen4_token_publish_f32, qwen4_doorbell_publish_f32, qwen4_router_doorbell_group_256, qwen4_doorbell_wait_scatter_f32, inkling2_router_doorbell_group_128, inkling2_doorbell_wait_group_128, nemochonk_wide_read_rmsnorm_f32, nemochonk_wide_read_dual_rmsnorm_f32, nemochonk_wide_write_f32, nemochonk_wide_write_read_rmsnorm_f32, nemochonk_wide_write_read_dual_rmsnorm_f32, nemochonk_clamped_relu2_f32, nemochonk_gdp_recurrent_f32, nemochonk_gdp_chunk_wy_f32, nemochonk_gdp_chunk_recur_f32, nemochonk_gdp_recurrent_rollback_batch_f32, nemochonk_gdp_rmsnorm_gated_f32, nemochonk_layernorm_warp_f32, nemochonk_layernorm_f32, nemochonk_dsa_kv_store_f32, nemochonk_dsa_indexer_score_f32, nemochonk_dsa_indexer_topk_f32, nemochonk_dsa_mqa_attn_wmma_f32, nemochonk_dsa_mqa_attn_reduce_f32, nemochonk_router_topk10_f32, nemochonk_doorbell_publish_f32, nemochonk_doorbell_wait_scatter_f32, nemochonk_moe_group_512, nemochonk_moe_group_512_p32, nemochonk_router_topk10_group_512_f32, nemochonk_moe_w1_mxfp4_grouped, nemochonk_moe_w1_mxfp4_grouped_bm, nemochonk_moe_w1_mxfp4_p32, nemochonk_moe_w2_mxfp4_grouped, nemochonk_moe_w2_mxfp4_grouped_bm, nemochonk_moe_w2_mxfp4_p32, nemochonk_moe_reduce_norm_f32, nemochonk_mtp_input_norm_cat_f32, nemochonk_embed_from_dev_id_bf16, nemochonk_sample_filtered_topp_minp, nemochonk_fp8_w1_relu2_idx, nemochonk_fp8_w2_sparse_r1, nemochonk_fp8_w2_sparse_r4, nemochonk_fp8_w2_sparse_r8, nemochonk_fp8_nt_rows_wmma);
+        names_opt!(nemochonk_repeat_hc_bf16, nemochonk_wide_read_rmsnorm_bf16s, nemochonk_wide_read_dual_rmsnorm_bf16s, nemochonk_wide_write_read_rmsnorm_bf16s, nemochonk_wide_write_read_dual_rmsnorm_bf16s);
+        "unknown"
     }
 
     /// Enables/disables per-kernel GPU timing (adds 2 timing events per launch).
@@ -2317,24 +2320,12 @@ impl ComputeBackend for HipBackend {
             &mut n_arg as *mut _ as *mut c_void,
             &mut k_arg as *mut _ as *mut c_void,
         ];
-        let variant = nc_gemv_variant();
-        let (kfn, label) = match variant {
-            2 => (self.kernels.gemv_fp8_e4m3_f32_v2, "launch(gemv_fp8_e4m3_f32_v2)"),
-            3 => (self.kernels.gemv_fp8_e4m3_f32_v3, "launch(gemv_fp8_e4m3_f32_v3)"),
-            4 => (self.kernels.gemv_fp8_e4m3_f32_v4, "launch(gemv_fp8_e4m3_f32_v4)"),
-            _ => (self.kernels.gemv_fp8_e4m3_f32, "launch(gemv_fp8_e4m3_f32)"),
-        };
-        let grid_x = if variant == 4 {
-            n_arg.div_ceil(16)
-        } else {
-            n_arg.div_ceil(4)
-        };
         unsafe {
             check_hip(
                 self.launch_raw(
-                    kfn, grid_x, 1, 1, 128, 1, 1, 0, s, params.as_mut_ptr(), ptr::null_mut(),
+                    self.kernels.gemv_fp8_e4m3_f32, n_arg.div_ceil(4), 1, 1, 128, 1, 1, 0, s, params.as_mut_ptr(), ptr::null_mut(),
                 ),
-                label,
+                "launch(gemv_fp8_e4m3_f32)",
             )
         }
     }
@@ -5746,7 +5737,28 @@ impl ComputeBackend for HipBackend {
     }
 
     fn supports_nemochonk_bf16_streams(&self) -> bool {
-        true
+        // Capability rule (mirrors the CUDA backend): only report support when every kernel
+        // of the BF16-stream path is actually loaded. A missing symbol therefore falls back
+        // to the f32-stream path instead of failing at launch time.
+        self.kernels.nemochonk_repeat_hc_bf16.is_some()
+            && self.kernels.nemochonk_wide_read_rmsnorm_bf16s.is_some()
+            && self.kernels.nemochonk_wide_read_dual_rmsnorm_bf16s.is_some()
+            && self.kernels.nemochonk_wide_write_read_rmsnorm_bf16s.is_some()
+            && self.kernels.nemochonk_wide_write_read_dual_rmsnorm_bf16s.is_some()
+    }
+
+    /// `SMALLTIDE_NC_WMMA1` (rows == 1 projections through the multi-row WMMA kernels) was
+    /// measured here (RDNA4/HIP, synth A/B: 36.7 vs 27.6 ms/step = 33% slower) and is the only
+    /// backend with a measurement. CUDA deliberately keeps the trait default `false` so the
+    /// env gate cannot re-route dispatch there. The handles below are required kernels (a
+    /// missing symbol already fails backend load), the explicit null-checks keep the capability
+    /// honest if that ever changes.
+    fn supports_nemochonk_wmma_rows1(&self) -> bool {
+        !self.kernels.gemv_multi_wmma.is_null()
+            && !self.kernels.gemv_multi_wmma_m32.is_null()
+            && !self.kernels.gemv_multi_wmma_m64.is_null()
+            && !self.kernels.gemm_fp8_rows_wmma_small.is_null()
+            && !self.kernels.nemochonk_fp8_w1_relu2_idx.is_null()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5766,7 +5778,7 @@ impl ComputeBackend for HipBackend {
         let (mut r, mut c, mut h) = (rows as u32, hc_count as u32, hidden as u32);
         let mut args = [p(&mut po), p(&mut pe), p(&mut r), p(&mut c), p(&mut h)];
         self.launch(
-            self.kernels.nemochonk_repeat_hc_bf16,
+            self.require_kernel(self.kernels.nemochonk_repeat_hc_bf16, "smalltide_nemochonk_repeat_hc_bf16")?,
             ((h >> 2).div_ceil(256), r, 1),
             256,
             &mut args,
@@ -5809,7 +5821,7 @@ impl ComputeBackend for HipBackend {
             p(&mut pnw), p(&mut r), p(&mut h), p(&mut ep),
         ];
         self.launch(
-            self.kernels.nemochonk_wide_read_rmsnorm_bf16s,
+            self.require_kernel(self.kernels.nemochonk_wide_read_rmsnorm_bf16s, "smalltide_nemochonk_wide_read_rmsnorm_bf16s")?,
             (r, 1, 1),
             256,
             &mut args,
@@ -5855,7 +5867,7 @@ impl ComputeBackend for HipBackend {
             p(&mut r), p(&mut h), p(&mut ep),
         ];
         self.launch(
-            self.kernels.nemochonk_wide_read_dual_rmsnorm_bf16s,
+            self.require_kernel(self.kernels.nemochonk_wide_read_dual_rmsnorm_bf16s, "smalltide_nemochonk_wide_read_dual_rmsnorm_bf16s")?,
             (r, 1, 1),
             256,
             &mut args,
@@ -5901,7 +5913,7 @@ impl ComputeBackend for HipBackend {
             p(&mut pnw), p(&mut r), p(&mut h), p(&mut e),
         ];
         self.launch(
-            self.kernels.nemochonk_wide_write_read_rmsnorm_bf16s,
+            self.require_kernel(self.kernels.nemochonk_wide_write_read_rmsnorm_bf16s, "smalltide_nemochonk_wide_write_read_rmsnorm_bf16s")?,
             (r, 1, 1),
             256,
             &mut args,
@@ -5954,7 +5966,7 @@ impl ComputeBackend for HipBackend {
             p(&mut r), p(&mut h), p(&mut e),
         ];
         self.launch(
-            self.kernels.nemochonk_wide_write_read_dual_rmsnorm_bf16s,
+            self.require_kernel(self.kernels.nemochonk_wide_write_read_dual_rmsnorm_bf16s, "smalltide_nemochonk_wide_write_read_dual_rmsnorm_bf16s")?,
             (r, 1, 1),
             256,
             &mut args,
