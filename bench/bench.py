@@ -20,7 +20,7 @@ Usage:
 
 Server address (--base) resolution, highest precedence first:
     --base > $BENCH_BASE > $SMALLTIDE_HOST/$SMALLTIDE_PORT > $PORT >
-    --env-file <file> > auto-detect from ./.env and ./.env.qwen4
+    --env-file <file> > auto-detect from ./.env, ./.env.qwen4 and ./.env.nemochonk
     (SMALLTIDE_HOST/SMALLTIDE_PORT, verified as SmallTide via /health,
     /v1/models or /v1/tide/stats) > http://127.0.0.1:8000
 """
@@ -127,7 +127,7 @@ def _candidate_from_env_file(path):
     return _base_from_host_port(values.get("SMALLTIDE_HOST"), port), path
 
 
-KNOWN_SMALLTIDE_MODELS = {"inkling-2-mini", "qwen4-35b-a3b", "glm-5.3-flash"}
+KNOWN_SMALLTIDE_MODELS = {"inkling-2-mini", "qwen4-35b-a3b", "glm-5.3-flash", "mistral-nano"}
 # Fingerprint keys of GET /v1/tide/stats (Inkling-2 and Qwen4 servers; the GLM-5
 # server has no such route, so this is only a fallback signature, never required).
 _SMALLTIDE_STATS_KEYS = {"routed_weight_total", "vram_hit_rate_pct", "routed_weight_skipped"}
@@ -137,8 +137,8 @@ def is_smalltide_server(base, api_key=None, timeout=2):
     """True only if `base` positively identifies as a SmallTide server -- a bare
     HTTP/OpenAI-compatible answer is not enough, otherwise auto-detect could
     pick a foreign server (e.g. something else listening on 8000) over the real
-    SmallTide one on 7606. All three server flavours (server.rs,
-    qwen4_server.rs, glm5_server.rs) serve /health {"status":"ok","model":...}
+    SmallTide one on 7606. All server flavours (server.rs,
+    qwen4_server.rs, glm5_server.rs, nemochonk serving_core) serve /health {"status":"ok","model":...}
     and /v1/models with a known model id; Inkling/GLM also set
     owned_by="smalltide" on /v1/models (Qwen4 does not), so identity is
     accepted on any of: known model on /health or /v1/models, owned_by, or
@@ -171,7 +171,7 @@ def resolve_base(args):
     where it came from, for a `note: ...` line. Precedence (high to low):
     --base, $BENCH_BASE, $SMALLTIDE_PORT/$SMALLTIDE_HOST, $PORT (legacy),
     --env-file, then auto-detect: probe the candidates derived from
-    $SMALLTIDE_ENV (if set), ./.env and ./.env.qwen4, accepting only a server
+    $SMALLTIDE_ENV (if set), ./.env, ./.env.qwen4 and ./.env.nemochonk, accepting only a server
     that positively identifies as SmallTide (see is_smalltide_server) -- so
     `serve .env.qwen4` (port 7606) is found even though ./.env says 8000 (and a
     foreign server on 8000 does not shadow it), and vice versa. If several
@@ -197,7 +197,7 @@ def resolve_base(args):
             )
         return candidate[0], f"--env-file {path}"
 
-    names = ([os.environ["SMALLTIDE_ENV"]] if os.environ.get("SMALLTIDE_ENV") else []) + [".env", ".env.qwen4"]
+    names = ([os.environ["SMALLTIDE_ENV"]] if os.environ.get("SMALLTIDE_ENV") else []) + [".env", ".env.qwen4", ".env.nemochonk"]
     candidates, seen = [], set()
     for name in names:
         candidate = _candidate_from_env_file(_resolve_env_path(name))
@@ -529,7 +529,7 @@ def main():
         "--base",
         default=None,
         help="server base URL (default: $BENCH_BASE, else $SMALLTIDE_PORT, else "
-        "--env-file, else auto-detect from .env/.env.qwen4, else http://127.0.0.1:8000)",
+        "--env-file, else auto-detect from .env/.env.qwen4/.env.nemochonk, else http://127.0.0.1:8000)",
     )
     ap.add_argument(
         "--env-file",
