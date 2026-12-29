@@ -36,6 +36,53 @@ extern "C" __global__ void smalltide_gemm_f32_rows(
     }
 }
 
+// Register-tiled variant of smalltide_gemm_f32_rows (Meilenstein 4 / A2): one block
+// computes 8 activation rows x 32 output cols; each warp owns 8 cols x 8 rows, so the
+// activation tile is loaded once per warp instead of once per output column. The
+// per-element K order (lane-strided float4 chunks, nested fmaf) matches the scalar
+// kernel exactly, so results are bit-identical. Grid: (ceil(N/32), ceil(M/8)), Block: 128.
+extern "C" __global__ void smalltide_gemm_f32_rows_tiled(
+    float* __restrict__ y, const float* __restrict__ x, const float* __restrict__ w,
+    uint32_t m_rows, uint32_t n_rows, uint32_t k_cols
+) {
+    uint32_t wid = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    uint32_t n0 = blockIdx.x * 32u + wid * 8u;
+    uint32_t b0 = blockIdx.y * 8u;
+    if (b0 >= m_rows) return;
+    uint32_t bm = min(8u, m_rows - b0);
+    uint32_t bn = (n0 < n_rows) ? min(8u, n_rows - n0) : 0u;
+
+    float acc[8][8] = {};
+    const float4* wv_base = reinterpret_cast<const float4*>(w + static_cast<size_t>(n0) * k_cols);
+    const float4 zero4 = make_float4(0, 0, 0, 0);
+    for (uint32_t i = lane; i < (k_cols >> 2); i += 32u) {
+        float4 wa[8];
+        #pragma unroll
+        for (uint32_t c = 0; c < 8u; ++c) {
+            wa[c] = (c < bn) ? wv_base[static_cast<size_t>(c) * (k_cols >> 2) + i] : zero4;
+        }
+        #pragma unroll
+        for (uint32_t r = 0; r < 8u; ++r) {
+            float4 b = (r < bm) ? reinterpret_cast<const float4*>(x + static_cast<size_t>(b0 + r) * k_cols)[i] : zero4;
+            #pragma unroll
+            for (uint32_t c = 0; c < 8u; ++c) {
+                float4 a = wa[c];
+                acc[r][c] = fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, acc[r][c]))));
+            }
+        }
+    }
+    #pragma unroll
+    for (uint32_t r = 0; r < 8u; ++r) {
+        if (r >= bm) break;
+        #pragma unroll
+        for (uint32_t c = 0; c < 8u; ++c) {
+            if (c >= bn) break;
+            float s = wave32_sum(acc[r][c]);
+            if (lane == 0u) y[static_cast<size_t>(b0 + r) * n_rows + n0 + c] = s;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Attention-residual mix for M rows: out[q][m] from states [blocks[s][m]..., cur[m]].
 //    blocks: [nb][M][H], cur: [M][H], queries: [nq][H], out: [nq][M][H]
