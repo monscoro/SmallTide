@@ -1466,6 +1466,7 @@ pub fn run_nemochonk_bench_synth(args: &[String]) {
         let _ = backend.set_segment_timing(true);
         let _ = backend.take_segment_times();
     }
+    let _ = backend.take_host_stats();
     let ag_before = backend.auto_graph_stats();
     let t_dec = Instant::now();
     let mut emitted = 0usize;
@@ -1500,6 +1501,21 @@ pub fn run_nemochonk_bench_synth(args: &[String]) {
             a.2 - b.2,
             a.3 - b.3,
             a.4 - b.4,
+        );
+    }
+    {
+        let hs = backend.take_host_stats();
+        let steps = decode_steps.max(1) as f64;
+        println!(
+            "  [host-stats] launches={} ({:.1}/step) launch_ms={:.2} ({:.3} ms/step) syncs={} ({:.1}/step) sync_wait_ms={:.2} ({:.3} ms/step)",
+            hs.launches,
+            hs.launches as f64 / steps,
+            hs.launch_ms,
+            hs.launch_ms / steps,
+            hs.syncs,
+            hs.syncs as f64 / steps,
+            hs.sync_wait_ms,
+            hs.sync_wait_ms / steps,
         );
     }
     if segtime {

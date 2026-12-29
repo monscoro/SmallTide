@@ -236,6 +236,9 @@ pub struct CoreKernels {
     pub argmax_partial_f32: HipFunction,
     pub gemm_fp8_e4m3_batched_f32: HipFunction,
     pub gemm_f32_rows: HipFunction,
+    // Optional: register-tiled F32 rows GEMM (Meilenstein 4 / A2). Loaded via get_fn_opt
+    // so older code objects fall back to gemm_f32_rows instead of failing to initialise.
+    pub gemm_f32_rows_tiled: Option<HipFunction>,
     pub attn_res_mix_rows_f32: HipFunction,
     pub head_l2_clip_rows_f32: HipFunction,
     pub sconv_k4_rows_f32: HipFunction,
@@ -427,6 +430,21 @@ pub struct CoreKernels {
     pub nemochonk_fp8_w2_sparse_r4: HipFunction,
     pub nemochonk_fp8_w2_sparse_r8: HipFunction,
     pub nemochonk_fp8_nt_rows_wmma: HipFunction,
+    // Optional: Wave 10L-2 lm_head Q4 block-64 certified sidecar (HIP port of the CUDA
+    // `smalltide_lmhead_q4_*` family). Loaded via `get_fn_opt` so an older code object
+    // simply disables the capability instead of failing backend initialisation;
+    // `supports_lmhead_q4_cert()` derives its answer from these handles.
+    pub lmhead_q4_pack: Option<HipFunction>,
+    pub lmhead_q4_init: Option<HipFunction>,
+    pub lmhead_q4_screen_r1: Option<HipFunction>,
+    pub lmhead_q4_screen_r4: Option<HipFunction>,
+    pub lmhead_q4_screen_r8: Option<HipFunction>,
+    pub lmhead_q4_screen_r16: Option<HipFunction>,
+    pub lmhead_fp8_rescore_top1: Option<HipFunction>,
+    pub lmhead_q4_draft_argmax: Option<HipFunction>,
+    pub lmhead_q4_collect_cands: Option<HipFunction>,
+    pub lmhead_fp8_rescore_cands: Option<HipFunction>,
+    pub lmhead_fp8_rescore_overflow_batch: Option<HipFunction>,
 }
 
 pub struct HipRuntime {
@@ -763,6 +781,7 @@ impl HipRuntime {
             argmax_partial_f32: get_fn("smalltide_argmax_partial_f32")?,
             gemm_fp8_e4m3_batched_f32: get_fn("smalltide_gemm_fp8_e4m3_batched_f32")?,
             gemm_f32_rows: get_fn("smalltide_gemm_f32_rows")?,
+            gemm_f32_rows_tiled: get_fn_opt("smalltide_gemm_f32_rows_tiled"),
             attn_res_mix_rows_f32: get_fn("smalltide_attn_res_mix_rows_f32")?,
             head_l2_clip_rows_f32: get_fn("smalltide_head_l2_clip_rows_f32")?,
             sconv_k4_rows_f32: get_fn("smalltide_sconv_k4_rows_f32")?,
@@ -948,6 +967,17 @@ impl HipRuntime {
             nemochonk_fp8_w2_sparse_r4: get_fn("smalltide_nemochonk_fp8_w2_sparse_r4")?,
             nemochonk_fp8_w2_sparse_r8: get_fn("smalltide_nemochonk_fp8_w2_sparse_r8")?,
             nemochonk_fp8_nt_rows_wmma: get_fn("smalltide_nemochonk_fp8_nt_rows_wmma")?,
+            lmhead_q4_pack: get_fn_opt("smalltide_lmhead_q4_pack"),
+            lmhead_q4_init: get_fn_opt("smalltide_lmhead_q4_init"),
+            lmhead_q4_screen_r1: get_fn_opt("smalltide_lmhead_q4_screen_r1"),
+            lmhead_q4_screen_r4: get_fn_opt("smalltide_lmhead_q4_screen_r4"),
+            lmhead_q4_screen_r8: get_fn_opt("smalltide_lmhead_q4_screen_r8"),
+            lmhead_q4_screen_r16: get_fn_opt("smalltide_lmhead_q4_screen_r16"),
+            lmhead_fp8_rescore_top1: get_fn_opt("smalltide_lmhead_fp8_rescore_top1"),
+            lmhead_q4_draft_argmax: get_fn_opt("smalltide_lmhead_q4_draft_argmax"),
+            lmhead_q4_collect_cands: get_fn_opt("smalltide_lmhead_q4_collect_cands"),
+            lmhead_fp8_rescore_cands: get_fn_opt("smalltide_lmhead_fp8_rescore_cands"),
+            lmhead_fp8_rescore_overflow_batch: get_fn_opt("smalltide_lmhead_fp8_rescore_overflow_batch"),
         })
     }
 

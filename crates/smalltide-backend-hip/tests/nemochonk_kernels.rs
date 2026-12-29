@@ -914,6 +914,126 @@ fn nemochonk_lmhead_argmax_k3072_parity() {
 }
 
 #[test]
+fn nemochonk_lmhead_q4_cert_matches_fp8_exact() {
+    let Some(b) = try_hip_rdna4() else { return; };
+    if !b.supports_lmhead_q4_cert() {
+        eprintln!("[hip-nc-test] Q4-cert FP8 kernels not loaded on this code object - skipped");
+        return;
+    }
+    let stream = b.create_stream(QueueKind::Compute).unwrap();
+
+    let vocab = 16_384usize;
+    let k_cols = 1024usize;
+    let max_rows = 9usize;
+    let max_cand = 8_192usize;
+    let mut x = vec![0.0f32; max_rows * k_cols];
+    for r in 0..max_rows {
+        for k in 0..k_cols {
+            x[r * k_cols + k] = (((r * 131 + k * 17) % 101) as f32 - 50.0) * 0.02;
+        }
+    }
+    let mut w_fp8 = vec![0u8; vocab * k_cols];
+    let mut scales = vec![0.0f32; vocab];
+    for v in 0..vocab {
+        scales[v] = 0.01 + ((v * 7 % 29) as f32) * 0.002;
+        for k in 0..k_cols {
+            let val = (((v * 13 + k * 7) % 41) as f32 - 20.0) * 0.05;
+            w_fp8[v * k_cols + k] = smalltide_io::quant::f32_to_fp8_e4m3fn(val);
+        }
+    }
+    // Plant one strongly aligned winner per activation row.
+    let winners: Vec<usize> = (0..max_rows).map(|r| 1000 + r * 977).collect();
+    for r in 0..max_rows {
+        let win = winners[r];
+        for k in 0..k_cols {
+            let val = if x[r * k_cols + k] >= 0.0 { 1.5 } else { -1.5 };
+            w_fp8[win * k_cols + k] = smalltide_io::quant::f32_to_fp8_e4m3fn(val);
+        }
+        scales[win] = 0.05;
+    }
+
+    let d_x = b.alloc_device(x.len() * 4).unwrap();
+    let d_w = b.alloc_device(w_fp8.len()).unwrap();
+    let d_sc = b.alloc_device(vocab * 4).unwrap();
+    let d_ref = b.alloc_device(max_rows * vocab * 4).unwrap();
+    let d_got = b.alloc_device(max_rows * vocab * 4).unwrap();
+    let d_q4_w = b.alloc_device(vocab * (k_cols / 2)).unwrap();
+    let d_q4_meta = b.alloc_device(vocab * (k_cols / 64) * 4).unwrap();
+    let d_q4_row_norms = b.alloc_device(vocab * 8).unwrap();
+    let d_cand_ids = b.alloc_device(16 * max_cand * 4).unwrap();
+    let d_cand_count = b.alloc_device(16 * 4).unwrap();
+    let d_best_lb = b.alloc_device(256 + 16 * 64 * 16 + 16 * 8192 * 2).unwrap();
+    let d_draft_ids = b.alloc_device(4).unwrap();
+    upload_f32(&b, d_x, &x, stream);
+    upload(&b, d_w, &w_fp8, stream);
+    upload_f32(&b, d_sc, &scales, stream);
+
+    b.lmhead_q4_cert_pack(d_q4_w, d_q4_meta, d_q4_row_norms, d_w, d_sc, vocab, k_cols, stream).unwrap();
+    b.sync_stream(stream).unwrap();
+    for &rows in &[1usize, 4, 9] {
+        if rows == 1 {
+            b.gemv_fp8(d_ref, d_x.slice(0, k_cols * 4), d_w, d_sc, vocab, k_cols, stream).unwrap();
+        } else {
+            b.gemm_fp8_rows_decode(d_ref, d_x, d_w, d_sc, rows, vocab, k_cols, stream).unwrap();
+        }
+        b.sync_stream(stream).unwrap();
+        let h_ref = download_f32(&b, d_ref, rows * vocab, stream);
+
+        for &margin in &[0.0f32, 1.0] {
+            b.lmhead_q4_cert_rows(
+                d_got, d_x, d_w, d_sc, d_q4_w, d_q4_meta, d_q4_row_norms,
+                d_cand_ids, d_cand_count, d_best_lb, rows, vocab, k_cols, max_cand, margin, stream,
+            ).unwrap();
+            b.sync_stream(stream).unwrap();
+            let h_got = download_f32(&b, d_got, rows * vocab, stream);
+            let counts = download_u32(&b, d_cand_count, rows, stream);
+
+            let mut max_err = 0.0f32;
+            for r in 0..rows {
+                let row_ref = &h_ref[r * vocab..(r + 1) * vocab];
+                let row_got = &h_got[r * vocab..(r + 1) * vocab];
+                let ref_id = row_ref.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
+                let got_id = row_got.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
+                assert_eq!(got_id, ref_id, "argmax mismatch r={r} rows={rows} margin={margin}");
+                assert!(counts[r] > 0 && counts[r] as usize <= max_cand, "cand_count r={r}: {}", counts[r]);
+
+                let z_max = row_ref[ref_id];
+                let cutoff = z_max - margin;
+                for v in 0..vocab {
+                    if row_ref[v] >= cutoff {
+                        let err = (row_got[v] - row_ref[v]).abs();
+                        assert!(
+                            row_got[v].is_finite() && err <= 2e-3,
+                            "missing/mismatch r={r} v={v} rows={rows} margin={margin}: ref={} got={} err={err}",
+                            row_ref[v], row_got[v]
+                        );
+                        max_err = max_err.max(err);
+                    }
+                    if row_got[v].is_finite() {
+                        assert!(
+                            row_ref[v] >= cutoff - 2.0,
+                            "unexpected finite logit r={r} v={v}: ref={} got={} cutoff={cutoff}",
+                            row_ref[v], row_got[v]
+                        );
+                    }
+                }
+            }
+            eprintln!("[hip-nc-test] lmhead_q4_cert(rows={rows}, margin={margin}) argmax EXACT max_err={max_err:.2e} cands={counts:?}");
+        }
+    }
+
+    b.lmhead_q4_draft_argmax(d_draft_ids, d_x.slice(0, k_cols * 4), d_q4_w, d_q4_meta, d_best_lb, 1, vocab, k_cols, stream).unwrap();
+    b.sync_stream(stream).unwrap();
+    let draft = download_u32(&b, d_draft_ids, 1, stream);
+    assert_eq!(draft[0] as usize, winners[0], "draft argmax mismatch: got {} want {}", draft[0], winners[0]);
+
+    for buf in [d_x, d_w, d_sc, d_ref, d_got, d_q4_w, d_q4_meta, d_q4_row_norms, d_cand_ids, d_cand_count, d_best_lb, d_draft_ids] {
+        b.free_device(buf).unwrap();
+    }
+    b.destroy_stream(stream).unwrap();
+}
+
+#[test]
 fn nemochonk_wave6_sparse_fp8_w2_and_nt_wmma_parity() {
     let Some(b) = try_hip_rdna4() else { return; };
     assert!(b.supports_fp8_sparse_w2(), "HIP must support Wave 6 FP8 sparse W2");
@@ -1168,6 +1288,102 @@ fn nemochonk_prefill_moe_p32_wmma_parity() {
 
     for buf in [d_pool, d_slot, d_rt, d_zin, d_x16, d_mid, d_tmp, d_desc] {
         b.free_device(buf).unwrap();
+    }
+    b.destroy_stream(stream).unwrap();
+}
+
+/// Meilenstein 2 / B2a (measurement kept, experiment rolled back): bandwidth of the
+/// scalar FP8 decode GEMV at production shapes. The no-cvt isolation variant measured
+/// a 0% conversion share (2026-12-29: 342 GB/s with and without cvt at 12288x3072),
+/// i.e. the packed hardware cvt is fully overlapped - the kernel is load-bound.
+/// This bench therefore only records the achieved weight bandwidth as a regression
+/// guard for future GEMV work.
+#[test]
+fn nemochonk_gemv_fp8_bandwidth_bench() {
+    let Some(b) = try_hip_rdna4() else { return; };
+    let stream = b.create_stream(QueueKind::Compute).unwrap();
+    let k_cols = 3072usize;
+    let x: Vec<f32> = (0..k_cols).map(|i| (((i * 23) % 97) as f32 - 48.0) * 0.015).collect();
+    let d_x = b.alloc_device(k_cols * 4).unwrap();
+    upload_f32(&b, d_x, &x, stream);
+
+    for &n_rows in &[12_288usize, 4096] {
+        let mut w_fp8 = vec![0u8; n_rows * k_cols];
+        for i in 0..w_fp8.len() {
+            let v = (((i * 7) % 41) as f32 - 20.0) * 0.05;
+            w_fp8[i] = smalltide_io::quant::f32_to_fp8_e4m3fn(v);
+        }
+        let scales: Vec<f32> = (0..n_rows).map(|r| 0.01 + ((r * 7 % 29) as f32) * 0.002).collect();
+        let d_w = b.alloc_device(w_fp8.len()).unwrap();
+        let d_sc = b.alloc_device(n_rows * 4).unwrap();
+        let d_y = b.alloc_device(n_rows * 4).unwrap();
+        upload(&b, d_w, &w_fp8, stream);
+        upload_f32(&b, d_sc, &scales, stream);
+
+        b.gemv_fp8(d_y, d_x, d_w, d_sc, n_rows, k_cols, stream).unwrap();
+        b.sync_stream(stream).unwrap();
+        let y = download_f32(&b, d_y, n_rows, stream);
+        assert!(y.iter().all(|v| v.is_finite()), "gemv_fp8 output not finite");
+
+        let iters = 20u32;
+        for _ in 0..5 {
+            b.gemv_fp8(d_y, d_x, d_w, d_sc, n_rows, k_cols, stream).unwrap();
+        }
+        b.sync_stream(stream).unwrap();
+        let mut best = f32::INFINITY;
+        for _round in 0..3 {
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                b.gemv_fp8(d_y, d_x, d_w, d_sc, n_rows, k_cols, stream).unwrap();
+            }
+            b.sync_stream(stream).unwrap();
+            let ms = (t0.elapsed().as_secs_f64() * 1e3 / iters as f64) as f32;
+            best = best.min(ms);
+        }
+        let gbs = (n_rows * k_cols) as f64 / (best as f64 * 1e-3) / 1e9;
+        eprintln!("[hip-nc-bench] gemv_fp8 N={n_rows} K={k_cols}: {best:.3} ms/call ({gbs:.1} GB/s weight bandwidth)");
+
+        for buf in [d_w, d_sc, d_y] {
+            b.free_device(buf).unwrap();
+        }
+    }
+    b.free_device(d_x).unwrap();
+    b.destroy_stream(stream).unwrap();
+}
+
+/// Meilenstein 4 / A2: register-tiled F32 rows GEMM must match the scalar kernel's
+/// per-element arithmetic (same K order) - verified against a CPU f64 reference at
+/// edge shapes (rows/n not multiples of the tile).
+#[test]
+fn nemochonk_gemm_f32_tiled_parity() {
+    let Some(b) = try_hip_rdna4() else { return; };
+    let stream = b.create_stream(QueueKind::Compute).unwrap();
+    for &(rows, n_rows, k_cols) in &[(37usize, 130usize, 1024usize), (16, 512, 3072), (512, 24, 3072)] {
+        let x: Vec<f32> = (0..rows * k_cols).map(|i| (((i * 17) % 89) as f32 - 44.0) * 0.02).collect();
+        let w: Vec<f32> = (0..n_rows * k_cols).map(|i| (((i * 11) % 73) as f32 - 36.0) * 0.01).collect();
+        let mut exp = vec![0.0f32; rows * n_rows];
+        for m in 0..rows {
+            for n in 0..n_rows {
+                let mut acc = 0.0f64;
+                for k in 0..k_cols {
+                    acc += x[m * k_cols + k] as f64 * w[n * k_cols + k] as f64;
+                }
+                exp[m * n_rows + n] = acc as f32;
+            }
+        }
+        let d_x = b.alloc_device(x.len() * 4).unwrap();
+        let d_w = b.alloc_device(w.len() * 4).unwrap();
+        let d_y = b.alloc_device(rows * n_rows * 4).unwrap();
+        upload_f32(&b, d_x, &x, stream);
+        upload_f32(&b, d_w, &w, stream);
+        b.gemm_f32_rows(d_y, d_x, d_w, rows, n_rows, k_cols, stream).unwrap();
+        b.sync_stream(stream).unwrap();
+        let got = download_f32(&b, d_y, rows * n_rows, stream);
+        let (md, cos) = metrics(&format!("gemm_f32_tiled({rows}x{n_rows}x{k_cols})"), &got, &exp);
+        assert!(md < 2e-3 && cos > 0.99999, "gemm_f32 tiled mismatch: md={md} cos={cos}");
+        for buf in [d_x, d_w, d_y] {
+            b.free_device(buf).unwrap();
+        }
     }
     b.destroy_stream(stream).unwrap();
 }

@@ -613,7 +613,7 @@ impl HipBackend {
             ($($field:ident),*) => {{ $( if k.$field == Some(f) { return stringify!($field); } )* }};
         }
         names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_rope_neox, vit_attn, vit_attn_hd72, vit_rms, vit_rope_il, vit_attn_hd128, qwen4_hc_up_mix_reduce_fp8_wmma, gemv_fp8_swiglu_wmma, qwen4_gdn_conv1d_silu_gate_f32, qwen4_hc_inject_moe_f32, qwen4_router_topk8_group_256, vec_copy_batch_f32, qwen4_gdn_recurrent_rollback_batch_f32, argmax_rows_reduce_max, logits_filter_rows, gemv_bf16_f32, gemv_bf16_rows, gemm_bf16_rows_wmma_small, gemm_bf16_rows_wmma_m32, gemm_bf16_rows_wmma_m64, gemv_multi_wmma_bf16, gemv_multi_wmma_bf16_m32, gemv_multi_wmma_bf16_m64, qwen4_rmsnorm_1plus_f32, qwen4_repeat_hc_f32, qwen4_scale_silu_f32, qwen4_hc_mix_reduce_f32, qwen4_hc_inject_f32, qwen4_ple_gate_f32, qwen4_ple_conv_add_f32, qwen4_gdn_conv1d_silu_f32, qwen4_gdn_gate_f32, qwen4_gdn_recurrent_f32, qwen4_rmsnorm_gated_f32, qwen4_qsa_prep_f32, qwen4_qsa_indexer_q_f32, qwen4_qsa_indexer_k_f32, qwen4_qsa_indexer_score_f32, qwen4_qsa_topk_groups_f32, qwen4_qsa_attn_split_f32, qwen4_qsa_attn_reduce_f32, qwen4_router_softmax_topk8_f32, qwen4_moe_group_rows_256, qwen4_shared_gate_add_f32, qwen4_moe_group_prefill_256, qwen4_hc_up_mix_reduce_fp8_f32, qwen4_gdn_conv1d_silu_prefill_f32, qwen4_hc_down_inj_fp8_f32, qwen4_lmhead_argmax_f32, qwen4_argmax_reduce_f32, qwen4_route_publish_f32, qwen4_token_publish_f32, qwen4_doorbell_publish_f32, qwen4_router_doorbell_group_256, qwen4_doorbell_wait_scatter_f32, inkling2_router_doorbell_group_128, inkling2_doorbell_wait_group_128, nemochonk_wide_read_rmsnorm_f32, nemochonk_wide_read_dual_rmsnorm_f32, nemochonk_wide_write_f32, nemochonk_wide_write_read_rmsnorm_f32, nemochonk_wide_write_read_dual_rmsnorm_f32, nemochonk_clamped_relu2_f32, nemochonk_gdp_recurrent_f32, nemochonk_gdp_chunk_wy_f32, nemochonk_gdp_chunk_recur_f32, nemochonk_gdp_recurrent_rollback_batch_f32, nemochonk_gdp_rmsnorm_gated_f32, nemochonk_layernorm_warp_f32, nemochonk_layernorm_f32, nemochonk_dsa_kv_store_f32, nemochonk_dsa_indexer_score_f32, nemochonk_dsa_indexer_topk_f32, nemochonk_dsa_mqa_attn_wmma_f32, nemochonk_dsa_mqa_attn_reduce_f32, nemochonk_router_topk10_f32, nemochonk_doorbell_publish_f32, nemochonk_doorbell_wait_scatter_f32, nemochonk_moe_group_512, nemochonk_moe_group_512_p32, nemochonk_router_topk10_group_512_f32, nemochonk_moe_w1_mxfp4_grouped, nemochonk_moe_w1_mxfp4_grouped_bm, nemochonk_moe_w1_mxfp4_p32, nemochonk_moe_w2_mxfp4_grouped, nemochonk_moe_w2_mxfp4_grouped_bm, nemochonk_moe_w2_mxfp4_p32, nemochonk_moe_reduce_norm_f32, nemochonk_mtp_input_norm_cat_f32, nemochonk_embed_from_dev_id_bf16, nemochonk_sample_filtered_topp_minp, nemochonk_fp8_w1_relu2_idx, nemochonk_fp8_w2_sparse_r1, nemochonk_fp8_w2_sparse_r4, nemochonk_fp8_w2_sparse_r8, nemochonk_fp8_nt_rows_wmma);
-        names_opt!(nemochonk_repeat_hc_bf16, nemochonk_wide_read_rmsnorm_bf16s, nemochonk_wide_read_dual_rmsnorm_bf16s, nemochonk_wide_write_read_rmsnorm_bf16s, nemochonk_wide_write_read_dual_rmsnorm_bf16s);
+        names_opt!(nemochonk_repeat_hc_bf16, nemochonk_wide_read_rmsnorm_bf16s, nemochonk_wide_read_dual_rmsnorm_bf16s, nemochonk_wide_write_read_rmsnorm_bf16s, nemochonk_wide_write_read_dual_rmsnorm_bf16s, lmhead_q4_pack, lmhead_q4_init, lmhead_q4_screen_r1, lmhead_q4_screen_r4, lmhead_q4_screen_r8, lmhead_q4_screen_r16, lmhead_fp8_rescore_top1, lmhead_q4_draft_argmax, lmhead_q4_collect_cands, lmhead_fp8_rescore_cands, lmhead_fp8_rescore_overflow_batch, gemm_f32_rows_tiled);
         "unknown"
     }
 
@@ -1987,6 +1987,252 @@ impl ComputeBackend for HipBackend {
             &mut rargs,
             stream,
             "launch(qwen4_argmax_reduce)",
+        )
+    }
+
+    /// Wave 10L-2 lm_head Q4 certified path (FP8 sidecar only on HIP for now; the BF16
+    /// variant stays on the trait default `false` until its pack/rescore kernels are
+    /// ported). Capability rule: every kernel of the FP8 path must be loaded.
+    fn supports_lmhead_q4_cert(&self) -> bool {
+        self.kernels.lmhead_q4_pack.is_some()
+            && self.kernels.lmhead_q4_init.is_some()
+            && self.kernels.lmhead_q4_screen_r1.is_some()
+            && self.kernels.lmhead_q4_screen_r4.is_some()
+            && self.kernels.lmhead_q4_screen_r8.is_some()
+            && self.kernels.lmhead_q4_screen_r16.is_some()
+            && self.kernels.lmhead_fp8_rescore_top1.is_some()
+            && self.kernels.lmhead_q4_draft_argmax.is_some()
+            && self.kernels.lmhead_q4_collect_cands.is_some()
+            && self.kernels.lmhead_fp8_rescore_cands.is_some()
+            && self.kernels.lmhead_fp8_rescore_overflow_batch.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q4_cert_pack(
+        &self,
+        q4_w: DeviceBuf,
+        q4_meta: DeviceBuf,
+        q4_row_norms: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if n_rows == 0 || k_cols < 128 || k_cols % 128 != 0 {
+            return Err(SmallTideError::Backend {
+                backend: "hip",
+                message: format!(
+                    "lmhead_q4_cert_pack requires k_cols >= 128 and k_cols % 128 == 0 (got n_rows={n_rows}, k_cols={k_cols})"
+                ),
+            });
+        }
+        let (mut pq, mut pm, mut prn, mut pw, mut ps) = (
+            self.dev_ptr(q4_w)?,
+            self.dev_ptr(q4_meta)?,
+            self.dev_ptr(q4_row_norms)?,
+            self.dev_ptr(w_fp8)?,
+            self.dev_ptr(row_scales)?,
+        );
+        let (mut nr, mut kc) = (n_rows as u32, k_cols as u32);
+        let mut args = [p(&mut pq), p(&mut pm), p(&mut prn), p(&mut pw), p(&mut ps), p(&mut nr), p(&mut kc)];
+        self.launch(
+            self.require_kernel(self.kernels.lmhead_q4_pack, "smalltide_lmhead_q4_pack")?,
+            (n_rows.div_ceil(8) as u32, 1, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(lmhead_q4_pack)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q4_cert_rows(
+        &self,
+        logits_out: DeviceBuf,
+        x: DeviceBuf,
+        w_fp8: DeviceBuf,
+        row_scales: DeviceBuf,
+        q4_w: DeviceBuf,
+        q4_meta: DeviceBuf,
+        q4_row_norms: DeviceBuf,
+        cand_ids: DeviceBuf,
+        cand_count: DeviceBuf,
+        best_lb_bits: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        max_cand: usize,
+        margin: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > 16 || k_cols < 128 || k_cols % 128 != 0 || k_cols > 8192 || max_cand == 0 {
+            return Err(SmallTideError::Backend {
+                backend: "hip",
+                message: format!(
+                    "lmhead_q4_cert_rows unsupported dims: rows={rows}, n_rows={n_rows}, k_cols={k_cols}, max_cand={max_cand}"
+                ),
+            });
+        }
+        if !self.supports_lmhead_q4_cert() {
+            return Err(SmallTideError::Unsupported("lmhead_q4_cert_rows".into()));
+        }
+        let (mut pl, mut px, mut pw, mut ps) = (
+            self.dev_ptr(logits_out)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(w_fp8)?,
+            self.dev_ptr(row_scales)?,
+        );
+        let (mut pq, mut pm, mut prn, mut pc, mut pcnt, mut pblb) = (
+            self.dev_ptr(q4_w)?,
+            self.dev_ptr(q4_meta)?,
+            self.dev_ptr(q4_row_norms)?,
+            self.dev_ptr(cand_ids)?,
+            self.dev_ptr(cand_count)?,
+            self.dev_ptr(best_lb_bits)?,
+        );
+        let (mut mr, mut nr, mut kc, mut mc, mut mg) = (rows as u32, n_rows as u32, k_cols as u32, max_cand as u32, margin);
+
+        // Step 0: reset best/cand_count, pre-convert x -> BF16, block-64 sums and row norms.
+        let mut args0 = [p(&mut pblb), p(&mut pcnt), p(&mut px), p(&mut mr), p(&mut kc)];
+        self.launch(
+            self.require_kernel(self.kernels.lmhead_q4_init, "smalltide_lmhead_q4_init")?,
+            (1, mr, 1),
+            256,
+            &mut args0,
+            stream,
+            "launch(lmhead_q4_init)",
+        )?;
+
+        // Step 1: wave32 Q4 screener (one warp per vocab row; weights read once).
+        let (screen_fn, screen_name) = if rows == 1 {
+            (
+                self.require_kernel(self.kernels.lmhead_q4_screen_r1, "smalltide_lmhead_q4_screen_r1")?,
+                "launch(lmhead_q4_screen_r1)",
+            )
+        } else if rows <= 4 {
+            (
+                self.require_kernel(self.kernels.lmhead_q4_screen_r4, "smalltide_lmhead_q4_screen_r4")?,
+                "launch(lmhead_q4_screen_r4)",
+            )
+        } else if rows <= 8 {
+            (
+                self.require_kernel(self.kernels.lmhead_q4_screen_r8, "smalltide_lmhead_q4_screen_r8")?,
+                "launch(lmhead_q4_screen_r8)",
+            )
+        } else {
+            (
+                self.require_kernel(self.kernels.lmhead_q4_screen_r16, "smalltide_lmhead_q4_screen_r16")?,
+                "launch(lmhead_q4_screen_r16)",
+            )
+        };
+        let mut args1 = [p(&mut pl), p(&mut pblb), p(&mut pq), p(&mut pm), p(&mut prn), p(&mut mr), p(&mut nr), p(&mut kc)];
+        self.launch(screen_fn, (n_rows.div_ceil(8) as u32, 1, 1), 256, &mut args1, stream, screen_name)?;
+
+        // Step 1b: exact FP8 rescore of the single approximate winner per row.
+        let mut args1b = [p(&mut pblb), p(&mut px), p(&mut pw), p(&mut ps), p(&mut nr), p(&mut kc)];
+        self.launch(
+            self.require_kernel(self.kernels.lmhead_fp8_rescore_top1, "smalltide_lmhead_fp8_rescore_top1")?,
+            (mr, 1, 1),
+            256,
+            &mut args1b,
+            stream,
+            "launch(lmhead_fp8_rescore_top1)",
+        )?;
+
+        // Step 2: collect candidates above the certified threshold; mask the rest to -inf.
+        let mut args2 = [p(&mut pl), p(&mut pc), p(&mut pcnt), p(&mut pblb), p(&mut nr), p(&mut mc), p(&mut mg)];
+        self.launch(
+            self.require_kernel(self.kernels.lmhead_q4_collect_cands, "smalltide_lmhead_q4_collect_cands")?,
+            (n_rows.div_ceil(1024) as u32, mr, 1),
+            256,
+            &mut args2,
+            stream,
+            "launch(lmhead_q4_collect_cands)",
+        )?;
+
+        // Step 3: exact FP8 rescore of the surviving candidates.
+        let rescore_grid_x = if rows >= 8 { 32u32 } else { 64u32 };
+        let mut args3 = [p(&mut pl), p(&mut px), p(&mut pw), p(&mut ps), p(&mut pc), p(&mut pcnt), p(&mut nr), p(&mut kc), p(&mut mc)];
+        self.launch(
+            self.require_kernel(self.kernels.lmhead_fp8_rescore_cands, "smalltide_lmhead_fp8_rescore_cands")?,
+            (rescore_grid_x, mr, 1),
+            128,
+            &mut args3,
+            stream,
+            "launch(lmhead_fp8_rescore_cands)",
+        )?;
+
+        // Step 3b: exact FP8 rescore for rows whose candidate count overflowed.
+        let mut args3b = [p(&mut pl), p(&mut px), p(&mut pw), p(&mut ps), p(&mut pcnt), p(&mut mr), p(&mut nr), p(&mut kc), p(&mut mc)];
+        self.launch(
+            self.require_kernel(
+                self.kernels.lmhead_fp8_rescore_overflow_batch,
+                "smalltide_lmhead_fp8_rescore_overflow_batch",
+            )?,
+            (n_rows.div_ceil(4) as u32, 1, 1),
+            128,
+            &mut args3b,
+            stream,
+            "launch(lmhead_fp8_rescore_overflow_batch)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q4_draft_argmax(
+        &self,
+        out_ids: DeviceBuf,
+        x: DeviceBuf,
+        q4_w: DeviceBuf,
+        q4_meta: DeviceBuf,
+        best_lb_bits: DeviceBuf,
+        rows: usize,
+        n_rows: usize,
+        k_cols: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > 8 || k_cols < 128 || k_cols % 128 != 0 || k_cols > 8192 || n_rows == 0 {
+            return Err(SmallTideError::Backend {
+                backend: "hip",
+                message: format!(
+                    "lmhead_q4_draft_argmax unsupported dims: rows={rows}, n_rows={n_rows}, k_cols={k_cols}"
+                ),
+            });
+        }
+        if !self.supports_lmhead_q4_cert() {
+            return Err(SmallTideError::Unsupported("lmhead_q4_draft_argmax".into()));
+        }
+        let (mut po, mut px, mut pq, mut pm, mut pblb) = (
+            self.dev_ptr(out_ids)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(q4_w)?,
+            self.dev_ptr(q4_meta)?,
+            self.dev_ptr(best_lb_bits)?,
+        );
+        let (mut mr, mut nr, mut kc) = (rows as u32, n_rows as u32, k_cols as u32);
+        let mut args0 = [p(&mut pblb), p(&mut po), p(&mut px), p(&mut mr), p(&mut kc)];
+        self.launch(
+            self.require_kernel(self.kernels.lmhead_q4_init, "smalltide_lmhead_q4_init")?,
+            (1, mr, 1),
+            256,
+            &mut args0,
+            stream,
+            "launch(lmhead_q4_init)",
+        )?;
+        let mut args1 = [p(&mut po), p(&mut pblb), p(&mut pq), p(&mut pm), p(&mut mr), p(&mut nr), p(&mut kc)];
+        self.launch(
+            self.require_kernel(self.kernels.lmhead_q4_draft_argmax, "smalltide_lmhead_q4_draft_argmax")?,
+            (n_rows.div_ceil(8) as u32, 1, 1),
+            256,
+            &mut args1,
+            stream,
+            "launch(lmhead_q4_draft_argmax)",
         )
     }
 
@@ -3382,6 +3628,15 @@ impl ComputeBackend for HipBackend {
         let (mut a, mut b, mut c) = (self.dev_ptr(y)?, self.dev_ptr(x)?, self.dev_ptr(w)?);
         let (mut m, mut n, mut k) = (rows as u32, n_rows as u32, k_cols as u32);
         let mut args = [p(&mut a), p(&mut b), p(&mut c), p(&mut m), p(&mut n), p(&mut k)];
+        // Meilenstein 4 / A2: register-tiled variant (8 activation rows x 32 cols per
+        // block) when loaded and not opted out; per-element K order is identical to the
+        // scalar kernel, so results are bit-identical. SMALLTIDE_NO_F32_TILED=1 forces
+        // the scalar kernel for A/B.
+        if n_rows >= 32 && std::env::var_os("SMALLTIDE_NO_F32_TILED").is_none() {
+            if let Some(kfn) = self.kernels.gemm_f32_rows_tiled {
+                return self.launch(kfn, (n.div_ceil(32), m.div_ceil(8), 1), 128, &mut args, stream, "launch(gemm_f32_rows_tiled)");
+            }
+        }
         self.launch(self.kernels.gemm_f32_rows, (n.div_ceil(4), m.div_ceil(8), 1), 128, &mut args, stream, "launch(gemm_f32_rows)")
     }
 

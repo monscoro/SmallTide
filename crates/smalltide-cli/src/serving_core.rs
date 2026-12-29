@@ -487,6 +487,22 @@ pub fn peer_disconnected(stream: &TcpStream) -> bool {
     closed
 }
 
+/// Routing decision for the single-lane decode step: may this step run on the plain
+/// greedy lane (`decode_step_greedy_lane`, no full-logits download) instead of the
+/// sampled path (`decode_step_lane` + CPU sampling)?
+///
+/// True exactly when the step is greedy (`step_temp <= 1e-4`), carries no repetition
+/// penalty (the greedy lanes do not apply one), and no prompt logprobs are requested
+/// (those need the full logit row). A present drafter still takes precedence in the
+/// caller: its speculative verify is greedy-exact for temp=0 as well, so this predicate
+/// is the no-drafter fallback. Keeping the decision in one tested place prevents a
+/// temp=0 request from silently taking the sampled path on one backend configuration
+/// while using the (certified) greedy path on another.
+#[inline]
+pub fn use_greedy_lane(step_temp: f32, has_rep_penalty: bool, want_prompt_logprobs: bool) -> bool {
+    step_temp <= 1e-4 && !has_rep_penalty && !want_prompt_logprobs
+}
+
 /// Applies repetition penalty + `min_p` relative threshold + `top_k` + `top_p` sampling.
 ///
 /// When `min_p <= 1e-6`, delegates directly to `sample_from_logits_penalized` for bit-identical
@@ -4874,7 +4890,10 @@ pub fn run_hybrid_serve<E, F>(
                                 &mut act.job.rng,
                             )
                             .map(|v| (v, None))
-                    } else if step_temp <= 1e-4 && !has_rep {
+                    } else if use_greedy_lane(step_temp, has_rep, act.job.want_prompt_logprobs) {
+                        // temp=0 (no repetition penalty, no logprobs): greedy lane - this is
+                        // the path that can use certified lm_head argmax (e.g. Q4-cert on
+                        // Nemochonk) instead of downloading full logits for CPU sampling.
                         engine
                             .decode_step_greedy_lane(lane, cur)
                             .map(|t| (vec![t], None))
@@ -5663,6 +5682,20 @@ mod tests {
             }
         }
         assert!((hi_temp.unwrap() - 0.98).abs() < 1e-4);
+    }
+
+    #[test]
+    fn greedy_lane_routing_temp_zero_only() {
+        // temp=0 without repetition penalty or logprobs -> greedy lane.
+        assert!(use_greedy_lane(0.0, false, false));
+        assert!(use_greedy_lane(1e-4, false, false));
+        // Any real sampling temperature stays on the sampled path.
+        assert!(!use_greedy_lane(0.6, false, false));
+        assert!(!use_greedy_lane(0.01, false, false));
+        // Repetition penalty is applied on CPU logits; the greedy lanes do not support it.
+        assert!(!use_greedy_lane(0.0, true, false));
+        // Prompt logprobs need the full logit row.
+        assert!(!use_greedy_lane(0.0, false, true));
     }
 
     #[test]

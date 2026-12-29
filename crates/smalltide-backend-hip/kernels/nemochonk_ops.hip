@@ -5132,3 +5132,665 @@ extern "C" __global__ __launch_bounds__(128, 2) void smalltide_nemochonk_fp8_nt_
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wave 10L-2 lm_head Q4 block-64 certified sidecar (HIP port of the CUDA
+// `smalltide_lmhead_q4_*` family in `nemochonk_ops.cuh`).
+//
+// The sidecar *format* and the scratch layout in `best_lb_buf` are intentionally the
+// same as CUDA's, so `LmHeadQ4Cert` (model crate) is backend-agnostic:
+//   q4_w [n_rows, k_cols/2]        unsigned 4-bit codes, per 128-elem pair:
+//                                  bytes [0..32) even block-64, [32..64) odd, permuted
+//                                  by 16-elem slices (see the pack kernel below).
+//   q4_meta [n_rows, k_cols/64]    packed (half zero_rd, half scale_ru) per block-64.
+//   q4_row_norms [n_rows] float2   (||w-w_hat||_2, ||w_hat||_2), inflated by 1.002.
+//   best_lb_buf (u32 words)        [0..16) u64 best packed, [32..) float2 x norms,
+//                                  [64..80) float z_best_exact, [80..96) top1 ids /
+//                                  done_cnt, [96..) x_bf16 block sums, [4160..) x_bf16.
+//
+// What differs from CUDA is only the execution strategy: RDNA4 has no PDL and no
+// `mma.sync` BF16 path in this file, so the screener is a wave32 scalar kernel (one
+// warp per vocab row; the Q4 weights are read once and applied to every activation
+// row). The *certificate* is unchanged: upper bound = q4_dot + Cauchy-Schwarz
+// residual bound, then exact FP8 rescore of the survivors -- the emitted logits are
+// therefore exact FP8 logits (Numerical class A), not approximations.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ float nc_wave32_min(float v) {
+    v = fminf(v, __shfl_xor(v, 16, 32));
+    v = fminf(v, __shfl_xor(v, 8, 32));
+    v = fminf(v, __shfl_xor(v, 4, 32));
+    v = fminf(v, __shfl_xor(v, 2, 32));
+    v = fminf(v, __shfl_xor(v, 1, 32));
+    return v;
+}
+
+__device__ __forceinline__ uint16_t nc_f16_bits_rn(float f) {
+    _Float16 h = (_Float16)f;
+    uint16_t u;
+    __builtin_memcpy(&u, &h, sizeof(u));
+    return u;
+}
+
+__device__ __forceinline__ float nc_f16_bits_float(uint16_t u) {
+    _Float16 h;
+    __builtin_memcpy(&h, &u, sizeof(h));
+    return static_cast<float>(h);
+}
+
+// Steps a finite half one ULP in the ordered (sign-magnitude) direction, saturating
+// at +-inf. Used to turn round-to-nearest into directed rounding for the certificate.
+__device__ __forceinline__ uint16_t nc_f16_step_ordered(uint16_t u, int step) {
+    int key = (u & 0x8000u) ? -static_cast<int>(u & 0x7FFFu) : static_cast<int>(u & 0x7FFFu);
+    key += step;
+    if (key > 0x7C00) key = 0x7C00;
+    if (key < -0x7C00) key = -0x7C00;
+    if (key >= 0) return static_cast<uint16_t>(key);
+    return static_cast<uint16_t>(0x8000u | static_cast<uint16_t>(-key));
+}
+
+__device__ __forceinline__ uint16_t nc_f32_to_f16_rd_bits(float f) {
+    uint16_t u = nc_f16_bits_rn(f);
+    if (isfinite(f) && nc_f16_bits_float(u) > f) u = nc_f16_step_ordered(u, -1);
+    return u;
+}
+
+__device__ __forceinline__ uint16_t nc_f32_to_f16_ru_bits(float f) {
+    uint16_t u = nc_f16_bits_rn(f);
+    if (isfinite(f) && nc_f16_bits_float(u) < f) u = nc_f16_step_ordered(u, +1);
+    return u;
+}
+
+__device__ __forceinline__ float nc_bf16_elem(uint2 v, uint32_t idx) {
+    uint32_t w = (idx < 2u) ? v.x : v.y;
+    uint16_t b = static_cast<uint16_t>((w >> ((idx & 1u) * 16u)) & 0xFFFFu);
+    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+// Packs FP8 E4M3FN `lm_head [n_rows, k_cols]` + `row_scale[n_rows]` into the unsigned
+// 4-bit block-64 sidecar. Grid: (ceil(n_rows/8),1,1), Block: 256 (one warp per row).
+extern "C" __global__ void smalltide_lmhead_q4_pack(
+    uint8_t* __restrict__ q4_w,
+    uint32_t* __restrict__ q4_meta,
+    float2* __restrict__ q4_row_norms,
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scale,
+    uint32_t n_rows,
+    uint32_t k_cols
+) {
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t v = blockIdx.x * 8u + warp;
+    if (v >= n_rows) return;
+
+    uint32_t n_blocks64 = k_cols >> 6;
+    uint32_t n_pairs = k_cols >> 7;
+    uint32_t k_half = k_cols >> 1;
+    uint32_t tid = lane >> 3;
+    uint32_t sub = lane & 7u;
+
+    float sc = (row_scale != nullptr) ? row_scale[v] : 1.0f;
+    const uint8_t* w_row = w_fp8 + static_cast<size_t>(v) * k_cols;
+    uint8_t* q_row = q4_w + static_cast<size_t>(v) * k_half;
+    uint32_t* m_row = q4_meta + static_cast<size_t>(v) * n_blocks64;
+
+    float e2_acc = 0.0f;
+    float w2_acc = 0.0f;
+    bool row_nf = !isfinite(sc);
+
+    auto pack_block64 = [&](uint32_t b, uint8_t* dst_pair_base, uint32_t byte_off_in_tid) {
+        uint32_t col = (b << 6) + (lane << 1);
+        uint16_t pk16 = *reinterpret_cast<const uint16_t*>(w_row + col);
+        float4 wf = decode_fp8x4(static_cast<uint32_t>(pk16));
+        float w0 = wf.x * sc;
+        float w1 = wf.y * sc;
+
+        bool nf = (!isfinite(w0) || !isfinite(w1));
+        bool any_nf = (__ballot(nf) != 0u);
+
+        float w_min = nc_wave32_min(fminf(w0, w1));
+        float w_max = nc_wave32_max(fmaxf(w0, w1));
+
+        uint8_t packed1 = 0u;
+        uint16_t zero_bits = 0x7C00u;
+        uint16_t scale_bits = 0x7C00u;
+        bool block_ok = false;
+
+        if (!any_nf) {
+            zero_bits = nc_f32_to_f16_rd_bits(w_min);
+            float zero_f = nc_f16_bits_float(zero_bits);
+            if (isfinite(zero_f)) {
+                float span = w_max - zero_f;
+                if (span <= 0.0f) {
+                    scale_bits = 0u;
+                    packed1 = 0u;
+                    float e0 = w0 - zero_f;
+                    float e1 = w1 - zero_f;
+                    e2_acc = fmaf(e0, e0, fmaf(e1, e1, e2_acc));
+                    w2_acc = fmaf(zero_f, zero_f, fmaf(zero_f, zero_f, w2_acc));
+                    block_ok = true;
+                } else {
+                    float scale_raw = span / 15.0f;
+                    scale_bits = nc_f32_to_f16_ru_bits(scale_raw);
+                    float scale_f = nc_f16_bits_float(scale_bits);
+                    if (isfinite(scale_f) && scale_f > 0.0f) {
+                        auto quant = [&](float w) -> uint32_t {
+                            int q = static_cast<int>(rintf((w - zero_f) / scale_f));
+                            if (q < 0) q = 0;
+                            if (q > 15) q = 15;
+                            return static_cast<uint32_t>(q);
+                        };
+                        uint32_t q0 = quant(w0);
+                        uint32_t q1 = quant(w1);
+                        packed1 = static_cast<uint8_t>(q0 | (q1 << 4));
+                        float wh0 = fmaf(scale_f, static_cast<float>(q0), zero_f);
+                        float wh1 = fmaf(scale_f, static_cast<float>(q1), zero_f);
+                        float e0 = w0 - wh0;
+                        float e1 = w1 - wh1;
+                        e2_acc = fmaf(e0, e0, fmaf(e1, e1, e2_acc));
+                        w2_acc = fmaf(wh0, wh0, fmaf(wh1, wh1, w2_acc));
+                        block_ok = true;
+                    } else {
+                        scale_bits = 0x7C00u;
+                    }
+                }
+            }
+        }
+        if (!block_ok) row_nf = true;
+        dst_pair_base[(tid << 4) + byte_off_in_tid + sub] = packed1;
+        if (lane == 0u) {
+            m_row[b] = static_cast<uint32_t>(zero_bits) | (static_cast<uint32_t>(scale_bits) << 16);
+        }
+    };
+
+    for (uint32_t p = 0u; p < n_pairs; ++p) {
+        uint8_t* dst_pair = q_row + (p << 6);
+        pack_block64(p << 1, dst_pair, 0u);
+        pack_block64((p << 1) + 1u, dst_pair, 8u);
+    }
+
+    float e2_sum = wave32_sum(e2_acc);
+    float w2_sum = wave32_sum(w2_acc);
+    bool any_row_nf = (__ballot(row_nf) != 0u);
+    if (lane == 0u) {
+        if (any_row_nf || !isfinite(e2_sum) || !isfinite(w2_sum)) {
+            q4_row_norms[v] = make_float2(INFINITY, INFINITY);
+        } else {
+            float err_l2 = fmaf(sqrtf(fmaxf(e2_sum, 0.0f)), 1.002f, 1.0e-6f);
+            float w_l2 = fmaf(sqrtf(fmaxf(w2_sum, 0.0f)), 1.002f, 1.0e-6f);
+            q4_row_norms[v] = make_float2(err_l2, w_l2);
+        }
+    }
+}
+
+// Initializes the packed best/count slots, pre-converts x to BF16 and computes the
+// per-block-64 sums and per-row L2 norms. Grid: (1, m_rows, 1), Block: 256.
+extern "C" __global__ void smalltide_lmhead_q4_init(
+    uint32_t* __restrict__ best_lb_buf,
+    uint32_t* __restrict__ cand_count,
+    const float* __restrict__ x,
+    uint32_t m_rows,
+    uint32_t k_cols
+) {
+    uint32_t r = blockIdx.y;
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t n_pairs = k_cols >> 7;
+
+    if (threadIdx.x == 0u) {
+        reinterpret_cast<unsigned long long*>(best_lb_buf)[r] = 0ULL;
+        cand_count[r] = 0u;
+        if (r == 0u) best_lb_buf[80u] = 0u;
+    }
+
+    const float4* xv_row = reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * k_cols);
+    uint2* xb_row = reinterpret_cast<uint2*>(best_lb_buf + 4160u) + static_cast<size_t>(r) * (k_cols >> 2);
+    float* xsum_row = reinterpret_cast<float*>(best_lb_buf + 96u) + static_cast<size_t>(r) * (k_cols >> 6);
+
+    float x2_acc = 0.0f;
+    float xe2_acc = 0.0f;
+
+    for (uint32_t p = warp; p < n_pairs; p += 8u) {
+        uint32_t base4 = p << 5;
+        float4 xf = xv_row[base4 + lane];
+        uint32_t b01 = nc_pack_bf16x2_rne(xf.x, xf.y);
+        uint32_t b23 = nc_pack_bf16x2_rne(xf.z, xf.w);
+        xb_row[base4 + lane] = make_uint2(b01, b23);
+
+        float2 f01 = make_float2(__uint_as_float((b01 & 0xFFFFu) << 16), __uint_as_float(b01 & 0xFFFF0000u));
+        float2 f23 = make_float2(__uint_as_float((b23 & 0xFFFFu) << 16), __uint_as_float(b23 & 0xFFFF0000u));
+        float bs = (f01.x + f01.y) + (f23.x + f23.y);
+        bs += __shfl_xor(bs, 8, 32);
+        bs += __shfl_xor(bs, 4, 32);
+        bs += __shfl_xor(bs, 2, 32);
+        bs += __shfl_xor(bs, 1, 32);
+        if (lane == 0u) {
+            xsum_row[p << 1] = bs;
+        } else if (lane == 16u) {
+            xsum_row[(p << 1) + 1u] = bs;
+        }
+
+        x2_acc = fmaf(xf.x, xf.x, fmaf(xf.y, xf.y, fmaf(xf.z, xf.z, fmaf(xf.w, xf.w, x2_acc))));
+        float e0 = xf.x - f01.x;
+        float e1 = xf.y - f01.y;
+        float e2 = xf.z - f23.x;
+        float e3 = xf.w - f23.y;
+        xe2_acc = fmaf(e0, e0, fmaf(e1, e1, fmaf(e2, e2, fmaf(e3, e3, xe2_acc))));
+    }
+
+    float wx2 = wave32_sum(x2_acc);
+    float wxe2 = wave32_sum(xe2_acc);
+    __shared__ float sm_x2[8];
+    __shared__ float sm_xe2[8];
+    if (lane == 0u) {
+        sm_x2[warp] = wx2;
+        sm_xe2[warp] = wxe2;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        float t_x2 = (lane < 8u) ? sm_x2[lane] : 0.0f;
+        float t_xe2 = (lane < 8u) ? sm_xe2[lane] : 0.0f;
+        t_x2 = wave32_sum(t_x2);
+        t_xe2 = wave32_sum(t_xe2);
+        if (lane == 0u) {
+            float x_l2 = sqrtf(fmaxf(t_x2, 0.0f)) * 1.001f;
+            float xe_l2 = sqrtf(fmaxf(t_xe2, 0.0f)) * 1.001f;
+            reinterpret_cast<float2*>(best_lb_buf + 32u)[r] = make_float2(x_l2, xe_l2);
+        }
+    }
+}
+
+// Wave32 scalar screener: one warp per vocab row, Q4 weights read once and applied
+// to every activation row. `WRITE_UB` also writes the certified upper bounds into
+// `cert_ub` (the logits buffer); otherwise it only tracks the approximate argmax.
+template <uint32_t MAXR, bool WRITE_UB>
+__device__ __forceinline__ void nc_lmhead_q4_screen_body(
+    float* __restrict__ cert_ub,
+    uint32_t* __restrict__ best_lb_buf,
+    const uint8_t* __restrict__ q4_w,
+    const uint32_t* __restrict__ q4_meta,
+    const float2* __restrict__ q4_row_norms,
+    uint32_t m_rows,
+    uint32_t n_rows,
+    uint32_t k_cols
+) {
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t v = blockIdx.x * (blockDim.x >> 5) + warp;
+    bool blo = v < n_rows;
+    uint32_t vv = blo ? v : 0u;
+
+    uint32_t n_blocks64 = k_cols >> 6;
+    uint32_t n_pairs = k_cols >> 7;
+    uint32_t k_half = k_cols >> 1;
+    uint32_t xb_stride = k_cols >> 2;
+
+    const uint8_t* q_row = q4_w + static_cast<size_t>(vv) * k_half;
+    const uint32_t* m_row = q4_meta + static_cast<size_t>(vv) * n_blocks64;
+    const uint2* xb_all = reinterpret_cast<const uint2*>(best_lb_buf + 4160u);
+    const float* xsum_all = reinterpret_cast<const float*>(best_lb_buf + 96u);
+
+    uint32_t byte_even = ((lane >> 3) << 4) + (lane & 7u);
+    // Pack layout interleaves the two block-64s per 16-elem slice: within each
+    // tid's 16-byte chunk, bytes [0..8) are the even block and [8..16) the odd one.
+    uint32_t byte_odd = byte_even + 8u;
+    uint32_t pair_x = lane >> 1;
+    uint32_t xoff = (lane & 1u) * 2u;
+
+    float d[16] = {};
+    bool nf = false;
+
+    for (uint32_t p = 0u; p < n_pairs; ++p) {
+        uint8_t qe = blo ? q_row[(p << 6) + byte_even] : 0u;
+        uint8_t qo = blo ? q_row[(p << 6) + byte_odd] : 0u;
+        uint2 meta = blo ? *reinterpret_cast<const uint2*>(m_row + p) : make_uint2(0u, 0u);
+
+        float z0e = nc_f16_bits_float(static_cast<uint16_t>(meta.x & 0xFFFFu));
+        float s0e = nc_f16_bits_float(static_cast<uint16_t>(meta.x >> 16));
+        float z0o = nc_f16_bits_float(static_cast<uint16_t>(meta.y & 0xFFFFu));
+        float s0o = nc_f16_bits_float(static_cast<uint16_t>(meta.y >> 16));
+        if (blo && (!isfinite(z0e) || !isfinite(s0e) || !isfinite(z0o) || !isfinite(s0o))) nf = true;
+
+        float qe0 = static_cast<float>(qe & 0xFu);
+        float qe1 = static_cast<float>((qe >> 4) & 0xFu);
+        float qo0 = static_cast<float>(qo & 0xFu);
+        float qo1 = static_cast<float>((qo >> 4) & 0xFu);
+
+        #pragma unroll
+        for (uint32_t r = 0u; r < MAXR; ++r) {
+            if (r >= m_rows) break;
+            const uint2* xb = xb_all + static_cast<size_t>(r) * xb_stride + (p << 5);
+            float xe0 = nc_bf16_elem(xb[pair_x], xoff);
+            float xe1 = nc_bf16_elem(xb[pair_x], xoff + 1u);
+            float xo0 = nc_bf16_elem(xb[16u + pair_x], xoff);
+            float xo1 = nc_bf16_elem(xb[16u + pair_x], xoff + 1u);
+            const float* xs = xsum_all + static_cast<size_t>(r) * n_blocks64 + (p << 1);
+            float acc = d[r];
+            acc = fmaf(s0e, fmaf(qe0, xe0, qe1 * xe1), acc);
+            acc = fmaf(s0o, fmaf(qo0, xo0, qo1 * xo1), acc);
+            // The zero * block-sum term is a whole-block contribution: add it on lane 0
+            // only, otherwise the final wave32 reduction would count it 32 times.
+            if (lane == 0u) {
+                acc = fmaf(z0e, xs[0], acc);
+                acc = fmaf(z0o, xs[1], acc);
+            }
+            d[r] = acc;
+        }
+    }
+
+    bool any_nf = blo && (__ballot(nf) != 0u);
+    unsigned long long* best_packed = reinterpret_cast<unsigned long long*>(best_lb_buf);
+    const float2* row_x_norms = reinterpret_cast<const float2*>(best_lb_buf + 32u);
+    float2 rn = (blo && WRITE_UB && q4_row_norms != nullptr) ? q4_row_norms[v] : make_float2(INFINITY, INFINITY);
+
+    #pragma unroll
+    for (uint32_t r = 0u; r < MAXR; ++r) {
+        if (r >= m_rows) break;
+        float q = wave32_sum(d[r]);
+        if (lane == 0u && blo) {
+            if (!any_nf && isfinite(q)) {
+                if constexpr (WRITE_UB) {
+                    float2 xn = row_x_norms[r];
+                    float err = fmaf(rn.x, xn.x, fmaf(rn.y, xn.y, fmaf(1.0e-5f * rn.y, xn.x, 1.0e-4f)));
+                    float ub = q + err;
+                    cert_ub[static_cast<size_t>(r) * n_rows + v] = isfinite(ub) ? ub : INFINITY;
+                }
+                unsigned long long pk = (static_cast<unsigned long long>(nc_float_to_asc_u32(q)) << 32)
+                                      | static_cast<unsigned long long>(v);
+                atomicMax(&best_packed[r], pk);
+            } else if constexpr (WRITE_UB) {
+                cert_ub[static_cast<size_t>(r) * n_rows + v] = INFINITY;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void smalltide_lmhead_q4_screen_r1(
+    float* __restrict__ cert_ub, uint32_t* __restrict__ best_lb_bits,
+    const uint8_t* __restrict__ q4_w, const uint32_t* __restrict__ q4_meta,
+    const float2* __restrict__ q4_row_norms, uint32_t m_rows, uint32_t n_rows, uint32_t k_cols
+) {
+    nc_lmhead_q4_screen_body<1u, true>(cert_ub, best_lb_bits, q4_w, q4_meta, q4_row_norms, m_rows, n_rows, k_cols);
+}
+
+extern "C" __global__ void smalltide_lmhead_q4_screen_r4(
+    float* __restrict__ cert_ub, uint32_t* __restrict__ best_lb_bits,
+    const uint8_t* __restrict__ q4_w, const uint32_t* __restrict__ q4_meta,
+    const float2* __restrict__ q4_row_norms, uint32_t m_rows, uint32_t n_rows, uint32_t k_cols
+) {
+    nc_lmhead_q4_screen_body<4u, true>(cert_ub, best_lb_bits, q4_w, q4_meta, q4_row_norms, m_rows, n_rows, k_cols);
+}
+
+extern "C" __global__ void smalltide_lmhead_q4_screen_r8(
+    float* __restrict__ cert_ub, uint32_t* __restrict__ best_lb_bits,
+    const uint8_t* __restrict__ q4_w, const uint32_t* __restrict__ q4_meta,
+    const float2* __restrict__ q4_row_norms, uint32_t m_rows, uint32_t n_rows, uint32_t k_cols
+) {
+    nc_lmhead_q4_screen_body<8u, true>(cert_ub, best_lb_bits, q4_w, q4_meta, q4_row_norms, m_rows, n_rows, k_cols);
+}
+
+extern "C" __global__ void smalltide_lmhead_q4_screen_r16(
+    float* __restrict__ cert_ub, uint32_t* __restrict__ best_lb_bits,
+    const uint8_t* __restrict__ q4_w, const uint32_t* __restrict__ q4_meta,
+    const float2* __restrict__ q4_row_norms, uint32_t m_rows, uint32_t n_rows, uint32_t k_cols
+) {
+    nc_lmhead_q4_screen_body<16u, true>(cert_ub, best_lb_bits, q4_w, q4_meta, q4_row_norms, m_rows, n_rows, k_cols);
+}
+
+// Exact FP8 rescore of the single approximate winner per activation row.
+extern "C" __global__ void smalltide_lmhead_fp8_rescore_top1(
+    uint32_t* __restrict__ best_lb_buf,
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scale,
+    uint32_t n_rows,
+    uint32_t k_cols
+) {
+    uint32_t r = blockIdx.x;
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+
+    unsigned long long pk = reinterpret_cast<const unsigned long long*>(best_lb_buf)[r];
+    if (pk == 0ULL) {
+        if (threadIdx.x == 0u) {
+            reinterpret_cast<float*>(best_lb_buf + 64u)[r] = -INFINITY;
+            best_lb_buf[80u + r] = 0u;
+        }
+        return;
+    }
+    uint32_t v = static_cast<uint32_t>(pk & 0xFFFFFFFFu);
+    if (v >= n_rows) v = 0u;
+
+    const float4* x_vec = reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * k_cols);
+    const uint4* w_vec = reinterpret_cast<const uint4*>(w_fp8 + static_cast<size_t>(v) * k_cols);
+    uint32_t k16 = k_cols >> 4;
+    float acc = 0.0f;
+    for (uint32_t c = threadIdx.x; c < k16; c += blockDim.x) {
+        uint4 w16 = w_vec[c];
+        uint32_t base4 = c << 2;
+        float4 x0 = x_vec[base4 + 0u];
+        float4 x1 = x_vec[base4 + 1u];
+        float4 x2 = x_vec[base4 + 2u];
+        float4 x3 = x_vec[base4 + 3u];
+        float4 d0 = decode_fp8x4(w16.x);
+        float4 d1 = decode_fp8x4(w16.y);
+        float4 d2 = decode_fp8x4(w16.z);
+        float4 d3 = decode_fp8x4(w16.w);
+        acc = fmaf(d0.x, x0.x, acc); acc = fmaf(d0.y, x0.y, acc); acc = fmaf(d0.z, x0.z, acc); acc = fmaf(d0.w, x0.w, acc);
+        acc = fmaf(d1.x, x1.x, acc); acc = fmaf(d1.y, x1.y, acc); acc = fmaf(d1.z, x1.z, acc); acc = fmaf(d1.w, x1.w, acc);
+        acc = fmaf(d2.x, x2.x, acc); acc = fmaf(d2.y, x2.y, acc); acc = fmaf(d2.z, x2.z, acc); acc = fmaf(d2.w, x2.w, acc);
+        acc = fmaf(d3.x, x3.x, acc); acc = fmaf(d3.y, x3.y, acc); acc = fmaf(d3.z, x3.z, acc); acc = fmaf(d3.w, x3.w, acc);
+    }
+    float wsum = wave32_sum(acc);
+    __shared__ float sm[8];
+    if (lane == 0u) sm[warp] = wsum;
+    __syncthreads();
+    if (warp == 0u) {
+        float val = (lane < 8u) ? sm[lane] : 0.0f;
+        val = wave32_sum(val);
+        if (lane == 0u) {
+            float sc = (row_scale != nullptr) ? row_scale[v] : 1.0f;
+            float z_exact = val * sc;
+            float eps = fmaxf(1.0e-4f, fabsf(z_exact) * 1.0e-5f);
+            reinterpret_cast<float*>(best_lb_buf + 64u)[r] = z_exact - eps;
+            best_lb_buf[80u + r] = v;
+        }
+    }
+}
+
+// Approximate draft argmax from the Q4 sidecar (no UB write, no rescore).
+extern "C" __global__ void smalltide_lmhead_q4_draft_argmax(
+    uint32_t* __restrict__ out_ids,
+    uint32_t* __restrict__ best_lb_buf,
+    const uint8_t* __restrict__ q4_w,
+    const uint32_t* __restrict__ q4_meta,
+    uint32_t m_rows,
+    uint32_t n_rows,
+    uint32_t k_cols
+) {
+    nc_lmhead_q4_screen_body<1u, false>(nullptr, best_lb_buf, q4_w, q4_meta, nullptr, m_rows, n_rows, k_cols);
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        __threadfence();
+        uint32_t* done_cnt = best_lb_buf + 80u;
+        uint32_t done = atomicAdd(done_cnt, 1u);
+        if (done == gridDim.x - 1u) {
+            unsigned long long* best_packed = reinterpret_cast<unsigned long long*>(best_lb_buf);
+            for (uint32_t r = 0u; r < m_rows; ++r) {
+                unsigned long long pk = atomicOr(&best_packed[r], 0ULL);
+                out_ids[r] = static_cast<uint32_t>(pk & 0xFFFFFFFFu);
+            }
+            *done_cnt = 0u;
+        }
+    }
+}
+
+// Collects candidates whose certified UB clears the exact winner threshold and
+// masks every rejected entry to -INFINITY in place.
+extern "C" __global__ void smalltide_lmhead_q4_collect_cands(
+    float* __restrict__ cert_ub,
+    uint32_t* __restrict__ cand_ids,
+    uint32_t* __restrict__ cand_count,
+    const uint32_t* __restrict__ best_lb_bits,
+    uint32_t n_rows,
+    uint32_t max_cand,
+    float margin
+) {
+    uint32_t r = blockIdx.y;
+    float z_best = reinterpret_cast<const float*>(best_lb_bits + 64u)[r];
+    float cutoff = z_best - margin;
+    float* row = cert_ub + static_cast<size_t>(r) * n_rows;
+    uint32_t* row_cands = cand_ids + static_cast<size_t>(r) * max_cand;
+    uint32_t base = blockIdx.x * 1024u + (threadIdx.x << 2);
+    if ((n_rows & 3u) == 0u && base + 3u < n_rows) {
+        float4* rp = reinterpret_cast<float4*>(row + base);
+        float4 u = *rp;
+        bool k0 = (u.x >= cutoff || isnan(u.x));
+        bool k1 = (u.y >= cutoff || isnan(u.y));
+        bool k2 = (u.z >= cutoff || isnan(u.z));
+        bool k3 = (u.w >= cutoff || isnan(u.w));
+        uint32_t cnt = (k0 ? 1u : 0u) + (k1 ? 1u : 0u) + (k2 ? 1u : 0u) + (k3 ? 1u : 0u);
+        if (cnt > 0u) {
+            uint32_t pos = atomicAdd(&cand_count[r], cnt);
+            if (k0 && pos < max_cand) row_cands[pos++] = base + 0u;
+            else if (k0) pos++;
+            if (k1 && pos < max_cand) row_cands[pos++] = base + 1u;
+            else if (k1) pos++;
+            if (k2 && pos < max_cand) row_cands[pos++] = base + 2u;
+            else if (k2) pos++;
+            if (k3 && pos < max_cand) row_cands[pos++] = base + 3u;
+        }
+        if (cnt < 4u) {
+            if (!k0) u.x = -INFINITY;
+            if (!k1) u.y = -INFINITY;
+            if (!k2) u.z = -INFINITY;
+            if (!k3) u.w = -INFINITY;
+            *rp = u;
+        }
+    } else {
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            uint32_t v = base + i;
+            if (v < n_rows) {
+                float u = row[v];
+                if (u >= cutoff || isnan(u)) {
+                    uint32_t pos = atomicAdd(&cand_count[r], 1u);
+                    if (pos < max_cand) row_cands[pos] = v;
+                } else {
+                    row[v] = -INFINITY;
+                }
+            }
+        }
+    }
+}
+
+// Exact FP8 rescore of the surviving candidates (non-overflowing rows only).
+extern "C" __global__ void smalltide_lmhead_fp8_rescore_cands(
+    float* __restrict__ logits,
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scale,
+    const uint32_t* __restrict__ cand_ids,
+    const uint32_t* __restrict__ cand_count,
+    uint32_t n_rows,
+    uint32_t k_cols,
+    uint32_t max_cand
+) {
+    uint32_t r = blockIdx.y;
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t cnt = cand_count[r];
+    if (cnt == 0u || cnt > max_cand) return;
+
+    const float4* x_vec = reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * k_cols);
+    const uint32_t* row_cands = cand_ids + static_cast<size_t>(r) * max_cand;
+    float* out_row = logits + static_cast<size_t>(r) * n_rows;
+    uint32_t stride_w = gridDim.x * 4u;
+    uint32_t k16 = k_cols >> 4;
+
+    for (uint32_t idx = blockIdx.x * 4u + warp; idx < cnt; idx += stride_w) {
+        uint32_t v = row_cands[idx];
+        const uint4* w_vec = reinterpret_cast<const uint4*>(w_fp8 + static_cast<size_t>(v) * k_cols);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint32_t c = lane; c < k16; c += 32u) {
+            uint4 w16 = w_vec[c];
+            uint32_t base4 = c << 2;
+            float4 x0 = x_vec[base4 + 0u];
+            float4 x1 = x_vec[base4 + 1u];
+            float4 x2 = x_vec[base4 + 2u];
+            float4 x3 = x_vec[base4 + 3u];
+            float4 d0 = decode_fp8x4(w16.x);
+            float4 d1 = decode_fp8x4(w16.y);
+            float4 d2 = decode_fp8x4(w16.z);
+            float4 d3 = decode_fp8x4(w16.w);
+            a0 = fmaf(d0.x, x0.x, a0); a0 = fmaf(d0.y, x0.y, a0); a0 = fmaf(d0.z, x0.z, a0); a0 = fmaf(d0.w, x0.w, a0);
+            a1 = fmaf(d1.x, x1.x, a1); a1 = fmaf(d1.y, x1.y, a1); a1 = fmaf(d1.z, x1.z, a1); a1 = fmaf(d1.w, x1.w, a1);
+            a2 = fmaf(d2.x, x2.x, a2); a2 = fmaf(d2.y, x2.y, a2); a2 = fmaf(d2.z, x2.z, a2); a2 = fmaf(d2.w, x2.w, a2);
+            a3 = fmaf(d3.x, x3.x, a3); a3 = fmaf(d3.y, x3.y, a3); a3 = fmaf(d3.z, x3.z, a3); a3 = fmaf(d3.w, x3.w, a3);
+        }
+        float sum = wave32_sum((a0 + a1) + (a2 + a3));
+        if (lane == 0u) {
+            float sc = (row_scale != nullptr) ? row_scale[v] : 1.0f;
+            out_row[v] = sum * sc;
+        }
+    }
+}
+
+// Exact FP8 rescore for rows whose candidate count overflowed `max_cand`: one warp
+// per vocab row, the FP8 weight row is read once and applied to every overflowing
+// activation row. Returns immediately when nothing overflowed.
+extern "C" __global__ void smalltide_lmhead_fp8_rescore_overflow_batch(
+    float* __restrict__ logits,
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scale,
+    const uint32_t* __restrict__ cand_count,
+    uint32_t m_rows,
+    uint32_t n_rows,
+    uint32_t k_cols,
+    uint32_t max_cand
+) {
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t v = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (v >= n_rows) return;
+
+    uint32_t ov_mask = 0u;
+    for (uint32_t r = 0u; r < m_rows && r < 16u; ++r) {
+        if (cand_count[r] > max_cand) ov_mask |= (1u << r);
+    }
+    if (ov_mask == 0u) return;
+
+    const uint4* w_vec = reinterpret_cast<const uint4*>(w_fp8 + static_cast<size_t>(v) * k_cols);
+    uint32_t k16 = k_cols >> 4;
+    float acc[16] = {};
+    for (uint32_t c = lane; c < k16; c += 32u) {
+        uint4 w16 = w_vec[c];
+        uint32_t base4 = c << 2;
+        float4 d0 = decode_fp8x4(w16.x);
+        float4 d1 = decode_fp8x4(w16.y);
+        float4 d2 = decode_fp8x4(w16.z);
+        float4 d3 = decode_fp8x4(w16.w);
+        for (uint32_t r = 0u; r < m_rows && r < 16u; ++r) {
+            if ((ov_mask & (1u << r)) == 0u) continue;
+            const float4* x_vec = reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * k_cols);
+            float4 x0 = x_vec[base4 + 0u];
+            float4 x1 = x_vec[base4 + 1u];
+            float4 x2 = x_vec[base4 + 2u];
+            float4 x3 = x_vec[base4 + 3u];
+            float a = acc[r];
+            a = fmaf(d0.x, x0.x, a); a = fmaf(d0.y, x0.y, a); a = fmaf(d0.z, x0.z, a); a = fmaf(d0.w, x0.w, a);
+            a = fmaf(d1.x, x1.x, a); a = fmaf(d1.y, x1.y, a); a = fmaf(d1.z, x1.z, a); a = fmaf(d1.w, x1.w, a);
+            a = fmaf(d2.x, x2.x, a); a = fmaf(d2.y, x2.y, a); a = fmaf(d2.z, x2.z, a); a = fmaf(d2.w, x2.w, a);
+            a = fmaf(d3.x, x3.x, a); a = fmaf(d3.y, x3.y, a); a = fmaf(d3.z, x3.z, a); a = fmaf(d3.w, x3.w, a);
+            acc[r] = a;
+        }
+    }
+    if (lane == 0u) {
+        float sc = (row_scale != nullptr) ? row_scale[v] : 1.0f;
+        for (uint32_t r = 0u; r < m_rows && r < 16u; ++r) {
+            if ((ov_mask & (1u << r)) == 0u) continue;
+            float s = wave32_sum(acc[r]);
+            logits[static_cast<size_t>(r) * n_rows + v] = s * sc;
+        }
+    }
+}
