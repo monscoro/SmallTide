@@ -274,13 +274,29 @@ fn situ_f32(gate: f32, up: f32, gate_cap: f32, up_cap: f32) -> f32 {
     g_cap * (1.0 / (1.0 + (-gate).exp())) * u_cap
 }
 
+/// Fast tanh approximation (Pade [7/6]) for the clamped-ReLU2 path (Klasse B).
+/// Max |err| vs libm tanh: < 1e-4 on [0,5], saturates to +/-1.0 for |x|>=5.
+/// Pinned by `test_fast_tanh_f32_error_bound`.
+#[inline(always)]
+fn fast_tanh_f32(x: f32) -> f32 {
+    let a = x.abs();
+    if a >= 5.0 {
+        return if x < 0.0 { -1.0 } else { 1.0 };
+    }
+    let t2 = a * a;
+    let n = a * (135135.0f32 + t2 * (17325.0f32 + t2 * (378.0f32 + t2)));
+    let d = 135135.0f32 + t2 * (62370.0f32 + t2 * (3150.0f32 + t2 * 28.0f32));
+    let r = (n / d).min(1.0);
+    if x < 0.0 { -r } else { r }
+}
+
 /// NemoChonk Clamped ReLU² (`squared_relu_tanh_clamp_scale = 16.0`): `relu(16 * tanh(x / 16))^2`.
 #[inline]
 fn clamped_relu2_16_f32(x: f32) -> f32 {
     if x <= 0.0 {
         0.0
     } else {
-        let c = 16.0 * (x * (1.0 / 16.0)).tanh();
+        let c = 16.0 * fast_tanh_f32(x * (1.0 / 16.0));
         c * c
     }
 }
@@ -3150,6 +3166,29 @@ mod tests {
             us_per_exp,
             (layout.aligned_slab_bytes as f64 / 1e9) / (us_per_exp * 1e-6),
         );
+    }
+
+    #[test]
+    fn test_fast_tanh_f32_error_bound() {
+        let mut max_err = 0.0f32;
+        let mut max_relu_err = 0.0f32;
+        let mut i = 0u32;
+        while i <= 200_000 {
+            let u = (i as f32) * (6.0f32 / 200_000.0f32);
+            let err = (super::fast_tanh_f32(u) - (u as f64).tanh() as f32).abs();
+            if err > max_err { max_err = err; }
+            let x = (i as f32) * (200.0f32 / 200_000.0f32);
+            let u16 = x * (1.0 / 16.0);
+            let ref_v = (16.0f64 * (u16 as f64).tanh()).max(0.0);
+            let ref_v = ref_v * ref_v;
+            let got = super::clamped_relu2_16_f32(x) as f64;
+            let relu_err = (got - ref_v).abs() as f32;
+            if relu_err > max_relu_err { max_relu_err = relu_err; }
+            i += 1;
+        }
+        eprintln!("[fast-tanh] max_tanh_abs_err={max_err} max_clamped_relu2_abs_err={max_relu_err}");
+        assert!(max_err < 1.5e-4, "tanh approx error too large: {max_err}");
+        assert!(max_relu_err < 0.08, "clamped_relu2 approx error too large: {max_relu_err}");
     }
 
     #[test]
