@@ -1660,6 +1660,21 @@ unsafe fn w2_nm_tile_avx2(
         let mut acc3 = _mm256_setzero_ps();
 
         for g in 0..n_groups {
+            // P2.1: sparse lookahead prefetch (mirrors AVX-512 path). Active-neuron rows
+            // are irregular 384B jumps; prefetch 2 groups ahead hides DDR4 latency on Zen2.
+            if g + 2 < n_groups {
+                let next = (g + 2) * 32;
+                let n0 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(mid_ptr.add(next)), zero256, _CMP_GT_OQ)) as u32;
+                let n1 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(mid_ptr.add(next + 8)), zero256, _CMP_GT_OQ)) as u32;
+                let n2 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(mid_ptr.add(next + 16)), zero256, _CMP_GT_OQ)) as u32;
+                let n3 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(mid_ptr.add(next + 24)), zero256, _CMP_GT_OQ)) as u32;
+                let mut active = n0 | (n1 << 8) | (n2 << 16) | (n3 << 24);
+                while active != 0 {
+                    let k = next + active.trailing_zeros() as usize;
+                    active &= active - 1;
+                    _mm_prefetch(w2_w_ptr.add(k * half_hidden + (c0 >> 1)).cast(), _MM_HINT_T0);
+                }
+            }
             let g_base = g * 32;
             let m0 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(mid_ptr.add(g_base)), zero256, _CMP_GT_OQ)) as u32;
             let m1 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(mid_ptr.add(g_base + 8)), zero256, _CMP_GT_OQ)) as u32;
