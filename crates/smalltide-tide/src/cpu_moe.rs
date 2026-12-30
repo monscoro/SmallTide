@@ -1981,11 +1981,12 @@ impl CpuMoePool {
                         if st.shutdown.load(Ordering::Acquire) {
                             return;
                         }
-                        if !st.active_step.load(Ordering::Relaxed) {
-                            spins += 1;
-                            if spins > 4000 {
-                                break;
-                            }
+                        // P1.1 (AVX2-CPU-Reductions): always count spins, even during active_step.
+                        // Previously active_step suppressed the counter so workers burned 100% CPU
+                        // across the full 29-layer token step while waiting for GPU work.
+                        spins += 1;
+                        if spins > 1000 {
+                            break;
                         }
                         std::hint::spin_loop();
                     }
@@ -1995,16 +1996,20 @@ impl CpuMoePool {
                         if cur != seen_gen {
                             st.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
                             seen_gen = cur;
-                        } else if st.active_step.load(Ordering::SeqCst) {
-                            st.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
-                            continue;
                         } else {
                             let mut guard = st.mutex.lock().unwrap();
+                            // Park during idle AND during active_step gaps between layers;
+                            // run_parallel() notifies on gen bump, timeout bounds wake latency.
                             while st.gen.load(Ordering::Acquire) == seen_gen
-                                && !st.active_step.load(Ordering::Acquire)
                                 && !st.shutdown.load(Ordering::Acquire)
                             {
-                                guard = st.cv.wait(guard).unwrap();
+                                let (g, _) = st.cv.wait_timeout(guard, std::time::Duration::from_millis(1)).unwrap();
+                                guard = g;
+                                if st.gen.load(Ordering::Acquire) != seen_gen || st.shutdown.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                // During active_step keep the short-timeout loop (bounded latency);
+                                // when idle, also keep waiting until gen/shutdown changes.
                             }
                             drop(guard);
                             st.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
@@ -3410,6 +3415,44 @@ mod tests {
             us_v1,
             (layout.aligned_slab_bytes as f64 / 1e9) / (us_v1 * 1e-6),
             us_v0 / us_v1.max(1e-6),
+        );
+
+        // P0.2 cold-DRAM ring: 96 unique slabs (~306 MiB) > 4.7x 64 MiB L3 on 3900XT.
+        // Rotates through the ring so no slab repeats within 6 iterations (96/16),
+        // preventing L3 residency. Reports the same v1 neuron-major kernel as above.
+        let cold_n: usize = std::env::var("SMALLTIDE_CPU_BENCH_SLABS").ok().and_then(|v| v.parse().ok()).unwrap_or(96);
+        let cold_n = cold_n.max(16);
+        let slabs_cold: Vec<Vec<u8>> = (0..cold_n).map(|_| slab_v1.clone()).collect();
+        let mut jobs_cold: Vec<CpuExpertJob> = slabs_cold.iter().take(16).enumerate().map(|(i,sl)| {
+            let mut j = CpuExpertJob { slab_ptr: sl.as_ptr() as usize, slab_len: sl.len(), row_indices: [0;16], dst_slots:[0;16], out_indices:[0;16], n_rows:1 };
+            j.row_indices[0]=0; j.out_indices[0]=i as u16; j
+        }).collect();
+        let mut out_cold = vec![0.0f32; 16 * hidden];
+        let cold_iters = 24usize;
+        pool.begin_active_step();
+        // warmup
+        for it in 0..3usize {
+            let base = (it * 16) % cold_n;
+            for k in 0..16usize { jobs_cold[k].slab_ptr = slabs_cold[(base + k) % cold_n].as_ptr() as usize; jobs_cold[k].slab_len = slabs_cold[(base + k) % cold_n].len(); }
+            pool.execute_prequantized(q_row.q8.as_ptr(), q_row.scales.as_ptr(), hidden, inter, &jobs_cold, out_cold.as_mut_ptr());
+        }
+        let t_cold = std::time::Instant::now();
+        for it in 0..cold_iters {
+            let base = (it * 16) % cold_n;
+            for k in 0..16usize { jobs_cold[k].slab_ptr = slabs_cold[(base + k) % cold_n].as_ptr() as usize; jobs_cold[k].slab_len = slabs_cold[(base + k) % cold_n].len(); }
+            pool.execute_prequantized(q_row.q8.as_ptr(), q_row.scales.as_ptr(), hidden, inter, &jobs_cold, out_cold.as_mut_ptr());
+        }
+        let us_cold = t_cold.elapsed().as_secs_f64() * 1e6 / ((16 * cold_iters) as f64);
+        pool.end_active_step();
+        eprintln!(
+            "[cpu-moe-mxfp4-cold-bench] simd={} threads={} slabs={} ring_mb={:.0} m=1 | v1_neuron_major={:.1} us/exp ({:.1} GB/s) | cold/hot={:.2}x",
+            pool.simd.label(),
+            pool.n_threads,
+            cold_n,
+            (cold_n as f64 * layout.aligned_slab_bytes as f64) / (1024.0 * 1024.0),
+            us_cold,
+            (layout.aligned_slab_bytes as f64 / 1e9) / (us_cold * 1e-6),
+            us_cold / us_v1.max(1e-6),
         );
     }
 }
