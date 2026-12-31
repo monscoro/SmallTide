@@ -1992,11 +1992,18 @@ impl CpuMoePool {
             .map(|v| !matches!(v.trim(), "0" | "false" | "off"))
             .unwrap_or(true)
             && n_threads < phys;
+        // Physical-core offset for worker pinning (default 2 = coordinator on 1).
+        // SMALLTIDE_CPU_PIN_OFFSET=7 pinnt auf CCD 1 (3900XT: Cores 7..11 + Koordinator via
+        // Seperat-Env unten) — Experiment für Single-CCD-Lokalität; Default unverändert.
+        let pin_offset: usize = std::env::var("SMALLTIDE_CPU_PIN_OFFSET")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2);
 
         let mut handles = Vec::with_capacity(n_workers);
         for wi in 0..n_workers {
             let st = Arc::clone(&state);
-            let target_core = wi + 2;
+            let target_core = wi + pin_offset;
             handles.push(thread::spawn(move || {
                 if pin_ok {
                     pin_thread_to_physical_core(target_core);
@@ -2633,7 +2640,13 @@ impl DoorbellCoordinator {
             .unwrap_or(true);
         let handle = thread::spawn(move || {
             if pin_coord {
-                pin_thread_to_physical_core(1);
+                // Coordinator pin offset mirrors worker offset env (default core 1).
+                let coord_core: usize = std::env::var("SMALLTIDE_CPU_PIN_OFFSET")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .map(|off: usize| off.saturating_sub(1))
+                    .unwrap_or(1);
+                pin_thread_to_physical_core(coord_core);
             }
             let mut seen_seq = 0u64;
             let mut jobs: Vec<CpuExpertJob> = Vec::with_capacity(geom.max_pairs);
@@ -2691,12 +2704,20 @@ impl DoorbellCoordinator {
                     let t_w0 = if prof_on { Some(std::time::Instant::now()) } else { None };
                     let slot_base = ring_host_ptr + geom.header_bytes + layer * geom.layer_stride;
                     let req_ptr = unsafe { &*((slot_base + geom.off_req_seq) as *const AtomicU64) };
+                    // Coordinator wait: short spin, then yield (avoids burning a full core
+                    // across the ~10ms GPU wait per token step; only 1 thread but ~4% CPU).
+                    let mut wait_spins = 0u32;
                     while req_ptr.load(Ordering::Acquire) < cur_seq {
                         if st.shutdown.load(Ordering::Acquire) {
                             pool.end_active_step();
                             return;
                         }
-                        std::hint::spin_loop();
+                        if wait_spins < 2000 {
+                            std::hint::spin_loop();
+                            wait_spins += 1;
+                        } else {
+                            std::thread::yield_now();
+                        }
                     }
                     if let Some(tw) = t_w0 {
                         wait_ns += tw.elapsed().as_nanos() as u64;
