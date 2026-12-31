@@ -279,6 +279,9 @@ fn situ_f32(gate: f32, up: f32, gate_cap: f32, up_cap: f32) -> f32 {
 /// Pinned by `test_fast_tanh_f32_error_bound`.
 #[inline(always)]
 fn fast_tanh_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        return x;
+    }
     let a = x.abs();
     if a >= 5.0 {
         return if x < 0.0 { -1.0 } else { 1.0 };
@@ -2034,13 +2037,19 @@ impl CpuMoePool {
                             while st.gen.load(Ordering::Acquire) == seen_gen
                                 && !st.shutdown.load(Ordering::Acquire)
                             {
-                                let (g, _) = st.cv.wait_timeout(guard, std::time::Duration::from_millis(1)).unwrap();
-                                guard = g;
+                                if st.active_step.load(Ordering::Acquire) {
+                                    // Active-step gaps between layers: bounded 1 ms wait keeps
+                                    // wake latency low without reintroducing the spin burn.
+                                    let (g, _) = st.cv.wait_timeout(guard, std::time::Duration::from_millis(1)).unwrap();
+                                    guard = g;
+                                } else {
+                                    // Idle between tokens/requests: park indefinitely; woken by
+                                    // begin_active_step()/run_parallel() notify_all or shutdown.
+                                    guard = st.cv.wait(guard).unwrap();
+                                }
                                 if st.gen.load(Ordering::Acquire) != seen_gen || st.shutdown.load(Ordering::Acquire) {
                                     break;
                                 }
-                                // During active_step keep the short-timeout loop (bounded latency);
-                                // when idle, also keep waiting until gen/shutdown changes.
                             }
                             drop(guard);
                             st.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
@@ -3186,6 +3195,7 @@ mod tests {
             if relu_err > max_relu_err { max_relu_err = relu_err; }
             i += 1;
         }
+        assert!(super::fast_tanh_f32(f32::NAN).is_nan(), "NaN must propagate");
         eprintln!("[fast-tanh] max_tanh_abs_err={max_err} max_clamped_relu2_abs_err={max_relu_err}");
         assert!(max_err < 1.5e-4, "tanh approx error too large: {max_err}");
         assert!(max_relu_err < 0.08, "clamped_relu2 approx error too large: {max_relu_err}");
