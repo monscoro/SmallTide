@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       cuda_archs:
-        description: "NVIDIA CUDA architectures to embed, comma-separated (CUDA 12.8 image: no sm_121)"
+        description: "NVIDIA CUDA architectures to embed, comma-separated (CUDA 13.0 supports sm_121,sm_120,sm_89,sm_86,sm_80)"
         type: string
         default: "sm_120,sm_89,sm_86,sm_80"
         required: true
@@ -38,10 +38,6 @@ jobs:
       - name: Validate inputs
         run: |
           echo "$CUDA_ARCHS" | grep -Eq '^sm_[0-9]+(,sm_[0-9]+)*$' || { echo "::error::cuda_archs must look like sm_120,sm_89,sm_86,sm_80"; exit 1; }
-          if echo ",$CUDA_ARCHS," | grep -q ',sm_121,'; then
-            echo "::error::sm_121 (DGX Spark GB10) needs CUDA 12.9+; the nvidia/cuda:12.8.1 build image cannot compile it"
-            exit 1
-          fi
 
       - name: Image name and tags
         id: meta

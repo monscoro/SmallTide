@@ -302,7 +302,9 @@ extern "C" __global__ void smalltide_gemv_mxfp8_f32(
 #ifndef SMALLTIDE_ST_LD_EFL2_256_DEFINED
 #define SMALLTIDE_ST_LD_EFL2_256_DEFINED
 __device__ __forceinline__ void st_ld_efl2_256(const void* ptr, uint4& lo, uint4& hi) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (!defined(__CUDACC_VER_MAJOR__) || __CUDACC_VER_MAJOR__ > 12 || \
+     (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9))
     asm("ld.global.L1::evict_first.L2::evict_first.L2::256B.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
         : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
           "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)

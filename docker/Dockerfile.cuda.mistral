@@ -10,11 +10,11 @@
 #                          serves, runs bench.py and prints Markdown rows + /v1/tide/stats.
 #   Disk: ~115 GB (safetensors stay on disk; dense weights load from them). Use 150 GB+.
 #
-# CUDA_ARCH: nvidia/cuda:12.8.1 nvcc can emit sm_120 (RTX 50 / RTX PRO Blackwell), sm_89, sm_86 and
-# sm_80, but not sm_121 (DGX Spark GB10 needs CUDA 12.9+). build.rs would silently embed an empty
-# placeholder for an arch nvcc lacks, so this file rejects such archs up front instead.
+# CUDA_ARCH: nvidia/cuda:13.0.3 nvcc emits sm_121 (DGX Spark GB10), sm_120 (RTX 50 / RTX PRO
+# Blackwell, including 256-bit EFL2 PTX 8.8+ loads), sm_89, sm_86, and sm_80. build.rs would
+# silently embed an empty placeholder for an arch nvcc lacks, so this file checks support up front.
 
-FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS build
+FROM nvidia/cuda:13.0.3-devel-ubuntu24.04 AS build
 ARG CUDA_ARCH=sm_120,sm_89,sm_86,sm_80
 ARG GITHUB_SHA=unknown
 
