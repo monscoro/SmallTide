@@ -73,6 +73,29 @@ pub const CU_TENSOR_MAP_SWIZZLE_64B: c_int = 2;
 pub const CU_TENSOR_MAP_L2_PROMOTION_L2_256B: c_int = 3;
 pub const CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE: c_int = 0;
 
+pub const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: c_int = 6;
+pub const CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW: c_int = 1;
+pub const CU_ACCESS_PROPERTY_NORMAL: c_int = 0;
+pub const CU_ACCESS_PROPERTY_STREAMING: c_int = 1;
+pub const CU_ACCESS_PROPERTY_PERSISTING: c_int = 2;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CuAccessPolicyWindow {
+    pub base_ptr: *mut c_void,
+    pub num_bytes: usize,
+    pub hit_ratio: f32,
+    pub hit_prop: c_int,
+    pub miss_prop: c_int,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CuStreamAttrValue {
+    pub access_policy_window: CuAccessPolicyWindow,
+    pub _pad: [u64; 4],
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CuGraphEdgeData {
@@ -182,6 +205,8 @@ pub struct CudaRuntime {
     pub cu_mem_free_host: unsafe extern "C" fn(*mut c_void) -> CuResult,
 
     pub cu_stream_create: unsafe extern "C" fn(*mut CuStream, c_uint) -> CuResult,
+    pub cu_stream_create_with_priority: Option<unsafe extern "C" fn(*mut CuStream, c_uint, c_int) -> CuResult>,
+    pub cu_ctx_get_stream_priority_range: Option<unsafe extern "C" fn(*mut c_int, *mut c_int) -> CuResult>,
     pub cu_stream_destroy: unsafe extern "C" fn(CuStream) -> CuResult,
     pub cu_stream_synchronize: unsafe extern "C" fn(CuStream) -> CuResult,
     /// `cuStreamQuery`: non-blocking; under WDDM it also submits the queued launches.
@@ -231,6 +256,9 @@ pub struct CudaRuntime {
     pub cu_graph_instantiate: Option<unsafe extern "C" fn(*mut CuGraphExec, CuGraph, u64) -> CuResult>,
     pub cu_graph_launch: Option<unsafe extern "C" fn(CuGraphExec, CuStream) -> CuResult>,
     pub cu_graph_exec_destroy: Option<unsafe extern "C" fn(CuGraphExec) -> CuResult>,
+    pub cu_ctx_set_limit: Option<unsafe extern "C" fn(c_int, usize) -> CuResult>,
+    pub cu_stream_set_attribute: Option<unsafe extern "C" fn(CuStream, c_int, *const CuStreamAttrValue) -> CuResult>,
+    pub cu_ctx_reset_persisting_l2_cache: Option<unsafe extern "C" fn() -> CuResult>,
     pub cu_graph_destroy: Option<unsafe extern "C" fn(CuGraph) -> CuResult>,
     pub cu_graph_create: Option<unsafe extern "C" fn(*mut CuGraph, c_uint) -> CuResult>,
     pub cu_graph_add_kernel_node: Option<unsafe extern "C" fn(*mut CuGraphNode, CuGraph, *const CuGraphNode, usize, *const CuKernelNodeParams) -> CuResult>,
@@ -322,6 +350,8 @@ impl CudaRuntime {
             cu_mem_host_get_device_pointer: sym!(b"cuMemHostGetDevicePointer_v2\0"),
             cu_mem_free_host: sym!(b"cuMemFreeHost\0"),
             cu_stream_create: sym!(b"cuStreamCreate\0"),
+            cu_stream_create_with_priority: opt_sym!(b"cuStreamCreateWithPriority\0"),
+            cu_ctx_get_stream_priority_range: opt_sym!(b"cuCtxGetStreamPriorityRange\0"),
             cu_stream_destroy: sym!(b"cuStreamDestroy_v2\0"),
             cu_stream_synchronize: sym!(b"cuStreamSynchronize\0"),
             cu_stream_query: opt_sym!(b"cuStreamQuery\0"),
@@ -354,6 +384,9 @@ impl CudaRuntime {
             cu_stream_end_capture: opt_sym!(b"cuStreamEndCapture\0"),
             cu_graph_instantiate: opt_sym!(b"cuGraphInstantiateWithFlags\0"),
             cu_graph_launch: opt_sym!(b"cuGraphLaunch\0"),
+            cu_ctx_set_limit: opt_sym!(b"cuCtxSetLimit\0"),
+            cu_stream_set_attribute: opt_sym!(b"cuStreamSetAttribute\0"),
+            cu_ctx_reset_persisting_l2_cache: opt_sym!(b"cuCtxResetPersistingL2Cache\0"),
             cu_graph_exec_destroy: opt_sym!(b"cuGraphExecDestroy\0"),
             cu_graph_destroy: opt_sym!(b"cuGraphDestroy\0"),
             cu_graph_create: opt_sym!(b"cuGraphCreate\0"),

@@ -179,6 +179,20 @@ pub struct GemvSegment {
     pub is_bf16: bool,
 }
 
+/// One segment of a zero-duplication NVFP4 dense projection (`w [N, K/2]`, `scales [N, K/16]`, `row_outer [N]` f32).
+#[derive(Debug, Clone, Copy)]
+pub struct Nvfp4GemvSegment {
+    pub w: DeviceBuf,
+    pub scales: DeviceBuf,
+    pub row_outer: DeviceBuf,
+    pub x: DeviceBuf,
+    pub y: DeviceBuf,
+    pub n_rows: usize,
+    pub k_cols: usize,
+    pub y_stride: usize,
+    pub y_bf16: bool,
+}
+
 /// One segment of a multi-projection lossless 12-bit BF16 (`pico12 v2`) decode/verify GEMV (`rows = 1..=16`).
 /// Supports optional per-row 2-palette rescue (`row_pal_bits`) and fused 16-row-tile CSR outliers.
 #[derive(Debug, Clone, Copy)]
@@ -405,6 +419,9 @@ pub trait ComputeBackend: Send + Sync {
 
     // --- Streams, Async DMA & Synchronization ---
     fn create_stream(&self, kind: QueueKind) -> Result<Stream>;
+    fn create_stream_with_priority(&self, kind: QueueKind, _low_priority: bool) -> Result<Stream> {
+        self.create_stream(kind)
+    }
     fn destroy_stream(&self, stream: Stream) -> Result<()>;
 
     fn create_event(&self) -> Result<Event>;
@@ -1257,6 +1274,67 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::SmallTideError::Unsupported("dflash2_conv_finish_add_rmsnorm".into()))
     }
 
+    /// Wave 5B: fill batched DFlash2 input buffer `[batch_size * m_width, D]` with anchor[b] + mask rows.
+    #[allow(clippy::too_many_arguments)]
+    fn dflash2_fill_input_batch(
+        &self, _res: DeviceBuf, _anchors: DeviceBuf, _mask_emb: DeviceBuf,
+        _batch_size: usize, _m_width: usize, _d: usize, _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("dflash2_fill_input_batch".into()))
+    }
+
+    /// Wave 5B: batched DFlash2 conv prepare (2D grid `(m_width, batch_size)`).
+    #[allow(clippy::too_many_arguments)]
+    fn dflash2_conv_prepare_batch(
+        &self, _out: DeviceBuf, _x: DeviceBuf, _coeff: DeviceBuf, _base: DeviceBuf,
+        _batch_size: usize, _m_width: usize, _d: usize, _group_size: usize, _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("dflash2_conv_prepare_batch".into()))
+    }
+
+    /// Wave 5B: batched DFlash2 conv finish + residual add + RMSNorm (2D grid `(m_width, batch_size)`).
+    #[allow(clippy::too_many_arguments)]
+    fn dflash2_conv_finish_add_rmsnorm_batch(
+        &self, _res: DeviceBuf, _xn: DeviceBuf, _tmp: DeviceBuf, _coeff: DeviceBuf,
+        _base: DeviceBuf, _w: DeviceBuf, _batch_size: usize, _m_width: usize, _d: usize,
+        _group_size: usize, _eps: f32, _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("dflash2_conv_finish_add_rmsnorm_batch".into()))
+    }
+
+    /// Wave 5B: batched DFlash2 Q/K RMSNorm + RoPE with per-lane `pos_list`.
+    #[allow(clippy::too_many_arguments)]
+    fn dspark_qk_norm_rope_batch(
+        &self, _q: DeviceBuf, _k: DeviceBuf, _qw: DeviceBuf, _kw: DeviceBuf,
+        _hq: usize, _hk: usize, _pos_list: &[usize], _m_width: usize,
+        _theta: f32, _eps: f32, _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("dspark_qk_norm_rope_batch".into()))
+    }
+
+    /// Wave 5B: batched DFlash2 sliding-window GQA-4 FP8 KV attention across `B <= 8` lanes.
+    #[allow(clippy::too_many_arguments)]
+    fn dflash2_attn_fp8_batch(
+        &self, _out: DeviceBuf, _part_o: DeviceBuf, _part_m: DeviceBuf, _part_l: DeviceBuf,
+        _q: DeviceBuf, _kb: DeviceBuf, _vb: DeviceBuf,
+        _kc: &[DeviceBuf], _ks: &[DeviceBuf], _vc: &[DeviceBuf], _vs: &[DeviceBuf],
+        _pos_list: &[usize], _m_width: usize, _window: usize, _ring: usize,
+        _nh: usize, _nkv: usize, _scale: f32, _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("dflash2_attn_fp8_batch".into()))
+    }
+
+    /// Wave 5B: fused batched K RMSNorm+RoPE + FP8 KV ring store for `commit_context_batch`.
+    #[allow(clippy::too_many_arguments)]
+    fn dspark_head_norm_rope_ctx_store_fp8_batch(
+        &self, _kc: &[DeviceBuf], _ks: &[DeviceBuf], _vc: &[DeviceBuf], _vs: &[DeviceBuf],
+        _k: DeviceBuf, _v: DeviceBuf, _knorm: DeviceBuf, _nkv: usize,
+        _pos0_list: &[usize], _keep_list: &[usize], _m_width: usize, _ring: usize,
+        _theta: f32, _eps: f32, _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("dspark_head_norm_rope_ctx_store_fp8_batch".into()))
+    }
+
     /// Exact top-16 `(value, index)` per row over `x [rows, n]`.
     #[allow(clippy::too_many_arguments)]
     fn topk16_rows(&self, _out_val: DeviceBuf, _out_idx: DeviceBuf,
@@ -1264,6 +1342,13 @@ pub trait ComputeBackend: Send + Sync {
         _rows: usize, _n: usize, _stream: Stream) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("topk16_rows".into()))
     }
+
+    /// Sets optional per-lane ragged verify layout device buffer (`pos[8], roff[8], mw[8]`)
+    /// for subsequent batched verify / DFlash2 commit launches (`None` = rectangular).
+    fn qwen4_set_verify_layout(&self, _layout: Option<DeviceBuf>) {}
+    fn qwen4_set_pos0_dev(&self, _pos0_dev: Option<DeviceBuf>) {}
+    fn qwen4_set_qsa_qg_bf16(&self, _on: bool) {}
+    fn dflash2_set_pos_dev(&self, _pos_dev: Option<DeviceBuf>) {}
 
     /// Device address of `buf` (for pointer tables consumed by kernels).
     fn device_address(&self, buf: DeviceBuf) -> Result<u64>;
@@ -1555,6 +1640,43 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::SmallTideError::Unsupported("qwen4_ple_gate".into()))
     }
 
+    /// Wave 11C.2: Fused `rmsnorm(ple_key) + rmsnorm(hyper) + ple_gate + rmsnorm(gv)` (4 -> 1 launch).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_ple_norm_gate_norm(
+        &self,
+        _gv_out: DeviceBuf,
+        _gv_norm_out: DeviceBuf,
+        _ple_key: DeviceBuf,
+        _hyper: DeviceBuf,
+        _ple_val: DeviceBuf,
+        _norm_key_w: DeviceBuf,
+        _norm_query_w: DeviceBuf,
+        _norm_conv_w: DeviceBuf,
+        _rows: usize,
+        _hc_count: usize,
+        _hidden: usize,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave 11C.2: Batched Layer-1 PLE conv_add + optional fused `attn_hc.rmsnorm` (`rows_b <= 16`).
+    /// Each tuple is `(hyper, state, gv, gv_norm, hist, h_norm, rows_b)`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_ple_conv_add_batch_norm(
+        &self,
+        _items: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, Option<DeviceBuf>, Option<DeviceBuf>, usize)],
+        _conv_w: DeviceBuf,
+        _norm_w: Option<DeviceBuf>,
+        _dim: usize,
+        _hc_count: usize,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Dilated causal depthwise conv1d (`k=4, d=3`, state `[9, dim]`) + SiLU + `hyper += gv + conv_out`.
     #[allow(clippy::too_many_arguments)]
     fn qwen4_ple_conv_add(
@@ -1647,6 +1769,354 @@ pub trait ComputeBackend: Send + Sync {
             )?;
         }
         Ok(())
+    }
+
+    /// Fused batched single-row GDN `conv1d_silu` + `gdn_gate` across `batch_size <= 8` lanes.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_conv1d_silu_gate_batch(
+        &self,
+        out: DeviceBuf,
+        states: &[DeviceBuf],
+        x: DeviceBuf,
+        weight: DeviceBuf,
+        beta_out: DeviceBuf,
+        g_out: DeviceBuf,
+        a_raw: DeviceBuf,
+        b_raw: DeviceBuf,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        dim: usize,
+        num_v_heads: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        let rows = states.len();
+        self.qwen4_gdn_gate(beta_out, g_out, a_raw, b_raw, a_log, dt_bias, num_v_heads, rows, stream)?;
+        self.qwen4_gdn_conv1d_silu_batch(out, states, x, weight, dim, stream)
+    }
+
+    /// Batched single-row FP32 GDN recurrence across `batch_size <= 8` lanes (in-place state update).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_recurrent_batch(
+        &self,
+        out: DeviceBuf,
+        states: &[DeviceBuf],
+        qkv_conv: DeviceBuf,
+        beta: DeviceBuf,
+        g: DeviceBuf,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        let qkv_stride = (2 * num_k_heads + num_v_heads) * 128 * 4;
+        let out_stride = num_v_heads * 128 * 4;
+        let g_stride = num_v_heads * 4;
+        for (b, &st) in states.iter().enumerate() {
+            self.qwen4_gdn_recurrent(
+                out.slice(b * out_stride, out_stride),
+                st,
+                st,
+                qkv_conv.slice(b * qkv_stride, qkv_stride),
+                beta.slice(b * g_stride, g_stride),
+                g.slice(b * g_stride, g_stride),
+                num_k_heads,
+                num_v_heads,
+                1,
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Batched single-row QSA prep (FP8 KV cache, device `pos_list [8] u32`).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_prep_batch(
+        &self,
+        _q_out: DeviceBuf,
+        _gate_out: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _k_scales: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _v_scales: DeviceBuf,
+        _qg_in: DeviceBuf,
+        _k_in: DeviceBuf,
+        _v_in: DeviceBuf,
+        _q_norm_w: DeviceBuf,
+        _k_norm_w: DeviceBuf,
+        _page_tables: &[DeviceBuf],
+        _pos_list: DeviceBuf,
+        _rope_deltas: &[i32],
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _rope_theta: f32,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_prep_batch_bf16(
+        &self,
+        _q_out: DeviceBuf,
+        _gate_out: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _qg_in: DeviceBuf,
+        _k_in: DeviceBuf,
+        _v_in: DeviceBuf,
+        _q_norm_w: DeviceBuf,
+        _k_norm_w: DeviceBuf,
+        _page_tables: &[DeviceBuf],
+        _pos_list: DeviceBuf,
+        _rope_deltas: &[i32],
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _rope_theta: f32,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Batched single-row QSA indexer prep/score/topk (device `pos_list [8] u32`, static CUDA Graph grid).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_indexer_batch(
+        &self,
+        _iq_scratch: DeviceBuf,
+        _scores_scratch: DeviceBuf,
+        _topk_groups_out: DeviceBuf,
+        _ik_comps: &[DeviceBuf],
+        _ik_tails: &[DeviceBuf],
+        _index_qk: DeviceBuf,
+        _q_ln_w: DeviceBuf,
+        _k_ln_w: DeviceBuf,
+        _pos_list: DeviceBuf,
+        _rope_deltas: &[i32],
+        _score_stride: usize,
+        _budget_groups: usize,
+        _rope_theta: f32,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Batched single-row QSA Split-K GQA8 attention + reduce (FP8 KV cache, fixed `num_splits=16`).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_attn_batch(
+        &self,
+        _out: DeviceBuf,
+        _part_o: DeviceBuf,
+        _part_m: DeviceBuf,
+        _part_l: DeviceBuf,
+        _q: DeviceBuf,
+        _gate: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _k_scales: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _v_scales: DeviceBuf,
+        _page_tables: &[DeviceBuf],
+        _topk_groups: DeviceBuf,
+        _pos_list: DeviceBuf,
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _budget_groups: usize,
+        _num_splits: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_attn_batch_bf16(
+        &self,
+        _out: DeviceBuf,
+        _part_o: DeviceBuf,
+        _part_m: DeviceBuf,
+        _part_l: DeviceBuf,
+        _q: DeviceBuf,
+        _gate: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _page_tables: &[DeviceBuf],
+        _topk_groups: DeviceBuf,
+        _pos_list: DeviceBuf,
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _budget_groups: usize,
+        _num_splits: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave 5B: multi-row batched GDN `conv1d_silu_gate` with per-lane conv history snapshot.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_conv1d_silu_gate_verify_batch(
+        &self,
+        _out: DeviceBuf,
+        _states: &[DeviceBuf],
+        _hists: &[DeviceBuf],
+        _x: DeviceBuf,
+        _weight: DeviceBuf,
+        _beta_out: DeviceBuf,
+        _g_out: DeviceBuf,
+        _a_raw: DeviceBuf,
+        _b_raw: DeviceBuf,
+        _a_log: DeviceBuf,
+        _dt_bias: DeviceBuf,
+        _dim: usize,
+        _num_v_heads: usize,
+        _m_width: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave 5B: multi-row batched GDN recurrence (reads `in_states`, writes `out_states`).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_recurrent_verify_batch(
+        &self,
+        _out: DeviceBuf,
+        _out_states: &[DeviceBuf],
+        _in_states: &[DeviceBuf],
+        _qkv_conv: DeviceBuf,
+        _beta: DeviceBuf,
+        _g: DeviceBuf,
+        _num_k_heads: usize,
+        _num_v_heads: usize,
+        _m_width: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave 5B: multi-row batched QSA prep (FP8 KV cache, per-lane `pos_list[b] + r`).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_prep_verify_batch(
+        &self,
+        _q_out: DeviceBuf,
+        _gate_out: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _k_scales: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _v_scales: DeviceBuf,
+        _qg_in: DeviceBuf,
+        _k_in: DeviceBuf,
+        _v_in: DeviceBuf,
+        _q_norm_w: DeviceBuf,
+        _k_norm_w: DeviceBuf,
+        _page_tables: &[DeviceBuf],
+        _pos_list: DeviceBuf,
+        _rope_deltas: &[i32],
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _m_width: usize,
+        _rope_theta: f32,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_prep_verify_batch_bf16(
+        &self,
+        _q_out: DeviceBuf,
+        _gate_out: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _qg_in: DeviceBuf,
+        _k_in: DeviceBuf,
+        _v_in: DeviceBuf,
+        _q_norm_w: DeviceBuf,
+        _k_norm_w: DeviceBuf,
+        _page_tables: &[DeviceBuf],
+        _pos_list: DeviceBuf,
+        _rope_deltas: &[i32],
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _m_width: usize,
+        _rope_theta: f32,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave 5B: multi-row batched QSA indexer (K, Q, score, top-k groups).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_indexer_verify_batch(
+        &self,
+        _iq_out: DeviceBuf,
+        _scores_out: DeviceBuf,
+        _topk_out: DeviceBuf,
+        _ik_comps: &[DeviceBuf],
+        _ik_tails: &[DeviceBuf],
+        _index_qk: DeviceBuf,
+        _q_ln_w: DeviceBuf,
+        _k_ln_w: DeviceBuf,
+        _pos_list: DeviceBuf,
+        _rope_deltas: &[i32],
+        _m_width: usize,
+        _score_stride: usize,
+        _budget_groups: usize,
+        _rope_theta: f32,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave 5B: multi-row batched QSA Split-K GQA8 attention (FP8 KV cache).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_attn_verify_batch(
+        &self,
+        _out: DeviceBuf,
+        _part_o: DeviceBuf,
+        _part_m: DeviceBuf,
+        _part_l: DeviceBuf,
+        _q: DeviceBuf,
+        _gate: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _k_scales: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _v_scales: DeviceBuf,
+        _page_tables: &[DeviceBuf],
+        _topk_groups: DeviceBuf,
+        _pos_list: DeviceBuf,
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _m_width: usize,
+        _budget_groups: usize,
+        _num_splits: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_attn_verify_batch_bf16(
+        &self,
+        _out: DeviceBuf,
+        _part_o: DeviceBuf,
+        _part_m: DeviceBuf,
+        _part_l: DeviceBuf,
+        _q: DeviceBuf,
+        _gate: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _page_tables: &[DeviceBuf],
+        _topk_groups: DeviceBuf,
+        _pos_list: DeviceBuf,
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _m_width: usize,
+        _budget_groups: usize,
+        _num_splits: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     /// GDN scalar-per-head `beta = sigmoid(b)` and `g = -exp(A_log) * softplus(a + dt_bias)`.
@@ -1782,6 +2252,86 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::SmallTideError::Unsupported("qwen4_qsa_attn".into()))
     }
 
+    /// Wave 11B.1: Direct BF16-output GQA-8 FP8-k32 QSA prefill kernel (`kvh`-outer L2 grid).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_attn_prefill_gqa8_bf16(
+        &self,
+        _out_bf16: DeviceBuf,
+        _q: DeviceBuf,
+        _gate: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _k_scales: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _v_scales: DeviceBuf,
+        _page_table: DeviceBuf,
+        _topk_groups: Option<DeviceBuf>,
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _pos0: usize,
+        _rows: usize,
+        _budget_groups: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Returns `true` when strict native BF16 QSA KV cache kernels are available.
+    fn supports_qwen4_kv_bf16(&self) -> bool {
+        false
+    }
+
+    /// Strict BF16 KV variant of [`Self::qwen4_qsa_prep`] (no scale buffers).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_prep_bf16(
+        &self,
+        _q_out: DeviceBuf,
+        _gate_out: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _qg_in: DeviceBuf,
+        _k_in: DeviceBuf,
+        _v_in: DeviceBuf,
+        _q_norm_w: DeviceBuf,
+        _k_norm_w: DeviceBuf,
+        _page_table: DeviceBuf,
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _pos0: usize,
+        _rows: usize,
+        _rope_theta: f32,
+        _eps: f32,
+        _pos_thw: Option<DeviceBuf>,
+        _rope_delta: i32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_qsa_prep_bf16".into()))
+    }
+
+    /// Strict BF16 KV variant of [`Self::qwen4_qsa_attn`] (no scale buffers).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_attn_bf16(
+        &self,
+        _out: DeviceBuf,
+        _part_o: DeviceBuf,
+        _part_m: DeviceBuf,
+        _part_l: DeviceBuf,
+        _q: DeviceBuf,
+        _gate: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _page_table: DeviceBuf,
+        _topk_groups: Option<DeviceBuf>,
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _pos0: usize,
+        _rows: usize,
+        _budget_groups: usize,
+        _num_splits: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_qsa_attn_bf16".into()))
+    }
+
     /// Tsuki `--attn-value-targets` helper: causal attention probabilities
     /// `probs [rows * n_q_heads, n_cols]` (column = absolute KV position) over the same key set as
     /// [`Self::qwen4_qsa_attn`]. `probs` must be zeroed by the caller.
@@ -1883,6 +2433,14 @@ pub trait ComputeBackend: Send + Sync {
 
     /// Optional backend hint: tags subsequent auto-captured CUDA/HIP graph launches by lane/key.
     fn tag_auto_graph(&self, _stream: Stream, _tag: u64) {}
+    fn flush_auto_graph(&self, _stream: Stream) -> Result<()> { Ok(()) }
+    fn bind_fast_graph_key(&self, _stream: Stream, _key: u64) {}
+    fn try_replay_fast_graph(&self, _stream: Stream, _key: u64) -> Result<bool> { Ok(false) }
+
+    /// Optional backend hint: disables automatic PDL edges in the current AutoGraph run
+    /// (batched decode/verify graphs run faster without `LAUNCH_ORDER` PDL on GB10; env
+    /// `SMALLTIDE_GRAPH_PDL=0|1|2` remains an explicit override).
+    fn auto_graph_no_pdl(&self, _stream: Stream, _no_pdl: bool) {}
 
     /// Optional backend hint: starts a fork-join region in AutoGraph so independent branches can
     /// execute concurrently on the GPU. Strictly a no-op outside AutoGraph replay (eager mode runs
@@ -1952,6 +2510,28 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::SmallTideError::Unsupported("qwen4_hc_down_inj_fp8".into()))
     }
 
+    /// Wave 2 universal Split-K FP8 TC `hc.down (+ optional hc.inject)` using pre-quantized `(x8, x_sc)`
+    /// and pre-zeroed `(y_down, y_inj)`. Returns `Ok(false)` if unsupported or ineligible.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_down_inj_fp8_prequant_sk(
+        &self,
+        _y_down: DeviceBuf,
+        _y_inj: DeviceBuf,
+        _x8: DeviceBuf,
+        _x_sc: DeviceBuf,
+        _w_down: DeviceBuf,
+        _sc_down: DeviceBuf,
+        _w_inj: DeviceBuf,
+        _sc_inj: DeviceBuf,
+        _rows: usize,
+        _n_down: usize,
+        _n_inj: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Shared-input multi-projection FP8 GEMM with per-output BF16/F32 format (`out_bf16 = tuple.4`),
     /// sharing a single input FP8 quantization across all projections. Returns `Ok(false)` when unsupported.
     fn gemm_fp8_multi_rows_out_fmt(
@@ -1984,6 +2564,51 @@ pub trait ComputeBackend: Send + Sync {
     /// Fused 256-expert router softmax+top-8 + `x -> x16` + grouped MoE (`2 <= rows <= 16`).
     /// Eliminates 40 router launches/step on full-resident GPUs!
     #[allow(clippy::too_many_arguments)]
+    /// Wave 9.2: Compact `M_TILE=32` hardware `m16n8k64` NVFP4 grouped MoE (writes directly to `block_out`).
+    /// Returns `Ok(true)` if executed, `Ok(false)` to fall back to `efl2` + `hc_inject_moe`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_router_moe_grouped_m32(
+        &self,
+        _block_out: DeviceBuf,
+        _x: DeviceBuf,
+        _route: DeviceBuf,
+        _router_logits: DeviceBuf,
+        _slot_table: DeviceBuf,
+        _pool: DeviceBuf,
+        _desc: DeviceBuf,
+        _num_experts: usize,
+        _rows: usize,
+        _norm_topk_prob: bool,
+        _mp: MoeDispatchParams,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave 10.2: Hybrid `np==1` EFL2 SIMT / `np>=2..32` hardware `st_mma_nvf4` grouped MoE.
+    /// Writes directly to `block_out` via L2 `red.relaxed.gpu.global.add.f32`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_router_moe_grouped_hybrid_m32(
+        &self,
+        _block_out: DeviceBuf,
+        _mid16: DeviceBuf,
+        _x: DeviceBuf,
+        _x16: DeviceBuf,
+        _route: DeviceBuf,
+        _router_logits: DeviceBuf,
+        _slot_table: DeviceBuf,
+        _pool: DeviceBuf,
+        _desc: DeviceBuf,
+        _num_experts: usize,
+        _rows: usize,
+        _norm_topk_prob: bool,
+        _skip_x16: bool,
+        _mp: MoeDispatchParams,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     fn qwen4_router_moe_rows_grouped_256(
         &self,
         mid: DeviceBuf,
@@ -2006,8 +2631,169 @@ pub trait ComputeBackend: Send + Sync {
         self.qwen4_moe_rows_grouped_256(mid, tmp, x, xscratch, route, slot_table, pool, desc, rows, params, stream)
     }
 
+    /// Wave 2 fused 1-CTA/row `hc_mix_reduce` (`hc_count=4, hidden=2048`) with optional FP8 E4M3FN
+    /// output written directly into backend's reusable FP8 quant scratch buffer (`gemm_x16`).
+    /// Returns `Some((x8, x_scales))` when fused FP8 quant succeeded!
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_mix_reduce_fp8(
+        &self,
+        out: DeviceBuf,
+        w_up: DeviceBuf,
+        h_norm: DeviceBuf,
+        rows: usize,
+        hc_count: usize,
+        hidden: usize,
+        want_fp8: bool,
+        stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        self.qwen4_hc_mix_reduce(out, w_up, h_norm, rows, hc_count, hidden, stream)?;
+        let _ = want_fp8;
+        Ok(None)
+    }
+
+    /// Wave 2 fused 1-CTA/row `hc_inject` (`hc_count=4, hidden=2048`) with optional FP8 E4M3FN
+    /// quantization of `h_norm_out` directly out of registers into backend's FP8 quant scratch!
+    /// Returns `Some((h_norm_fp8, h_norm_scales))` when fused FP8 quant succeeded!
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject_fp8_norm(
+        &self,
+        hyper: DeviceBuf,
+        y: DeviceBuf,
+        inj_raw: DeviceBuf,
+        next_norm: Option<(DeviceBuf, DeviceBuf, f32)>,
+        shared_add: Option<(DeviceBuf, DeviceBuf)>,
+        rows: usize,
+        hc_count: usize,
+        hidden: usize,
+        want_fp8: bool,
+        stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        self.qwen4_hc_inject(hyper, y, inj_raw, next_norm, shared_add, rows, hc_count, hidden, stream)?;
+        let _ = want_fp8;
+        Ok(None)
+    }
+
+    /// Wave 11C.1: Fused 1-CTA/row `hc_inject_4s_f32` with optional `next_hc.inject [4, 8192]` FP8 dots in registers.
+    /// Returns `(h_norm_fp8_opt, next_inj_ready)`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject_fp8_norm_ni(
+        &self,
+        hyper: DeviceBuf,
+        y: DeviceBuf,
+        inj_raw: DeviceBuf,
+        next_norm: Option<(DeviceBuf, DeviceBuf, f32)>,
+        shared_add: Option<(DeviceBuf, DeviceBuf)>,
+        next_inj: Option<(DeviceBuf, DeviceBuf)>,
+        rows: usize,
+        hc_count: usize,
+        hidden: usize,
+        want_fp8: bool,
+        stream: Stream,
+    ) -> Result<(Option<(DeviceBuf, DeviceBuf)>, bool)> {
+        let _ = next_inj;
+        let fp8 = self.qwen4_hc_inject_fp8_norm(hyper, y, inj_raw, next_norm, shared_add, rows, hc_count, hidden, want_fp8, stream)?;
+        Ok((fp8, false))
+    }
+
+    /// Wave 2 fused 1-CTA/row prefill MoE reduce (prescaled `moe_tmp [rows, 8, 2048]`) + `shared_gate_add`
+    /// + 4-stream `hc_inject` + `next_norm` + optional FP8 E4M3FN quant of `h_norm_out` in registers!
+    /// Returns `Ok(Some((fused_ok, fp8_pair)))` — if unsupported returns `Ok(None)`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject_moe_prescaled_fp8(
+        &self,
+        _hyper: DeviceBuf,
+        _moe_tmp: DeviceBuf,
+        _inj_raw: DeviceBuf,
+        _next_norm: Option<(DeviceBuf, DeviceBuf, f32)>,
+        _shared_add: Option<(DeviceBuf, DeviceBuf)>,
+        _rows: usize,
+        _hc_count: usize,
+        _hidden: usize,
+        _want_fp8: bool,
+        _stream: Stream,
+    ) -> Result<Option<Option<(DeviceBuf, DeviceBuf)>>> {
+        Ok(None)
+    }
+
+    /// Wave 11C.1: Fused 1-CTA/row prescaled MoE `hc_inject_4s_f32` with optional `next_hc.inject [4, 8192]` FP8 dots in registers.
+    /// Returns `Ok(Some((h_norm_fp8_opt, next_inj_ready)))` or `Ok(None)` if unsupported.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject_moe_prescaled_fp8_ni(
+        &self,
+        hyper: DeviceBuf,
+        moe_tmp: DeviceBuf,
+        inj_raw: DeviceBuf,
+        next_norm: Option<(DeviceBuf, DeviceBuf, f32)>,
+        shared_add: Option<(DeviceBuf, DeviceBuf)>,
+        next_inj: Option<(DeviceBuf, DeviceBuf)>,
+        rows: usize,
+        hc_count: usize,
+        hidden: usize,
+        want_fp8: bool,
+        stream: Stream,
+    ) -> Result<Option<(Option<(DeviceBuf, DeviceBuf)>, bool)>> {
+        let _ = next_inj;
+        Ok(self.qwen4_hc_inject_moe_prescaled_fp8(hyper, moe_tmp, inj_raw, next_norm, shared_add, rows, hc_count, hidden, want_fp8, stream)?.map(|p| (p, false)))
+    }
+
+    /// Runs FP8 E4M3 multi-projection GEMM using an already-quantized `(x8, x_scales)` input buffer.
+    /// Returns `Ok(false)` if unsupported or shape-ineligible.
+    fn gemm_fp8_prequant_multi_rows(
+        &self,
+        _x8: DeviceBuf,
+        _x_scales: DeviceBuf,
+        _outs: &[(DeviceBuf, DeviceBuf, DeviceBuf, usize)],
+        _rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave 2 universal 1-CTA/row `hc_inject_4s_f32` emitting `h_norm_fp8` + pre-zeroing `zero_hc_down` & `inj_raw`
+    /// for `rows = 1..=16` (enables zero-quant, zero-clear Split-K FP8 TC `hc_down`).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject_fp8_norm_z(
+        &self,
+        hyper: DeviceBuf,
+        y: DeviceBuf,
+        inj_raw: DeviceBuf,
+        next_norm: Option<(DeviceBuf, DeviceBuf, f32)>,
+        shared_add: Option<(DeviceBuf, DeviceBuf)>,
+        zero_hc_down: Option<DeviceBuf>,
+        rows: usize,
+        hc_count: usize,
+        hidden: usize,
+        stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        let _ = zero_hc_down;
+        self.qwen4_hc_inject_fp8_norm(hyper, y, inj_raw, next_norm, shared_add, rows, hc_count, hidden, false, stream)
+    }
+
+    /// Wave 2 universal 1-CTA/row fused MoE reduce + shared_add + 4-stream HC inject + `h_norm_fp8` + pre-zero `hc_down` & `inj_raw`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject_moe_4s_fp8_z(
+        &self,
+        hyper: DeviceBuf,
+        moe_tmp: DeviceBuf,
+        slot_table: DeviceBuf,
+        route: DeviceBuf,
+        inj_raw: DeviceBuf,
+        next_norm: Option<(DeviceBuf, DeviceBuf, f32)>,
+        shared_add: Option<(DeviceBuf, DeviceBuf)>,
+        scratch_block_out: DeviceBuf,
+        zero_hc_down: Option<DeviceBuf>,
+        rows: usize,
+        hc_count: usize,
+        hidden: usize,
+        stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        let _ = zero_hc_down;
+        self.qwen4_hc_inject_moe(hyper, moe_tmp, slot_table, route, inj_raw, next_norm, shared_add, scratch_block_out, rows, hc_count, hidden, stream)?;
+        Ok(None)
+    }
+
     /// Fused `moe_post_rows` + gated `shared_out` + `qwen4_hc_inject` + `next_norm` in ONE kernel!
-    /// Eliminates 40 `moe_post_rows` launches + 40 `block_out` DRAM round-trips per step!
     #[allow(clippy::too_many_arguments)]
     fn qwen4_hc_inject_moe(
         &self,
@@ -2048,6 +2834,22 @@ pub trait ComputeBackend: Send + Sync {
         stream: Stream,
     ) -> Result<()> {
         for &(ssm, qkv, beta, g) in layers {
+            self.qwen4_gdn_recurrent(scratch_out, ssm, ssm, qkv, beta, g, num_k_heads, num_v_heads, rows, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Wave 6A.4: Multi-lane GDN recurrent rollback in ONE launch across all lanes needing rollback.
+    /// Each item is `(ssm, qkv, beta, g, rows)`.
+    fn qwen4_gdn_recurrent_rollback_lanes(
+        &self,
+        scratch_out: DeviceBuf,
+        items: &[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf, usize)],
+        num_k_heads: usize,
+        num_v_heads: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        for &(ssm, qkv, beta, g, rows) in items {
             self.qwen4_gdn_recurrent(scratch_out, ssm, ssm, qkv, beta, g, num_k_heads, num_v_heads, rows, stream)?;
         }
         Ok(())
@@ -2715,6 +3517,163 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::SmallTideError::Unsupported("lmhead_q4_draft_argmax".into()))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q2_draft_pack_bf16(
+        &self,
+        _q2_w: DeviceBuf,
+        _q2_meta: DeviceBuf,
+        _w_bf16: DeviceBuf,
+        _n_rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("lmhead_q2_draft_pack_bf16".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q2_draft_pack_fp8(
+        &self,
+        _q2_w: DeviceBuf,
+        _q2_meta: DeviceBuf,
+        _w_fp8: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _n_rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("lmhead_q2_draft_pack_fp8".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q2_draft_argmax_bf16(
+        &self,
+        _out_ids: DeviceBuf,
+        _x: DeviceBuf,
+        _w_bf16: DeviceBuf,
+        _q2_w: DeviceBuf,
+        _q2_meta: DeviceBuf,
+        _best_lb_bits: DeviceBuf,
+        _q2_buckets: DeviceBuf,
+        _rows: usize,
+        _n_rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("lmhead_q2_draft_argmax_bf16".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q2_draft_argmax_fp8(
+        &self,
+        _out_ids: DeviceBuf,
+        _x: DeviceBuf,
+        _w_fp8: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _q2_w: DeviceBuf,
+        _q2_meta: DeviceBuf,
+        _best_lb_bits: DeviceBuf,
+        _q2_buckets: DeviceBuf,
+        _rows: usize,
+        _n_rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("lmhead_q2_draft_argmax_fp8".into()))
+    }
+
+    /// Wave 3.1: Reuses `LmHeadQ4Cert`'s block-64 Q4 sidecar (+0 B extra VRAM) to score
+    /// `[0, draft_vocab) U [spec_start, spec_end)` and produce exact FP8-rescored Top-16
+    /// sorted descending in `out_val` / `out_idx` (`rows = 1..=7`).
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q4_draft_topk16(
+        &self,
+        _out_val: DeviceBuf,
+        _out_idx: DeviceBuf,
+        _scratch: DeviceBuf,
+        _x: DeviceBuf,
+        _w_fp8: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _q4_w: DeviceBuf,
+        _q4_meta: DeviceBuf,
+        _best_lb_bits: DeviceBuf,
+        _rows: usize,
+        _draft_vocab: usize,
+        _spec_start: usize,
+        _spec_end: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("lmhead_q4_draft_topk16".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q4_draft_topk16_bf16(
+        &self,
+        _out_val: DeviceBuf,
+        _out_idx: DeviceBuf,
+        _scratch: DeviceBuf,
+        _x: DeviceBuf,
+        _w_bf16: DeviceBuf,
+        _q4_w: DeviceBuf,
+        _q4_meta: DeviceBuf,
+        _best_lb_bits: DeviceBuf,
+        _rows: usize,
+        _draft_vocab: usize,
+        _spec_start: usize,
+        _spec_end: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("lmhead_q4_draft_topk16_bf16".into()))
+    }
+
+    /// Wave 10.3: GPU DFlash2 pairwise Markov codebook chain selector (1 warp/lane, zero SMEM).
+    fn supports_dflash2_gpu_select_chain(&self) -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dflash2_select_chain_gpu(
+        &self,
+        _out_ids: DeviceBuf,
+        _out_confs: DeviceBuf,
+        _anchors: DeviceBuf,
+        _topk_val: DeviceBuf,
+        _topk_idx: DeviceBuf,
+        _h_proj: DeviceBuf,
+        _pred_cb: DeviceBuf,
+        _succ_cb: DeviceBuf,
+        _bs: usize,
+        _n_draft: usize,
+        _rank: usize,
+        _top_k: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("dflash2_select_chain_gpu".into()))
+    }
+
+    /// Wave 11C.2: GPU sampled DFlash2 pairwise Markov codebook chain selector.
+    #[allow(clippy::too_many_arguments)]
+    fn dflash2_select_chain_sampled_gpu(
+        &self,
+        _out_ids: DeviceBuf,
+        _out_confs: DeviceBuf,
+        _out_q_ids: DeviceBuf,
+        _out_q_probs: DeviceBuf,
+        _cfg_dev: DeviceBuf,
+        _topk_val: DeviceBuf,
+        _topk_idx: DeviceBuf,
+        _h_proj: DeviceBuf,
+        _pred_cb: DeviceBuf,
+        _succ_cb: DeviceBuf,
+        _n_draft: usize,
+        _rank: usize,
+        _top_k: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("dflash2_select_chain_sampled_gpu".into()))
+    }
+
     fn supports_nemochonk_fused_rms_quant(&self) -> bool {
         false
     }
@@ -2847,6 +3806,49 @@ pub trait ComputeBackend: Send + Sync {
     fn gemm_fp8_prequant_rows_clamped_relu2_bf16(
         &self,
         _y_bf16: DeviceBuf,
+        _x8: DeviceBuf,
+        _x_scales: DeviceBuf,
+        _w_fp8: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _rows: usize,
+        _n_rows: usize,
+        _k_cols: usize,
+        _clamp_scale: f32,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave 5C: returns true when `gemm_bf16w_fp8x_dual_f32` is available (eliminates redundant BF16 act writes).
+    fn supports_gemm_bf16w_fp8x(&self) -> bool {
+        false
+    }
+
+    /// Wave 5C: Fused BF16-weight x FP8-activation GEMM (single or dual output) writing FP32 outputs.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_bf16w_fp8x_dual_f32(
+        &self,
+        _y0: DeviceBuf,
+        _y1: Option<DeviceBuf>,
+        _x8: DeviceBuf,
+        _x_scales: DeviceBuf,
+        _w0_bf16: DeviceBuf,
+        _w1_bf16: Option<DeviceBuf>,
+        _rows: usize,
+        _n0: usize,
+        _n1: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave 4B: pre-quantized FP8 TMA GEMM with fused `clamped_relu2(clamp_scale) -> FP8 E4M3FN` (constant scale).
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_prequant_rows_clamped_relu2_fp8(
+        &self,
+        _y_fp8: DeviceBuf,
+        _y_scales: DeviceBuf,
         _x8: DeviceBuf,
         _x_scales: DeviceBuf,
         _w_fp8: DeviceBuf,
@@ -4195,6 +5197,643 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::SmallTideError::Unsupported("nemochonk_embed_from_dev_id_bf16".into()))
     }
 
+    // --- Wave 4A Qwen4 Prefill Methods (default no-op / Unsupported for HIP/CPU) ---
+    fn qwen4_moe_nvf4_prefill_atomic_enabled(&self) -> bool { false }
+    fn qwen4_w4a_bf16_hc_enabled(&self) -> bool { false }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_moe_grouped_nvf4_atomic(
+        &self,
+        _mid_bf16: DeviceBuf,
+        _block_out: DeviceBuf,
+        _x_bf16: DeviceBuf,
+        _route: DeviceBuf,
+        _pool: DeviceBuf,
+        _desc: DeviceBuf,
+        _gp: GroupedMoeParams,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_repeat_hc_bf16(
+        &self,
+        _out_bf16: DeviceBuf,
+        _emb: DeviceBuf,
+        _rows: usize,
+        _hc_count: usize,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_repeat_hc_bf16".into()))
+    }
+
+    fn qwen4_bf16_to_f32(&self, _out: DeviceBuf, _inp: DeviceBuf, _n: usize, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_bf16_to_f32".into()))
+    }
+
+    fn qwen4_f32_to_bf16(&self, _out: DeviceBuf, _inp: DeviceBuf, _n: usize, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_f32_to_bf16".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject_bf16_norm_fp8(
+        &self,
+        _hyper_bf16: DeviceBuf,
+        _y: DeviceBuf,
+        _y_bf16: bool,
+        _inj_raw: DeviceBuf,
+        _h_norm_bf16: Option<(DeviceBuf, DeviceBuf, f32)>,
+        _rows: usize,
+        _want_fp8: bool,
+        _stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_up_mix_reduce_fp8_prefill(
+        &self,
+        _out: DeviceBuf,
+        _out_bf16: bool,
+        _hc_down: DeviceBuf,
+        _w_up: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _h_norm_bf16: DeviceBuf,
+        _rows: usize,
+        _hc_count: usize,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn qwen4_w4a_invrms_hc_enabled(&self) -> bool { false }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject_bf16_invrms_fp8(
+        &self,
+        _hyper_bf16: DeviceBuf,
+        _y: DeviceBuf,
+        _y_bf16: bool,
+        _inj_raw: DeviceBuf,
+        _invrms_norm: Option<(DeviceBuf, DeviceBuf, f32)>,
+        _rows: usize,
+        _want_fp8: bool,
+        _stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        Ok(None)
+    }
+
+    /// Wave 11B.1: `hc_inject_bf16_invrms_fp8` with fused `next_hc.inject [4, 8192]` dot product.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject_bf16_invrms_fp8_ninj(
+        &self,
+        hyper_bf16: DeviceBuf,
+        y: DeviceBuf,
+        y_bf16: bool,
+        inj_raw: DeviceBuf,
+        invrms_norm: Option<(DeviceBuf, DeviceBuf, f32)>,
+        _next_inj: Option<(DeviceBuf, DeviceBuf, DeviceBuf)>,
+        rows: usize,
+        want_fp8: bool,
+        stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        self.qwen4_hc_inject_bf16_invrms_fp8(hyper_bf16, y, y_bf16, inj_raw, invrms_norm, rows, want_fp8, stream)
+    }
+
+    /// Wave 11B.1: Quantize BF16 rows into caller-provided FP8 buffer & per-row scales (for in-strip L2 quant).
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_bf16_to_fp8_and_nvfp4_rows_into(
+        &self,
+        _x8: DeviceBuf,
+        _x8_scales: DeviceBuf,
+        _x_bf16: DeviceBuf,
+        _nr: usize,
+        _total_rows: usize,
+        _row_off: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_moe_grouped_nvf4_atomic_skip_qx(
+        &self,
+        mid_bf16: DeviceBuf,
+        block_out: DeviceBuf,
+        x_bf16: DeviceBuf,
+        route: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        gp: GroupedMoeParams,
+        _skip_x_quant: bool,
+        stream: Stream,
+    ) -> Result<bool> {
+        self.qwen4_moe_grouped_nvf4_atomic(mid_bf16, block_out, x_bf16, route, pool, desc, gp, stream)
+    }
+
+    /// Returns `true` on wide discrete high-SM GPUs (`sm_count > 64`, e.g. RTX PRO 6000 188 SMs,
+    /// RTX 5090 170 SMs), and `false` on narrow / unified-memory GPUs (`sm_count <= 64`, e.g.
+    /// DGX Spark GB10 `sm_121` 48 SMs).
+    fn is_wide_discrete_gpu(&self) -> bool { false }
+
+    /// Track B (Wave 15-Stage 3): Blackwell `sm_120+` zero-duplication NVFP4 dense kernels.
+    fn supports_nvfp4_dense(&self) -> bool { false }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nvfp4_dense_quant_rows(
+        &self,
+        _q: DeviceBuf,
+        _s: DeviceBuf,
+        _o: DeviceBuf,
+        _x: DeviceBuf,
+        _rows: usize,
+        _cols: usize,
+        _x_bf16: bool,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn nvfp4_dense_multi_rows(
+        &self,
+        _segs: &[Nvfp4GemvSegment],
+        _rows: usize,
+        _x_bf16: bool,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn nvfp4_dense_multi_rows_prequant(
+        &self,
+        _segs: &[Nvfp4GemvSegment],
+        _xq: DeviceBuf,
+        _xs: DeviceBuf,
+        _xo: DeviceBuf,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn nvfp4_dense_swiglu_bf16_rows(
+        &self,
+        _seg: Nvfp4GemvSegment,
+        _g_bf16: DeviceBuf,
+        _u_bf16: DeviceBuf,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_rmsnorm_gated_nvfp4(
+        &self,
+        _seg: Nvfp4GemvSegment,
+        _x: DeviceBuf,
+        _x_bf16: bool,
+        _z: DeviceBuf,
+        _z_bf16: bool,
+        _weight: DeviceBuf,
+        _rows: usize,
+        _eps: f32,
+        _use_silu: bool,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn qwen4_bf16_to_fp8_rows_into(
+        &self,
+        _x8: DeviceBuf,
+        _x_scales: DeviceBuf,
+        _x_bf16: DeviceBuf,
+        _rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_up_mix_reduce_fp8_prefill_invrms(
+        &self,
+        _out: DeviceBuf,
+        _out_bf16: bool,
+        _hc_down: DeviceBuf,
+        _w_up: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _hyper_bf16: DeviceBuf,
+        _inv_rms: DeviceBuf,
+        _norm_w: DeviceBuf,
+        _rows: usize,
+        _hc_count: usize,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave 10.4: `hc_up_mix_reduce_fp8_prefill_invrms` reading pre-quantized `(h_norm_fp8, h_norm_scales)`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_up_mix_reduce_fp8_prefill_invrms_fp8norm(
+        &self,
+        _out: DeviceBuf,
+        _out_bf16: bool,
+        _hc_down: DeviceBuf,
+        _w_up: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _h_norm_fp8: DeviceBuf,
+        _h_norm_scales: DeviceBuf,
+        _rows: usize,
+        _hc_count: usize,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn qwen4_bf16_to_fp8_rows(
+        &self,
+        _x_bf16: DeviceBuf,
+        _rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_rmsnorm_gated_fp8(
+        &self,
+        _x: DeviceBuf,
+        _x_bf16: bool,
+        _z: DeviceBuf,
+        _z_bf16: bool,
+        _weight: DeviceBuf,
+        _rows: usize,
+        _eps: f32,
+        _use_silu: bool,
+        _stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_conv_fused_bf16_v32(
+        &self,
+        _out_bf16: DeviceBuf,
+        _ssm_state_out: DeviceBuf,
+        _ssm_state_in: DeviceBuf,
+        _conv_state_in: DeviceBuf,
+        _qkv_raw: DeviceBuf,
+        _conv_w: DeviceBuf,
+        _a_raw: DeviceBuf,
+        _b_raw: DeviceBuf,
+        _a_log: DeviceBuf,
+        _dt_bias: DeviceBuf,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn qwen4_gdn_ssm_fp16(&self) -> bool { false }
+
+    /// Wave 12B-P2.1: Chunked Tensor Core GDN conv+recurrence for short-batch prefill (`rows >= 32`).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_conv_fused_bf16_v64_short(
+        &self,
+        _out_bf16: DeviceBuf,
+        _ssm_state_out: DeviceBuf,
+        _ssm_state_in: DeviceBuf,
+        _conv_state_in: DeviceBuf,
+        _qkv_raw: DeviceBuf,
+        _conv_w: DeviceBuf,
+        _a_raw: DeviceBuf,
+        _b_raw: DeviceBuf,
+        _a_log: DeviceBuf,
+        _dt_bias: DeviceBuf,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn qwen4_shared_gate_fp8_rows(
+        &self,
+        _out: DeviceBuf,
+        _x8: DeviceBuf,
+        _x_scales: DeviceBuf,
+        _w_fp8: DeviceBuf,
+        _w_scale: DeviceBuf,
+        _rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<bool> { Ok(false) }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_conv_fused_bf16_hk16_ab_packed(
+        &self,
+        _out_bf16: DeviceBuf,
+        _ssm_state_out: DeviceBuf,
+        _ssm_state_in: DeviceBuf,
+        _conv_state_out: DeviceBuf,
+        _conv_state_in: DeviceBuf,
+        _qkv_bf16: DeviceBuf,
+        _conv_w: DeviceBuf,
+        _ab_raw: DeviceBuf,
+        _a_log: DeviceBuf,
+        _dt_bias: DeviceBuf,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<bool> { Ok(false) }
+
+    fn qwen4_gdn_conv_fused_bf16_v32_bf16qkv_enabled(&self) -> bool { false }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_conv_fused_bf16_v32_bf16qkv(
+        &self,
+        _out_bf16: DeviceBuf,
+        _ssm_state_out: DeviceBuf,
+        _ssm_state_in: DeviceBuf,
+        _conv_state_in: DeviceBuf,
+        _qkv_bf16: DeviceBuf,
+        _conv_w: DeviceBuf,
+        _a_raw: DeviceBuf,
+        _b_raw: DeviceBuf,
+        _a_log: DeviceBuf,
+        _dt_bias: DeviceBuf,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn qwen4_swiglu_bf16_to_fp8_rows(
+        &self,
+        _g_bf16: DeviceBuf,
+        _u_bf16: DeviceBuf,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_shared_gate_scale_bf16_to_f32(
+        &self,
+        _block_out: DeviceBuf,
+        _shared_bf16: DeviceBuf,
+        _shared_gate: DeviceBuf,
+        _rows: usize,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_shared_gate_scale_bf16_to_f32".into()))
+    }
+
+    fn qwen4_moe_w2_bf16_atomic_enabled(&self) -> bool { false }
+
+    fn qwen4_moe_w2_s32_atomic_enabled(&self) -> bool { false }
+    fn qwen4_moe_w2_s32_l2hot_enabled(&self) -> bool { false }
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_moe_grouped_nvf4_atomic_l2hot(
+        &self,
+        mid_bf16: DeviceBuf,
+        block_out: DeviceBuf,
+        x_bf16: DeviceBuf,
+        route: DeviceBuf,
+        pool: DeviceBuf,
+        desc: DeviceBuf,
+        shared_bf16: DeviceBuf,
+        shared_gate: DeviceBuf,
+        gp: GroupedMoeParams,
+        skip_x_quant: bool,
+        stream: Stream,
+    ) -> Result<bool> {
+        let _ = (shared_bf16, shared_gate);
+        self.qwen4_moe_grouped_nvf4_atomic_skip_qx(mid_bf16, block_out, x_bf16, route, pool, desc, gp, skip_x_quant, stream)
+    }
+
+    fn qwen4_shared_gate_scale_bf16_to_s32(
+        &self, _block_out_s32: DeviceBuf, _shared_bf16: DeviceBuf, _shared_gate: DeviceBuf,
+        _rows: usize, _hidden: usize, _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_shared_gate_scale_bf16_to_s32".into()))
+    }
+
+    fn qwen4_s32_to_f32(&self, _out: DeviceBuf, _inp: DeviceBuf, _n: usize, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_s32_to_f32".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject_bf16_norm_fp8_s32(
+        &self, _hyper_bf16: DeviceBuf, _y_s32: DeviceBuf, _inj_raw: DeviceBuf,
+        _h_norm_bf16: Option<(DeviceBuf, DeviceBuf, f32)>, _rows: usize, _want_fp8: bool, _stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        Err(crate::SmallTideError::Unsupported("qwen4_hc_inject_bf16_norm_fp8_s32".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject_bf16_invrms_fp8_s32(
+        &self, _hyper_bf16: DeviceBuf, _y_s32: DeviceBuf, _inj_raw: DeviceBuf,
+        _invrms_norm: Option<(DeviceBuf, DeviceBuf, f32)>, _rows: usize, _want_fp8: bool, _stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        Err(crate::SmallTideError::Unsupported("qwen4_hc_inject_bf16_invrms_fp8_s32".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject_bf16_invrms_fp8_ninj_s32(
+        &self, _hyper_bf16: DeviceBuf, _y_s32: DeviceBuf, _inj_raw: DeviceBuf,
+        _invrms_norm: Option<(DeviceBuf, DeviceBuf, f32)>, _next_inj: Option<(DeviceBuf, DeviceBuf, DeviceBuf)>,
+        _rows: usize, _want_fp8: bool, _stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        Err(crate::SmallTideError::Unsupported("qwen4_hc_inject_bf16_invrms_fp8_ninj_s32".into()))
+    }
+
+    fn qwen4_shared_gate_scale_bf16(
+        &self,
+        _block_out_bf16: DeviceBuf,
+        _shared_bf16: DeviceBuf,
+        _shared_gate: DeviceBuf,
+        _rows: usize,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_shared_gate_scale_bf16".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_prep_iobf16(
+        &self,
+        _q_out: DeviceBuf,
+        _gate_out: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _k_scales: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _v_scales: DeviceBuf,
+        _qg_bf16: DeviceBuf,
+        _k_bf16: DeviceBuf,
+        _v_bf16: DeviceBuf,
+        _q_norm_w: DeviceBuf,
+        _k_norm_w: DeviceBuf,
+        _page_table: DeviceBuf,
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _pos0: usize,
+        _rows: usize,
+        _rope_theta: f32,
+        _eps: f32,
+        _pos_thw: Option<DeviceBuf>,
+        _rope_delta: i32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_qsa_prep_iobf16".into()))
+    }
+
+    fn qwen4_moe_item_pairs_atomic(&self) -> usize { 128 }
+
+    /// Wave 11A.2.3: Greedy Q4-Cert direct argmax (skips -INFINITY mask fill & argmax_rows_fast).
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q4_cert_greedy_argmax(
+        &self,
+        _argmax_ids: DeviceBuf,
+        _best_packed_scratch: DeviceBuf,
+        _logits_ub: DeviceBuf,
+        _x: DeviceBuf,
+        _w_fp8: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _q4_w: DeviceBuf,
+        _q4_meta: DeviceBuf,
+        _q4_row_norms: DeviceBuf,
+        _cand_ids: DeviceBuf,
+        _cand_count: DeviceBuf,
+        _best_lb_bits: DeviceBuf,
+        _rows: usize,
+        _n_rows: usize,
+        _k_cols: usize,
+        _max_cand: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lmhead_q4_cert_greedy_argmax_bf16(
+        &self,
+        _argmax_ids: DeviceBuf,
+        _best_packed_scratch: DeviceBuf,
+        _logits_ub: DeviceBuf,
+        _x: DeviceBuf,
+        _w_bf16: DeviceBuf,
+        _q4_w: DeviceBuf,
+        _q4_meta: DeviceBuf,
+        _q4_row_norms: DeviceBuf,
+        _cand_ids: DeviceBuf,
+        _cand_count: DeviceBuf,
+        _best_lb_bits: DeviceBuf,
+        _rows: usize,
+        _n_rows: usize,
+        _k_cols: usize,
+        _max_cand: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn device_addr(&self, _buf: DeviceBuf) -> Result<u64> {
+        Err(crate::SmallTideError::Unsupported("device_addr".into()))
+    }
+
+    fn supports_qwen4_rollback_dev(&self) -> bool { false }
+
+    /// Wave 11A.3: Static 1-graph device-indexed rollback (conv/PLE + QSA indexer + GDN SSM).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_rollback_batch_dev(
+        &self,
+        _rb_table: DeviceBuf,
+        _rb_params: DeviceBuf,
+        _bs: usize,
+        _gdn_conv_f4: usize,
+        _gdn_row_f4: usize,
+        _ple_conv_f4: usize,
+        _ple_row_f4: usize,
+        _num_k_heads: usize,
+        _num_v_heads: usize,
+        _rope_theta: f32,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("qwen4_rollback_batch_dev".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_rollback_batch_dev_no_gdn(
+        &self,
+        rb_table: DeviceBuf,
+        rb_params: DeviceBuf,
+        bs: usize,
+        gdn_conv_f4: usize,
+        gdn_row_f4: usize,
+        ple_conv_f4: usize,
+        ple_row_f4: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        rope_theta: f32,
+        eps: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        self.qwen4_rollback_batch_dev(
+            rb_table, rb_params, bs, gdn_conv_f4, gdn_row_f4, ple_conv_f4, ple_row_f4,
+            num_k_heads, num_v_heads, rope_theta, eps, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_commit_pending_dev(
+        &self,
+        _rb_table: DeviceBuf,
+        _rb_params: DeviceBuf,
+        _bs: usize,
+        _buf_idx: usize,
+        _num_k_heads: usize,
+        _num_v_heads: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_recurrent_commit_and_verify_batch(
+        &self,
+        _out: DeviceBuf,
+        _qkv_cur: DeviceBuf,
+        _beta_cur: DeviceBuf,
+        _g_cur: DeviceBuf,
+        _rb_table: DeviceBuf,
+        _prev_prm: DeviceBuf,
+        _prev_buf_idx: usize,
+        _gi: usize,
+        _num_k_heads: usize,
+        _num_v_heads: usize,
+        _m_width: usize,
+        _bs: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn supports_qwen4_gdn_lazy_commit(&self) -> bool {
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn nemochonk_sample_filtered_topp_minp(
         &self,
@@ -4215,4 +5854,313 @@ pub trait ComputeBackend: Send + Sync {
     ) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("nemochonk_sample_filtered_topp_minp".into()))
     }
+    /// Wave 12B-P1: Persistent .nc multi-token NVFP4 MoE writing compact BF16 `moe_tmp16`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_router_moe_rows_grouped_pers_bf16(
+        &self,
+        _mid: DeviceBuf,
+        _tmp16: DeviceBuf,
+        _x: DeviceBuf,
+        _xscratch: DeviceBuf,
+        _route: DeviceBuf,
+        _router_logits: DeviceBuf,
+        _slot_table: DeviceBuf,
+        _pool: DeviceBuf,
+        _desc: DeviceBuf,
+        _num_experts: usize,
+        _rows: usize,
+        _norm_topk_prob: bool,
+        _skip_x16: bool,
+        _mp: MoeDispatchParams,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave 13B.2: Returns true when cuBLASLt MXFP8 (VEC32_UE8M0) is loaded and enabled on sm_120+.
+    fn supports_cublaslt_mxfp8(&self) -> bool { false }
+
+    /// Wave 13B.2: Converts row-major BF16 [rows, k_cols] -> MXFP8 E4M3 + swizzled 128x4 UE8M0 scales.
+    fn bf16_to_mxfp8_into(
+        &self,
+        _out_e4m3: DeviceBuf,
+        _out_sf: DeviceBuf,
+        _x_bf16: DeviceBuf,
+        _rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave 13B.2: Quantizes row-major BF16 [rows, k_cols] into backend MXFP8 scratch.
+    fn bf16_to_mxfp8_rows(
+        &self,
+        _x_bf16: DeviceBuf,
+        _rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        Ok(None)
+    }
+
+    /// Wave 13B.2: Fused GDN RMSNorm-gated -> MXFP8 E4M3 + swizzled 128x4 UE8M0 scales in backend scratch.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_rmsnorm_gated_mxfp8(
+        &self,
+        _x: DeviceBuf,
+        _x_bf16: bool,
+        _z: DeviceBuf,
+        _z_bf16: bool,
+        _weight: DeviceBuf,
+        _rows: usize,
+        _eps: f32,
+        _use_silu: bool,
+        _stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        Ok(None)
+    }
+
+    /// Wave 13B.2: Fused SwiGLU(BF16 g, BF16 u) -> MXFP8 E4M3 + swizzled 128x4 UE8M0 scales (inter=512).
+    fn qwen4_swiglu_bf16_to_mxfp8_rows(
+        &self,
+        _g_bf16: DeviceBuf,
+        _u_bf16: DeviceBuf,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        Ok(None)
+    }
+
+    /// Wave 13B.2: Runs cuBLASLt MXFP8 (E4M3 x E4M3 -> BF16) with VEC32_UE8M0 swizzled scales.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_mxfp8_bf16_out(
+        &self,
+        _y_bf16: DeviceBuf,
+        _x_e4m3: DeviceBuf,
+        _x_sf: DeviceBuf,
+        _w_e4m3: DeviceBuf,
+        _w_sf: DeviceBuf,
+        _rows: usize,
+        _n_rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave 12B-P1: 1-CTA/row fused MoE BF16 reduction + 4s hc_inject + optional next_norm + optional next_hc.inject.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject_moe_bf16_4s(
+        &self,
+        _hyper: DeviceBuf,
+        _moe_tmp16: DeviceBuf,
+        _inj_raw: DeviceBuf,
+        _next_norm: Option<(DeviceBuf, DeviceBuf, f32)>,
+        _shared_add: Option<(DeviceBuf, DeviceBuf)>,
+        _next_inj: Option<(DeviceBuf, DeviceBuf)>,
+        _rows: usize,
+        _hc_count: usize,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave 25E: Zero-CPU-gather GPU BF16 `embed_tokens` + FP8-LUT / BF16 `PLE` gather.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gpu_embed_and_ple(
+        &self,
+        _emb_out: DeviceBuf,
+        _ple_out: Option<DeviceBuf>,
+        _tok_and_ple_ids: DeviceBuf,
+        _ple_ids_byte_off: usize,
+        _embed_tokens_bf16: DeviceBuf,
+        _ple_table: Option<DeviceBuf>,
+        _ple_lut: Option<DeviceBuf>,
+        _total_rows: usize,
+        _hidden: usize,
+        _ple_num_heads: usize,
+        _ple_head_dim: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave S2B.1: Strict BF16 activation highway enabled (`DensePrecision::Bf16`, `SMALLTIDE_STRICT_BF16_HC != 0`).
+    fn qwen4_strict_bf16_hc_enabled(&self) -> bool { false }
+
+    /// Wave S2B.2: Fast Official Block-128 FP8 MoE prefill enabled (`SMALLTIDE_STRICT_FP8_MOE != 0`).
+    fn qwen4_strict_fp8_moe_enabled(&self) -> bool { false }
+
+    /// Wave S2B.1+: Zero-h_norm BF16 HC inject + inv_rms + fused BF16 next_inj.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_inject_invrms_ninj_bf16(
+        &self,
+        _hyper_bf16: DeviceBuf,
+        _y: DeviceBuf,
+        _y_is_fp16: bool,
+        _inj_raw: DeviceBuf,
+        _inv_rms_out: DeviceBuf,
+        _norm_w: DeviceBuf,
+        _next_inj_out: Option<(DeviceBuf, DeviceBuf)>,
+        _rows: usize,
+        _eps: f32,
+        _stream: Stream,
+    ) -> Result<bool> { Ok(false) }
+
+    /// Wave S2B.1+: Zero-h_norm BF16 HC down GEMM reading L2-hot hyper_bf16 + inv_rms + norm_w.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_down_invrms_bf16(
+        &self,
+        _out_f32: DeviceBuf,
+        _hyper_bf16: DeviceBuf,
+        _inv_rms: DeviceBuf,
+        _norm_w: DeviceBuf,
+        _w_down_bf16: DeviceBuf,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<bool> { Ok(false) }
+
+    /// Wave S2B.1+: Zero-h_norm BF16 HC up-mix-reduce reading L2-hot hyper_bf16 + inv_rms + norm_w.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_up_invrms_bf16(
+        &self,
+        _out: DeviceBuf,
+        _out_bf16: bool,
+        _hc_down_f32: DeviceBuf,
+        _w_up_bf16: DeviceBuf,
+        _hyper_bf16: DeviceBuf,
+        _inv_rms: DeviceBuf,
+        _norm_w: DeviceBuf,
+        _rows: usize,
+        _stream: Stream,
+    ) -> Result<bool> { Ok(false) }
+
+    /// Wave S2B.1a: GDN RMSNorm + SiLU gate -> BF16 (safe in-place when `out_bf16 == x`).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_gdn_rmsnorm_gated_bf16(
+        &self,
+        _out_bf16: DeviceBuf,
+        _x: DeviceBuf,
+        _x_bf16: bool,
+        _z: DeviceBuf,
+        _z_bf16: bool,
+        _weight: DeviceBuf,
+        _rows: usize,
+        _eps: f32,
+        _use_silu: bool,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave S2B.1b: Fused `scale_silu(hc_down * 0.25)` + BF16 `hc.up` + `sigmoid * h_norm_bf16` -> `x_mixed_{bf16,f32}`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_hc_up_mix_reduce_bf16_prefill(
+        &self,
+        _out: DeviceBuf,
+        _out_bf16: bool,
+        _hc_down_f32: DeviceBuf,
+        _w_up_bf16: DeviceBuf,
+        _h_norm_bf16: DeviceBuf,
+        _rows: usize,
+        _hc_count: usize,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave S2B.1c: SwiGLU(BF16 g, BF16 u) -> BF16 out (safe in-place when `out == g`).
+    fn qwen4_swiglu_bf16_to_bf16_rows(
+        &self,
+        _out_bf16: DeviceBuf,
+        _g_bf16: DeviceBuf,
+        _u_bf16: DeviceBuf,
+        _n_elems: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave S2B.1d: Shared expert gate BF16 dot product (`[rows, k]` BF16 @ `[1, k]` BF16 -> `out[r * 16]`).
+    fn qwen4_shared_gate_bf16_rows(
+        &self,
+        _out_f32: DeviceBuf,
+        _x_bf16: DeviceBuf,
+        _w_bf16: DeviceBuf,
+        _rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave S2B.1e: QSA Prep reading BF16 `qg/k/v` -> FP32 `q_out/gate_out` + BF16 `k_cache/v_cache`.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_prep_bf16_in_bf16(
+        &self,
+        _q_out: DeviceBuf,
+        _gate_out: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _qg_bf16: DeviceBuf,
+        _k_bf16: DeviceBuf,
+        _v_bf16: DeviceBuf,
+        _q_norm_w: DeviceBuf,
+        _k_norm_w: DeviceBuf,
+        _page_table: DeviceBuf,
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _pos0: usize,
+        _rows: usize,
+        _rope_theta: f32,
+        _eps: f32,
+        _pos_thw: Option<DeviceBuf>,
+        _rope_delta: i32,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave S2B.3: Tiled GQA-8 BQ=4 Warp-Row Native BF16 KV QSA Prefill -> BF16 out.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_qsa_attn_prefill_bq4_bf16_out(
+        &self,
+        _out_bf16: DeviceBuf,
+        _q: DeviceBuf,
+        _gate: DeviceBuf,
+        _k_cache: DeviceBuf,
+        _v_cache: DeviceBuf,
+        _page_table: DeviceBuf,
+        _topk_groups: Option<DeviceBuf>,
+        _n_q_heads: usize,
+        _n_kv_heads: usize,
+        _pos0: usize,
+        _rows: usize,
+        _budget_groups: usize,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Wave S2B.2: Official Block-128 FP8 MoE prefill (native `mma.m16n8k32.e4m3` W13 + L2-hot `s32` strip W2 + shared add).
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_moe_grouped_fp8_b128_atomic_l2hot(
+        &self,
+        _moe_mid_scratch: DeviceBuf,
+        _block_out: DeviceBuf,
+        _x_bf16: DeviceBuf,
+        _route: DeviceBuf,
+        _pool: DeviceBuf,
+        _desc: DeviceBuf,
+        _shared_out_bf16: DeviceBuf,
+        _shared_gate: DeviceBuf,
+        _gp: GroupedMoeParams,
+        _stream: Stream,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
+

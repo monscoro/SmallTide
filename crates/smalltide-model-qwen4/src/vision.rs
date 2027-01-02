@@ -29,6 +29,7 @@ use smalltide_io::safetensors::inspect_safetensors_header;
 pub const QWEN4_VISION_START: u32 = 248053;
 pub const QWEN4_VISION_END: u32 = 248054;
 pub const QWEN4_IMAGE_PAD: u32 = 248056;
+pub const QWEN4_VIDEO_PAD: u32 = 248057;
 
 const D: usize = 1152;
 const HEADS: usize = 16;
