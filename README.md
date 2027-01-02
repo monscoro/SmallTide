@@ -138,6 +138,7 @@ All numbers below are median decode speeds (**tok/s**, DFlash 2 speculative deco
 
 | Engine (ver) | GPU / Setup | `prose` | `code` | `edit` | `thinking` | `random` (8K) | `angry-birds` | `mario` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ⚡ `qwen4` (`v0.4.5`) | **RTX PRO 6000** (96 GB, CUDA, Resident, 1M ctx, RadixArk NVFP4 + FP8 dense + DFlash 2) | **362.9** | **602.8** | **1,387.5** | **602.3** | **469.3** | — | — |
 | ⚡ `qwen4` (`v0.4.5`) | **RTX PRO 6000** (96 GB, CUDA, Resident, 1M ctx, Unbound NVFP4 + FP8 dense + DFlash 2) | **373.0** | **602.2** | **757.4** | **470.1** | **412.0** *(478.3 full 1K)* | — | — |
 | ⚡ `qwen4` (`v0.4.5`) | **DGX Spark / GB10** (128 GB unified, CUDA `sm_121`, Resident, 1M ctx, NVFP4 + FP8 dense + DFlash 2, SparkModelBench P6 `temp=0.0`) | **108.0** | **185.9** | **278.7** *(structured)* | — | — | — | — |
 | `qwen4` (`v0.3.9`) | **RTX 3090** (24 GB, CUDA `sm_86`, PCIe 4.0 x16, 1M ctx) | **140.1** | **262.5** | **464.0** | **274.9** | **181.4** | **343.7** | **333.3** |
