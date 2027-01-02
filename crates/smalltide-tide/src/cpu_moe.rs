@@ -1891,6 +1891,7 @@ struct DispatchState {
     sleeping_workers: AtomicUsize,
     shutdown: AtomicBool,
     n_workers: usize,
+    spin_budget: u32,
     mutex: Mutex<usize>,
     cv: Condvar,
 }
@@ -1927,6 +1928,29 @@ fn pin_thread_to_physical_core(core_idx: usize) {
 #[cfg(not(windows))]
 fn pin_thread_to_physical_core(_core_idx: usize) {}
 
+/// Spin iterations in ~20 µs (median of 3 timed batches), clamped: `spin_loop()` is
+/// ~15-20 ns/iter on Zen x86 but only ~1-5 ns on ARM64, so a fixed count parks too
+/// early there. Override with `SMALLTIDE_CPU_SPIN_BUDGET` (iterations) for A/B tuning.
+fn calibrated_spin_budget() -> u32 {
+    if let Some(n) = std::env::var("SMALLTIDE_CPU_SPIN_BUDGET")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+    {
+        return n;
+    }
+    let mut est = [0u64; 3];
+    for slot in &mut est {
+        let t0 = std::time::Instant::now();
+        for _ in 0..20_000 {
+            std::hint::spin_loop();
+        }
+        *slot = (20_000 * 20 / t0.elapsed().as_micros().max(1)) as u64;
+    }
+    est.sort_unstable();
+    (est[1] as u32).clamp(500, 100_000)
+}
+
 impl CpuMoePool {
     pub fn new(requested_threads: Option<usize>) -> Self {
         let logical = thread::available_parallelism()
@@ -1950,6 +1974,7 @@ impl CpuMoePool {
             sleeping_workers: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             n_workers,
+            spin_budget: calibrated_spin_budget(),
             mutex: Mutex::new(0),
             cv: Condvar::new(),
         });
@@ -1981,11 +2006,11 @@ impl CpuMoePool {
                         if st.shutdown.load(Ordering::Acquire) {
                             return;
                         }
-                        if !st.active_step.load(Ordering::Relaxed) {
-                            spins += 1;
-                            if spins > 4000 {
-                                break;
-                            }
+                        // Always count spins, even during active_step: previously the counter
+                        // was suppressed then, so workers spun 100% across the whole token step.
+                        spins += 1;
+                        if spins > st.spin_budget {
+                            break;
                         }
                         std::hint::spin_loop();
                     }
@@ -1995,13 +2020,11 @@ impl CpuMoePool {
                         if cur != seen_gen {
                             st.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
                             seen_gen = cur;
-                        } else if st.active_step.load(Ordering::SeqCst) {
-                            st.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
-                            continue;
                         } else {
                             let mut guard = st.mutex.lock().unwrap();
+                            // Park indefinitely (idle and active-step gaps): run_parallel()
+                            // bumps gen under this mutex before notify_all, so no wakeup is lost.
                             while st.gen.load(Ordering::Acquire) == seen_gen
-                                && !st.active_step.load(Ordering::Acquire)
                                 && !st.shutdown.load(Ordering::Acquire)
                             {
                                 guard = st.cv.wait(guard).unwrap();
