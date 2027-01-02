@@ -82,7 +82,7 @@ Once running:
 <details>
 <summary><strong>Manual Setup (Release Zip / Source Checkout / Docker)</strong></summary>
 
-If you prefer to download a release archive manually from [GitHub Releases](../../releases) (`smalltide-v0.4.3-windows-x64-cuda.zip` for Windows NVIDIA, `smalltide-v0.4.3-windows-x64-gfx1201.zip` for Windows AMD RDNA 4, or the Linux `.tar.gz` bundles) — or clone this repo — setup and launch is still one command inside the folder:
+If you prefer to download a release archive manually from [GitHub Releases](../../releases) (`smalltide-v0.4.5-windows-x64-cuda.zip` for Windows NVIDIA, `smalltide-v0.4.5-windows-x64-gfx1201.zip` for Windows AMD RDNA 4, or the Linux `.tar.gz` bundles) — or clone this repo — setup and launch is still one command inside the folder:
 
 ```powershell
 # Windows (PowerShell or Command Prompt):
@@ -141,24 +141,24 @@ All numbers below are median decode speeds (**tok/s**, DFlash 2 speculative deco
 | ⚡ `qwen4` (`v0.4.5`) | **RTX PRO 6000** (96 GB, CUDA, Resident, 1M ctx, RadixArk NVFP4 + FP8 dense + DFlash 2) | **362.9** | **602.8** | **1,387.5** | **602.3** | **469.3** | — | — |
 | ⚡ `qwen4` (`v0.4.5`) | **RTX PRO 6000** (96 GB, CUDA, Resident, 1M ctx, Unbound NVFP4 + FP8 dense + DFlash 2) | **373.0** | **602.2** | **757.4** | **470.1** | **412.0** *(478.3 full 1K)* | — | — |
 | ⚡ `qwen4` (`v0.4.5`) | **DGX Spark / GB10** (128 GB unified, CUDA `sm_121`, Resident, 1M ctx, NVFP4 + FP8 dense + DFlash 2, SparkModelBench P6 `temp=0.0`) | **108.0** | **185.9** | **278.7** *(structured)* | — | — | — | — |
-| ⚡ `qwen4` (`v0.3.9`) | **RTX 3090** (24 GB, CUDA `sm_86`, PCIe 4.0 x16, 1M ctx) | **140.1** | **262.5** | **464.0** | **274.9** | **181.4** | **343.7** | **333.3** |
-| ⚡ `qwen4` (`v0.3.9`) | **RTX 5070 Ti** (16 GB, CUDA `sm_120`, PCIe 3.0 x16, 32 GB RAM, 256K ctx, `0.00%` skip) | **178.6** | **266.1** | **413.8** | **279.7** | **257.1** | **321.0** | **320.3** |
-| ⚡ `qwen4` (`v0.3.9`) | **RTX 5060 Ti** (16 GB, CUDA `sm_120`, PCIe 2.0 x4) *community* | **119** | **147** | **187** | — | — | — | — |
+| `qwen4` (`v0.3.9`) | **RTX 3090** (24 GB, CUDA `sm_86`, PCIe 4.0 x16, 1M ctx) | **140.1** | **262.5** | **464.0** | **274.9** | **181.4** | **343.7** | **333.3** |
+| `qwen4` (`v0.3.9`) | **RTX 5070 Ti** (16 GB, CUDA `sm_120`, PCIe 3.0 x16, 32 GB RAM, 256K ctx, `0.00%` skip) | **178.6** | **266.1** | **413.8** | **279.7** | **257.1** | **321.0** | **320.3** |
+| `qwen4` (`v0.3.9`) | **RTX 5060 Ti** (16 GB, CUDA `sm_120`, PCIe 2.0 x4) *community* | **119** | **147** | **187** | — | — | — | — |
 | `qwen4` (`v0.3.4`) | **RTX 4070 Ti** (12 GB, CUDA `sm_89`, PCIe 4.0 x16, 32 GB RAM, 128K ctx) | **109.6** | **138.4** | **214.9** | **147.3** | **126.4** | **176.6** | **182.7** |
-| ⚡ `qwen4` (`v0.3.9`) | **RX 9070 XT** (16 GB, HIP `gfx1201`, Ryzen 5 5600X, 48 GB RAM, Windows, `0.00%` skip) *community* | **99.7** | **146.9** | **254.0** | — | — | — | — |
-| ⚡ `qwen4` (`v0.3.9`) | **RX 9060 XT** (16 GB, HIP `gfx1200`, 32 GB RAM, Win 11, monitor, `0.00%` skip) *community* | **62.5** | **105.8** | **165.2** | **91.8** | **72.0** | **95.7** | **106.7** |
-| ⚡ `inkling2` (`v0.3.9`) | **RTX PRO 6000** (96 GB, CUDA, FP8 dense) | **173.0** | **218.3** | **330.8** | — | — | — | **342.6** |
-| ⚡ `inkling2` (`v0.3.9`) | **RTX PRO 6000** (96 GB, CUDA, BF16 dense) | **155.9** | **207.0** | **317.4** | **266.1** | **136.6** | **290.5** | **281.2** |
-| ⚡ `inkling2` (`v0.3.9`) | **RTX 3090** (24 GB, CUDA `sm_86`, PCIe 4.0 x16, BF16 dense) | **96.0** | **117.0** | **193.0** | **153.1** | **107.3** | **168.1** | **178.7** |
-| ⚡ `inkling2` (`v0.3.9`) | **RTX 5070 Ti** (16 GB, CUDA `sm_120`, PCIe 3.0 x16, 32 GB RAM, `0.00%` skip) | **111.2** | **117.0** | **165.5** | **131.2** | **108.0** | **144.7** | **141.4** |
+| `qwen4` (`v0.3.9`) | **RX 9070 XT** (16 GB, HIP `gfx1201`, Ryzen 5 5600X, 48 GB RAM, Windows, `0.00%` skip) *community* | **99.7** | **146.9** | **254.0** | — | — | — | — |
+| `qwen4` (`v0.3.9`) | **RX 9060 XT** (16 GB, HIP `gfx1200`, 32 GB RAM, Win 11, monitor, `0.00%` skip) *community* | **62.5** | **105.8** | **165.2** | **91.8** | **72.0** | **95.7** | **106.7** |
+| `inkling2` (`v0.3.9`) | **RTX PRO 6000** (96 GB, CUDA, FP8 dense) | **173.0** | **218.3** | **330.8** | — | — | — | **342.6** |
+| `inkling2` (`v0.3.9`) | **RTX PRO 6000** (96 GB, CUDA, BF16 dense) | **155.9** | **207.0** | **317.4** | **266.1** | **136.6** | **290.5** | **281.2** |
+| `inkling2` (`v0.3.9`) | **RTX 3090** (24 GB, CUDA `sm_86`, PCIe 4.0 x16, BF16 dense) | **96.0** | **117.0** | **193.0** | **153.1** | **107.3** | **168.1** | **178.7** |
+| `inkling2` (`v0.3.9`) | **RTX 5070 Ti** (16 GB, CUDA `sm_120`, PCIe 3.0 x16, 32 GB RAM, `0.00%` skip) | **111.2** | **117.0** | **165.5** | **131.2** | **108.0** | **144.7** | **141.4** |
 | `inkling2` (`v0.3.3`) | **DGX Spark / GB10** (128 GB unified, CUDA `sm_121`, BF16 dense) *community* | **45.8** | **59.7** | **91.5** | **72.4** | **45.9** | **78.5** | **79.0** |
 | `inkling2` (`v0.3.0`) | **RX 9070 XT** (16 GB, HIP, headless) | **87.0** | **91.0** | **109.1** | **115.2** | 68.8 / **95.0**† | **114.4** | **126.2** |
-| ⚡ `inkling2` (`v0.3.9`) | **RX 9060 XT** (16 GB, HIP `gfx1200`, 32 GB RAM, Win 11, monitor, `threshold`) *community* | **50.1** | **56.7** | **72.4** | **64.6** | **36.3** | **62.8** | **70.4** |
+| `inkling2` (`v0.3.9`) | **RX 9060 XT** (16 GB, HIP `gfx1200`, 32 GB RAM, Win 11, monitor, `threshold`) *community* | **50.1** | **56.7** | **72.4** | **64.6** | **36.3** | **62.8** | **70.4** |
 | ⚡ `Mistral-5-Nano` (`v0.4.5`) | **RTX PRO 6000** (96 GB, CUDA, Resident, FP8 dense, MTP depth 3, Q2 64K draft, 512K KV / 1M ctx) | **210.0**‡ | **322.2** | **414.9** | **236.6** | **225.5**‡ | — | — |
 | ⚡ `Mistral-5-Nano` (`v0.4.5`) | **DGX Spark / GB10** (128 GB unified, CUDA `sm_121`, Resident, FP8 dense, MTP depth 3, Q2 64K draft, 1M ctx, SparkModelBench P6 `temp=0.0`) | **82.2** | **79.3** | **234.9** *(structured)* | — | — | — | — |
-| ⚡ `Mistral-5-Nano` (`v0.4.3`) | **RTX 5090** (32 GB, CUDA `sm_120`, PCIe 5.0 x16, 48% of experts in VRAM + pinned RAM, FP8 dense, MTP depth 3, 2 lanes, 128K ctx, `0.00%` skip) | **210.3**‡ | **262.1** | **406.8** | **254.8** | **168.6** | **288.2** | **320.6** |
-| ⚡ `Mistral-5-Nano` (`v0.4.3`) | **RTX 4090** (24 GB, CUDA `sm_89`, PCIe 3.0 x16, 34% of experts in VRAM + pinned RAM, 7-thread AVX2 host, FP8 dense, MTP depth 3, 128K ctx, `0.00%` skip)§ | **137.1**‡ | **85.6** | **176.8** | **115.9** | **38.8** | **144.6** | **150.7** |
-| ⚡ `Mistral-5-Nano` (`v0.4.3`) | **RTX 5070 Ti** (16 GB, CUDA `sm_120`, PCIe 4.0 x16, 21% of experts in VRAM + pinned RAM, FP8 dense, MTP depth 1, 64K ctx, `0.00%` skip) | **97.6**‡ | **91.3** | **118.8** | **98.8** | **65.2** | **110.6** | **120.5** |
+| `Mistral-5-Nano` (`v0.4.3`) | **RTX 5090** (32 GB, CUDA `sm_120`, PCIe 5.0 x16, 48% of experts in VRAM + pinned RAM, FP8 dense, MTP depth 3, 2 lanes, 128K ctx, `0.00%` skip) | **210.3**‡ | **262.1** | **406.8** | **254.8** | **168.6** | **288.2** | **320.6** |
+| `Mistral-5-Nano` (`v0.4.3`) | **RTX 4090** (24 GB, CUDA `sm_89`, PCIe 3.0 x16, 34% of experts in VRAM + pinned RAM, 7-thread AVX2 host, FP8 dense, MTP depth 3, 128K ctx, `0.00%` skip)§ | **137.1**‡ | **85.6** | **176.8** | **115.9** | **38.8** | **144.6** | **150.7** |
+| `Mistral-5-Nano` (`v0.4.3`) | **RTX 5070 Ti** (16 GB, CUDA `sm_120`, PCIe 4.0 x16, 21% of experts in VRAM + pinned RAM, FP8 dense, MTP depth 1, 64K ctx, `0.00%` skip) | **97.6**‡ | **91.3** | **118.8** | **98.8** | **65.2** | **110.6** | **120.5** |
 
 ‡ *Mistral 5 Nano `prose` replies end on their own before the 1,024-token cap (408–509 tokens on RTX PRO 6000, 428–1,024 on DGX Spark, 495–1,024 on RTX 5090, 545–1,024 on RTX 4090, 534–800 on RTX 5070 Ti), so the `prose` figures are not like-for-like.*
 § *RTX 4090 `v0.4.3` ran on a SaladCloud PCIe 3.0 x16 node with a 7-thread AVX2 CPU (no AVX-512): `code` ran immediately after `prose` while the 34% VRAM working set was still adapting across domains (75–85 CPU-doorbell rescues/tok), whereas post-adaptation `edit` (`176.8`), `angry-birds` (`144.6`), and `mario` (`150.7`) ran at 41–48 rescues/tok and 8K cold prefill dropped 7.1× from `23.0 s` to `3.25 s`.*
