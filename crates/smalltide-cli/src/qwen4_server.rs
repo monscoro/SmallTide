@@ -1854,7 +1854,7 @@ fn write_http_json(stream: &mut TcpStream, status: &str, payload: &str) {
 
 fn write_http_html(stream: &mut TcpStream, html: &str) {
     let resp = format!(
-        "HTTP/1.1 200 OK\r\n{CORS_HEADERS}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\n{CORS_HEADERS}Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         html.len(),
         html
     );
@@ -1980,6 +1980,10 @@ fn handle_http_client(
         })
         .to_string();
         write_http_json(&mut stream, "200 OK", &payload);
+        return;
+    }
+    if method == "GET" && (path == "/chat" || path == "/") {
+        write_http_html(&mut stream, crate::expert_map::CHAT_PAGE);
         return;
     }
     if method == "GET" && path == "/expert-map" {
@@ -4014,6 +4018,7 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
         engine.kv_pool_tokens(),
         video_cfg.enabled,
     );
+    eprintln!("  GET  http://127.0.0.1:{port}/chat");
     eprintln!("  GET  http://127.0.0.1:{port}/expert-map");
     eprintln!("  GET  http://127.0.0.1:{port}/health");
     eprintln!("  GET  http://127.0.0.1:{port}/v1/models");

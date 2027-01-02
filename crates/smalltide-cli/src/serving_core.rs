@@ -1662,6 +1662,10 @@ fn handle_http_client<F: ChatFormatter>(
         write_http_json(&mut stream, "200 OK", &payload);
         return;
     }
+    if method == "GET" && (path == "/chat" || path == "/") {
+        write_http_html(&mut stream, crate::expert_map::CHAT_PAGE);
+        return;
+    }
     if method == "GET" && path == "/expert-map" {
         write_http_html(&mut stream, crate::expert_map::PAGE);
         return;
@@ -3323,6 +3327,7 @@ pub fn run_hybrid_serve<E, F>(
         "[{tag}-server] Listening on http://{host}:{port} (model={model_id}, lanes={n_lanes}, max_seq={max_seq}, kv_pool={}, vision={vision_enabled}, prefix_cache={prefix_cache_on} [{cache_mib} MiB / {cache_convs} convs])",
         engine.kv_pool_tokens(),
     );
+    eprintln!("  GET  http://127.0.0.1:{port}/chat");
     eprintln!("  GET  http://127.0.0.1:{port}/expert-map");
     eprintln!("  GET  http://127.0.0.1:{port}/health");
     eprintln!("  GET  http://127.0.0.1:{port}/v1/models");

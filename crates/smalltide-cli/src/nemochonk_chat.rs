@@ -98,7 +98,7 @@ pub fn resolve_nemochonk_effort(
         Some(s) => match s.as_str() {
             "low" => EffortPref::Level("low"),
             "medium" | "high" => EffortPref::Level("high"),
-            "max" | "xhigh" | "extra_high" => EffortPref::Level("max"),
+            "max" | "xhigh" | "x-high" | "extra_high" => EffortPref::Level("max"),
             "none" | "off" | "disabled" => EffortPref::Off,
             _ => EffortPref::Unspecified,
         },

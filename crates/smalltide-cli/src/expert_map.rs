@@ -55,6 +55,11 @@ pub fn rescue_json(r: &RescueSnapshot) -> serde_json::Value {
 
 pub const PAGE: &str = include_str!("expert_map.html");
 
+/// The slim single-file chat page (`chat.html`, same no-build-step embedding and
+/// `sessionStorage` API-key convention as the expert map), served at `GET /chat`
+/// and at `GET /` by every server flavour.
+pub const CHAT_PAGE: &str = include_str!("chat.html");
+
 /// When this server process first answered the page (ms since the Unix epoch). The route and
 /// event sequence numbers start again with the process, so a page left open across a restart
 /// must start again from 0 too: it sees this value change.
@@ -214,7 +219,7 @@ pub fn json(m: &ExpertMap, model: &str, engine: &str, ask: &Ask, token: Option<&
 
 #[cfg(test)]
 mod tests {
-    use super::{base64_encode, json, Ask};
+    use super::{base64_encode, json, Ask, CHAT_PAGE};
     use smalltide_tide::expert_map::{ExpertMap, MapRoute};
 
     #[test]
@@ -264,5 +269,58 @@ mod tests {
         assert!(unchanged["states"].is_null());
         assert_eq!(unchanged["routes"].as_array().unwrap().len(), 0);
         assert_eq!(unchanged["route_seq"].as_u64().unwrap(), 1);
+    }
+
+    #[test]
+    fn chat_page_is_self_contained_and_streams() {
+        // Single file, no build step, no external assets (works offline next to the model):
+        assert!(!CHAT_PAGE.contains("<script src"), "chat page must inline its script");
+        assert!(!CHAT_PAGE.contains("<link"), "chat page must inline its styles");
+        // No external *assets* loaded (src=/href= to http(s)); fetch targets of the
+        // opt-in browser web tools (DuckDuckGo/Wikipedia APIs) are fine as strings.
+        assert!(!CHAT_PAGE.contains("src=\"http") && !CHAT_PAGE.contains("href=\"http"), "chat page must not load external assets");
+        // Core invariants only — feature behaviour lives in tools/test_chat_page.js:
+        // SSE streaming against the server's own endpoint with reasoning deltas,
+        // browser-local history, and the sandboxed HTML preview.
+        assert!(CHAT_PAGE.contains("/v1/chat/completions"));
+        assert!(CHAT_PAGE.contains("reasoning_content"));
+        assert!(CHAT_PAGE.contains("localStorage"));
+        assert!(CHAT_PAGE.contains("sandbox"));
+        // Independent opt-in browser tools (search/fetch executed client-side).
+        assert!(CHAT_PAGE.contains("id=\"webtools\"") && CHAT_PAGE.contains("id=\"deeptools\""));
+        assert!(CHAT_PAGE.contains("id=\"toolLogDetails\"") && CHAT_PAGE.contains("id=\"toolLogList\"") && CHAT_PAGE.contains("id=\"toolLogClear\"") && CHAT_PAGE.contains("id=\"toolLogEnough\""));
+        assert!(CHAT_PAGE.contains("web_fetch"));
+        assert!(CHAT_PAGE.contains("web_image_fetch") && CHAT_PAGE.contains("stageWebImage"));
+        assert!(CHAT_PAGE.contains("execArchiveSearch"));
+        assert!(CHAT_PAGE.contains("r.jina.ai"));
+        assert!(CHAT_PAGE.contains("research_request"));
+        assert!(CHAT_PAGE.contains("smalltide-key"), "shares the expert map's session API key");
+    }
+
+    #[test]
+    fn chat_page_script_ids_resolve_to_elements() {
+        // Every $("name") the script looks up must have a matching id="name" in the
+        // markup — catches HTML/JS typos that would otherwise only fail in a browser.
+        let mut ids: Vec<&str> = Vec::new();
+        let mut rest = CHAT_PAGE;
+        while let Some(pos) = rest.find("id=\"") {
+            let s = &rest[pos + 4..];
+            let end = s.find('"').expect("id attribute closed");
+            ids.push(&s[..end]);
+            rest = &s[end..];
+        }
+        assert!(ids.contains(&"input") && ids.contains(&"send") && ids.contains(&"messages"), "core elements present: {ids:?}");
+        let mut missing: Vec<&str> = Vec::new();
+        let mut rest = CHAT_PAGE;
+        while let Some(pos) = rest.find("$(\"") {
+            let s = &rest[pos + 3..];
+            let end = s.find('"').expect("$(\"...\" reference closed");
+            let name = &s[..end];
+            if !ids.contains(&name) {
+                missing.push(name);
+            }
+            rest = &s[end..];
+        }
+        assert!(missing.is_empty(), "script references missing element ids: {missing:?}");
     }
 }
