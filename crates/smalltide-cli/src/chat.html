@@ -281,7 +281,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
       <div><dt>reasoning effort</dt><dd>“server default” sends nothing: Qwen4 then thinks at high effort, Inkling-2 at 0.9. “none” disables thinking; low/medium/high/xhigh/max force a level (Qwen4 maps max→xhigh, Mistral 5 maps xhigh→max). GLM-5 ignores this setting.</dd></div>
       <div><dt>thinking display</dt><dd>How the thinking block appears: auto (open while thinking, then collapse), expanded (always open), collapsed (summary only until you open it), compact (small, scrollable) or hidden (not shown — the reasoning is still recorded in the conversation and included in exports). Your manual toggle always wins over auto.</dd></div>
       <div><dt>temperature · top p</dt><dd>Sampling. First-run defaults are model-aware (Qwen4: 0.8 / 0.95; others: 0.6 / 0.95) and are stored in this browser only.</dd></div>
-      <div><dt>presets</dt><dd>Named bundles of exactly the fields above. “default” resolves per served model; your own presets are saved in this browser. Editing any field switches back to “(custom settings)”.</dd></div>
+      <div><dt>presets</dt><dd>Named bundles of exactly the fields above. The built-ins resolve their sampling per served model (“default” via modelDefaults, code/concise/deep via modelPreset: Mistral 5 keeps its 1.0/1.0 contract, Qwen4 stays in its 0.6–0.93 thinking corridor, Inkling-2 deep uses high effort, GLM-5 ignores effort); your own presets are saved in this browser and always apply as saved. Editing any field switches back to “(custom settings)”.</dd></div>
       <div><dt>perf line · footer</dt><dd>Under each answer, from the server's timings chunk: time to first token, decode tok/s, completion tokens, prefill tok/s, cached prompt tokens. The footer adds prompt tokens and context share when the model reports a limit.</dd></div>
       <div><dt>edit · regenerate · continue</dt><dd>“edit” resends the conversation from that message onward (later messages are dropped). “continue” lets the model finish an answer — edit an answer, then continue it, to steer the continuation.</dd></div>
       <div><dt>html preview</dt><dd>Runs HTML code blocks in a sandboxed iframe (scripts allowed, opaque origin — no access to this page; a CSP injected into the preview document blocks network fetches, so generated code cannot call this server's API either).</dd></div>
@@ -721,6 +721,23 @@ function modelDefaults(m) {
   // the server adds min_p 0.005 by default). top_p 0.95 would increase generation loops.
   if (m === "mistral-nano") return { system: "", temp: "1.0", topp: "1.0", maxtok: "", effort: "", thinking: "auto" };
   return { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto" };
+}
+function modelPreset(id, m) {
+  // Per-model sampling overrides for the built-in presets (system/thinking stay
+  // with the preset). Mistral 5 follows its 1.0/1.0 contract (server adds
+  // min_p 0.005); Qwen4 stays inside its thinking corridor (0.6 precise ..
+  // 0.93 deep, top_p 0.95); Inkling-2 effort levels map to thinking fractions
+  // (low .2 / medium .7 / high .9 / xhigh .99). GLM-5 ignores effort and keeps
+  // the preset's static values. Returns null = preset values unchanged.
+  const qwen = m === "qwen4-35b-a3b", mistral = m === "mistral-nano", inkling = m === "inkling-2-mini";
+  if (id === "builtin:code") return mistral ? { temp: "1.0", topp: "1.0", effort: "low" }
+    : qwen ? { temp: "0.6", topp: "0.95", effort: "low" } : null;
+  if (id === "builtin:concise") return mistral ? { temp: "1.0", topp: "1.0", effort: "none" }
+    : qwen ? { temp: "0.6", topp: "0.95", effort: "none" } : null;
+  if (id === "builtin:deep") return mistral ? { temp: "1.0", topp: "1.0", effort: "max" }
+    : qwen ? { temp: "0.93", topp: "0.95", effort: "xhigh" }
+    : inkling ? { effort: "high" } : null;
+  return null;
 }
 function outlineLabel(m) {  // shortened prompt text for the outline list
   const flat = (m.content || "").replace(/\s+/g, " ").trim();
@@ -2121,8 +2138,9 @@ function buildPresetOptions(selectId) {
   $("presetdel").disabled = !userPresets.some(p => p.id === sel.value);
 }
 function applyPreset(p) {
-  // The built-in "default" preset is model-aware (e.g. Qwen4 temperature); others are static.
-  const src = p.id === "builtin:default" ? Object.assign({}, p, modelDefaults(model)) : p;
+  // Built-in presets resolve their sampling (temp/top_p/effort) per served model
+  // via modelDefaults()/modelPreset(); user presets always apply as saved.
+  const src = Object.assign({}, p, p.id === "builtin:default" ? modelDefaults(model) : modelPreset(p.id, model));
   applyingPreset = true;
   $("sys").value = src.system || "";
   $("temp").value = src.temp != null ? src.temp : "0.6";

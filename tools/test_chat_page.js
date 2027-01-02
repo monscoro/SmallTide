@@ -51,10 +51,10 @@ const ctx = { TextDecoder, TextEncoder, URL, atob };  // vm contexts don't inher
 vm.createContext(ctx);
 vm.runInContext(
   script.slice(PURE_START, PURE_END) +
-    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, payloadMessages, dateContextLine, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, iaAbstractText, ddgHtmlMarkdownText, bingHtmlMarkdownText, parseSearchResults, gdeltNewsText, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch };",
+    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, payloadMessages, dateContextLine, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, modelPreset, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, iaAbstractText, ddgHtmlMarkdownText, bingHtmlMarkdownText, parseSearchResults, gdeltNewsText, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch };",
   ctx
 );
-const { md, texRender, withTextAttachments, payloadMessage, payloadMessages, dateContextLine, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, iaAbstractText, ddgHtmlMarkdownText, bingHtmlMarkdownText, parseSearchResults, gdeltNewsText, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch } = ctx.__api;
+const { md, texRender, withTextAttachments, payloadMessage, payloadMessages, dateContextLine, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, modelPreset, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, iaAbstractText, ddgHtmlMarkdownText, bingHtmlMarkdownText, parseSearchResults, gdeltNewsText, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch } = ctx.__api;
 
 // ---------------------------------------------------------------- markdown
 t("markdown: headings, bold, lists, inline code", () => {
@@ -218,6 +218,21 @@ t("modelDefaults: Qwen4 temp 0.8, Mistral 5 Nano temp/top_p 1.0, others 0.6; eff
   eqJson(modelDefaults("mistral-nano"), { system: "", temp: "1.0", topp: "1.0", maxtok: "", effort: "", thinking: "auto" });
   eqJson(modelDefaults("inkling-2-mini"), { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto" });
   eqJson(modelDefaults(null), { system: "", temp: "0.6", topp: "0.95", maxtok: "", effort: "", thinking: "auto" });
+});
+
+t("modelPreset: per-model sampling for built-in presets; null = unchanged", () => {
+  eqJson(modelPreset("builtin:code", "mistral-nano"), { temp: "1.0", topp: "1.0", effort: "low" });
+  eqJson(modelPreset("builtin:code", "qwen4-35b-a3b"), { temp: "0.6", topp: "0.95", effort: "low" });
+  eqJson(modelPreset("builtin:concise", "mistral-nano"), { temp: "1.0", topp: "1.0", effort: "none" });
+  eqJson(modelPreset("builtin:concise", "qwen4-35b-a3b"), { temp: "0.6", topp: "0.95", effort: "none" });
+  eqJson(modelPreset("builtin:deep", "mistral-nano"), { temp: "1.0", topp: "1.0", effort: "max" });
+  eqJson(modelPreset("builtin:deep", "qwen4-35b-a3b"), { temp: "0.93", topp: "0.95", effort: "xhigh" });
+  eqJson(modelPreset("builtin:deep", "inkling-2-mini"), { effort: "high" });
+  assert.strictEqual(modelPreset("builtin:deep", "glm-5.3-flash"), null);
+  assert.strictEqual(modelPreset("builtin:code", "glm-5.3-flash"), null);
+  assert.strictEqual(modelPreset("builtin:code", null), null);
+  assert.strictEqual(modelPreset("user:123", "mistral-nano"), null);
+  assert.strictEqual(modelPreset("builtin:default", "mistral-nano"), null);
 });
 
 t("tex: sized delimiters \\big family (zeta functional equation)", () => {
