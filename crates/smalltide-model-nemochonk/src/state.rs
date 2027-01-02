@@ -9,11 +9,11 @@ use smalltide_tide::fp8_kv_pool::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-pub const NC_VERIFY_MAX_ROWS: usize = 16;
+pub const NC_VERIFY_MAX_ROWS: usize = 144;
 /// Max concurrent lanes in batched decode / batched speculative MTP (`NcPtrBatch8`).
 pub const NC_BATCH_MAX_LANES: usize = 8;
 /// Max total rows (`B * (D + 1)`) in a batched MTP draft/verify step (`C=2..4: D=2 -> 6..12`, `C=5..8: D=1 -> 10..16`).
-pub const NC_BATCH_SPEC_MAX_ROWS: usize = 16;
+pub const NC_BATCH_SPEC_MAX_ROWS: usize = 48;
 /// Max verify window rows per lane in batched MTP (`D <= 3` -> `W <= 4`).
 pub const NC_BATCH_VERIFY_LANE_ROWS: usize = 4;
 
@@ -1071,8 +1071,9 @@ impl<B: ComputeBackend> NemoChonkScratch<B> {
         let spec_d2h_buf = alloc(32 * 1024)?;
 
         let logits = alloc(NC_BATCH_SPEC_MAX_ROWS * cfg.vocab_size * 4)?;
-        let argmax_scratch = alloc(NC_BATCH_SPEC_MAX_ROWS * 64 * 4)?;
-        let argmax_ids = alloc(NC_BATCH_SPEC_MAX_ROWS * 4)?;
+        let argmax_rows = NC_VERIFY_MAX_ROWS.max(NC_BATCH_SPEC_MAX_ROWS);
+        let argmax_scratch = alloc(argmax_rows * 64 * 4)?;
+        let argmax_ids = alloc(argmax_rows * 4)?;
         let logits_filter_buf =
             alloc((NC_BATCH_SPEC_MAX_ROWS * (1 + 32 + 1 + 2 * 256)) * 4 + 256)?;
 

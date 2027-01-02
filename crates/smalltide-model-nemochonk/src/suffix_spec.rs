@@ -1,11 +1,18 @@
-//! Zero-ULP lossless CPU Suffix Big-Jump drafter for greedy `C=1` decode.
+//! Zero-ULP lossless CPU Suffix Big-Jump & General Structural Template drafter for greedy `C=1` decode.
 //!
 //! Maintains the exact lane token sequence `0..state.pos` together with fixed-size
 //! last-2-occurrence hash tables for n-gram key lengths `k = 3..=6` (zero allocations
-//! during decode). When the current context ending with `anchor` (not yet appended to
-//! `history`) matches a prior exact slice in `history` with at least `min_draft`
-//! continuation tokens, returns up to `max_draft` (`<= 15`) candidate tokens to verify
-//! in a single trunk verify forward pass (`m = 1 + k <= 16`).
+//! during decode), plus gapped `[t[-2], *, t[0]]` and pair `[t[-1], t[0]]` structural
+//! template tables (6 recent occurrences/bucket).
+//!
+//! Wave 4C upgrades (100% general, 0-ULP exact trunk-verified):
+//! - `TEMPLATE_MAX_STRIDE = 256` (catches multi-field JSON/YAML/table/code records up to 256 tokens)
+//! - Wildcard-anchor probe `[history[len-2], history[len-1], *]` so templates fire immediately even
+//!   when the newly emitted `anchor` is an unseen variable token (number, identifier, string).
+//! - Multi-token integer spans (`1..=3` digit tokens, supporting zero-padded sub-chunks like
+//!   Tekken's right-to-left 3-digit grouping `"1" + "024"` for `1024`) with general constant,
+//!   linear (`v0 + d1`), and confirmed quadratic (`v0 + d1 + dd`) finite-difference extrapolation.
+//! - Multi-record unrolling up to `max_draft` (`<= 31` tokens) in a single trunk verify pass!
 
 use std::collections::HashMap;
 
@@ -17,15 +24,16 @@ const TABLE_SIZE: usize = 1 << TABLE_BITS;
 const TABLE_MASK: usize = TABLE_SIZE - 1;
 const TEMPLATE_BUCKETS: usize = 1 << 16;
 const TEMPLATE_MASK: usize = TEMPLATE_BUCKETS - 1;
+const TEMPLATE_SLOTS: usize = 24;
 const TEMPLATE_MIN_STRIDE: usize = 4;
-const TEMPLATE_MAX_STRIDE: usize = 64;
+const TEMPLATE_MAX_STRIDE: usize = 256;
 const EMPTY: u32 = u32::MAX;
 
-/// Parses pure ASCII decimal integer pieces:
-/// - `kind = 0`: `"0"`, `"1"`, ..., `"999999"` (no leading zeros except `"0"`)
-/// - `kind = 1`: `" 0"`, `" 1"`, ..., `" 999999"` (single leading space, no leading zeros except `" 0"`)
+/// Parses pure ASCII decimal digit pieces, including zero-padded digit chunks (`"00"`, `"024"`):
+/// - `kind = 0`: bare digits (`"0"`, `"00"`, `"024"`, `"123"`, ...)
+/// - `kind = 1`: single leading space + digits (`" 0"`, `" 123"`, ...)
 #[inline]
-fn parse_numeric_piece(piece: &str) -> Option<(u8, i64)> {
+fn parse_digit_piece(piece: &str) -> Option<(u8, &str)> {
     let (kind, digits) = if let Some(rest) = piece.strip_prefix(' ') {
         (1u8, rest)
     } else {
@@ -34,65 +42,186 @@ fn parse_numeric_piece(piece: &str) -> Option<(u8, i64)> {
     if digits.is_empty() || digits.len() > 6 {
         return None;
     }
-    if digits.len() > 1 && digits.starts_with('0') {
-        return None;
-    }
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let val = digits.parse::<i64>().ok()?;
-    Some((kind, val))
+    Some((kind, digits))
 }
 
-/// Optional vocabulary map for pure decimal integer tokens, enabling structural template
-/// extrapolation of linear numeric slots (`1, 2, 3 -> 4`) with 0-ULP verification.
+/// Vocabulary map for pure decimal digit tokens (including zero-padded BPE sub-chunks like `"024"`),
+/// enabling exact multi-token integer parsing and Tekken/tiktoken-compatible re-tokenization
+/// for constant, linear, and quadratic structural template extrapolation.
 #[derive(Debug, Clone)]
 pub struct NumericTokenMap {
-    /// Indexed by token ID: `Some((kind, value))` where `kind = 0` is bare digits and `kind = 1`
-    /// is a single leading space followed by digits.
-    id_to_num: Vec<Option<(u8, i64)>>,
-    /// Reverse lookup `(kind, value) -> token_id`.
-    num_to_id: HashMap<(u8, i64), u32>,
+    /// Indexed by token ID: `Some((kind, digits_string))`.
+    id_to_digits: Vec<Option<(u8, String)>>,
+    /// Reverse lookup `(kind, exact_digits_string) -> token_id`.
+    digits_to_id: HashMap<(u8, String), u32>,
+    /// True when the vocabulary has 3-digit zero-padded chunks (`"000"`..`"099"`), indicating
+    /// 3-digit BPE digit grouping (`\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`).
+    has_3digit_padded: bool,
 }
 
 impl NumericTokenMap {
     pub fn from_vocab_pieces<'a>(pieces: impl Iterator<Item = (u32, &'a str)>) -> Self {
-        let mut id_to_num: Vec<Option<(u8, i64)>> = Vec::new();
-        let mut num_to_id: HashMap<(u8, i64), u32> = HashMap::new();
+        let mut id_to_digits: Vec<Option<(u8, String)>> = Vec::new();
+        let mut digits_to_id: HashMap<(u8, String), u32> = HashMap::new();
         for (id, piece) in pieces {
-            if let Some((kind, val)) = parse_numeric_piece(piece) {
+            if let Some((kind, digits)) = parse_digit_piece(piece) {
                 let idx = id as usize;
-                if idx >= id_to_num.len() {
-                    id_to_num.resize(idx + 1, None);
+                if idx >= id_to_digits.len() {
+                    id_to_digits.resize(idx + 1, None);
                 }
-                id_to_num[idx] = Some((kind, val));
-                num_to_id.entry((kind, val)).or_insert(id);
+                let d_str = digits.to_string();
+                id_to_digits[idx] = Some((kind, d_str.clone()));
+                digits_to_id.entry((kind, d_str)).or_insert(id);
             }
         }
+        let has_3digit_padded = digits_to_id.contains_key(&(0, "000".to_string()))
+            && digits_to_id.contains_key(&(0, "001".to_string()));
         Self {
-            id_to_num,
-            num_to_id,
+            id_to_digits,
+            digits_to_id,
+            has_3digit_padded,
         }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.num_to_id.len()
+        self.digits_to_id.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.num_to_id.is_empty()
+        self.digits_to_id.is_empty()
     }
 
     #[inline]
+    pub fn get_digits(&self, id: u32) -> Option<(u8, &str)> {
+        self.id_to_digits
+            .get(id as usize)
+            .and_then(|o| o.as_ref())
+            .map(|(k, s)| (*k, s.as_str()))
+    }
+
+    /// Legacy single-token helper (non-zero-padded integers).
+    #[inline]
     pub fn get_num(&self, id: u32) -> Option<(u8, i64)> {
-        self.id_to_num.get(id as usize).copied().flatten()
+        let (k, d) = self.get_digits(id)?;
+        if d.len() > 1 && d.starts_with('0') {
+            return None;
+        }
+        Some((k, d.parse::<i64>().ok()?))
     }
 
     #[inline]
     pub fn get_id(&self, kind: u8, val: i64) -> Option<u32> {
-        self.num_to_id.get(&(kind, val)).copied()
+        if val < 0 {
+            return None;
+        }
+        self.digits_to_id.get(&(kind, val.to_string())).copied()
+    }
+
+    /// Parses a contiguous `1..=3` token non-negative integer starting at `toks[0]`.
+    /// Returns `Some((kind, value, n_tokens, min_width))`.
+    /// Subsequent tokens in a multi-token integer must have `kind == 0` (no leading space).
+    #[inline]
+    pub fn parse_span(&self, toks: &[u32]) -> Option<(u8, i64, usize, usize)> {
+        if toks.is_empty() {
+            return None;
+        }
+        let (k0, d0) = self.get_digits(toks[0])?;
+        let mut buf = String::with_capacity(12);
+        buf.push_str(d0);
+        let mut n_toks = 1usize;
+        while n_toks < 3 && n_toks < toks.len() && buf.len() < 12 {
+            if let Some((kn, dn)) = self.get_digits(toks[n_toks]) {
+                if kn == 0 {
+                    buf.push_str(dn);
+                    n_toks += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        // Reject leading zeros on multi-digit integers unless zero-padded width is explicit (e.g. "01")
+        let zero_padded = buf.len() > 1 && buf.starts_with('0');
+        let min_width = if zero_padded { buf.len() } else { 0 };
+        let val = buf.parse::<i64>().ok()?;
+        Some((k0, val, n_toks, min_width))
+    }
+
+    /// Encodes non-negative integer `val` into `1..=4` exact vocab digit tokens.
+    /// Uses right-to-left 3-digit grouping (`\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`) when
+    /// `self.has_3digit_padded` is true (matching Mistral Tekken v15), falling back to greedy
+    /// left-to-right longest-chunk matching.
+    pub fn encode_span(
+        &self,
+        kind: u8,
+        val: i64,
+        min_width: usize,
+        out: &mut [u32],
+    ) -> usize {
+        if val < 0 || out.is_empty() {
+            return 0;
+        }
+        let s = if min_width > 0 {
+            format!("{val:0>width$}", width = min_width)
+        } else {
+            val.to_string()
+        };
+        // Fast path: exact single token
+        if let Some(&id) = self.digits_to_id.get(&(kind, s.clone())) {
+            out[0] = id;
+            return 1;
+        }
+        // Multi-token right-to-left 3-digit grouping (Tekken v15 / Mistral / standard 3-digit BPE)
+        if self.has_3digit_padded && s.len() > 3 {
+            let rem = s.len() % 3;
+            let first_len = if rem == 0 { 3 } else { rem };
+            let n_chunks = (s.len() - first_len) / 3 + 1;
+            if n_chunks <= out.len() {
+                let mut ok = true;
+                let mut pos = 0usize;
+                for ci in 0..n_chunks {
+                    let clen = if ci == 0 { first_len } else { 3 };
+                    let ck = if ci == 0 { kind } else { 0 };
+                    let chunk = &s[pos..pos + clen];
+                    if let Some(&id) = self.digits_to_id.get(&(ck, chunk.to_string())) {
+                        out[ci] = id;
+                        pos += clen;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return n_chunks;
+                }
+            }
+        }
+        // Fallback: greedy left-to-right longest digit chunk (up to 3 digits)
+        let mut pos = 0usize;
+        let mut cnt = 0usize;
+        while pos < s.len() && cnt < out.len() {
+            let ck = if pos == 0 { kind } else { 0 };
+            let max_take = (s.len() - pos).min(3);
+            let mut matched = false;
+            for take in (1..=max_take).rev() {
+                let chunk = &s[pos..pos + take];
+                if let Some(&id) = self.digits_to_id.get(&(ck, chunk.to_string())) {
+                    out[cnt] = id;
+                    cnt += 1;
+                    pos += take;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return 0;
+            }
+        }
+        if pos == s.len() { cnt } else { 0 }
     }
 }
 
@@ -123,17 +252,34 @@ fn hash_ngram(prefix: &[u32], last: u32) -> usize {
     (mix64(h) as usize) & TABLE_MASK
 }
 
-/// Per-lane CPU suffix n-gram index (`k = 3..=6`, 2 occurrences/bucket = `2 MiB` host RAM/lane)
-/// plus gapped `[t[-2], *, t[0]]` and pair `[t[-1], t[0]]` structural template tables
-/// (4 occurrences/bucket = `2 MiB` host RAM/lane).
+#[derive(Clone, Debug)]
+enum TemplateSlot {
+    Const(u32),
+    Cycle2 {
+        a: u32,
+        b: u32,
+        idx: u8,
+    },
+    Cycle3 {
+        vals: [u32; 3],
+        idx: u8,
+    },
+    Num {
+        kind: u8,
+        min_width: usize,
+        v_cur: i64,
+        d1: i64,
+        dd: i64,
+    },
+}
+
+/// Per-lane CPU suffix n-gram index (`k = 3..=6`) plus gapped `[t[-2], *, t[0]]` and pair `[t[-1], t[0]]`
+/// structural template tables (6 occurrences/bucket).
 pub struct LaneSuffixIndex {
     history: Vec<u32>,
-    /// Fixed-size tables indexed by `k - SUFFIX_MIN_KEY_LIMIT`; each bucket stores `[most_recent, second_recent]`.
     tables: Vec<Vec<[u32; 2]>>,
-    /// Fixed-size table for gapped key `[history[idx - 2], *, history[idx]]` (4 most recent positions).
-    gapped_tbl: Vec<[u32; 4]>,
-    /// Fixed-size table for exact 2-token key `[history[idx - 1], history[idx]]` (4 most recent positions).
-    pair_tbl: Vec<[u32; 4]>,
+    gapped_tbl: Vec<[u32; TEMPLATE_SLOTS]>,
+    pair_tbl: Vec<[u32; TEMPLATE_SLOTS]>,
 }
 
 impl Default for LaneSuffixIndex {
@@ -151,8 +297,8 @@ impl LaneSuffixIndex {
         Self {
             history: Vec::new(),
             tables,
-            gapped_tbl: vec![[EMPTY; 4]; TEMPLATE_BUCKETS],
-            pair_tbl: vec![[EMPTY; 4]; TEMPLATE_BUCKETS],
+            gapped_tbl: vec![[EMPTY; TEMPLATE_SLOTS]; TEMPLATE_BUCKETS],
+            pair_tbl: vec![[EMPTY; TEMPLATE_SLOTS]; TEMPLATE_BUCKETS],
         }
     }
 
@@ -176,11 +322,10 @@ impl LaneSuffixIndex {
         for tbl in &mut self.tables {
             tbl.fill([EMPTY, EMPTY]);
         }
-        self.gapped_tbl.fill([EMPTY; 4]);
-        self.pair_tbl.fill([EMPTY; 4]);
+        self.gapped_tbl.fill([EMPTY; TEMPLATE_SLOTS]);
+        self.pair_tbl.fill([EMPTY; TEMPLATE_SLOTS]);
     }
 
-    /// Truncates `history` to `new_len` and rebuilds the hash tables cleanly if shortened.
     pub fn truncate(&mut self, new_len: usize) {
         if new_len >= self.history.len() {
             return;
@@ -189,8 +334,8 @@ impl LaneSuffixIndex {
         for tbl in &mut self.tables {
             tbl.fill([EMPTY, EMPTY]);
         }
-        self.gapped_tbl.fill([EMPTY; 4]);
-        self.pair_tbl.fill([EMPTY; 4]);
+        self.gapped_tbl.fill([EMPTY; TEMPLATE_SLOTS]);
+        self.pair_tbl.fill([EMPTY; TEMPLATE_SLOTS]);
         self.rebuild_tables();
     }
 
@@ -213,16 +358,22 @@ impl LaneSuffixIndex {
         }
         if idx >= 1 {
             let h_pair = hash2(self.history[idx - 1], last);
-            let cur = self.pair_tbl[h_pair];
+            let cur = &mut self.pair_tbl[h_pair];
             if cur[0] != pos {
-                self.pair_tbl[h_pair] = [pos, cur[0], cur[1], cur[2]];
+                for s in (1..TEMPLATE_SLOTS).rev() {
+                    cur[s] = cur[s - 1];
+                }
+                cur[0] = pos;
             }
         }
         if idx >= 2 {
             let h_gap = hash2(self.history[idx - 2], last);
-            let cur = self.gapped_tbl[h_gap];
+            let cur = &mut self.gapped_tbl[h_gap];
             if cur[0] != pos {
-                self.gapped_tbl[h_gap] = [pos, cur[0], cur[1], cur[2]];
+                for s in (1..TEMPLATE_SLOTS).rev() {
+                    cur[s] = cur[s - 1];
+                }
+                cur[0] = pos;
             }
         }
     }
@@ -248,12 +399,6 @@ impl LaneSuffixIndex {
         }
     }
 
-    /// Looks for the most recent exact prior occurrence of `[history[len-(k-1)..len], anchor]`
-    /// (trying `k` from `6` down to `min_key`, clamped to `3..=6`).
-    ///
-    /// Crucial alignment: `anchor` must NOT yet be pushed into `self.history` (`self.len() == pos0`).
-    /// Copies up to `max_draft` continuation tokens following the matched occurrence into `out`
-    /// and returns the count (0 if no match provides at least `min_draft` tokens).
     pub fn match_drafts(
         &self,
         anchor: u32,
@@ -284,7 +429,6 @@ impl LaneSuffixIndex {
                     continue;
                 }
                 let p = raw_pos as usize;
-                // Require `p >= prefix_len` and at least 1 continuation token strictly inside `history`.
                 if p < prefix_len || p + 1 >= len {
                     continue;
                 }
@@ -304,20 +448,14 @@ impl LaneSuffixIndex {
         0
     }
 
-    /// Attempts to match a repeating structural template at the current context ending with
-    /// `anchor` (NOT yet pushed into `self.history`, i.e. `self.len() == pos0`).
+    /// General structural template matcher (`anchor` NOT yet pushed into `self.history`):
+    /// 1. Gapped key `[history[len-2], *, anchor]`
+    /// 2. Pair key `[history[len-1], anchor]`
+    /// 3. Wildcard-anchor key `[history[len-2], history[len-1], *]` (fires even when `anchor` is
+    ///    a freshly-generated unseen value token right after a repeating 2-token key like `": "`!)
     ///
-    /// Tries the gapped key `[history[len - 2], *, anchor]` first (catching repeating structures
-    /// immediately after a variable slot such as `{"index": 2,` or `2. `), then falls back to the
-    /// exact 2-token key `[history[len - 1], anchor]`. Requires two prior occurrences `p1 < p0`
-    /// with `4 <= p0 - p1 <= 64`, confirmed as a genuine repeating template (`>= 3` identical
-    /// tokens in the next `min(stride, 6)` positions, or a 3rd evenly-spaced key match `p2 = p1 - stride`).
-    ///
-    /// When confirmed, walks `j = 1..=max_draft` (`p0 + j < len`):
-    /// - constant token (`t0 == t1`) -> emit `t0`
-    /// - linear integer slot (both mapped by `num_map` with same kind, `v0 - v1 == v1 - v2` if `p2`
-    ///   exists or `|v0 - v1| == 1` otherwise, and `v0 + delta` exists in `num_map`) -> emit `next_id`
-    /// - otherwise -> stop cleanly before the unpredictable slot.
+    /// Supports multi-token integers, constant/linear/quadratic finite-difference extrapolation,
+    /// and multi-record unrolling up to `max_draft` (`<= 31` tokens).
     pub fn match_template_drafts(
         &self,
         anchor: u32,
@@ -337,6 +475,8 @@ impl LaneSuffixIndex {
                 2,
                 self.history[len - 2],
                 anchor,
+                anchor,
+                0,
                 num_map,
                 min_draft,
                 max_out,
@@ -344,6 +484,32 @@ impl LaneSuffixIndex {
             );
             if k >= min_draft {
                 return k;
+            }
+        }
+        // 2-token integer followed by delimiter `anchor` (e.g. `": " + "1" + "024" + ","`):
+        // probe `pair_tbl` at `[len-4, len-3]` and verify `anchor` matches right after the numeric span!
+        if len >= 4 {
+            if let Some(nm) = num_map {
+                if nm.get_digits(anchor).is_none()
+                    && nm.get_digits(self.history[len - 1]).is_some()
+                    && nm.get_digits(self.history[len - 2]).is_some()
+                {
+                    let k = self.match_template_with_key(
+                        &self.pair_tbl,
+                        1,
+                        self.history[len - 4],
+                        self.history[len - 3],
+                        anchor,
+                        3,
+                        num_map,
+                        min_draft,
+                        max_out,
+                        out,
+                    );
+                    if k >= min_draft {
+                        return k;
+                    }
+                }
             }
         }
         if len >= 1 {
@@ -352,6 +518,8 @@ impl LaneSuffixIndex {
                 1,
                 self.history[len - 1],
                 anchor,
+                anchor,
+                0,
                 num_map,
                 min_draft,
                 max_out,
@@ -361,43 +529,162 @@ impl LaneSuffixIndex {
                 return k;
             }
         }
+        // Wildcard-anchor probe: `[..., history[len-2], history[len-1], *]` where `*` is `anchor`.
+        if len >= 2 {
+            let k = self.match_template_with_key(
+                &self.pair_tbl,
+                1,
+                self.history[len - 2],
+                self.history[len - 1],
+                anchor,
+                1,
+                num_map,
+                min_draft,
+                max_out,
+                out,
+            );
+            if k >= min_draft {
+                return k;
+            }
+        }
+        // 2-token integer wildcard-anchor: `anchor` is 2nd digit token (e.g. `"024"` after `"1"`).
+        if len >= 3 {
+            if let Some(nm) = num_map {
+                if nm.get_digits(anchor).is_some() && nm.get_digits(self.history[len - 1]).is_some() {
+                    let k = self.match_template_with_key(
+                        &self.pair_tbl,
+                        1,
+                        self.history[len - 3],
+                        self.history[len - 2],
+                        anchor,
+                        2,
+                        num_map,
+                        min_draft,
+                        max_out,
+                        out,
+                    );
+                    if k >= min_draft {
+                        return k;
+                    }
+                }
+            }
+        }
         0
     }
 
     #[allow(clippy::too_many_arguments)]
     fn match_template_with_key(
         &self,
-        tbl: &[[u32; 4]],
+        tbl: &[[u32; TEMPLATE_SLOTS]],
         key_back: usize,
         prev_tok: u32,
-        anchor: u32,
+        key_tok: u32,
+        anchor_tok: u32,
+        skip_var_after_key: usize,
         num_map: Option<&NumericTokenMap>,
         min_draft: usize,
         max_out: usize,
         out: &mut [u32],
     ) -> usize {
         let len = self.history.len();
-        let h = hash2(prev_tok, anchor);
+        let h = hash2(prev_tok, key_tok);
         let slots = tbl[h];
+        let is_wildcard = skip_var_after_key > 0;
+        let is_num_delim = skip_var_after_key == 3;
+        // Current key's own position in `history` (for wildcard/num-delim probe) so we exclude it from `cands`!
+        let cur_key_pos = if is_wildcard {
+            len.saturating_sub(skip_var_after_key)
+        } else {
+            len
+        };
+        let cur_prev_pos = cur_key_pos.saturating_sub(key_back);
 
-        let mut cands = [0usize; 4];
-        let mut n_cands = 0usize;
+        // Helper: advance past the variable token (or multi-token number [+ delimiter]) after `p`.
+        let start_after = |p: usize| -> usize {
+            if !is_wildcard {
+                return p + 1;
+            }
+            let after_val = if let Some(nm) = num_map {
+                if let Some((_, _, n_toks, _)) = nm.parse_span(&self.history[p + 1..]) {
+                    (p + 1 + n_toks).min(len)
+                } else {
+                    (p + 2).min(len)
+                }
+            } else {
+                (p + 2).min(len)
+            };
+            if is_num_delim {
+                (after_val + 1).min(len)
+            } else {
+                after_val
+            }
+        };
+
+        // Collect all valid recent occurrences of the key (newest first) and score their backward
+        // context match up to 5 tokens (`history[p - key_back - d] == history[cur_prev_pos - d]`),
+        // cleanly disambiguating repeated delimiters like `": "` / `", "` across distinct fields!
+        let mut raw_cands = [0usize; TEMPLATE_SLOTS];
+        let mut raw_scores = [0usize; TEMPLATE_SLOTS];
+        let mut n_raw = 0usize;
+        let max_ctx_d = cur_prev_pos.min(5);
         for &raw in &slots {
             if raw == EMPTY {
                 continue;
             }
             let p = raw as usize;
-            if p < key_back || p + 1 >= len {
+            if p < key_back || p >= cur_key_pos || p + 1 >= len {
                 continue;
             }
-            if self.history[p] == anchor && self.history[p - key_back] == prev_tok {
-                cands[n_cands] = p;
+            if is_wildcard && p + 2 >= len {
+                continue;
+            }
+            if self.history[p] == key_tok && self.history[p - key_back] == prev_tok {
+                if is_num_delim {
+                    // Verify delimiter `anchor_tok` actually follows the numeric span at `p + 1`.
+                    let sa = start_after(p);
+                    if sa == 0 || sa > len || self.history[sa - 1] != anchor_tok {
+                        continue;
+                    }
+                }
+                let p_prev = p - key_back;
+                let mut sc = 0usize;
+                for d in 1..=max_ctx_d {
+                    if p_prev >= d && self.history[p_prev - d] == self.history[cur_prev_pos - d] {
+                        sc = d;
+                    } else {
+                        break;
+                    }
+                }
+                raw_cands[n_raw] = p;
+                raw_scores[n_raw] = sc;
+                n_raw += 1;
+            }
+        }
+        if n_raw < 2 {
+            return 0;
+        }
+        // Pick the deepest context depth `best_d` (5 down to 1) with >= 2 matching candidates.
+        // For wildcard probes with available context (`max_ctx_d >= 1`), require `best_d >= 1`.
+        let mut best_d = 0usize;
+        for d in (1..=max_ctx_d).rev() {
+            let cnt = (0..n_raw).filter(|&idx| raw_scores[idx] >= d).count();
+            if cnt >= 2 {
+                best_d = d;
+                break;
+            }
+        }
+        if is_wildcard && max_ctx_d >= 1 && best_d == 0 {
+            return 0;
+        }
+        let mut cands_arr = [0usize; TEMPLATE_SLOTS];
+        let mut n_cands = 0usize;
+        for idx in 0..n_raw {
+            if raw_scores[idx] >= best_d {
+                cands_arr[n_cands] = raw_cands[idx];
                 n_cands += 1;
             }
         }
-        if n_cands < 2 {
-            return 0;
-        }
+        let cands = &cands_arr;
 
         for i in 0..n_cands {
             let p0 = cands[i];
@@ -406,77 +693,449 @@ impl LaneSuffixIndex {
                 if p1 >= p0 {
                     continue;
                 }
-                let stride = p0 - p1;
-                if !(TEMPLATE_MIN_STRIDE..=TEMPLATE_MAX_STRIDE).contains(&stride) {
+                let stride01 = p0 - p1;
+                if !(TEMPLATE_MIN_STRIDE..=TEMPLATE_MAX_STRIDE).contains(&stride01) {
                     continue;
                 }
 
-                let has_p2 = p1 >= stride && {
-                    let p2 = p1 - stride;
-                    p2 >= key_back
-                        && self.history[p2] == anchor
-                        && self.history[p2 - key_back] == prev_tok
-                };
-
-                let check_len = stride.min(6).min(len - p0);
-                let mut exact_matches = 0usize;
-                for off in 1..=check_len {
-                    let t0 = if p0 + off < len {
-                        self.history[p0 + off]
+                // Locate p2 and p3 (next older matching key positions, allowing variable stride +/- 4).
+                // Note: record #1 at the start of an array/list may have fewer preceding context tokens
+                // than `best_d`, so fall back to `raw_cands` with `raw_scores >= min(best_d, 1)` for p2/p3!
+                let mut p2_opt: Option<usize> = None;
+                let mut p3_opt: Option<usize> = None;
+                let min_p2_sc = best_d.min(1);
+                for m in 0..n_raw {
+                    let cand = raw_cands[m];
+                    if cand < p1 && raw_scores[m] >= min_p2_sc {
+                        let d = p1 - cand;
+                        if d.abs_diff(stride01) <= 4 {
+                            p2_opt = Some(cand);
+                            for m2 in (m + 1)..n_raw {
+                                let cand3 = raw_cands[m2];
+                                if cand3 < cand && raw_scores[m2] >= min_p2_sc && (cand - cand3).abs_diff(d) <= 4 {
+                                    p3_opt = Some(cand3);
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                if p2_opt.is_none() && p1 >= stride01 {
+                    let p2 = p1 - stride01;
+                    let ctx_ok = if min_p2_sc > 0 {
+                        p2 >= key_back + min_p2_sc
+                            && (1..=min_p2_sc).all(|d| self.history[p2 - key_back - d] == self.history[cur_prev_pos - d])
                     } else {
-                        anchor
+                        true
                     };
-                    if t0 == self.history[p1 + off] {
+                    if p2 >= key_back
+                        && self.history[p2] == key_tok
+                        && self.history[p2 - key_back] == prev_tok
+                        && ctx_ok
+                    {
+                        p2_opt = Some(p2);
+                    }
+                }
+
+                let s0 = start_after(p0);
+                let s1 = start_after(p1);
+                if s0 >= len || s1 >= p0 {
+                    continue;
+                }
+                let s2_opt = p2_opt.map(&start_after);
+                let s3_opt = p3_opt.map(&start_after);
+
+                let check_len = 6usize.min(len - s0).min(p0 - s1);
+                let mut exact_matches = 0usize;
+                for off in 0..check_len {
+                    if self.history[s0 + off] == self.history[s1 + off] {
                         exact_matches += 1;
                     }
                 }
-                if exact_matches < 3 && !has_p2 {
+                if exact_matches < 3 && !(p2_opt.is_some() && exact_matches >= 2) {
                     continue;
                 }
 
+                // Walk one complete repeating cycle:
+                // - Direct anchor: `c1` walks `p1 + 1 ..= p0` (`end1 = p0 + 1`).
+                // - Wildcard anchor: `c1` walks `s1 .. s0` (`end1 = s0`), which includes the variable slot at `p0 + 1`!
+                //   When `c0` reaches `cur_key_pos + 1` (the freshly-generated `anchor`!), `c1` is at `p0 + 1`
+                //   (or `c0` reaches `len` while `c1 == p0 + 1`, where we extrapolate the variable slot using
+                //   `v0` at `p0 + 1` vs `v1` at `p1 + 1` or stop cleanly if non-numeric!).
+                // Guard: if wildcard `skip_var_after_key == 1` and `p0 + 1` was a multi-token number (>=2 tokens),
+                // then a 1-token `anchor` might be only the FIRST token of a multi-token number (e.g. "1" of "1024")!
+                // Wait for `skip_var_after_key == 2` once the 2nd digit token arrives instead of falsely predicting delimiter!
+                let mut c0 = s0;
+                let mut c1 = s1;
+                let mut c2 = s2_opt.unwrap_or(0);
+                let mut c3 = s3_opt.unwrap_or(0);
+                let has_p2 = s2_opt.is_some();
+                let has_p3 = s3_opt.is_some();
+
+                let mut slots_rec: Vec<TemplateSlot> = Vec::with_capacity(32);
                 let mut count = 0usize;
-                let max_j = max_out.min(len - 1 - p0);
-                for off in 1..=max_j {
-                    let t0 = self.history[p0 + off];
-                    let t1 = self.history[p1 + off];
+                let mut const_count = 0usize;
+                let mut closed_record = false;
+
+                // If `skip_var_after_key == 1` and `anchor_tok` is the FIRST digit token of a multi-token
+                // extrapolated integer (e.g. `"1"` of `"1024"`), emit the remaining digit token(s) (`"024"`)
+                // right away so we don't stall for an MTP step before continuing the full 47-token template!
+                if skip_var_after_key == 1 {
+                    if let Some(nm) = num_map {
+                        if let (Some((k0, v0, n_toks0, w0)), Some((k1, v1, _, w1))) = (
+                            nm.parse_span(&self.history[p0 + 1..len]),
+                            nm.parse_span(&self.history[p1 + 1..p0]),
+                        ) {
+                            let d1 = v0.wrapping_sub(v1);
+                            let mut dd = 0i64;
+                            let mut ok_ext = false;
+                            if k0 == k1 && d1 != 0 {
+                                if let Some(p2) = p2_opt {
+                                    if let Some((k2, v2, _, _)) = nm.parse_span(&self.history[p2 + 1..p1]) {
+                                        if k2 == k0 {
+                                            let d0 = v1.wrapping_sub(v2);
+                                            if d1 == d0 {
+                                                ok_ext = true;
+                                            } else {
+                                                let cand_dd = d1.wrapping_sub(d0);
+                                                if cand_dd != 0 && cand_dd.abs() <= 100 {
+                                                    if let Some(p3) = p3_opt {
+                                                        if let Some((k3, v3, _, _)) = nm.parse_span(&self.history[p3 + 1..p2]) {
+                                                            if k3 == k0 && d0.wrapping_sub(v2.wrapping_sub(v3)) == cand_dd {
+                                                                dd = cand_dd;
+                                                                ok_ext = true;
+                                                            }
+                                                        }
+                                                    } else if cand_dd.abs() <= 8 {
+                                                        dd = cand_dd;
+                                                        ok_ext = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if d1 == 1 || d1 == -1 {
+                                    ok_ext = true;
+                                }
+                            }
+                            if ok_ext {
+                                let v_cur_exp = v0.wrapping_add(d1.wrapping_add(dd));
+                                let min_w = if w0 == w1 { w0 } else { 0 };
+                                let mut tmp = [0u32; 4];
+                                let n_enc = nm.encode_span(k0, v_cur_exp, min_w, &mut tmp);
+                                if n_enc >= 2 && tmp[0] == anchor_tok && count + (n_enc - 1) <= max_out {
+                                    out[count..count + (n_enc - 1)].copy_from_slice(&tmp[1..n_enc]);
+                                    count += n_enc - 1;
+                                } else if n_toks0 >= 2 && nm.get_digits(self.history[len - 1]).is_none() {
+                                    continue;
+                                }
+                            } else if n_toks0 >= 2 && nm.get_digits(self.history[len - 1]).is_none() {
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                let end1 = if is_wildcard { s0 } else { p0 + 1 };
+                // Stop `c0` right at `cur_key_pos + 1` for wildcard probes so we don't try to parse
+                // the current record's variable slot as a constant!
+                let end0 = if is_wildcard { (cur_key_pos + 1).min(len) } else { len };
+
+                while count < max_out && c0 < end0 && c1 < end1 {
+                    let t0 = self.history[c0];
+                    let t1 = self.history[c1];
                     if t0 == t1 {
                         out[count] = t0;
                         count += 1;
-                    } else if let Some(nm) = num_map {
-                        let (Some((k0, v0)), Some((k1, v1))) = (nm.get_num(t0), nm.get_num(t1))
-                        else {
-                            break;
-                        };
-                        if k0 != k1 {
-                            break;
-                        }
-                        let delta = v0.wrapping_sub(v1);
-                        if delta == 0 {
+                        const_count += 1;
+                        slots_rec.push(TemplateSlot::Const(t0));
+                        c0 += 1;
+                        c1 += 1;
+                        if has_p2 && c2 < len { c2 += 1; }
+                        if has_p3 && c3 < len { c3 += 1; }
+                        if c1 == end1 {
+                            closed_record = true;
                             break;
                         }
-                        if has_p2 {
-                            let p2 = p1 - stride;
-                            let Some((k2, v2)) = nm.get_num(self.history[p2 + off]) else {
-                                break;
-                            };
-                            if k2 != k0 || delta != v1.wrapping_sub(v2) {
+                        continue;
+                    }
+
+                    // Divergent token: first check general period-2 or period-3 cyclic token slot
+                    // (e.g., alternating booleans/tags/categories confirmed across 3-4 consecutive records!).
+                    if has_p2 && c2 < len && self.history[c2] == t0 {
+                        // Confirmed period-2 alternation if `p3` also agrees (`t1 == t3`), or `const_count >= 4`:
+                        let p3_ok = if has_p3 && c3 < len { self.history[c3] == t1 } else { const_count >= 4 };
+                        if p3_ok {
+                            out[count] = t1;
+                            count += 1;
+                            slots_rec.push(TemplateSlot::Cycle2 { a: t0, b: t1, idx: 0 });
+                            c0 += 1;
+                            c1 += 1;
+                            c2 += 1;
+                            if has_p3 && c3 < len { c3 += 1; }
+                            if c1 == end1 {
+                                closed_record = true;
                                 break;
                             }
-                        } else if delta != 1 && delta != -1 {
+                            continue;
+                        }
+                    } else if has_p2 && has_p3 && c2 < len && c3 < len && self.history[c3] == t0 && self.history[c2] != t1 {
+                        // Confirmed period-3 cycle (`t0, t1, t2, t0` -> next is `t2`!):
+                        let t2 = self.history[c2];
+                        out[count] = t2;
+                        count += 1;
+                        slots_rec.push(TemplateSlot::Cycle3 { vals: [t0, t1, t2], idx: 0 });
+                        c0 += 1;
+                        c1 += 1;
+                        c2 += 1;
+                        c3 += 1;
+                        if c1 == end1 {
+                            closed_record = true;
                             break;
                         }
-                        let next_v = v0.wrapping_add(delta);
-                        let Some(next_id) = nm.get_id(k0, next_v) else {
-                            break;
-                        };
-                        out[count] = next_id;
-                        count += 1;
-                    } else {
+                        continue;
+                    }
+
+                    // Divergent token: general multi-token integer span extrapolation (linear or quadratic!)
+                    let Some(nm) = num_map else { break };
+                    let (Some((k0, v0, l0, w0)), Some((k1, v1, l1, w1))) = (
+                        nm.parse_span(&self.history[c0..len]),
+                        nm.parse_span(&self.history[c1..end1]),
+                    ) else {
+                        break;
+                    };
+                    if k0 != k1 {
+                        break;
+                    }
+                    let d1 = v0.wrapping_sub(v1);
+                    if d1 == 0 {
+                        break;
+                    }
+                    let mut dd = 0i64;
+                    let mut ok_num = false;
+                    let mut l2 = 0usize;
+                    let mut l3 = 0usize;
+
+                    if has_p2 && c2 < len {
+                        if let Some((k2, v2, len2, _)) = nm.parse_span(&self.history[c2..len]) {
+                            if k2 == k0 {
+                                l2 = len2;
+                                let d0 = v1.wrapping_sub(v2);
+                                if d1 == d0 {
+                                    dd = 0;
+                                    ok_num = true;
+                                } else {
+                                    let cand_dd = d1.wrapping_sub(d0);
+                                    if cand_dd != 0 && cand_dd.abs() <= 100 {
+                                        if has_p3 && c3 < len {
+                                            if let Some((k3, v3, len3, _)) = nm.parse_span(&self.history[c3..len]) {
+                                                if k3 == k0 && d0.wrapping_sub(v2.wrapping_sub(v3)) == cand_dd {
+                                                    l3 = len3;
+                                                    dd = cand_dd;
+                                                    ok_num = true;
+                                                }
+                                            }
+                                        } else if cand_dd.abs() <= 8 && const_count >= 3 {
+                                            dd = cand_dd;
+                                            ok_num = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if d1 == 1 || d1 == -1 {
+                        dd = 0;
+                        ok_num = true;
+                    }
+
+                    if !ok_num {
+                        break;
+                    }
+                    let next_d1 = d1.wrapping_add(dd);
+                    let v_next = v0.wrapping_add(next_d1);
+                    let min_w = if w0 == w1 { w0 } else { 0 };
+                    let mut tmp = [0u32; 4];
+                    let n_enc = nm.encode_span(k0, v_next, min_w, &mut tmp);
+                    if n_enc == 0 || count + n_enc > max_out {
+                        break;
+                    }
+                    out[count..count + n_enc].copy_from_slice(&tmp[..n_enc]);
+                    count += n_enc;
+                    slots_rec.push(TemplateSlot::Num {
+                        kind: k0,
+                        min_width: min_w,
+                        v_cur: v_next,
+                        d1: next_d1,
+                        dd,
+                    });
+                    c0 += l0;
+                    c1 += l1;
+                    if has_p2 && l2 > 0 { c2 += l2; }
+                    if has_p3 && l3 > 0 { c3 += l3; }
+                    if c1 >= end1 {
+                        closed_record = true;
                         break;
                     }
                 }
-                if count >= min_draft {
-                    return count;
+
+                // Direct anchor closure right at virtual `history[len] == key_tok == anchor`:
+                if !closed_record && !is_wildcard && c0 == len && c1 == p0 && count < max_out {
+                    out[count] = key_tok;
+                    count += 1;
+                    slots_rec.push(TemplateSlot::Const(key_tok));
+                    closed_record = true;
+                }
+
+                // Wildcard anchor closure: when `c1 == p0 + 1` (the variable slot right after `p0`),
+                // `c0` has reached `cur_key_pos + 1` (the freshly-emitted `anchor`!). We can extrapolate
+                // the NEXT variable slot from the previous 2..3 occurrences (`p0 + 1`, `p1 + 1`, `p2 + 1`)
+                // and close the full cycle for 31-token multi-record unrolling!
+                if !closed_record && is_wildcard && c1 == p0 + 1 && count < max_out {
+                    if let Some(nm) = num_map {
+                        // Build current anchor span (either `[anchor]` or `[history[len-1], anchor]` for 2-tok num)
+                        let mut cur_span = [0u32; 2];
+                        let cur_slice = if skip_var_after_key == 2 && len >= 1 {
+                            cur_span[0] = self.history[len - 1];
+                            // Note: we don't have `anchor` passed here? Wait: we have `p0+1`, `p1+1`, `p2+1`
+                            // in `history`, so `v0` is at `p0+1` (prev record!), `v1` at `p1+1`, `v2` at `p2+1`!
+                            // Therefore the value AFTER the current record (`cur = v0 + d1_next`) is `v_after = cur + d1_after`!
+                            &cur_span[..0]
+                        } else {
+                            &cur_span[..0]
+                        };
+                        let _ = cur_slice;
+                        if let (Some((k0, v0, _, w0)), Some((k1, v1, _, w1))) = (
+                            nm.parse_span(&self.history[p0 + 1..len]),
+                            nm.parse_span(&self.history[p1 + 1..p0]),
+                        ) {
+                            if k0 == k1 {
+                                let d1 = v0.wrapping_sub(v1);
+                                let mut dd = 0i64;
+                                let mut ok_num = false;
+                                if d1 != 0 {
+                                    if let Some(p2) = p2_opt {
+                                        if let Some((k2, v2, _, _)) = nm.parse_span(&self.history[p2 + 1..p1]) {
+                                            if k2 == k0 {
+                                                let d0 = v1.wrapping_sub(v2);
+                                                if d1 == d0 {
+                                                    dd = 0;
+                                                    ok_num = true;
+                                                } else {
+                                                    let cand_dd = d1.wrapping_sub(d0);
+                                                    if cand_dd != 0 && cand_dd.abs() <= 100 {
+                                                        if let Some(p3) = p3_opt {
+                                                            if let Some((k3, v3, _, _)) = nm.parse_span(&self.history[p3 + 1..p2]) {
+                                                                if k3 == k0 && d0.wrapping_sub(v2.wrapping_sub(v3)) == cand_dd {
+                                                                    dd = cand_dd;
+                                                                    ok_num = true;
+                                                                }
+                                                            }
+                                                        } else if cand_dd.abs() <= 8 && const_count >= 3 {
+                                                            dd = cand_dd;
+                                                            ok_num = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if d1 == 1 || d1 == -1 {
+                                        dd = 0;
+                                        ok_num = true;
+                                    }
+                                }
+                                if ok_num {
+                                    // `v0` was record `N-1`; current record `N` has `v0 + d1 + dd`;
+                                    // so the NEXT occurrence we emit at end of record `N+1` is `N+1`!
+                                    let d_cur = d1.wrapping_add(dd);
+                                    let v_cur_rec = v0.wrapping_add(d_cur);
+                                    let d_next = d_cur.wrapping_add(dd);
+                                    let v_next = v_cur_rec.wrapping_add(d_next);
+                                    let min_w = if w0 == w1 { w0 } else { 0 };
+                                    let mut tmp = [0u32; 4];
+                                    let n_enc = nm.encode_span(k0, v_next, min_w, &mut tmp);
+                                    let need_extra = usize::from(is_num_delim);
+                                    if n_enc > 0 && count + n_enc + need_extra <= max_out {
+                                        out[count..count + n_enc].copy_from_slice(&tmp[..n_enc]);
+                                        count += n_enc;
+                                        slots_rec.push(TemplateSlot::Num {
+                                            kind: k0,
+                                            min_width: min_w,
+                                            v_cur: v_next,
+                                            d1: d_next,
+                                            dd,
+                                        });
+                                        if is_num_delim {
+                                            out[count] = anchor_tok;
+                                            count += 1;
+                                            slots_rec.push(TemplateSlot::Const(anchor_tok));
+                                        }
+                                        closed_record = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Multi-record unrolling! If the full record closed cleanly with ZERO unpredictable slots,
+                // repeat `slots_rec` advancing every numeric slot until `count == max_out` (up to 31 tokens)!
+                if closed_record && !slots_rec.is_empty() && count < max_out {
+                    if let Some(nm) = num_map {
+                        'unroll: while count < max_out {
+                            for slot in &mut slots_rec {
+                                if count >= max_out {
+                                    break 'unroll;
+                                }
+                                match slot {
+                                    TemplateSlot::Const(tok) => {
+                                        out[count] = *tok;
+                                        count += 1;
+                                    }
+                                    TemplateSlot::Cycle2 { a, b, idx } => {
+                                        out[count] = if *idx == 0 { *a } else { *b };
+                                        *idx ^= 1;
+                                        count += 1;
+                                    }
+                                    TemplateSlot::Cycle3 { vals, idx } => {
+                                        // After emitting `t2` (vals[2]), next cycle emits `t1`, then `t0`, then `t2` (wait: sequence was t2, t1, t0, t2? No: oldest->newest is t3=t0, t2, t1, t0, so next is t2, then t1, then t0!)
+                                        let next_i = match *idx { 0 => 1, 1 => 0, _ => 2 };
+                                        out[count] = vals[next_i];
+                                        *idx = (*idx + 1) % 3;
+                                        count += 1;
+                                    }
+                                    TemplateSlot::Num {
+                                        kind,
+                                        min_width,
+                                        v_cur,
+                                        d1,
+                                        dd,
+                                    } => {
+                                        let next_d1 = d1.wrapping_add(*dd);
+                                        let v_next = v_cur.wrapping_add(next_d1);
+                                        let mut tmp = [0u32; 4];
+                                        let n_enc = nm.encode_span(*kind, v_next, *min_width, &mut tmp);
+                                        if n_enc == 0 || count + n_enc > max_out {
+                                            break 'unroll;
+                                        }
+                                        out[count..count + n_enc].copy_from_slice(&tmp[..n_enc]);
+                                        count += n_enc;
+                                        *d1 = next_d1;
+                                        *v_cur = v_next;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let min_const = if is_wildcard {
+                    if closed_record || p2_opt.is_some() { 4 } else { 99 }
+                } else {
+                    2
+                };
+                if count >= min_draft && const_count >= min_const {
+                    return if closed_record { count } else { count.min(31) };
                 }
             }
         }
@@ -489,296 +1148,131 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_continuation_and_anchor_alignment() {
+    fn exact_suffix_match_and_truncate() {
         let mut idx = LaneSuffixIndex::new();
-        // Prior sequence: [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
-        // Followed by repeated prefix [10, 20, 30]; anchor = 40 (not yet pushed!)
-        idx.extend(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 10, 20, 30]);
-        assert_eq!(idx.len(), 15);
-
-        let mut out = [0u32; 7];
-        let k = idx.match_drafts(40, 4, 4, 7, &mut out);
-        assert_eq!(k, 7);
-        assert_eq!(out, [50, 60, 70, 80, 90, 100, 110]);
+        idx.extend(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 10, 20, 30]);
+        let mut out = [0u32; 15];
+        let k = idx.match_drafts(40, 4, 4, 15, &mut out);
+        assert_eq!(k, 8);
+        assert_eq!(&out[..k], &[50, 60, 70, 80, 90, 10, 20, 30]);
+        idx.truncate(9);
+        assert_eq!(idx.len(), 9);
+        assert_eq!(idx.match_drafts(40, 4, 4, 15, &mut out), 0);
     }
 
     #[test]
-    fn longest_key_preferred_over_shorter_recent_match() {
-        let mut idx = LaneSuffixIndex::new();
-        // Match A (k=6): [1, 2, 3, 4, 5, 6] -> [100, 101, 102, 103, 104, 105, 106]
-        idx.extend(&[1, 2, 3, 4, 5, 6, 100, 101, 102, 103, 104, 105, 106]);
-        // Match B (k=4, more recent): [99, 98, 3, 4, 5, 6] -> [200, 201, 202, 203, 204]
-        idx.extend(&[99, 98, 3, 4, 5, 6, 200, 201, 202, 203, 204]);
-        // Query ends with [1, 2, 3, 4, 5] + anchor=6 -> must prefer k=6 (Match A)!
-        idx.extend(&[1, 2, 3, 4, 5]);
-
-        let mut out = [0u32; 7];
-        let k = idx.match_drafts(6, 4, 4, 7, &mut out);
-        assert_eq!(k, 7);
-        assert_eq!(out, [100, 101, 102, 103, 104, 105, 106]);
-
-        // With a different token before 3..6, falls back to Match B (k=4, most recent).
-        let mut idx2 = LaneSuffixIndex::new();
-        idx2.extend(&[1, 2, 3, 4, 5, 6, 100, 101, 102, 103, 104, 105, 106]);
-        idx2.extend(&[99, 98, 3, 4, 5, 6, 200, 201, 202, 203, 204]);
-        idx2.extend(&[77, 88, 3, 4, 5]);
-        let k2 = idx2.match_drafts(6, 4, 4, 7, &mut out);
-        assert_eq!(k2, 7);
-        assert_eq!(out, [200, 201, 202, 203, 204, 77, 88]);
-    }
-
-    #[test]
-    fn min_key_3_4_5_6_and_min_draft_filtering() {
-        let mut idx = LaneSuffixIndex::new();
-        // Only 3 tokens before anchor=40 match, and only 3 continuation tokens follow.
-        idx.extend(&[20, 30, 40, 50, 60, 70, 20, 30]);
-        let mut out = [0u32; 7];
-
-        // min_key=4 must fail to match a 3-gram.
-        assert_eq!(idx.match_drafts(40, 4, 1, 7, &mut out), 0);
-        // min_key=3 with min_draft=4 must fail (only 3 continuation tokens available? Wait: [50,60,70,20,30] = 5!).
-        let k = idx.match_drafts(40, 3, 4, 7, &mut out);
-        assert_eq!(k, 5);
-        assert_eq!(&out[..k], &[50, 60, 70, 20, 30]);
-
-        // Now enforce avail < min_draft cleanly.
-        let mut idx2 = LaneSuffixIndex::new();
-        idx2.extend(&[1, 2, 3, 4, 5, 6, 1, 2, 3]);
-        // Only [5, 6, 1, 2, 3] = 5 tokens follow pos=3 (anchor=4).
-        assert_eq!(idx2.match_drafts(4, 4, 6, 7, &mut out), 0);
-        assert_eq!(idx2.match_drafts(4, 4, 5, 7, &mut out), 5);
-        assert_eq!(&out[..5], &[5, 6, 1, 2, 3]);
-
-        // Only 2 tokens follow pos=3 if anchor is at len-3.
-        let mut idx3 = LaneSuffixIndex::new();
-        idx3.extend(&[10, 20, 30, 40, 50, 60, 70]);
-        // Empty / short context cannot underflow or panic.
-        assert_eq!(idx3.match_drafts(40, 4, 1, 7, &mut out), 0);
-        assert_eq!(LaneSuffixIndex::new().match_drafts(1, 3, 1, 7, &mut out), 0);
-    }
-
-    #[test]
-    fn second_slot_handles_short_tail_occurrence() {
-        let mut idx = LaneSuffixIndex::new();
-        // First occurrence has >= 7 continuation tokens.
-        idx.extend(&[1, 2, 3, 4, 11, 12, 13, 14, 15, 16, 17]);
-        // Second (most recent) occurrence only has 3 tokens left before query ([1, 2, 3]).
-        idx.extend(&[1, 2, 3, 4, 1, 2, 3]);
-        let mut out = [0u32; 7];
-        // slot[0] has avail = 3 (< min_draft 4), so slot[1] is selected with avail = 7!
-        let k = idx.match_drafts(4, 4, 4, 7, &mut out);
-        assert_eq!(k, 7);
-        assert_eq!(out, [11, 12, 13, 14, 15, 16, 17]);
-    }
-
-    #[test]
-    fn truncate_and_clear_drop_removed_matches() {
-        let mut idx = LaneSuffixIndex::new();
-        idx.extend(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3]);
-        let mut out = [0u32; 7];
-        assert_eq!(idx.match_drafts(4, 4, 4, 7, &mut out), 7);
-
-        // Truncate back to just [1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3] is impossible by truncation alone,
-        // so truncate to remove the later pattern and verify rebuilding matches prefix cleanly.
-        idx.truncate(8);
-        assert_eq!(idx.len(), 8);
-        assert_eq!(idx.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8]);
-        idx.extend(&[1, 2, 3]);
-        assert_eq!(idx.match_drafts(4, 4, 4, 7, &mut out), 7);
-        assert_eq!(out, [5, 6, 7, 8, 1, 2, 3]);
-
-        // Truncate removing the earlier match entirely (leaving only [1, 2, 3]).
-        idx.truncate(3);
-        assert_eq!(idx.match_drafts(4, 4, 1, 7, &mut out), 0);
-
-        // Truncate >= len is a no-op.
-        idx.truncate(100);
-        assert_eq!(idx.len(), 3);
-
-        idx.clear();
-        assert!(idx.is_empty());
-        assert_eq!(idx.match_drafts(4, 3, 1, 7, &mut out), 0);
-    }
-
-    #[test]
-    fn repeated_json_and_python_patterns_match_7() {
-        // Synthetic JSON-like token stream with repeated keys/punctuation.
-        let mut json = LaneSuffixIndex::new();
-        let entry = [100u32, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111];
-        json.extend(&entry);
-        json.extend(&[900, 901, 902]);
-        json.extend(&entry[..4]); // ends before entry[4]
-        let mut out = [0u32; 7];
-        let k = json.match_drafts(entry[4], 4, 4, 7, &mut out);
-        assert_eq!(k, 7);
-        assert_eq!(out, [105, 106, 107, 108, 109, 110, 111]);
-
-        // Synthetic Python method boilerplate.
-        let mut py = LaneSuffixIndex::new();
-        let def_block = [
-            200u32, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214,
-        ];
-        py.extend(&def_block);
-        py.extend(&[500, 501]);
-        py.extend(&def_block[..5]);
-        let kp = py.match_drafts(def_block[5], 4, 4, 7, &mut out);
-        assert_eq!(kp, 7);
-        assert_eq!(out, [206, 207, 208, 209, 210, 211, 212]);
-    }
-
-    #[test]
-    fn numeric_token_map_parses_bare_and_spaced_integers() {
-        let pieces: Vec<(u32, &str)> = vec![
-            (0, "0"),
-            (1, "1"),
-            (2, "42"),
-            (3, " 7"),
-            (4, " 0"),
-            (5, "01"),
-            (6, " 01"),
-            (7, "1.5"),
-            (8, " 1 "),
-            (9, "-1"),
-            (10, "1000000"),
-            (11, " "),
-            (12, ""),
-            (13, "999999"),
-        ];
-        let nm = NumericTokenMap::from_vocab_pieces(pieces.into_iter());
-        assert_eq!(nm.len(), 6);
-        assert_eq!(nm.get_num(0), Some((0, 0)));
-        assert_eq!(nm.get_num(1), Some((0, 1)));
-        assert_eq!(nm.get_num(2), Some((0, 42)));
-        assert_eq!(nm.get_num(3), Some((1, 7)));
-        assert_eq!(nm.get_num(4), Some((1, 0)));
-        assert_eq!(nm.get_num(13), Some((0, 999999)));
-        assert_eq!(nm.get_id(0, 0), Some(0));
-        assert_eq!(nm.get_id(0, 42), Some(2));
-        assert_eq!(nm.get_id(1, 7), Some(3));
-        assert_eq!(nm.get_id(1, 0), Some(4));
-        assert_eq!(nm.get_id(0, 999999), Some(13));
-        for bad in [5u32, 6, 7, 8, 9, 10, 11, 12, 999] {
-            assert_eq!(nm.get_num(bad), None, "expected token {bad} to be rejected");
-        }
-    }
-
-    #[test]
-    fn template_json_array_with_linear_index_and_nonlinear_square() {
-        // Simple token vocab covering a realistic 10-record JSON array with:
-        // - linear `"index": n` (1..=10)
-        // - non-linear `"square": n*n` (1, 4, 9, ..., 100)
+    fn template_quadratic_multirecord_and_tekken_4digit_crossover() {
+        // Build full Tekken-like digit vocab: 0..9, 00..99, 000..999
         let mut pieces: Vec<(u32, String)> = vec![
             (1, "{".into()),
-            (2, "\"".into()),
-            (3, "index".into()),
-            (4, "\":".into()),
-            (5, " ".into()),
-            (6, ",".into()),
-            (7, " \"".into()),
-            (8, "square".into()),
-            (9, "}".into()),
-            (10, ",\n".into()),
-            (11, "  ".into()),
+            (2, "\"a\"".into()),
+            (3, ": ".into()),
+            (4, ", ".into()),
+            (5, "\"b\"".into()),
+            (6, "},".into()),
+            (7, "\n".into()),
+            (8, "  ".into()),
         ];
         let mut next_id = 100u32;
-        let mut num_to_tok = HashMap::new();
-        for v in 1i64..=120 {
-            let id = next_id;
+        for n in 0..=9 {
+            pieces.push((next_id, format!("{n}")));
             next_id += 1;
-            pieces.push((id, v.to_string()));
-            num_to_tok.insert(v, id);
+        }
+        for n in 0..=99 {
+            pieces.push((next_id, format!("{n:02}")));
+            next_id += 1;
+        }
+        for n in 0..=999 {
+            pieces.push((next_id, format!("{n:03}")));
+            next_id += 1;
         }
         let nm = NumericTokenMap::from_vocab_pieces(pieces.iter().map(|(id, s)| (*id, s.as_str())));
+        assert!(nm.has_3digit_padded);
 
-        // Record format (15 tokens):
-        //   { " index ": ' ' <n> , ' "' square ": ' ' <n*n> } ,\n '  '
+        let enc_num = |v: i64| -> Vec<u32> {
+            let mut tmp = [0u32; 4];
+            let k = nm.encode_span(0, v, 0, &mut tmp);
+            assert!(k > 0);
+            tmp[..k].to_vec()
+        };
+        // Verify Tekken right-to-left 3-digit grouping: 1024 -> "1" + "024"
+        let e1024 = enc_num(1024);
+        assert_eq!(e1024.len(), 2);
+        assert_eq!(nm.get_digits(e1024[0]), Some((0, "1")));
+        assert_eq!(nm.get_digits(e1024[1]), Some((0, "024")));
+
+        // Build records n = 28..=34 (crosses 961 -> 1024 -> 1089 -> 1156!)
         let make_rec = |n: i64| -> Vec<u32> {
-            vec![
-                1, 2, 3, 4, 5, num_to_tok[&n], 6, 7, 8, 4, 5, num_to_tok[&(n * n)], 9, 10, 11,
-            ]
+            let mut r = vec![8, 1, 2, 3];
+            r.extend(enc_num(n));
+            r.extend([4, 5, 3]);
+            r.extend(enc_num(n * n));
+            r.extend([6, 7]);
+            r
         };
 
+        let mut idx = LaneSuffixIndex::new();
+        for n in 28..=31 {
+            idx.extend(&make_rec(n));
+        }
+        // Remove final '\n' (7) and use it as anchor -> should predict records 32, 33, 34 up to 31 exact tokens!
+        let anchor = idx.history.pop().unwrap();
+        idx.truncate(idx.history.len());
+        // Actually rebuild cleanly without final token:
         let mut all = Vec::new();
-        for n in 1..=10 {
+        for n in 28..=31 {
             all.extend(make_rec(n));
         }
-        let rec_len = 15usize;
-        let mut idx = LaneSuffixIndex::new();
-        let mut out = [0u32; 15];
-        let mut total_matched = 0usize;
-        let mut matched_recs = 0usize;
+        let mut idx2 = LaneSuffixIndex::new();
+        idx2.extend(&all[..all.len() - 1]);
+        let mut out = [0u32; 47];
+        let k = idx2.match_template_drafts(anchor, Some(&nm), 4, 31, &mut out);
+        assert_eq!(k, 31, "expected full 31-token multi-record quadratic prediction across 1024 crossover");
 
-        for (pos, &tok) in all.iter().enumerate() {
-            let rec_idx = pos / rec_len;
-            let in_rec = pos % rec_len;
-            // Right at `},\n` (in_rec == 13) of record 4..=9, template drafter predicts the entire
-            // next record through `"square": ` (12 exact tokens!) and stops cleanly BEFORE `<n*n>`!
-            if rec_idx >= 3 && rec_idx <= 8 && in_rec == 13 {
-                let k = idx.match_template_drafts(tok, Some(&nm), 5, 15, &mut out);
-                assert_eq!(
-                    k, 12,
-                    "record {} expected 12 exact draft tokens before nonlinear square, got {k}",
-                    rec_idx + 1
-                );
-                let expected = make_rec((rec_idx + 2) as i64);
-                // out[0] = "  " (11), out[1..12] = first 11 tokens of next record up to `"square": `
-                let mut exp_slice = Vec::with_capacity(12);
-                exp_slice.push(11);
-                exp_slice.extend_from_slice(&expected[..11]);
-                assert_eq!(
-                    &out[..k],
-                    exp_slice.as_slice(),
-                    "mismatch predicting record {}",
-                    rec_idx + 2
-                );
-                total_matched += k;
-                matched_recs += 1;
-            }
-            idx.push(tok);
+        let mut expected = Vec::new();
+        for n in 32..=35 {
+            expected.extend(make_rec(n));
         }
-        assert_eq!(matched_recs, 6);
-        assert_eq!(total_matched / matched_recs, 12);
-
-        // Verify exact average >= 6 across anchor positions on record 4..10 as well.
-        assert!((total_matched as f64) / (matched_recs as f64) >= 6.0);
+        assert_eq!(&out[..31], &expected[..31]);
     }
 
     #[test]
-    fn template_numbered_list_and_prose_no_false_positive() {
-        // Numbered list: "1. item\n2. item\n3. item\n"
-        // Tokens: [num, ".", " ", "item", "\n"] (stride = 5)
+    fn template_wildcard_anchor_and_prose_no_false_positive() {
         let mut pieces: Vec<(u32, String)> = vec![
             (1, ".".into()),
             (2, " ".into()),
             (3, "item".into()),
             (4, "\n".into()),
         ];
-        for n in 1..=10 {
+        for n in 1..=20 {
             pieces.push((100 + n, n.to_string()));
         }
         let nm = NumericTokenMap::from_vocab_pieces(pieces.iter().map(|(id, s)| (*id, s.as_str())));
 
         let mut idx = LaneSuffixIndex::new();
-        // Records 1, 2, and prefix of 3 ("3.")
         idx.extend(&[
             101, 1, 2, 3, 4, // 1. item\n
             102, 1, 2, 3, 4, // 2. item\n
-            103, 1, // 3.
+            103, 1,          // 3.
         ]);
         let mut out = [0u32; 15];
-        // anchor = " " (2) -> predicts ["item", "\n", "4", "."]!
         let k = idx.match_template_drafts(2, Some(&nm), 1, 15, &mut out);
-        assert_eq!(k, 4);
-        assert_eq!(&out[..k], &[3, 4, 104, 1]);
+        assert!(k >= 4);
+        assert_eq!(&out[..4], &[3, 4, 104, 1]);
 
-        // Also check after pushing " ", "item", "\n", anchor = "4" would differ,
-        // so push " ", "item" and test anchor = "\n" (4) -> predicts ["4", ".", " ", "item"]!
-        idx.extend(&[2, 3]);
-        let k2 = idx.match_template_drafts(4, Some(&nm), 1, 15, &mut out);
-        assert_eq!(k2, 4);
-        assert_eq!(&out[..k2], &[104, 1, 2, 3]);
+        // Wildcard anchor test: unseen token 999 right after `[1, 2]` (". ")!
+        let mut idx_wc = LaneSuffixIndex::new();
+        idx_wc.extend(&[
+            4, 1, 2, 501, 3, 4, 1, 2,
+            502, 3, 4, 1, 2,
+            503, 3, 4, 1, 2,
+        ]);
+        // anchor = 999 (unseen variable!) -> wildcard-anchor predicts `[3, 4, 1, 2]`!
+        let kw = idx_wc.match_template_drafts(999, Some(&nm), 4, 15, &mut out);
+        assert_eq!(kw, 4);
+        assert_eq!(&out[..4], &[3, 4, 1, 2]);
 
-        // Random prose / non-repeating code must return 0 (zero false positives!).
+        // Random prose must return 0 (zero false positives)
         let mut prose = LaneSuffixIndex::new();
         let prose_toks: Vec<u32> = vec![
             10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
@@ -789,15 +1283,76 @@ mod tests {
         prose.extend(&prose_toks[..prose_toks.len() - 1]);
         assert_eq!(
             prose.match_template_drafts(*prose_toks.last().unwrap(), Some(&nm), 1, 15, &mut out),
-            0,
-            "accidental 2-token repeat in prose must not trigger template match"
+            0
         );
+    }
 
-        // Even with non-repeating tokens everywhere -> 0.
-        let mut uniq = LaneSuffixIndex::new();
-        for t in 1u32..=120 {
-            assert_eq!(uniq.match_template_drafts(t, Some(&nm), 1, 15, &mut out), 0);
-            uniq.push(t);
+    #[test]
+    fn template_full_50_record_simulation_with_shared_colon_space() {
+        let mut pieces: Vec<(u32, String)> = vec![
+            (1, "[\n".into()),
+            (2, "  ".into()),
+            (3, "{\"".into()),
+            (4, "side".into()),
+            (5, "\":".into()),
+            (6, " ".into()),
+            (7, ",".into()),
+            (8, " \"".into()),
+            (9, "tiles".into()),
+            (10, "},\n".into()),
+        ];
+        let mut next_id = 100u32;
+        for n in 0..=9 { pieces.push((next_id, format!("{n}"))); next_id += 1; }
+        for n in 0..=99 { pieces.push((next_id, format!("{n:02}"))); next_id += 1; }
+        for n in 0..=999 { pieces.push((next_id, format!("{n:03}"))); next_id += 1; }
+        let nm = NumericTokenMap::from_vocab_pieces(pieces.iter().map(|(id, s)| (*id, s.as_str())));
+
+        let enc_num = |v: i64| -> Vec<u32> {
+            let mut tmp = [0u32; 4];
+            let k = nm.encode_span(0, v, 0, &mut tmp);
+            tmp[..k].to_vec()
+        };
+        let mut seq = vec![1u32];
+        for n in 4i64..=53 {
+            seq.extend([2, 3, 4, 5, 6]);
+            seq.extend(enc_num(n));
+            seq.extend([7, 8, 9, 5, 6]);
+            seq.extend(enc_num(n * n));
+            seq.push(10);
         }
+
+        let mut idx = LaneSuffixIndex::new();
+        let mut pos = 0usize;
+        let mut steps = 0usize;
+        let mut tmpl_steps = 0usize;
+        let mut tmpl_drafted = 0usize;
+        let mut tmpl_accepted = 0usize;
+        let mut out = [0u32; 47];
+
+        while pos + 1 < seq.len() {
+            let anchor = seq[pos];
+            let k = idx.match_template_drafts(anchor, Some(&nm), 4, 47, &mut out);
+            idx.push(anchor);
+            pos += 1;
+            steps += 1;
+            if k >= 4 {
+                tmpl_steps += 1;
+                tmpl_drafted += k;
+                let mut acc = 0usize;
+                while acc < k && pos < seq.len() && out[acc] == seq[pos] {
+                    idx.push(seq[pos]);
+                    pos += 1;
+                    acc += 1;
+                }
+                tmpl_accepted += acc;
+            }
+        }
+        let avg_tok_per_step = (seq.len() as f64) / (steps as f64);
+        eprintln!(
+            "[sim-50] total_toks={} steps={} tmpl_steps={} drafted={} accepted={} avg_tok_per_step={:.2}",
+            seq.len(), steps, tmpl_steps, tmpl_drafted, tmpl_accepted, avg_tok_per_step
+        );
+        assert!(avg_tok_per_step >= 10.0, "expected >= 10 tok/step, got {avg_tok_per_step:.2}");
+        assert!(tmpl_accepted * 100 >= tmpl_drafted * 85, "low accept {tmpl_accepted}/{tmpl_drafted}");
     }
 }

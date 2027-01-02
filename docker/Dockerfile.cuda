@@ -10,7 +10,7 @@
 #                          on BENCH_ENGINE=both|qwen4|inkling2, runs bench.py, prints Markdown rows).
 #   Serving CMD ("serve"): runs smalltide-cli serve directly.
 
-FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS build
+FROM nvidia/cuda:13.0.3-devel-ubuntu24.04 AS build
 ARG CUDA_ARCH=sm_120,sm_89,sm_86,sm_80
 ARG GITHUB_SHA=unknown
 

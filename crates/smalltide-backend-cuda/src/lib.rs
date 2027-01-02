@@ -4,6 +4,7 @@
 //! releases require only the standard NVIDIA GeForce driver (no CUDA Toolkit DLLs needed at runtime).
 
 pub mod backend;
+pub mod cublaslt_ffi;
 pub mod ffi;
 #[cfg(windows)]
 pub mod wddm;

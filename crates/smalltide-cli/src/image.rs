@@ -283,18 +283,8 @@ pub fn prepare(bytes: &[u8], max_tokens: usize) -> Result<Prepared, String> {
     }
 }
 
-/// Qwen4-35B-A3B (`Qwen2VLImageProcessorFast`) image preprocessor:
-/// - `patch_size = 16`, `temporal_patch_size = 2`, `merge_size = 2` (`factor = 32`).
-/// - Aspect-preserving `smart_resize` to exact multiples of 32 within `[65536, max_tokens * 1024]` px.
-/// - Cuts into `[rows * cols * 4][1536]` BF16 patches, token-major `(tok_r, tok_c, in_r, in_c)`,
-///   each patch `[C=3, T=2, py=16, px=16]` (frame duplicated across `T=2`), normalized `(x - 127.5) / 127.5`.
-pub fn prepare_qwen4(bytes: &[u8], max_tokens: usize) -> Result<Prepared, String> {
-    const Q4_PATCH: usize = 16;
-    const Q4_MERGE: usize = 2;
-    const Q4_FACTOR: usize = Q4_PATCH * Q4_MERGE; // 32
-    const Q4_PATCH_K: usize = 3 * 2 * Q4_PATCH * Q4_PATCH; // 1536
-    const MIN_PIXELS: usize = 65_536; // 256x256 (preprocessor_config.json shortest_edge)
-
+/// Decodes PNG or JPEG bytes to tightly packed RGB (`w * h * 3`), compositing RGBA onto white.
+pub fn decode_to_rgb(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     let p = decode(bytes)?;
     if p.w == 0 || p.h == 0 {
         return Err("an empty image".into());
@@ -315,6 +305,41 @@ pub fn prepare_qwen4(bytes: &[u8], max_tokens: usize) -> Result<Prepared, String
     } else {
         p.px
     };
+    Ok((p.w, p.h, rgb))
+}
+
+/// Qwen4-35B-A3B (`Qwen2VLImageProcessorFast`) temporal-pair preprocessor from two RGB frames:
+/// - `patch_size = 16`, `temporal_patch_size = 2`, `merge_size = 2` (`factor = 32`).
+/// - Aspect-preserving `smart_resize` to exact multiples of 32 within `[65536, max_tokens * 1024]` px.
+/// - Cuts into `[rows * cols * 4][1536]` BF16 patches, token-major `(tok_r, tok_c, in_r, in_c)`,
+///   each patch `[C=3, T=2, py=16, px=16]` (`rgb0` at `T=0`, `rgb1` at `T=1`), normalized `(x - 127.5) / 127.5`.
+pub fn prepare_qwen4_pair_rgb(
+    w: usize,
+    h: usize,
+    rgb0: &[u8],
+    rgb1: &[u8],
+    max_tokens: usize,
+) -> Result<Prepared, String> {
+    const Q4_PATCH: usize = 16;
+    const Q4_MERGE: usize = 2;
+    const Q4_FACTOR: usize = Q4_PATCH * Q4_MERGE; // 32
+    const Q4_PATCH_K: usize = 3 * 2 * Q4_PATCH * Q4_PATCH; // 1536
+    const MIN_PIXELS: usize = 65_536; // 256x256 (preprocessor_config.json shortest_edge)
+
+    if w == 0 || h == 0 {
+        return Err("an empty image".into());
+    }
+    if w.saturating_mul(h) > 64_000_000 {
+        return Err(format!("an image of {w} x {h} pixels is too large"));
+    }
+    let expected = w.saturating_mul(h).saturating_mul(3);
+    if rgb0.len() != expected || rgb1.len() != expected {
+        return Err(format!(
+            "RGB frame size mismatch: expected {expected} bytes for {w}x{h}, got {} and {}",
+            rgb0.len(),
+            rgb1.len()
+        ));
+    }
 
     let max_pixels = if max_tokens > 0 {
         max_tokens.saturating_mul(Q4_FACTOR * Q4_FACTOR).max(Q4_FACTOR * Q4_FACTOR)
@@ -322,22 +347,30 @@ pub fn prepare_qwen4(bytes: &[u8], max_tokens: usize) -> Result<Prepared, String
         16_777_216
     };
     let min_pixels = MIN_PIXELS.min(max_pixels);
-    let mut nh = ((p.h as f64 / Q4_FACTOR as f64).round() as usize).max(1) * Q4_FACTOR;
-    let mut nw = ((p.w as f64 / Q4_FACTOR as f64).round() as usize).max(1) * Q4_FACTOR;
+    let mut nh = ((h as f64 / Q4_FACTOR as f64).round() as usize).max(1) * Q4_FACTOR;
+    let mut nw = ((w as f64 / Q4_FACTOR as f64).round() as usize).max(1) * Q4_FACTOR;
     if nh.saturating_mul(nw) > max_pixels {
-        let beta = ((p.h * p.w) as f64 / max_pixels as f64).sqrt();
-        nh = ((p.h as f64 / beta / Q4_FACTOR as f64).floor() as usize).max(1) * Q4_FACTOR;
-        nw = ((p.w as f64 / beta / Q4_FACTOR as f64).floor() as usize).max(1) * Q4_FACTOR;
+        let beta = ((h * w) as f64 / max_pixels as f64).sqrt();
+        nh = ((h as f64 / beta / Q4_FACTOR as f64).floor() as usize).max(1) * Q4_FACTOR;
+        nw = ((w as f64 / beta / Q4_FACTOR as f64).floor() as usize).max(1) * Q4_FACTOR;
     } else if nh.saturating_mul(nw) < min_pixels {
-        let beta = (min_pixels as f64 / (p.h * p.w) as f64).sqrt();
-        nh = ((p.h as f64 * beta / Q4_FACTOR as f64).ceil() as usize).max(1) * Q4_FACTOR;
-        nw = ((p.w as f64 * beta / Q4_FACTOR as f64).ceil() as usize).max(1) * Q4_FACTOR;
+        let beta = (min_pixels as f64 / (h * w) as f64).sqrt();
+        nh = ((h as f64 * beta / Q4_FACTOR as f64).ceil() as usize).max(1) * Q4_FACTOR;
+        nw = ((w as f64 * beta / Q4_FACTOR as f64).ceil() as usize).max(1) * Q4_FACTOR;
     }
 
-    let resized = if (nw, nh) == (p.w, p.h) {
-        rgb
+    let same_buf = std::ptr::eq(rgb0, rgb1);
+    let resized0: std::borrow::Cow<'_, [u8]> = if (nw, nh) == (w, h) {
+        std::borrow::Cow::Borrowed(rgb0)
     } else {
-        resize(p.w, p.h, &rgb, nw, nh)
+        std::borrow::Cow::Owned(resize(w, h, rgb0, nw, nh))
+    };
+    let resized1: std::borrow::Cow<'_, [u8]> = if same_buf {
+        std::borrow::Cow::Borrowed(resized0.as_ref())
+    } else if (nw, nh) == (w, h) {
+        std::borrow::Cow::Borrowed(rgb1)
+    } else {
+        std::borrow::Cow::Owned(resize(w, h, rgb1, nw, nh))
     };
 
     let rows = nh / Q4_FACTOR;
@@ -350,6 +383,8 @@ pub fn prepare_qwen4(bytes: &[u8], max_tokens: usize) -> Result<Prepared, String
     let n_patches = rows * cols * Q4_MERGE * Q4_MERGE;
     let mut patches = vec![0u16; n_patches * Q4_PATCH_K];
     let plane_stride = Q4_PATCH * Q4_PATCH; // 256
+    let r0 = resized0.as_ref();
+    let r1 = resized1.as_ref();
     for tr in 0..rows {
         for tc in 0..cols {
             for ir in 0..Q4_MERGE {
@@ -363,10 +398,9 @@ pub fn prepare_qwen4(bytes: &[u8], max_tokens: usize) -> Result<Prepared, String
                             let base = (row_off + px_i) * 3;
                             let cell = py * Q4_PATCH + px_i;
                             for c in 0..3 {
-                                let v = lut[resized[base + c] as usize];
-                                // Layout: [C=3, T=2, py=16, px=16] — duplicate single frame across T=0 and T=1.
-                                patches[p_idx + (c * 2) * plane_stride + cell] = v;
-                                patches[p_idx + (c * 2 + 1) * plane_stride + cell] = v;
+                                // Layout: [C=3, T=2, py=16, px=16] — frame 0 at T=0, frame 1 at T=1.
+                                patches[p_idx + (c * 2) * plane_stride + cell] = lut[r0[base + c] as usize];
+                                patches[p_idx + (c * 2 + 1) * plane_stride + cell] = lut[r1[base + c] as usize];
                             }
                         }
                     }
@@ -381,6 +415,16 @@ pub fn prepare_qwen4(bytes: &[u8], max_tokens: usize) -> Result<Prepared, String
         patches,
         digest: dig,
     })
+}
+
+/// Qwen4-35B-A3B (`Qwen2VLImageProcessorFast`) image preprocessor:
+/// - `patch_size = 16`, `temporal_patch_size = 2`, `merge_size = 2` (`factor = 32`).
+/// - Aspect-preserving `smart_resize` to exact multiples of 32 within `[65536, max_tokens * 1024]` px.
+/// - Cuts into `[rows * cols * 4][1536]` BF16 patches, token-major `(tok_r, tok_c, in_r, in_c)`,
+///   each patch `[C=3, T=2, py=16, px=16]` (frame duplicated across `T=2`), normalized `(x - 127.5) / 127.5`.
+pub fn prepare_qwen4(bytes: &[u8], max_tokens: usize) -> Result<Prepared, String> {
+    let (w, h, rgb) = decode_to_rgb(bytes)?;
+    prepare_qwen4_pair_rgb(w, h, &rgb, &rgb, max_tokens)
 }
 
 /// Mistral 5 Nano (Pixtral, `tekken.json` `image`: `image_patch_size = 14`, `spatial_merge_size = 2`,

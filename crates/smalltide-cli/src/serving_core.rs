@@ -2964,11 +2964,17 @@ fn park_lane_if_eligible<E: HybridServingEngine>(
     max_checkpoints: usize,
     tag: &str,
 ) {
-    if !lm.cacheable || lm.cached_tokens.len() < parked.min_tokens || parked.budget_bytes == 0 {
+    if lm.pre_parked || !lm.cacheable || lm.cached_tokens.len() < parked.min_tokens || parked.budget_bytes == 0 {
         return;
     }
     let pos = engine.lane_pos(lane);
     if pos == 0 || pos != lm.cached_tokens.len() {
+        return;
+    }
+    let est_min_bytes = lm.checkpoints.iter().map(|c| c.host_bytes()).sum::<usize>()
+        + pos * 4
+        + engine.lane_allocated_pages(lane) * 262_144;
+    if !parked.would_keep(est_min_bytes, lm.live_resumes) {
         return;
     }
     if lm.checkpoints.last().map_or(0, |c| c.pos()) < pos {
@@ -2996,6 +3002,64 @@ fn park_lane_if_eligible<E: HybridServingEngine>(
         if kept {
             eprintln!(
                 "[{tag}-prefix] Parked lane {lane} ({pos} tok, {:.1} MiB; pool={}/{} convs, {:.1} MiB, evicted={evicted})",
+                bytes as f64 / (1024.0 * 1024.0),
+                parked.entries.len(),
+                parked.max_convs,
+                parked.total_bytes() as f64 / (1024.0 * 1024.0),
+            );
+        }
+    }
+}
+
+/// Wave 5E.5: Pre-park an idle lane in Host RAM while the engine is idle, keeping the live GPU
+/// lane intact for zero-copy warm hits so future eviction suffers 0 ms D2H copy stall on TTFT.
+fn pre_park_idle_lane<E: HybridServingEngine>(
+    engine: &E,
+    lane: usize,
+    lm: &mut LanePrefixState<E::Checkpoint>,
+    parked: &mut ParkedConvPool<E::Checkpoint, E::KvSnapshot>,
+    max_checkpoints: usize,
+    tag: &str,
+) {
+    if lm.pre_parked || !lm.cacheable || lm.cached_tokens.len() < parked.min_tokens || parked.budget_bytes == 0 {
+        return;
+    }
+    let pos = engine.lane_pos(lane);
+    if pos == 0 || pos != lm.cached_tokens.len() {
+        return;
+    }
+    let est_min_bytes = lm.checkpoints.iter().map(|c| c.host_bytes()).sum::<usize>()
+        + pos * 4
+        + engine.lane_allocated_pages(lane) * 262_144;
+    if !parked.would_keep(est_min_bytes, lm.live_resumes) {
+        return;
+    }
+    if lm.checkpoints.last().map_or(0, |c| c.pos()) < pos {
+        if let Ok(cp) = engine.capture_checkpoint_lane(lane, lm.cached_tokens.clone(), None) {
+            lm.store_checkpoint(cp, max_checkpoints);
+        }
+    }
+    if lm.checkpoints.is_empty() {
+        return;
+    }
+    if let Ok(kv) = engine.capture_kv_snapshot_lane(lane) {
+        let cp_bytes: usize = lm.checkpoints.iter().map(|c| c.host_bytes()).sum();
+        let bytes = kv.host_bytes() + cp_bytes + lm.cached_tokens.len() * 4;
+        let conv = ParkedConv {
+            tokens: lm.cached_tokens.clone(),
+            checkpoints: lm.checkpoints.clone(),
+            kv,
+            prompt_end: lm.live_prompt_end,
+            resumes: lm.live_resumes,
+            cache_salt: lm.cache_salt.clone(),
+            tick: 0,
+            bytes,
+        };
+        let (kept, evicted) = parked.insert(conv);
+        lm.pre_parked = true;
+        if kept {
+            eprintln!(
+                "[{tag}-prefix] Pre-parked idle lane {lane} ({pos} tok, {:.1} MiB; pool={}/{} convs, {:.1} MiB, evicted={evicted})",
                 bytes as f64 / (1024.0 * 1024.0),
                 parked.entries.len(),
                 parked.max_convs,
@@ -3243,7 +3307,7 @@ pub fn run_hybrid_serve<E, F>(
     let park_min_tok: usize = std::env::var("SMALLTIDE_PREFIX_CACHE_MIN_TOK")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(256);
+        .unwrap_or(1024);
     let max_checkpoints: usize = std::env::var("SMALLTIDE_PREFIX_CHECKPOINTS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -3469,7 +3533,91 @@ pub fn run_hybrid_serve<E, F>(
                     exit_if_gpu_context_lost(&e.to_string());
                 }
             }
-            if idle_shrink_secs > 0 && engine.kv_is_expanded() {
+            let mut pre_park_woke_work = false;
+            if prefix_cache_enabled && parked.budget_bytes > 0 {
+                if let Some(idle_lane) = (0..n_lanes).find(|&l| {
+                    let lm = &lane_meta[l];
+                    if lm.pre_parked
+                        || !lm.cacheable
+                        || lm.cached_tokens.len() < parked.min_tokens
+                        || engine.lane_pos(l) != lm.cached_tokens.len()
+                    {
+                        return false;
+                    }
+                    let est_min_bytes = lm.checkpoints.iter().map(|c| c.host_bytes()).sum::<usize>()
+                        + lm.cached_tokens.len() * 4
+                        + engine.lane_allocated_pages(l) * 262_144;
+                    parked.would_keep(est_min_bytes, lm.live_resumes)
+                }) {
+                    match msg_rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(m) => {
+                            handle_admin(
+                                m,
+                                &mut engine,
+                                &mut pending,
+                                &active,
+                                &mut use_drafter,
+                                &mut prefix_cache_enabled,
+                                &mut last_map_poll,
+                                last_prefill_info,
+                                decoded_tokens_total,
+                                &mut pending_reload,
+                            );
+                            while let Ok(m2) = msg_rx.try_recv() {
+                                handle_admin(
+                                    m2,
+                                    &mut engine,
+                                    &mut pending,
+                                    &active,
+                                    &mut use_drafter,
+                                    &mut prefix_cache_enabled,
+                                    &mut last_map_poll,
+                                    last_prefill_info,
+                                    decoded_tokens_total,
+                                    &mut pending_reload,
+                                );
+                            }
+                            if pending.is_empty() && pending_reload.is_none() && pending_host_job.borrow().is_none() {
+                                continue;
+                            }
+                            pre_park_woke_work = true;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            pre_park_idle_lane(
+                                &engine,
+                                idle_lane,
+                                &mut lane_meta[idle_lane],
+                                &mut parked,
+                                max_checkpoints,
+                                &tag,
+                            );
+                            *stats_json.lock().unwrap() = format_tide_stats(&engine, &pstats, &parked);
+                            while let Ok(m) = msg_rx.try_recv() {
+                                handle_admin(
+                                    m,
+                                    &mut engine,
+                                    &mut pending,
+                                    &active,
+                                    &mut use_drafter,
+                                    &mut prefix_cache_enabled,
+                                    &mut last_map_poll,
+                                    last_prefill_info,
+                                    decoded_tokens_total,
+                                    &mut pending_reload,
+                                );
+                            }
+                            if pending.is_empty() && pending_reload.is_none() && pending_host_job.borrow().is_none() {
+                                continue;
+                            }
+                            pre_park_woke_work = true;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            }
+            if pre_park_woke_work {
+                // Fall straight through to 1.25 short-prefill-coalesce with woke_from_idle == true.
+            } else if idle_shrink_secs > 0 && engine.kv_is_expanded() {
                 let since = *idle_since.get_or_insert_with(Instant::now);
                 let full_wait =
                     Duration::from_secs(idle_shrink_secs).saturating_sub(since.elapsed());
@@ -3910,6 +4058,7 @@ pub fn run_hybrid_serve<E, F>(
                         lane_meta[lane].live_prompt_end = conv.prompt_end.min(cp_pos);
                         lane_meta[lane].live_resumes = conv.resumes + 1;
                         lane_meta[lane].cacheable = true;
+                        lane_meta[lane].pre_parked = false;
                         lane_meta[lane].cache_salt = conv.cache_salt;
                         start_off = cp_pos;
                         cached_tokens = cp_pos;
@@ -3947,6 +4096,7 @@ pub fn run_hybrid_serve<E, F>(
                             exact_logits = E::checkpoint_logits(&cp_clone).map(|s| s.to_vec());
                         }
                         lm.cached_tokens.truncate(cp_pos);
+                        lm.pre_parked = false;
                         lm.checkpoints.retain(|c| c.pos() <= cp_pos);
                         lm.live_resumes += 1;
                         start_off = cp_pos;
@@ -3991,6 +4141,7 @@ pub fn run_hybrid_serve<E, F>(
 
             lane_meta[lane].last_used_tick = tick;
             lane_meta[lane].cacheable = use_pc;
+            lane_meta[lane].pre_parked = false;
             lane_meta[lane].cache_salt = job.cache_salt.clone();
             {
                 let target_len = (job.prompt_ids.len() + 2048).min(max_seq);
@@ -4064,7 +4215,7 @@ pub fn run_hybrid_serve<E, F>(
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(4096);
+            .unwrap_or_else(|| pf_chunk_sz.min(16384));
         let mut has_decoding_lane = active
             .iter()
             .any(|a| matches!(a, Some(ActiveJob { phase: LanePhase::Decode { .. }, .. })));
@@ -4525,6 +4676,7 @@ pub fn run_hybrid_serve<E, F>(
                         match engine.prefill_chunk_lane(lane, chunk, is_last) {
                             Ok(opt_logits) => {
                                 lane_meta[lane].cached_tokens.extend_from_slice(chunk);
+                                lane_meta[lane].pre_parked = false;
                                 if hit_cut && !is_last {
                                     if let Ok(cp) = engine.capture_checkpoint_lane(
                                         lane,
@@ -4619,6 +4771,7 @@ pub fn run_hybrid_serve<E, F>(
             let tk_tokens = thermal_kick_tokens();
             let tk_delta = thermal_kick_delta();
             lm.cached_tokens.push(cur);
+            lm.pre_parked = false;
             if emitted.len() > 1 {
                 lm.cached_tokens.extend_from_slice(&emitted[..emitted.len() - 1]);
             }

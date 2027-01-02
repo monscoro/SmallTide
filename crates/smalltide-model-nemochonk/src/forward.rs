@@ -184,7 +184,8 @@ fn nc_run_extra_projs<B: ComputeBackend>(
                     fp8_outs.push((y, wbuf, scales, n_rows, false));
                 }
                 NemoChonkLinearWeight::Bf16 { k_cols, .. }
-                    if sc_pq.bf16.is_some() && k_cols % 32 == 0 =>
+                    if (sc_pq.bf16.is_some() || (rows >= 256 && sc_pq.fp8.is_some() && backend.supports_gemm_bf16w_fp8x()))
+                        && k_cols % 32 == 0 =>
                 {
                     bf16_items.push((w, x, y));
                 }
@@ -202,7 +203,7 @@ fn nc_run_extra_projs<B: ComputeBackend>(
             }
         }
         if !bf16_items.is_empty() {
-            nc_run_bf16_shared_projs(backend, &bf16_items, sc_pq.bf16, rows, stream)?;
+            nc_run_bf16_shared_projs(backend, &bf16_items, sc_pq, rows, stream)?;
         }
         for (w, x, y) in rest {
             w.matmul_rows(backend, y, x, rows, stream)?;
@@ -216,7 +217,7 @@ fn nc_run_extra_projs<B: ComputeBackend>(
 fn nc_run_bf16_shared_projs<B: ComputeBackend>(
     backend: &B,
     items: &[(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)],
-    bf16_pq: Option<DeviceBuf>,
+    pq: NcPreQuant,
     rows: usize,
     stream: Stream,
 ) -> Result<()> {
@@ -226,7 +227,12 @@ fn nc_run_bf16_shared_projs<B: ComputeBackend>(
     if rows > 64 {
         let mut bf16_groups: Vec<(DeviceBuf, usize, Vec<(DeviceBuf, DeviceBuf, usize)>)> =
             Vec::new();
+        let mut fp8x_groups: Vec<(usize, Vec<(DeviceBuf, DeviceBuf, usize)>)> = Vec::new();
         let mut rest: Vec<(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)> = Vec::new();
+        let use_fp8x = pq.bf16.is_none()
+            && pq.fp8.is_some()
+            && rows >= 256
+            && backend.supports_gemm_bf16w_fp8x();
         for &(w, x, y) in items {
             if let NemoChonkLinearWeight::Bf16 {
                 w: wbuf,
@@ -236,13 +242,21 @@ fn nc_run_bf16_shared_projs<B: ComputeBackend>(
             } = *w
             {
                 if k_cols % 32 == 0 {
-                    if let Some(xb) = bf16_pq {
+                    if let Some(xb) = pq.bf16 {
                         if !backend.gemm_bf16_prequant_rows(
                             y, xb, wbuf, rows, n_rows, k_cols, stream,
                         )? {
                             return Err(smalltide_core::SmallTideError::Unsupported(
                                 "gemm_bf16_prequant_rows".into(),
                             ));
+                        }
+                        continue;
+                    }
+                    if use_fp8x {
+                        if let Some(grp) = fp8x_groups.iter_mut().find(|g| g.0 == k_cols) {
+                            grp.1.push((y, wbuf, n_rows));
+                        } else {
+                            fp8x_groups.push((k_cols, vec![(y, wbuf, n_rows)]));
                         }
                         continue;
                     }
@@ -255,6 +269,35 @@ fn nc_run_bf16_shared_projs<B: ComputeBackend>(
                 }
             }
             rest.push((w, x, y));
+        }
+        if let Some((x8, xsc)) = pq.fp8 {
+            for (k_cols, outs) in fp8x_groups {
+                let mut i = 0usize;
+                while i < outs.len() {
+                    if i + 1 < outs.len() && outs[i].2 + outs[i + 1].2 <= 128 {
+                        let (y0, w0, n0) = outs[i];
+                        let (y1, w1, n1) = outs[i + 1];
+                        if !backend.gemm_bf16w_fp8x_dual_f32(
+                            y0, Some(y1), x8, xsc, w0, Some(w1), rows, n0, n1, k_cols, stream,
+                        )? {
+                            return Err(smalltide_core::SmallTideError::Unsupported(
+                                "gemm_bf16w_fp8x_dual_f32(dual)".into(),
+                            ));
+                        }
+                        i += 2;
+                    } else {
+                        let (y0, w0, n0) = outs[i];
+                        if !backend.gemm_bf16w_fp8x_dual_f32(
+                            y0, None, x8, xsc, w0, None, rows, n0, 0, k_cols, stream,
+                        )? {
+                            return Err(smalltide_core::SmallTideError::Unsupported(
+                                "gemm_bf16w_fp8x_dual_f32(single)".into(),
+                            ));
+                        }
+                        i += 1;
+                    }
+                }
+            }
         }
         for (x, k_cols, outs) in bf16_groups {
             if outs.len() > 1 && backend.gemm_bf16_multi_rows(x, &outs, rows, k_cols, stream)? {
@@ -500,6 +543,38 @@ fn nc_run_fp8_pq_ffn<B: ComputeBackend>(
     {
         let w2_bf16_ok = want_out_bf16 && w2_n >= 16 && w2_k % 32 == 0;
         if fused_w1_relu2_bf16 && w2_n >= 16 && w2_k % 32 == 0 && w2_k % 8 == 0 {
+            let x8_mid_bytes = (rows * w1_n).next_multiple_of(256);
+            if ffn_inter.size_bytes >= x8_mid_bytes + rows * 4 {
+                let mid_x8 = ffn_inter.slice(0, x8_mid_bytes);
+                let mid_xsc = ffn_inter.slice(x8_mid_bytes, rows * 4);
+                if backend.gemm_fp8_prequant_rows_clamped_relu2_fp8(
+                    mid_x8,
+                    mid_xsc,
+                    x8,
+                    xsc,
+                    w1_w,
+                    w1_sc,
+                    rows,
+                    w1_n,
+                    w1_k,
+                    clamp_scale,
+                    stream,
+                )? {
+                    if !backend.gemm_fp8_prequant_multi_rows_out_fmt(
+                        mid_x8,
+                        mid_xsc,
+                        &[(u_ffn, w2_w, w2_sc, w2_n, w2_bf16_ok)],
+                        rows,
+                        w2_k,
+                        stream,
+                    )? {
+                        return Err(smalltide_core::SmallTideError::Unsupported(format!(
+                            "gemm_fp8_prequant_multi_rows_out_fmt({label}_w2_fp8)"
+                        )));
+                    }
+                    return Ok(w2_bf16_ok);
+                }
+            }
             if backend.gemm_fp8_prequant_rows_clamped_relu2_bf16(
                 ffn_inter,
                 x8,
@@ -1210,7 +1285,7 @@ fn run_dsa_mqa_single_pq<B: ComputeBackend>(
             mix_other.push((&idx.wk, x_in, sc.dsa_k_idx));
             mix_other.push((&idx.weights_proj, x_in, sc.dsa_w_idx));
         }
-        nc_run_bf16_shared_projs(backend, &mix_other, mix_pq.bf16, rows, stream)?;
+        nc_run_bf16_shared_projs(backend, &mix_other, mix_pq, rows, stream)?;
     } else {
         let mut projs: Vec<(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)> =
             Vec::with_capacity(6 + extra_projs.len());
@@ -1549,7 +1624,7 @@ fn run_gdp_single_pq<B: ComputeBackend>(
                     "gemm_fp8_multi_rows_out_fmt".into(),
                 ));
             }
-            nc_run_bf16_shared_projs(backend, &mix_other, mix_pq.bf16, rows, stream)?;
+            nc_run_bf16_shared_projs(backend, &mix_other, mix_pq, rows, stream)?;
         } else {
             let (wqkv_w, wqkv_n, wqkv_k) = wqkv_bf16.unwrap();
             nc_run_extra_projs(backend, extra_projs, sc_pq, rows, stream)?;
@@ -1572,7 +1647,7 @@ fn run_gdp_single_pq<B: ComputeBackend>(
                 (&gdp.w_decay, sc.x_mix, a_dst),
                 (&gdp.w_beta, sc.x_mix, b_dst),
             ];
-            nc_run_bf16_shared_projs(backend, &mix_rest, mix_pq.bf16, rows, stream)?;
+            nc_run_bf16_shared_projs(backend, &mix_rest, mix_pq, rows, stream)?;
         }
         if fork_after_proj {
             backend.auto_graph_fork(stream);
@@ -1681,7 +1756,7 @@ fn run_gdp_single_pq<B: ComputeBackend>(
                     ));
                 }
             }
-            nc_run_bf16_shared_projs(backend, &mix_other, mix_pq.bf16, rows, stream)?;
+            nc_run_bf16_shared_projs(backend, &mix_other, mix_pq, rows, stream)?;
         } else {
             let mut projs: Vec<(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)> =
                 Vec::with_capacity(4 + extra_projs.len());
@@ -3333,7 +3408,13 @@ fn nemochonk_forward_rows_impl<B: ComputeBackend>(
                         let bf16_ok = matches!(gdp.w_decay, NemoChonkLinearWeight::Bf16 { k_cols, .. } if k_cols == h)
                             && matches!(gdp.w_beta, NemoChonkLinearWeight::Bf16 { k_cols, .. } if k_cols == h);
                         if fp8_ok {
-                            if bf16_ok {
+                            if bf16_ok && rows >= 256 && h % 32 == 0 && backend.supports_gemm_bf16w_fp8x() {
+                                if let Some((x8, xsc)) = nc_fp8_only_subbufs(sc.x_mix, rows, h) {
+                                    next_a_f32 = None;
+                                    next_a_fp8 = Some((x8, xsc));
+                                    next_a_bf16 = None;
+                                }
+                            } else if bf16_ok {
                                 if let Some((x8, xsc, xb)) = nc_quant_subbufs(sc.x_mix, rows, h) {
                                     next_a_f32 = None;
                                     next_a_fp8 = Some((x8, xsc));
@@ -3400,7 +3481,13 @@ fn nemochonk_forward_rows_impl<B: ComputeBackend>(
                     let fp8_ok = matches!(next_moe.down_proj, NemoChonkLinearWeight::Fp8 { n_rows, k_cols, .. } if n_rows >= 16 && k_cols == h);
                     let bf16_ok = matches!(next_moe.gate, NemoChonkLinearWeight::Bf16 { k_cols, .. } if k_cols == h);
                     if fp8_ok && bf16_ok {
-                        if let Some((sc8, scs, scb)) = nc_quant_subbufs(sc.x_sc, rows, h) {
+                        if rows >= 256 && h % 32 == 0 && backend.supports_gemm_bf16w_fp8x() {
+                            if let Some((sc8, scs)) = nc_fp8_only_subbufs(sc.x_sc, rows, h) {
+                                next_b_f32 = None;
+                                next_b_fp8 = Some((sc8, scs));
+                                next_b_bf16 = None;
+                            }
+                        } else if let Some((sc8, scs, scb)) = nc_quant_subbufs(sc.x_sc, rows, h) {
                             next_b_f32 = None;
                             next_b_fp8 = Some((sc8, scs));
                             next_b_bf16 = Some(scb);
@@ -3622,7 +3709,7 @@ fn nemochonk_forward_rows_impl<B: ComputeBackend>(
     }
 
     if compute_logits_rows > 0 {
-        let lr = compute_logits_rows.min(rows).min(NC_VERIFY_MAX_ROWS);
+        let lr = compute_logits_rows.min(rows).min(NC_BATCH_SPEC_MAX_ROWS);
         let start_row = rows - lr;
         let h_tail = sc.final_h.slice(start_row * h * 4, lr * h * 4);
         weights
@@ -4256,7 +4343,7 @@ pub fn nemochonk_forward_super_chunk<B: ComputeBackend>(
                     )?;
                     state.has_last_trunk_h = true;
                     if compute_logits_rows > 0 {
-                        let lr = compute_logits_rows.min(rows).min(NC_VERIFY_MAX_ROWS);
+                        let lr = compute_logits_rows.min(rows).min(NC_BATCH_SPEC_MAX_ROWS);
                         let start_row = rows - lr;
                         let h_tail = sc.final_h.slice(start_row * h * 4, lr * h * 4);
                         weights
@@ -4267,7 +4354,7 @@ pub fn nemochonk_forward_super_chunk<B: ComputeBackend>(
             }
         }
     } else {
-        let lr = compute_logits_rows.min(total_rows).min(NC_VERIFY_MAX_ROWS);
+        let lr = compute_logits_rows.min(total_rows).min(NC_BATCH_SPEC_MAX_ROWS);
         let tail_rows = lr.max(1);
         let r0 = total_rows - tail_rows;
         backend.nemochonk_wide_read_rmsnorm(
@@ -6611,7 +6698,7 @@ fn run_gdp_short_batch_pq<B: ComputeBackend>(
                     "gemm_fp8_multi_rows_out_fmt(short_batch_gdp)".into(),
                 ));
             }
-            nc_run_bf16_shared_projs(backend, &mix_other, mix_pq.bf16, total_rows, stream)?;
+            nc_run_bf16_shared_projs(backend, &mix_other, mix_pq, total_rows, stream)?;
         } else {
             let (wqkv_w, wqkv_n, wqkv_k) = wqkv_bf16.unwrap();
             nc_run_extra_projs(backend, extra_projs, sc_pq, total_rows, stream)?;
@@ -6634,7 +6721,7 @@ fn run_gdp_short_batch_pq<B: ComputeBackend>(
                 (&gdp.w_decay, sc.x_mix, sc.gdp_a),
                 (&gdp.w_beta, sc.x_mix, sc.gdp_b),
             ];
-            nc_run_bf16_shared_projs(backend, &mix_rest, mix_pq.bf16, total_rows, stream)?;
+            nc_run_bf16_shared_projs(backend, &mix_rest, mix_pq, total_rows, stream)?;
         }
 
         let fused_ok_flag = backend.supports_nemochonk_gdp_conv_fused();
@@ -6753,7 +6840,7 @@ fn run_gdp_short_batch_pq<B: ComputeBackend>(
                     ));
                 }
             }
-            nc_run_bf16_shared_projs(backend, &mix_other, mix_pq.bf16, total_rows, stream)?;
+            nc_run_bf16_shared_projs(backend, &mix_other, mix_pq, total_rows, stream)?;
         } else {
             let mut projs: Vec<(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)> =
                 Vec::with_capacity(4 + extra_projs.len());
@@ -6977,7 +7064,7 @@ fn run_dsa_mqa_short_batch_pq<B: ComputeBackend>(
             // needed to populate `ik_cache` for future decode steps.
             mix_other.push((&idx.wk, sc.x_mix, sc.dsa_k_idx));
         }
-        nc_run_bf16_shared_projs(backend, &mix_other, mix_pq.bf16, total_rows, stream)?;
+        nc_run_bf16_shared_projs(backend, &mix_other, mix_pq, total_rows, stream)?;
     } else {
         let mut projs: Vec<(&NemoChonkLinearWeight, DeviceBuf, DeviceBuf)> =
             Vec::with_capacity(4 + extra_projs.len());
@@ -7937,7 +8024,15 @@ pub fn nemochonk_forward_prefill_short_batch<B: ComputeBackend>(
                     let fp8_ok = matches!(next_moe.down_proj, NemoChonkLinearWeight::Fp8 { n_rows, k_cols, .. } if n_rows >= 16 && k_cols == h);
                     let bf16_ok = matches!(next_moe.gate, NemoChonkLinearWeight::Bf16 { k_cols, .. } if k_cols == h);
                     if fp8_ok && bf16_ok {
-                        if let Some((sc8, scs, scb)) =
+                        if total_rows >= 256 && h % 32 == 0 && backend.supports_gemm_bf16w_fp8x() {
+                            if let Some((sc8, scs)) =
+                                nc_fp8_only_subbufs(sc.x_sc, total_rows, h)
+                            {
+                                next_b_f32 = None;
+                                next_b_fp8 = Some((sc8, scs));
+                                next_b_bf16 = None;
+                            }
+                        } else if let Some((sc8, scs, scb)) =
                             nc_quant_subbufs(sc.x_sc, total_rows, h)
                         {
                             next_b_f32 = None;

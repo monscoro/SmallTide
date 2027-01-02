@@ -769,7 +769,7 @@ pub struct NemoChonkDenseWeights<B: ComputeBackend> {
 /// exceeding `65536` falls through to single-pass batched `*_rescore_overflow_batch`.
 pub const NC_LM_HEAD_Q4_CERT_MAX_CAND: usize = 65536;
 /// Maximum batch/verify rows supported by Wave 10L-2 Q4 block-64 certified `lm_head` screening.
-pub const NC_LM_HEAD_Q4_CERT_MAX_ROWS: usize = 16;
+pub const NC_LM_HEAD_Q4_CERT_MAX_ROWS: usize = 48;
 
 /// Wave 10L-2 0-ULP mathematically certified unsigned Q4 block-64 sidecar for FP8 `lm_head`,
 /// plus exact per-row Cauchy-Schwarz residual L2 norms (`q4_row_norms`) and zero-extra-VRAM reuse
@@ -791,6 +791,12 @@ pub struct LmHeadQ4Cert<B: ComputeBackend> {
     /// Uses 0-ULP `lmhead_q4_cert_rows(margin = 0.0)` on greedy `draft_vocab` FP8 `draft_lm_head`
     /// (`SMALLTIDE_MTP_DRAFT_Q4_CERT`, default ON in Dense FP8 mode when `draft_q4` is off).
     pub draft_q4_cert_enabled: bool,
+    /// Wave 5D.1: Q2 block-64 Tensor-Core MTP draft screener + deterministic 64-bucket exact rescore.
+    pub q2_w: Option<DeviceBuf>,
+    pub q2_meta: Option<DeviceBuf>,
+    pub q2_buckets: Option<DeviceBuf>,
+    pub q2_n_rows: usize,
+    pub draft_q2_enabled: bool,
     pub stats_enabled: bool,
     stats_calls: std::sync::atomic::AtomicU64,
     stats_rows: std::sync::atomic::AtomicU64,
@@ -827,6 +833,18 @@ impl<B: ComputeBackend> LmHeadQ4Cert<B> {
     /// default = `true` when `LmHeadQ4Cert` is built in Dense FP8 mode and `draft_q4` is off).
     pub fn should_enable_draft_q4_cert() -> bool {
         match std::env::var("SMALLTIDE_MTP_DRAFT_Q4_CERT") {
+            Ok(v) => !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            ),
+            Err(_) => true,
+        }
+    }
+
+    /// Checks `SMALLTIDE_MTP_DRAFT_Q2` (`0` disables Q2 block-64 TC draft screener + top-64 exact rescore;
+    /// default = `true` whenever `draft_q4_cert_enabled` is on).
+    pub fn should_enable_draft_q2() -> bool {
+        match std::env::var("SMALLTIDE_MTP_DRAFT_Q2") {
             Ok(v) => !matches!(
                 v.trim().to_ascii_lowercase().as_str(),
                 "0" | "false" | "off" | "no"
@@ -923,7 +941,7 @@ impl<B: ComputeBackend> LmHeadQ4Cert<B> {
         let max_cand = NC_LM_HEAD_Q4_CERT_MAX_CAND;
         let cand_ids_bytes = NC_LM_HEAD_Q4_CERT_MAX_ROWS * max_cand * 4;
         let cand_count_bytes = NC_LM_HEAD_Q4_CERT_MAX_ROWS * 4;
-        let best_lb_bytes = 256 + NC_LM_HEAD_Q4_CERT_MAX_ROWS * 64 * 16 + NC_LM_HEAD_Q4_CERT_MAX_ROWS * 8192 * 2;
+        let best_lb_bytes = (256 + NC_LM_HEAD_Q4_CERT_MAX_ROWS * 64 * 16 + NC_LM_HEAD_Q4_CERT_MAX_ROWS * 8192 * 2).max((6656 + NC_LM_HEAD_Q4_CERT_MAX_ROWS * (k_cols / 2)) * 4);
 
         let t0 = Instant::now();
         let q4_w = match backend.alloc_device(q4_w_bytes) {
@@ -1004,7 +1022,7 @@ impl<B: ComputeBackend> LmHeadQ4Cert<B> {
             return None;
         }
 
-        let vram_bytes = q4_w_bytes
+        let mut vram_bytes = q4_w_bytes
             + q4_meta_bytes
             + q4_row_norms_bytes
             + cand_ids_bytes
@@ -1012,14 +1030,57 @@ impl<B: ComputeBackend> LmHeadQ4Cert<B> {
             + best_lb_bytes;
         let draft_q4_enabled = Self::should_enable_draft_q4();
         let draft_q4_cert_enabled = !draft_q4_enabled && Self::should_enable_draft_q4_cert();
+        let want_q2 = draft_q4_cert_enabled && Self::should_enable_draft_q2() && k_cols >= 512 && k_cols % 512 == 0;
+        let q2_target_rows = crate::mtp::resolve_mtp_draft_vocab(n_rows).min(n_rows) & !7usize;
+        let (q2_w, q2_meta, q2_buckets, q2_n_rows, draft_q2_enabled) = if want_q2 && q2_target_rows >= 8 {
+            let q2_w_bytes = q2_target_rows * (k_cols / 4);
+            let q2_meta_bytes = q2_target_rows * (k_cols / 64) * 4;
+            let q2_buckets_bytes = 528 * 8;
+            match (
+                backend.alloc_device(q2_w_bytes),
+                backend.alloc_device(q2_meta_bytes),
+                backend.alloc_device(q2_buckets_bytes),
+            ) {
+                (Ok(bw), Ok(bm), Ok(bb)) => {
+                    let pres = match *lm_head {
+                        NemoChonkLinearWeight::Bf16 { w, .. } => {
+                            backend.lmhead_q2_draft_pack_bf16(bw, bm, w, q2_target_rows, k_cols, stream)
+                        }
+                        NemoChonkLinearWeight::Fp8 { w, scales, .. } => {
+                            backend.lmhead_q2_draft_pack_fp8(bw, bm, w, scales, q2_target_rows, k_cols, stream)
+                        }
+                        _ => unreachable!(),
+                    };
+                    if pres.and_then(|()| backend.sync_stream(stream)).is_ok() {
+                        vram_bytes += q2_w_bytes + q2_meta_bytes + q2_buckets_bytes;
+                        (Some(bw), Some(bm), Some(bb), q2_target_rows, true)
+                    } else {
+                        let _ = backend.free_device(bw);
+                        let _ = backend.free_device(bm);
+                        let _ = backend.free_device(bb);
+                        (None, None, None, 0, false)
+                    }
+                }
+                (r1, r2, r3) => {
+                    if let Ok(b) = r1 { let _ = backend.free_device(b); }
+                    if let Ok(b) = r2 { let _ = backend.free_device(b); }
+                    if let Ok(b) = r3 { let _ = backend.free_device(b); }
+                    (None, None, None, 0, false)
+                }
+            }
+        } else {
+            (None, None, None, 0, false)
+        };
         let stats_enabled = Self::should_enable_stats();
         let dtype_str = if is_bf16 { "bf16" } else { "fp8" };
         eprintln!(
-            "[lmhead-q4-cert] Built v2 block-64 Cauchy-Schwarz sidecar [{n_rows}, {k_cols}] ({dtype_str}) in {:.3}s | VRAM = {:.1} MiB | draft_q4={} | draft_q4_cert={} | stats={}",
+            "[lmhead-q4-cert] Built v2 block-64 Cauchy-Schwarz sidecar [{n_rows}, {k_cols}] ({dtype_str}) in {:.3}s | VRAM = {:.1} MiB | draft_q4={} | draft_q4_cert={} | draft_q2={}({}) | stats={}",
             t0.elapsed().as_secs_f64(),
             vram_bytes as f64 / (1024.0 * 1024.0),
             draft_q4_enabled,
             draft_q4_cert_enabled,
+            draft_q2_enabled,
+            q2_n_rows,
             stats_enabled,
         );
         Some(Self {
@@ -1036,6 +1097,11 @@ impl<B: ComputeBackend> LmHeadQ4Cert<B> {
             vram_bytes,
             draft_q4_enabled,
             draft_q4_cert_enabled,
+            q2_w,
+            q2_meta,
+            q2_buckets,
+            q2_n_rows,
+            draft_q2_enabled,
             stats_enabled,
             stats_calls: std::sync::atomic::AtomicU64::new(0),
             stats_rows: std::sync::atomic::AtomicU64::new(0),
@@ -1054,6 +1120,9 @@ impl<B: ComputeBackend> Drop for LmHeadQ4Cert<B> {
         let _ = self.backend.free_device(self.cand_ids);
         let _ = self.backend.free_device(self.cand_count);
         let _ = self.backend.free_device(self.best_lb_bits);
+        if let Some(b) = self.q2_w { let _ = self.backend.free_device(b); }
+        if let Some(b) = self.q2_meta { let _ = self.backend.free_device(b); }
+        if let Some(b) = self.q2_buckets { let _ = self.backend.free_device(b); }
     }
 }
 

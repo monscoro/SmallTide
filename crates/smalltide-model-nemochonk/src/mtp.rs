@@ -995,12 +995,8 @@ fn resolve_mtp_draft_q4_skip_rescore(
     if cert_draft_q4 {
         return true;
     }
-    if let Some(v) = draft_q4_env {
-        if matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no") {
-            return false;
-        }
-    }
-    cert_draft_q4_cert
+    let _ = (draft_q4_env, cert_draft_q4_cert);
+    false
 }
 
 /// Returns whether **MTP draft only** should skip `lmhead_*_rescore` and use `lmhead_q4_draft_argmax`
@@ -1049,6 +1045,31 @@ fn draft_argmax_row<B: ComputeBackend>(
             cert.k_cols,
             stream,
         )?;
+    } else if let Some((cert, q2_w, q2_meta, q2_buckets)) = q4_cert.and_then(|c| {
+        if c.draft_q2_enabled && vocab <= c.q2_n_rows && vocab % 8 == 0 && c.k_cols % 512 == 0 {
+            Some((c, c.q2_w?, c.q2_meta?, c.q2_buckets?))
+        } else {
+            None
+        }
+    }) {
+        match *draft_lm_head {
+            NemoChonkLinearWeight::Bf16 { w, k_cols, .. } => {
+                backend.lmhead_q2_draft_argmax_bf16(
+                    out_id, h_out, w, q2_w, q2_meta, cert.best_lb_bits, q2_buckets,
+                    1, vocab, k_cols, stream,
+                )?;
+            }
+            NemoChonkLinearWeight::Fp8 { w, scales, k_cols, .. } => {
+                backend.lmhead_q2_draft_argmax_fp8(
+                    out_id, h_out, w, scales, q2_w, q2_meta, cert.best_lb_bits, q2_buckets,
+                    1, vocab, k_cols, stream,
+                )?;
+            }
+            _ => {
+                draft_lm_head.matmul_rows(backend, sc.logits, h_out, 1, stream)?;
+                backend.argmax_rows_fast(out_id, sc.argmax_scratch, sc.logits, 1, vocab, stream)?;
+            }
+        }
     } else if let Some(cert) =
         q4_cert.filter(|c| c.draft_q4_cert_enabled && vocab <= c.n_rows && vocab % 16 == 0)
     {
@@ -2070,6 +2091,31 @@ pub fn nemochonk_mtp_draft_batch<B: ComputeBackend>(
                     cert.k_cols,
                     stream,
                 )?;
+            } else if let Some((cert, q2_w, q2_meta, q2_buckets)) = q4_cert.and_then(|c| {
+                if c.draft_q2_enabled && b_len <= 8 && vocab <= c.q2_n_rows && vocab % 8 == 0 && c.k_cols % 512 == 0 {
+                    Some((c, c.q2_w?, c.q2_meta?, c.q2_buckets?))
+                } else {
+                    None
+                }
+            }) {
+                match draft_lm_head {
+                    NemoChonkLinearWeight::Bf16 { w, k_cols, .. } => {
+                        backend.lmhead_q2_draft_argmax_bf16(
+                            sc.argmax_ids, h_out_last, w, q2_w, q2_meta, cert.best_lb_bits, q2_buckets,
+                            b_len, vocab, k_cols, stream,
+                        )?;
+                    }
+                    NemoChonkLinearWeight::Fp8 { w, scales, k_cols, .. } => {
+                        backend.lmhead_q2_draft_argmax_fp8(
+                            sc.argmax_ids, h_out_last, w, scales, q2_w, q2_meta, cert.best_lb_bits, q2_buckets,
+                            b_len, vocab, k_cols, stream,
+                        )?;
+                    }
+                    _ => {
+                        draft_lm_head.matmul_rows(backend, sc.logits, h_out_last, b_len, stream)?;
+                        backend.argmax_rows_fast(sc.argmax_ids, sc.argmax_scratch, sc.logits, b_len, vocab, stream)?;
+                    }
+                }
             } else if let Some(cert) = q4_cert
                 .filter(|c| c.draft_q4_cert_enabled && b_len <= 8 && vocab <= c.n_rows && vocab % 16 == 0)
             {
@@ -2469,6 +2515,31 @@ pub fn nemochonk_mtp_draft_batch_greedy_zero_sync<B: ComputeBackend>(
                 cert.k_cols,
                 stream,
             )?;
+        } else if let Some((cert, q2_w, q2_meta, q2_buckets)) = q4_cert.and_then(|c| {
+            if c.draft_q2_enabled && b_len <= 8 && vocab <= c.q2_n_rows && vocab % 8 == 0 && c.k_cols % 512 == 0 {
+                Some((c, c.q2_w?, c.q2_meta?, c.q2_buckets?))
+            } else {
+                None
+            }
+        }) {
+            match draft_lm_head {
+                NemoChonkLinearWeight::Bf16 { w, k_cols, .. } => {
+                    backend.lmhead_q2_draft_argmax_bf16(
+                        out_id, h_out_last, w, q2_w, q2_meta, cert.best_lb_bits, q2_buckets,
+                        b_len, vocab, k_cols, stream,
+                    )?;
+                }
+                NemoChonkLinearWeight::Fp8 { w, scales, k_cols, .. } => {
+                    backend.lmhead_q2_draft_argmax_fp8(
+                        out_id, h_out_last, w, scales, q2_w, q2_meta, cert.best_lb_bits, q2_buckets,
+                        b_len, vocab, k_cols, stream,
+                    )?;
+                }
+                _ => {
+                    draft_lm_head.matmul_rows(backend, sc.logits, h_out_last, b_len, stream)?;
+                    backend.argmax_rows_fast(out_id, sc.argmax_scratch, sc.logits, b_len, vocab, stream)?;
+                }
+            }
         } else if let Some(cert) =
             q4_cert.filter(|c| c.draft_q4_cert_enabled && b_len <= 8 && vocab <= c.n_rows && vocab % 16 == 0)
         {
@@ -2619,8 +2690,8 @@ mod tests {
 
     #[test]
     fn mtp_draft_q4_skip_rescore_env_semantics() {
-        // Default ON when Q4_CERT draft is active and no explicit opt-out is set.
-        assert!(resolve_mtp_draft_q4_skip_rescore(None, None, false, true));
+        // Default OFF for exact Q4_CERT rescore unless cert_draft_q4=true or explicit opt-in.
+        assert!(!resolve_mtp_draft_q4_skip_rescore(None, None, false, true));
         assert!(resolve_mtp_draft_q4_skip_rescore(None, None, true, false));
         // Respects Q4_CERT=0 when skip_env is unset.
         assert!(!resolve_mtp_draft_q4_skip_rescore(None, None, false, false));
@@ -2632,6 +2703,153 @@ mod tests {
         assert!(!resolve_mtp_draft_q4_skip_rescore(Some("off"), None, false, true));
         assert!(resolve_mtp_draft_q4_skip_rescore(Some("1"), Some("0"), false, false));
         assert!(resolve_mtp_draft_q4_skip_rescore(Some("true"), None, false, true));
+    }
+
+
+    #[test]
+    fn wave5e_lmhead_q2_draft_argmax_exact_bf16_and_fp8() {
+        use smalltide_backend_cuda::CudaBackend;
+        use smalltide_core::{ComputeBackend, QueueKind};
+        use std::sync::Arc;
+
+        let backend = match CudaBackend::new(0) {
+            Ok(b) => Arc::new(b),
+            Err(e) => {
+                eprintln!("skipping wave5e_lmhead_q2_draft_argmax_exact_bf16_and_fp8: {e}");
+                return;
+            }
+        };
+        let stream = backend.create_stream(QueueKind::Compute).unwrap();
+        let n_rows = 65_536usize;
+        let k_cols = 3072usize;
+        let m_rows = 8usize;
+
+        let mut rng = 0x5EED_CAFE_1234_5678u64;
+        let mut next_s = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        };
+        let f32_to_bf16 = |x: f32| -> u16 {
+            let b = x.to_bits();
+            (b.wrapping_add(0x7FFF + ((b >> 16) & 1)) >> 16) as u16
+        };
+        let bf16_to_f32 = |u: u16| -> f32 { f32::from_bits((u as u32) << 16) };
+
+        let mut w_bf16 = vec![0u16; n_rows * k_cols];
+        for v in &mut w_bf16 {
+            *v = f32_to_bf16(next_s() * 0.08);
+        }
+        let mut x = vec![0.0f32; m_rows * k_cols];
+        let mut expected = vec![0u32; m_rows];
+        for r in 0..m_rows {
+            let win = (r * 7919 + 137) % n_rows;
+            expected[r] = win as u32;
+            for k in 0..k_cols {
+                let wk = bf16_to_f32(w_bf16[win * k_cols + k]);
+                x[r * k_cols + k] = wk * 1.8 + next_s() * 0.06;
+            }
+        }
+        let w_bytes: Vec<u8> = w_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let d_w = backend.alloc_device(w_bytes.len()).unwrap();
+        let d_x = backend.alloc_device(x_bytes.len()).unwrap();
+        let d_q2_w = backend.alloc_device(n_rows * (k_cols / 4)).unwrap();
+        let d_q2_meta = backend.alloc_device(n_rows * (k_cols / 64) * 4).unwrap();
+        let d_best_lb = backend.alloc_device(256 + m_rows * 64 * 16 + m_rows * 8192 * 2).unwrap();
+        let d_buckets = backend.alloc_device(528 * 8).unwrap();
+        let d_out = backend.alloc_device(m_rows * 4).unwrap();
+
+        let p_w = backend.alloc_pinned(w_bytes.len()).unwrap();
+        let p_x = backend.alloc_pinned(x_bytes.len()).unwrap();
+        unsafe {
+            backend.pinned_as_mut_slice(p_w).unwrap().copy_from_slice(&w_bytes);
+            backend.pinned_as_mut_slice(p_x).unwrap().copy_from_slice(&x_bytes);
+        }
+        backend.memcpy_h2d_async(d_w, 0, p_w, 0, w_bytes.len(), stream).unwrap();
+        backend.memcpy_h2d_async(d_x, 0, p_x, 0, x_bytes.len(), stream).unwrap();
+        backend.lmhead_q2_draft_pack_bf16(d_q2_w, d_q2_meta, d_w, n_rows, k_cols, stream).unwrap();
+
+        // Run 16 back-to-back calls to catch ANY L1 stale-read race on best_pair / done_cnt!
+        let mut out_raw = vec![0u8; m_rows * 4];
+        for iter in 0..16 {
+            backend.lmhead_q2_draft_argmax_bf16(
+                d_out, d_x, d_w, d_q2_w, d_q2_meta, d_best_lb, d_buckets,
+                m_rows, n_rows, k_cols, stream,
+            ).unwrap();
+            backend.memcpy_d2h_sync(&mut out_raw, d_out, 0, stream).unwrap();
+            for r in 0..m_rows {
+                let got = u32::from_le_bytes(out_raw[r * 4..(r + 1) * 4].try_into().unwrap());
+                assert_eq!(got, expected[r], "BF16 Q2 draft mismatch at iter={iter} row={r}");
+            }
+        }
+        // Also test rows=1 back-to-back
+        for iter in 0..16 {
+            let r = iter % m_rows;
+            backend.lmhead_q2_draft_argmax_bf16(
+                d_out, d_x.slice(r * k_cols * 4, k_cols * 4), d_w, d_q2_w, d_q2_meta, d_best_lb, d_buckets,
+                1, n_rows, k_cols, stream,
+            ).unwrap();
+            backend.memcpy_d2h_sync(&mut out_raw[..4], d_out.slice(0, 4), 0, stream).unwrap();
+            let got = u32::from_le_bytes(out_raw[..4].try_into().unwrap());
+            assert_eq!(got, expected[r], "BF16 Q2 draft r=1 mismatch at iter={iter} row={r}");
+        }
+
+        // Now test FP8 path (quantize w_bf16 -> FP8 E4M3 + row_scales on GPU via f32/bf16 or simple exact FP8!)
+        let d_w_fp8 = backend.alloc_device(n_rows * k_cols).unwrap();
+        let d_w_sc = backend.alloc_device(n_rows * 4).unwrap();
+        // Pack exact E4M3 values (0x38 = +1.0, 0xB8 = -1.0, 0x30 = +0.5, 0xB0 = -0.5)
+        let mut w_fp8 = vec![0u8; n_rows * k_cols];
+        let mut w_sc = vec![0.0f32; n_rows];
+        for row in 0..n_rows {
+            w_sc[row] = 0.04 + (row % 7) as f32 * 0.01;
+            for k in 0..k_cols {
+                let s = next_s();
+                w_fp8[row * k_cols + k] = if s > 0.5 { 0x38 } else if s > 0.0 { 0x30 } else if s > -0.5 { 0xB0 } else { 0xB8 };
+            }
+        }
+        let dec_fp8 = |b: u8| -> f32 {
+            match b { 0x38 => 1.0, 0x30 => 0.5, 0xB0 => -0.5, 0xB8 => -1.0, _ => 0.0 }
+        };
+        for r in 0..m_rows {
+            let win = (r * 6551 + 29) % n_rows;
+            expected[r] = win as u32;
+            for k in 0..k_cols {
+                let wk = dec_fp8(w_fp8[win * k_cols + k]) * w_sc[win];
+                x[r * k_cols + k] = wk * 2.0 + next_s() * 0.04;
+            }
+        }
+        let x2_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let sc_bytes: Vec<u8> = w_sc.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let p_w8 = backend.alloc_pinned(w_fp8.len()).unwrap();
+        let p_sc = backend.alloc_pinned(sc_bytes.len()).unwrap();
+        unsafe {
+            backend.pinned_as_mut_slice(p_w8).unwrap().copy_from_slice(&w_fp8);
+            backend.pinned_as_mut_slice(p_sc).unwrap().copy_from_slice(&sc_bytes);
+            backend.pinned_as_mut_slice(p_x).unwrap().copy_from_slice(&x2_bytes);
+        }
+        backend.memcpy_h2d_async(d_w_fp8, 0, p_w8, 0, w_fp8.len(), stream).unwrap();
+        backend.memcpy_h2d_async(d_w_sc, 0, p_sc, 0, sc_bytes.len(), stream).unwrap();
+        backend.memcpy_h2d_async(d_x, 0, p_x, 0, x2_bytes.len(), stream).unwrap();
+        backend.lmhead_q2_draft_pack_fp8(d_q2_w, d_q2_meta, d_w_fp8, d_w_sc, n_rows, k_cols, stream).unwrap();
+        for iter in 0..16 {
+            backend.lmhead_q2_draft_argmax_fp8(
+                d_out, d_x, d_w_fp8, d_w_sc, d_q2_w, d_q2_meta, d_best_lb, d_buckets,
+                m_rows, n_rows, k_cols, stream,
+            ).unwrap();
+            backend.memcpy_d2h_sync(&mut out_raw, d_out, 0, stream).unwrap();
+            for r in 0..m_rows {
+                let got = u32::from_le_bytes(out_raw[r * 4..(r + 1) * 4].try_into().unwrap());
+                assert_eq!(got, expected[r], "FP8 Q2 draft mismatch at iter={iter} row={r}");
+            }
+        }
+        for b in [d_w, d_x, d_q2_w, d_q2_meta, d_best_lb, d_buckets, d_out, d_w_fp8, d_w_sc] {
+            let _ = backend.free_device(b);
+        }
+        for p in [p_w, p_x, p_w8, p_sc] { let _ = backend.free_pinned(p); }
+        let _ = backend.destroy_stream(stream);
     }
 
     #[test]
