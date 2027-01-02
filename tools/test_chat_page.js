@@ -51,10 +51,10 @@ const ctx = { TextDecoder, TextEncoder, URL, atob };  // vm contexts don't inher
 vm.createContext(ctx);
 vm.runInContext(
   script.slice(PURE_START, PURE_END) +
-    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, payloadMessages, dateContextLine, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, iaAbstractText, ddgHtmlMarkdownText, bingHtmlMarkdownText, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch };",
+    "\n;globalThis.__api = { esc, inline, md, mdBlock, texRender, withTextAttachments, payloadMessage, payloadMessages, dateContextLine, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, iaAbstractText, ddgHtmlMarkdownText, bingHtmlMarkdownText, parseSearchResults, gdeltNewsText, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch };",
   ctx
 );
-const { md, texRender, withTextAttachments, payloadMessage, payloadMessages, dateContextLine, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, iaAbstractText, ddgHtmlMarkdownText, bingHtmlMarkdownText, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch } = ctx.__api;
+const { md, texRender, withTextAttachments, payloadMessage, payloadMessages, dateContextLine, fmtTok, perfText, headlineRate, contextText, importNormalize, modelDefaults, outlineLabel, decodeTextBytes, isFetchableUrl, isNonPublicHost, webImageType, webImageName, webSourceHost, iaAbstractText, ddgHtmlMarkdownText, bingHtmlMarkdownText, parseSearchResults, gdeltNewsText, stripHtmlText, parseToolArgs, toolArgSummary, webToolDefs, archiveSearchText, jinaFallbackUrl, hnFormat, openAlexText, normSources, combineResearch } = ctx.__api;
 
 // ---------------------------------------------------------------- markdown
 t("markdown: headings, bold, lists, inline code", () => {
@@ -299,10 +299,30 @@ t("web tool helpers: URL validation, HTML stripping, args parsing, definitions",
   assert(bingOut.includes("Bing Paper — https://example.org/paper"), bingOut);
   assert(bingOut.includes("Bing snippet here."), bingOut);
   assert(!bingOut.includes("bing.com/ck/"), "bing redirect decoded: " + bingOut);
-  eqJson(webToolDefs(false, true)[0].function.parameters.properties.sources.items.enum, ["hn", "papers", "archive", "wikipedia"]);
+  const datedMd = [
+    "## [Dated Result](https://example.org/dated)", "",
+    "2 January 2026 · Dated snippet here."
+  ].join("\n");
+  const datedParsed = parseSearchResults(datedMd);
+  assert.strictEqual(datedParsed.length, 1);
+  assert.strictEqual(datedParsed[0].date, "2 January 2026");
+  assert(datedParsed[0].snippet.startsWith("Dated snippet here."), datedParsed[0].snippet);
+  assert(ddgHtmlMarkdownText(datedMd).includes("https://example.org/dated (example.org · 2 January 2026)"));
+  const gdeltOut = gdeltNewsText({ articles: [
+    { title: "Gulf talks resume", domain: "reuters.com", seendate: "20270102T120000Z", url: "https://reuters.com/world/x" },
+    { title: "No date item", domain: "apnews.com", seendate: "", url: "https://apnews.com/y" }
+  ] });
+  assert(gdeltOut.includes("Gulf talks resume (reuters.com · 2027-01-02) — https://reuters.com/world/x"), gdeltOut);
+  assert(gdeltOut.includes("No date item (apnews.com) — https://apnews.com/y"), gdeltOut);
+  assert.strictEqual(gdeltNewsText({}), "No GDELT news articles found.");
+  eqJson(webToolDefs(false, true)[0].function.parameters.properties.sources.items.enum, ["hn", "papers", "archive", "wikipedia", "news"]);
   eqJson(normSources(["papers", "hn", "papers", "bogus", "web"]), ["papers", "hn"]);
-  eqJson(normSources([]), ["hn", "papers", "archive", "wikipedia"]);
-  eqJson(normSources(undefined), ["hn", "papers", "archive", "wikipedia"]);
+  eqJson(normSources([]), ["hn", "papers", "archive", "wikipedia", "news"]);
+  eqJson(normSources(undefined), ["hn", "papers", "archive", "wikipedia", "news"]);
+  eqJson(normSources(["news"]), ["news"]);
+  const wsProps = webToolDefs(true, false)[0].function.parameters.properties;
+  assert(wsProps.queries && wsProps.freshness && wsProps.fetch_top, "web_search gained queries/freshness/fetch_top params");
+  eqJson(wsProps.freshness.enum, ["any", "day", "week", "month"]);
   assert(combineResearch([{ source: "hn", text: "H" }, { source: "papers", text: "P" }]) === "== hn ==\nH\n\n== papers ==\nP", "combined sections labelled");
   assert.strictEqual(jinaFallbackUrl("https://example.com/a"), "https://r.jina.ai/https://example.com/a");
   assert.strictEqual(jinaFallbackUrl("javascript:alert(1)"), null);

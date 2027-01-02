@@ -262,7 +262,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
       <label>web tools</label>
       <div class="toolopts">
         <label class="toolline"><input id="webtools" type="checkbox"> <b>web search + fetch</b> — DuckDuckGo search, reading a public page by URL, and staging web images for your approval (web_search, web_fetch, web_image_fetch)</label>
-        <label class="toolline"><input id="deeptools" type="checkbox"> <b>deep research (extra)</b> — Hacker News, OpenAlex papers, Internet Archive, Wikipedia (research_request)</label>
+        <label class="toolline"><input id="deeptools" type="checkbox"> <b>deep research (extra)</b> - Hacker News, OpenAlex papers, Internet Archive, Wikipedia, GDELT news (research_request)</label>
         <div class="toolhint">Optional tools the model may use, executed by this browser. Both off by default, neither part of a preset. When on, requests go to external services — see the guide for details.</div>
       </div>
     </div>
@@ -289,7 +289,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4p
       <div><dt>storage &amp; privacy</dt><dd>This page stores the conversation, settings and input draft only in this browser's localStorage (the API key lives in sessionStorage, shared with /expert-map). With web tools off, the only network traffic goes to this SmallTide server; with them on, the third-party requests described below also leave the machine.</dd></div>
       <div><dt>prompts list</dt><dd>Above this guide (right column on wide screens): every prompt you sent, shortened. Click one to jump to that point in the conversation; hovering highlights the message there. The list follows your scroll position.</dd></div>
       <div><dt>tool activity</dt><dd>At the bottom of this column, below the guide: a live log of browser-executed tool calls (round, tool, arguments, result size/duration, errors, cancellations). It unfolds on wide screens when the first call happens, keeps the last 80 entries of this page session, and is not stored in or exported with the conversation; use its clear button to empty it. Its enough button ends tool use for the current turn with one click (aborting a running tool fetch) and lets the model finish the answer without more tools.</dd></div>
-      <div><dt>web tools (opt-in)</dt><dd>Two independent switches, both off by default; the model only gets definitions for what you enable, and this browser executes them. “web search + fetch” is the standard group: web_search (DuckDuckGo Instant Answer), web_fetch (read a public http(s) page, strip markup; literal loopback, link-local and private IP addresses are blocked, but any public URL is allowed — a browser cannot check DNS resolution or redirect targets, so a hostname that resolves (or redirects) to a local address is not caught) and web_image_fetch (fetch a public PNG/JPEG/WebP/GIF image and stage it in the tool activity log with a preview; the model does not see it until you click attach there, which moves it into the attachment tray for your next message — discard leaves it unsent). “deep research” is a separate extra switch for the research_request dispatch: hn (current Hacker News front page via Firebase), papers (OpenAlex metadata with DOI/open-access links), archive (Internet Archive collection) and wikipedia (Wikipedia article search); several sources run in parallel in one call. Results are size-capped, shown as “[tool: …]” under the answer and in the tool activity log, and the exchange lives only within that turn (later turns do not re-send fetched pages). Every request also carries the browser's current date as a system note, so “latest/today” searches and answers resolve against the right day. Stop, new chat or import cancels running tool fetches too. The per-turn tool-round limit is 42 — a runaway guard, not a working limit; if it is ever reached, the page makes one final request without tool definitions so the model answers from the results it already has, instead of stopping. The tool activity log's enough button ends tool use for the current turn on demand. Privacy: the model chooses the queries and URLs, so those strings — and anything from your chat that they quote — go to the chosen provider (DuckDuckGo, Firebase, OpenAlex, archive.org, Wikipedia); on a CORS-blocked fetch r.jina.ai sees the URL, web_search always reads the DuckDuckGo HTML results through r.jina.ai and combines them with any Instant Answer abstract (its related-topics lists are not shown), and falls back to Bing through the same proxy if both return nothing. Fetched text is untrusted input: a page can contain instructions aimed at the model; nothing is applied automatically, but verify tool-derived claims. Archived page contents cannot be fetched from the browser (archive.org sends no CORS headers on its snapshot/download hosts, public reader proxies block that domain) — open a snapshot manually and attach its text or a screenshot instead. hn/papers add live ranking and structured DOI/OA metadata over plain web snippets. Neither toggle is part of a preset.</dd></div>
+      <div><dt>web tools (opt-in)</dt><dd>Two independent switches, both off by default; the model only gets definitions for what you enable, and this browser executes them. “web search + fetch” is the standard group: web_search (DuckDuckGo Instant Answer), web_fetch (read a public http(s) page, strip markup; literal loopback, link-local and private IP addresses are blocked, but any public URL is allowed — a browser cannot check DNS resolution or redirect targets, so a hostname that resolves (or redirects) to a local address is not caught) and web_image_fetch (fetch a public PNG/JPEG/WebP/GIF image and stage it in the tool activity log with a preview; the model does not see it until you click attach there, which moves it into the attachment tray for your next message — discard leaves it unsent). “deep research” is a separate extra switch for the research_request dispatch: hn (current Hacker News front page via Firebase), papers (OpenAlex metadata with DOI/open-access links), archive (Internet Archive collection) and wikipedia (Wikipedia article search) and news (GDELT news articles, last 14 days, newest first, with domain/date); several sources run in parallel in one call. web_search additionally accepts parallel alternative queries (e.g. German + English), a freshness window (day/week/month) and fetch_top to read the top articles in full in the same call; results carry domain and publication date where the source page exposes one. Results are size-capped, shown as “[tool: …]” under the answer and in the tool activity log, and the exchange lives only within that turn (later turns do not re-send fetched pages). Every request also carries the browser's current date as a system note, so “latest/today” searches and answers resolve against the right day. Stop, new chat or import cancels running tool fetches too. The per-turn tool-round limit is 42 — a runaway guard, not a working limit; if it is ever reached, the page makes one final request without tool definitions so the model answers from the results it already has, instead of stopping. The tool activity log's enough button ends tool use for the current turn on demand. Privacy: the model chooses the queries and URLs, so those strings — and anything from your chat that they quote — go to the chosen provider (DuckDuckGo, Firebase, OpenAlex, archive.org, Wikipedia); on a CORS-blocked fetch r.jina.ai sees the URL, web_search always reads the DuckDuckGo HTML results through r.jina.ai and combines them with any Instant Answer abstract (its related-topics lists are not shown), and falls back to Bing through the same proxy if both return nothing. Fetched text is untrusted input: a page can contain instructions aimed at the model; nothing is applied automatically, but verify tool-derived claims. Archived page contents cannot be fetched from the browser (archive.org sends no CORS headers on its snapshot/download hosts, public reader proxies block that domain) — open a snapshot manually and attach its text or a screenshot instead. hn/papers add live ranking and structured DOI/OA metadata over plain web snippets. Neither toggle is part of a preset.</dd></div>
       <div><dt>keys</dt><dd>Enter sends · Shift+Enter adds a line · Ctrl/Cmd+K focuses the input · Ctrl+Shift+O starts a new chat</dd></div>
     </dl>
   </details>
@@ -800,15 +800,15 @@ function webToolDefs(webOn, deepOn) {
   // deep sources stay behind their own extra opt-in.
   const out = [];
   if (webOn) {
-    out.push({ type: "function", function: { name: "web_search", description: "Search the web for current information (DuckDuckGo HTML results via a reader proxy, combined with the Instant Answer abstract when it has one; Bing results via the same proxy if both are empty). Returns a short text summary with source URLs. Formulate the query as concise keywords (names, key terms, place/date), not a full-sentence question; one aspect per query.", parameters: { type: "object", properties: { query: { type: "string", description: "Keyword search query (names/key terms, not a full question)" } }, required: ["query"] } } });
+    out.push({ type: "function", function: { name: "web_search", description: "Search the web for current information (DuckDuckGo HTML results via a reader proxy, combined with the Instant Answer abstract when it has one; Bing results via the same proxy if both are empty). Returns structured results with title, URL, domain, publication date when found, and snippet. Formulate queries as concise keywords (names, key terms, place/date), not full-sentence questions; one aspect per query. For current-events questions: pass several queries (e.g. one in the user's language and one in English, plus one aspect-specific query such as official statements or military movements), set freshness, and set fetch_top=2-3 so the top articles are read in full. In your answer cite sources as [domain date] and state the as-of date; do not present single-source claims as confirmed.", parameters: { type: "object", properties: { query: { type: "string", description: "Keyword search query (names/key terms, not a full question)" }, queries: { type: "array", items: { type: "string" }, description: "Additional/alternative keyword queries run in parallel and merged round-robin, deduplicated by URL (e.g. same topic in German and English). Max 3 extra." }, freshness: { type: "string", enum: ["any", "day", "week", "month"], description: "Restrict results by age; use week for current-events questions unless history is asked." }, fetch_top: { type: "integer", minimum: 0, maximum: 3, description: "Also fetch the full text of the top N results in parallel (snippets alone are often too thin for current-events answers)." } }, required: ["query"] } } });
     out.push({ type: "function", function: { name: "web_fetch", description: "Fetch a public http(s) page and return its readable text (scripts/styles stripped, length-capped). Literal local/private IP addresses are blocked (DNS/redirect targets are not checked); a CORS-blocked fetch falls back to a reader proxy.", parameters: { type: "object", properties: { url: { type: "string", description: "Absolute public http(s) URL" } }, required: ["url"] } } });
     out.push({ type: "function", function: { name: "web_image_fetch", description: "Fetch a public http(s) image (PNG/JPEG/WebP/GIF). The image is shown to the user in the tool activity log and is NOT sent to you automatically; the user must attach it there before you can see it in a later message.", parameters: { type: "object", properties: { url: { type: "string", description: "Absolute public http(s) image URL" } }, required: ["url"] } } });
   }
-  if (deepOn) out.push({ type: "function", function: { name: "research_request", description: "Search deep-research sources in parallel and return combined, labelled sections. Sources: hn = current Hacker News front page, ranked with scores (query-independent); papers = OpenAlex scholarly works (title/year/authors/DOI/open-access URL); archive = Internet Archive collection (books/audio/film/texts); wikipedia = Wikipedia article search (titles and snippets). Pass one source for targeted lookups or several for a broad sweep. Formulate the query as concise keywords (papers: topic/title/author keywords; wikipedia: entity name), not a full-sentence question; one aspect per query.", parameters: { type: "object", properties: { query: { type: "string", description: "Keyword search query (ignored for the hn section)" }, sources: { type: "array", items: { type: "string", enum: ["hn", "papers", "archive", "wikipedia"] }, description: "Sources to query in parallel (default: all four)" } }, required: ["query"] } } });
+  if (deepOn) out.push({ type: "function", function: { name: "research_request", description: "Search deep-research sources in parallel and return combined, labelled sections. Sources: hn = current Hacker News front page, ranked with scores (query-independent); papers = OpenAlex scholarly works (title/year/authors/DOI/open-access URL); archive = Internet Archive collection (books/audio/film/texts); wikipedia = Wikipedia article search (titles and snippets); news = GDELT news articles from the last 14 days, newest first (title/domain/date/URL - best for current events). Pass one source for targeted lookups or several for a broad sweep. Formulate the query as concise keywords (papers: topic/title/author keywords; wikipedia: entity name), not a full-sentence question; one aspect per query.", parameters: { type: "object", properties: { query: { type: "string", description: "Keyword search query (ignored for the hn section)" }, sources: { type: "array", items: { type: "string", enum: ["hn", "papers", "archive", "wikipedia", "news"] }, description: "Sources to query in parallel (default: all five; for current events prefer [\"news\"])" } }, required: ["query"] } } });
   return out;
 }
 function normSources(list) {
-  const valid = ["hn", "papers", "archive", "wikipedia"];
+  const valid = ["hn", "papers", "archive", "wikipedia", "news"];
   const out = [];
   for (const s of Array.isArray(list) ? list : []) {
     const v = String(s || "").toLowerCase();
@@ -889,26 +889,43 @@ function decodeSearchRedirect(u) {  // DDG uddg= / Bing u=a1<base64url> redirect
   } catch (e) {}
   return u;
 }
-function searchResultsMarkdownText(md, label) {  // search-result markdown (via reader proxy) -> compact result lines
+const SEARCH_DATE_RE = /\d{4}-\d{2}-\d{2}|\d{1,2}\.?\s+(?:January|February|March|May|June|July|August|September|October|November|December|Januar|Februar|März|April|Mai|Juni|Juli|Oktober|November|Dezember|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Okt|Nov|Dez)\s*\d{0,4}|\d{1,2}\.\d{1,2}\.\d{2,4}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?!\d)(?:,\s*\d{4})?|vor\s+\d+\s+(?:Stunden|Tagen|Minuten|Wochen)|\d+\s+(?:hours?|days?|minutes?)\s+ago|\bheute\b|\bgestern\b/i;
+function parseSearchResults(md) {  // search-result markdown (via reader proxy) -> structured {title,url,snippet,date?}
   const lines = String(md || "").split("\n");
   const cleanText = s => s.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\*\*/g, "").replace(/\s+/g, " ").trim();
   const results = [];
   for (const line of lines) {
     const h = line.match(/^\s*(?:\d+\.\s*)?#{1,3}\s*\[(.*)\]\((https?:\/\/[^)]+)\)(.*)$/);
     if (h) {
-      results.push({ title: cleanText(h[1]), url: decodeSearchRedirect(h[2]), snippet: cleanText(h[3] || "") });
+      results.push({ title: cleanText(h[1]), url: decodeSearchRedirect(h[2]), snippet: cleanText(h[3] || ""), date: "" });
       continue;
     }
     const cur = results[results.length - 1];
     if (!cur) continue;
     const t = line.trim();
     if (!t || t.startsWith("[![") || t.startsWith("![")) continue;  // skip blanks and favicon/image lines
+    if (!cur.date) {
+      const dm = t.match(SEARCH_DATE_RE);
+      if (dm && t.length < 120) {
+        cur.date = dm[0];
+        const rest = cleanText(t.slice(dm.index + dm[0].length).replace(/^[\s·\-—|]+/, ""));
+        if (rest && !cur.snippet) cur.snippet = rest;
+        continue;
+      }
+    }
     if (!cur.snippet) cur.snippet = cleanText(t);
   }
+  return results;
+}
+function formatSearchResults(results, label) {
   if (!results.length) return "";
   return label + ":\n" +
-    results.slice(0, 6).map(r => "- " + r.title + " — " + r.url + (r.snippet ? "\n  " + r.snippet : "")).join("\n");
+    results.slice(0, 8).map(r => {
+      const meta = [webSourceHost(r.url), r.date].filter(Boolean).join(" · ");
+      return "- " + r.title + " — " + r.url + (meta ? " (" + meta + ")" : "") + (r.snippet ? "\n  " + r.snippet : "");
+    }).join("\n");
 }
+function searchResultsMarkdownText(md, label) { return formatSearchResults(parseSearchResults(md), label); }
 function dateContextLine(d) {  // browser-local calendar date as a stable (per-day) system context line
   const now = d || new Date();
   const pad = n => String(n).padStart(2, "0");
@@ -969,6 +986,17 @@ function openAlexText(d) {
     return "- " + (w.title || "(untitled)") + " (" + (w.publication_year || "?") + ")" + (authors ? " — " + authors : "") + (links.length ? "\n  " + links.join(" · ") : "");
   });
   return "OpenAlex results" + total + ":\n" + lines.join("\n");
+}
+function gdeltNewsText(d) {
+  const arts = (d && d.articles) || [];
+  if (!arts.length) return "No GDELT news articles found.";
+  const lines = arts.slice(0, 15).map(a => {
+    const raw = String(a.seendate || "");
+    const date = /^\d{8}/.test(raw) ? raw.slice(0, 4) + "-" + raw.slice(4, 6) + "-" + raw.slice(6, 8) : raw;
+    const meta = [a.domain, date].filter(Boolean).join(" · ");
+    return "- " + (a.title || "(untitled)") + (meta ? " (" + meta + ")" : "") + " — " + (a.url || "");
+  });
+  return "GDELT news articles (newest first):\n" + lines.join("\n");
 }
 function parseToolArgs(s) {
   try { const o = JSON.parse(s || "{}"); return o && typeof o === "object" ? o : null; }
@@ -1468,46 +1496,79 @@ async function fetchTimeout(url, ms, opts, signal) {
   try { return await fetch(url, { ...(opts || {}), signal: sig }); }
   catch (e) { clearTimeout(to); throw e; }
 }
-async function execWebSearch(q, signal) {
+async function searchOne(q, freshness, signal) {  // one query -> {iaText, results[]}; null when nothing came back
   // Instant Answer is only an entity-abstract shortcut: keep its abstract
   // (related topics are dropped as noise-prone), but always fetch the DDG
   // HTML results too - the abstract alone is too narrow to stop at.
-  let iaError = null, iaText = "";
+  let iaText = "";
   try {
     const r = await fetchTimeout("https://api.duckduckgo.com/?q=" + encodeURIComponent(q) + "&format=json&no_html=1&skip_disambig=1", 15000, null, signal);
     if (!r.ok) throw new Error("search failed: HTTP " + r.status);
     iaText = stripHtmlText(iaAbstractText(await r.json()), 2500);
   } catch (e) {
     if (signal && signal.aborted) throw e;
-    iaError = e;
   }
-  const cap8000 = t => t.length > 8000 ? t.slice(0, 8000) + " …[truncated]" : t;
+  const df = { day: "&df=d", week: "&df=w", month: "&df=m" }[freshness] || "";
+  const freshBing = { day: "Day", week: "Week", month: "Month" }[freshness] || "";
   // DDG HTML results page through the reader proxy (direct fetches are
   // CORS-blocked), fetched on every search and combined with any abstract.
   try {
-    const fb = "https://r.jina.ai/https://html.duckduckgo.com/html/?q=" + encodeURIComponent(q);
+    const fb = "https://r.jina.ai/https://html.duckduckgo.com/html/?q=" + encodeURIComponent(q) + df;
     const jr = await fetchTimeout(fb, 25000, null, signal);
     if (jr.ok) {
-      const text = ddgHtmlMarkdownText(await readCappedText(jr));
-      if (text) return cap8000(iaText ? iaText + "\n\n" + text : text);
+      const results = parseSearchResults(await readCappedText(jr));
+      if (results.length) return { iaText, results };
     }
   } catch (e) {
     if (signal && signal.aborted) throw e;
   }
-  if (iaText) return iaText;
+  if (iaText) return { iaText, results: [] };
   // Last resort: Bing HTML results through the same reader proxy.
   try {
-    const bb = "https://r.jina.ai/https://www.bing.com/search?q=" + encodeURIComponent(q);
+    const bb = "https://r.jina.ai/https://www.bing.com/search?q=" + encodeURIComponent(q) + (freshBing ? "&freshness=" + freshBing : "");
     const br = await fetchTimeout(bb, 25000, null, signal);
     if (br.ok) {
-      const text = bingHtmlMarkdownText(await readCappedText(br));
-      if (text) return text.length > 8000 ? text.slice(0, 8000) + " …[truncated]" : text;
+      const results = parseSearchResults(await readCappedText(br));
+      if (results.length) return { iaText, results };
     }
   } catch (e) {
     if (signal && signal.aborted) throw e;
   }
-  if (iaError) throw iaError;
-  return "No web results for that query.";
+  return null;
+}
+async function execWebSearch(q, signal, opts) {
+  opts = opts || {};
+  const freshness = ["day", "week", "month"].includes(opts.freshness) ? opts.freshness : "any";
+  const extra = Array.isArray(opts.queries) ? opts.queries.map(String).map(s => s.trim()).filter(Boolean) : [];
+  const queries = [...new Set([q, ...extra])].slice(0, 4);
+  const perQuery = await Promise.all(queries.map(qq => searchOne(qq, freshness, signal).catch(e => {
+    if (signal && signal.aborted) throw e;
+    return null;
+  })));
+  const iaTexts = [...new Set(perQuery.map(p => p && p.iaText).filter(Boolean))];
+  // Round-robin merge across queries (source diversity first), dedupe by URL.
+  const merged = [], seen = new Set();
+  const maxLen = Math.max(...perQuery.map(p => (p && p.results || []).length), 0);
+  for (let i = 0; i < maxLen; i++) for (const p of perQuery) {
+    const r = p && p.results[i];
+    if (r && !seen.has(r.url)) { seen.add(r.url); merged.push(r); }
+  }
+  if (!merged.length && !iaTexts.length) return "No web results for that query.";
+  let out = formatSearchResults(merged, "Web results" + (freshness !== "any" ? " (freshness=" + freshness + ")" : ""));
+  if (iaTexts.length) out = iaTexts.join("\n\n") + (out ? "\n\n" + out : "");
+  const nFetch = Math.max(0, Math.min(3, parseInt(opts.fetch_top, 10) || 0));
+  if (nFetch && merged.length) {
+    const fetched = await Promise.all(merged.slice(0, nFetch).map(async r => {
+      try {
+        const txt = await execWebFetch(r.url, signal);
+        return "## " + r.title + " — " + r.url + (r.date ? " (" + r.date + ")" : "") + "\n" + txt.slice(0, 3500);
+      } catch (e) {
+        return "## " + r.title + " — " + r.url + " (fetch failed: " + (e.message || e) + ")";
+      }
+    }));
+    out += "\n\nFetched top result(s):\n" + fetched.join("\n\n");
+  }
+  return out.length > 16000 ? out.slice(0, 16000) + " …[truncated]" : out;
 }
 async function execWikipediaSearch(q, signal) {
   const wu = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=" + encodeURIComponent(q) + "&format=json&srlimit=5&origin=*";
@@ -1622,6 +1683,18 @@ async function execOpenAlex(q, signal) {
   if (!r.ok) throw new Error("openalex failed: HTTP " + r.status);
   return openAlexText(await r.json());
 }
+async function execGdeltNews(q, signal) {
+  const u = new URL("https://api.gdeltproject.org/api/v2/doc/doc");
+  u.searchParams.set("query", q);
+  u.searchParams.set("mode", "artlist");
+  u.searchParams.set("format", "json");
+  u.searchParams.set("maxrecords", "15");
+  u.searchParams.set("timespan", "14d");
+  u.searchParams.set("sort", "datedesc");
+  const r = await fetchTimeout(u.toString(), 20000, null, signal);
+  if (!r.ok) throw new Error("gdelt failed: HTTP " + r.status);
+  return gdeltNewsText(await r.json());
+}
 async function execResearchRequest(query, sources, signal) {
   const wanted = normSources(sources);
   const sections = await Promise.all(wanted.map(async source => {
@@ -1629,6 +1702,7 @@ async function execResearchRequest(query, sources, signal) {
       if (source === "hn") return { source, text: await execHnTopStories("top", signal) };
       if (source === "papers") return { source, text: await execOpenAlex(query, signal) };
       if (source === "wikipedia") return { source, text: await execWikipediaSearch(query, signal) };
+      if (source === "news") return { source, text: await execGdeltNews(query, signal) };
       return { source, text: await execArchiveSearch(query, signal) };
     } catch (e) { return { source, text: "(" + source + " failed: " + (e.message || e) + ")" }; }
   }));
@@ -1642,7 +1716,7 @@ async function execToolCall(tc, signal, enabled) {
     if (!enabled || !enabled.web) return "Error: web_search is disabled in this chat.";
     const q = String(args.query || "").trim();
     if (!q) return "Error: query is required.";
-    return await execWebSearch(q, signal);
+    return await execWebSearch(q, signal, { queries: args.queries, freshness: args.freshness, fetch_top: args.fetch_top });
   }
   if (name === "research_request") {
     if (!enabled || !enabled.deep) return "Error: research_request is disabled in this chat.";
