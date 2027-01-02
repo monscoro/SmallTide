@@ -22,6 +22,40 @@ struct NcPtrBatch8 {
 };
 #endif
 
+#ifndef SMALLTIDE_NC_U32_BATCH8_DEFINED
+#define SMALLTIDE_NC_U32_BATCH8_DEFINED
+struct NcU32Batch8 {
+    uint32_t v[8];
+};
+#endif
+
+// Constant-index selectors prevent nvcc/ptxas from spilling by-value param structs to local stack!
+__device__ __forceinline__ uint64_t nc_ptr_batch8_at(const NcPtrBatch8& a, uint32_t b) {
+    switch (b) {
+        case 0u: return a.ptr[0];
+        case 1u: return a.ptr[1];
+        case 2u: return a.ptr[2];
+        case 3u: return a.ptr[3];
+        case 4u: return a.ptr[4];
+        case 5u: return a.ptr[5];
+        case 6u: return a.ptr[6];
+        default: return a.ptr[7];
+    }
+}
+
+__device__ __forceinline__ uint32_t nc_u32_batch8_at(const NcU32Batch8& a, uint32_t b) {
+    switch (b) {
+        case 0u: return a.v[0];
+        case 1u: return a.v[1];
+        case 2u: return a.v[2];
+        case 3u: return a.v[3];
+        case 4u: return a.v[4];
+        case 5u: return a.v[5];
+        case 6u: return a.v[6];
+        default: return a.v[7];
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. Warp primitives (warpSize == 32 matches RDNA 4 Wave32)
 // ---------------------------------------------------------------------------
@@ -49,6 +83,41 @@ __device__ __forceinline__ void st_pdl_launch_dependents() {
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
+}
+
+// Coherent global loads for dynamic activations written by upstream PDL kernels.
+// Unlike `__ldg` (`.CONSTANT` / `ld.global.nc`), `asm volatile` CANNOT be hoisted above
+// `st_pdl_wait()` (`asm volatile("griddepcontrol.wait;" ::: "memory")`), while omitting
+// the redundant `"memory"` clobber lets ptxas pipeline static weight loads freely!
+__device__ __forceinline__ float4 st_ld_pdl_f4(const float4* p) {
+    float4 v;
+    asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p));
+    return v;
+}
+__device__ __forceinline__ float st_ld_pdl_f32(const float* p) {
+    float v;
+    asm volatile("ld.global.f32 %0, [%1];"
+                 : "=f"(v)
+                 : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint32_t st_ld_pdl_u32(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("ld.global.u32 %0, [%1];"
+                 : "=r"(v)
+                 : "l"(p)
+                 : "memory");
+    return v;
+}
+__device__ __forceinline__ unsigned long long st_ld_pdl_u64(const unsigned long long* p) {
+    unsigned long long v;
+    asm volatile("ld.global.u64 %0, [%1];"
+                 : "=l"(v)
+                 : "l"(p)
+                 : "memory");
+    return v;
 }
 
 // Non-allocating streaming global loads/stores (sm_80+: Ampere/Ada/Blackwell).
@@ -158,6 +227,82 @@ __device__ __forceinline__ void st_st_cs_u2(uint2* p, uint2 v) {
                  :: "l"(p), "r"(v.x), "r"(v.y) : "memory");
 #else
     *p = v;
+#endif
+}
+
+// Wave 12A.1: Guarded 256-bit PTX load/store primitives (sm_120+ & CUDA 12.9+, 2x128b fallback).
+// `st_ld_nc_efl2_256b_256`: READ-ONLY weights/KV only (NEVER use on dynamic PDL-race pointers!).
+__device__ __forceinline__ void st_ld_nc_efl2_256b_256(const void* ptr, uint4& lo, uint4& hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9))
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    asm("ld.global.nc.L1::evict_first.L2::256B.L2::cache_hint.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8], %9;"
+        : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+          "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+        : "l"(ptr), "l"(policy));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    asm("ld.global.nc.L1::evict_first.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w) : "l"(ptr), "l"(policy));
+    asm("ld.global.nc.L1::evict_first.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+        : "l"(static_cast<const uint8_t*>(ptr) + 16), "l"(policy));
+#else
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w) : "l"(ptr));
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+        : "l"(static_cast<const uint8_t*>(ptr) + 16));
+#endif
+}
+
+// L2-CACHING (NO evict_first!) 256-bit read-only load with L2::256B prefetch hint for shared KV cache gathers.
+// Keeps hot shared KV pages resident in L2 across queries in sparse QSA prefill & batched verify!
+__device__ __forceinline__ void st_ld_nc_l2_256b_256(const void* ptr, uint4& lo, uint4& hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9))
+    asm("ld.global.nc.L2::256B.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+        : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+          "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+        : "l"(ptr));
+#else
+    lo = __ldg(reinterpret_cast<const uint4*>(ptr));
+    hi = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(ptr) + 16));
+#endif
+}
+
+// Coherent (non-.nc) 256-bit evict-first load for R+W dynamic state (GDN SSM, HC hyper_bf16).
+__device__ __forceinline__ void st_ld_efl2_256b_256(const void* ptr, uint4& lo, uint4& hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9))
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    asm("ld.global.L1::evict_first.L2::256B.L2::cache_hint.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8], %9;"
+        : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+          "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+        : "l"(ptr), "l"(policy));
+#else
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w) : "l"(ptr));
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+        : "l"(static_cast<const uint8_t*>(ptr) + 16));
+#endif
+}
+
+// Single-instruction 256-bit streaming store (`STG.E.EF.ENL2.256` on sm_120+ CUDA 12.9+).
+// Requires 32-byte aligned `ptr`!
+__device__ __forceinline__ void st_st_cs_256(void* ptr, uint4 lo, uint4 hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9))
+    asm volatile("st.global.cs.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+        :: "l"(ptr),
+           "r"(lo.x), "r"(lo.y), "r"(lo.z), "r"(lo.w),
+           "r"(hi.x), "r"(hi.y), "r"(hi.z), "r"(hi.w)
+        : "memory");
+#else
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+        :: "l"(ptr), "r"(lo.x), "r"(lo.y), "r"(lo.z), "r"(lo.w) : "memory");
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+        :: "l"(static_cast<uint8_t*>(ptr) + 16), "r"(hi.x), "r"(hi.y), "r"(hi.z), "r"(hi.w) : "memory");
 #endif
 }
 

@@ -15,6 +15,7 @@ pub const QWEN4_IM_END: u32 = 248046;
 pub const QWEN4_VISION_START: u32 = 248053;
 pub const QWEN4_VISION_END: u32 = 248054;
 pub const QWEN4_IMAGE_PAD: u32 = 248056;
+pub const QWEN4_VIDEO_PAD: u32 = 248057;
 pub const QWEN4_TOOL_CALL_START: u32 = 248058;
 pub const QWEN4_TOOL_CALL_END: u32 = 248059;
 pub const QWEN4_THINK_START: u32 = 248068;
@@ -31,6 +32,7 @@ fn next_tool_call_id() -> String {
 pub enum Qwen4ContentPart {
     Text(String),
     Image,
+    VideoFrame { timestamp_sec: f32 },
 }
 
 #[derive(Debug, Clone)]
@@ -220,11 +222,11 @@ fn reorder_tool_results(messages: &[Qwen4ChatMessage]) -> Vec<Qwen4ChatMessage> 
         let mut unresolved = false;
         while i < n && messages[i].role == "tool" {
             let tm = &messages[i];
-            // Do not reorder media tool results independently of extracted images.
+            // Do not reorder media tool results independently of extracted images/videos.
             let has_media = tm
                 .parts
                 .iter()
-                .any(|p| matches!(p, Qwen4ContentPart::Image));
+                .any(|p| matches!(p, Qwen4ContentPart::Image | Qwen4ContentPart::VideoFrame { .. }));
             if has_media {
                 unresolved = true;
             }
@@ -275,6 +277,12 @@ fn push_content_tokens(tok: &BpeTokenizer, ids: &mut Vec<u32>, msg: &Qwen4ChatMe
             Qwen4ContentPart::Image => {
                 ids.push(QWEN4_VISION_START);
                 ids.push(QWEN4_IMAGE_PAD);
+                ids.push(QWEN4_VISION_END);
+            }
+            Qwen4ContentPart::VideoFrame { timestamp_sec } => {
+                ids.extend_from_slice(&tok.encode_ordinary(&format!("<{timestamp_sec:.1} seconds>")));
+                ids.push(QWEN4_VISION_START);
+                ids.push(QWEN4_VIDEO_PAD);
                 ids.push(QWEN4_VISION_END);
             }
         }

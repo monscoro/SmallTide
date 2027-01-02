@@ -39,6 +39,7 @@ pub struct LanePrefixState<CP: PrefixCheckpointLike> {
     pub live_prompt_end: usize,
     pub live_resumes: u32,
     pub cacheable: bool,
+    pub pre_parked: bool,
     pub cache_salt: Option<String>,
     pub last_used_tick: u64,
 }
@@ -52,6 +53,7 @@ impl<CP: PrefixCheckpointLike> Default for LanePrefixState<CP> {
             live_prompt_end: 0,
             live_resumes: 0,
             cacheable: false,
+            pre_parked: false,
             cache_salt: None,
             last_used_tick: 0,
         }
@@ -66,6 +68,7 @@ impl<CP: PrefixCheckpointLike> LanePrefixState<CP> {
         self.live_prompt_end = 0;
         self.live_resumes = 0;
         self.cacheable = false;
+        self.pre_parked = false;
         self.cache_salt = None;
     }
 
@@ -175,6 +178,30 @@ impl<CP: PrefixCheckpointLike, KV: KvSnapshotLike> ParkedConvPool<CP, KV> {
         self.entries.iter().map(|p| p.bytes).sum()
     }
 
+    /// Returns `true` if inserting an entry of `est_bytes` with `resumes` would be retained
+    /// (avoiding expensive D2H GPU->RAM snapshot copies that `insert()` would immediately discard).
+    pub fn would_keep(&self, est_bytes: usize, resumes: u32) -> bool {
+        if self.budget_bytes == 0 || est_bytes > self.budget_bytes {
+            return false;
+        }
+        if resumes == 0 {
+            let mut prot_bytes = 0usize;
+            let mut prot_count = 0usize;
+            for e in &self.entries {
+                if e.resumes > 0 {
+                    prot_bytes = prot_bytes.saturating_add(e.bytes);
+                    prot_count += 1;
+                }
+            }
+            if prot_count >= self.max_convs
+                || prot_bytes.saturating_add(est_bytes) > self.budget_bytes
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Inserts a parked conversation and enforces `max_convs` & `budget_bytes` via LRU eviction
     /// (preferring to keep previously resumed multi-turn conversations). Returns `(kept, evicted_count)`.
     pub fn insert(&mut self, mut conv: ParkedConv<CP, KV>) -> (bool, usize) {
@@ -253,16 +280,17 @@ pub fn select_idle_lane<CP: PrefixCheckpointLike>(
             return Some(hit);
         }
     }
-    // Empty idle lane first
+    // Empty or non-cacheable idle lane first (preserves live prefix caches on cacheable lanes
+    // while immediately reusing warm lane-0 CUDA graphs for cache_prompt=false traffic!).
     for (i, lm) in lanes.iter().enumerate() {
-        if !lane_busy[i] && lm.cached_tokens.is_empty() {
+        if !lane_busy[i] && (lm.cached_tokens.is_empty() || !lm.cacheable) {
             return Some((i, 0));
         }
     }
-    // LRU idle lane (prefer unresumed)
+    // LRU idle lane (prefer already pre-parked lanes for 0 ms eviction stall, then unresumed)
     (0..lanes.len())
         .filter(|&i| !lane_busy[i])
-        .min_by_key(|&i| (lanes[i].live_resumes > 0, lanes[i].last_used_tick))
+        .min_by_key(|&i| (!lanes[i].pre_parked, lanes[i].live_resumes > 0, lanes[i].last_used_tick))
         .map(|i| (i, 0))
 }
 

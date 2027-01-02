@@ -430,6 +430,8 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
             index_qk_proj: up.upload_linear(&mut st, &format!("{ap}.indexer.index_qk_proj.weight"), dense_prec, false)?,
             index_q_ln: up.upload_tensor_f32(&mut st, &format!("{ap}.indexer.q_layernorm.weight"))?,
             index_k_ln: up.upload_tensor_f32(&mut st, &format!("{ap}.indexer.k_layernorm.weight"))?,
+            q_proj_mx: None,
+            o_proj_mx: None,
         };
         let mlp_hc = load_hc(&mut up, &mut st, &format!("{lp}.mlp_hyper_connection"), true)?;
         let router_w = up.upload_linear(&mut st, &format!("{lp}.mlp.gate.weight"), dense_prec, false)?;
@@ -569,7 +571,15 @@ impl<B: ComputeBackend> Qwen4MtpDrafter<B> {
             std::borrow::Cow::Owned(
                 tokens
                     .iter()
-                    .map(|&t| if (t & 0x8000_0000) != 0 { crate::vision::QWEN4_IMAGE_PAD } else { t })
+                    .map(|&t| {
+                        if (t & 0xC000_0000) == 0xC000_0000 {
+                            crate::vision::QWEN4_VIDEO_PAD
+                        } else if (t & 0x8000_0000) != 0 {
+                            crate::vision::QWEN4_IMAGE_PAD
+                        } else {
+                            t
+                        }
+                    })
                     .collect(),
             )
         } else {
@@ -1248,6 +1258,11 @@ impl<B: ComputeBackend> Drop for Qwen4MtpDrafter<B> {
             }
             Qwen4LinearWeight::Bf16 { w, .. } | Qwen4LinearWeight::F32 { w, .. } => {
                 let _ = self.backend.free_device(w);
+            }
+            Qwen4LinearWeight::Nvfp4 { w, scales, row_outer, .. } => {
+                let _ = self.backend.free_device(w);
+                let _ = self.backend.free_device(scales);
+                let _ = self.backend.free_device(row_outer);
             }
         };
         let free_hc = |hc: &Qwen4HcWeights| {

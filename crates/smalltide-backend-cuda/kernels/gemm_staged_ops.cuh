@@ -817,7 +817,8 @@ __device__ __forceinline__ void gemm_fp8_store_pair(
     if constexpr (OUT_BF16) {
         uint16_t* d = reinterpret_cast<uint16_t*>(y_raw) + idx;
         if (two && pair_aligned) {
-            *reinterpret_cast<uint32_t*>(d) = pack_bf16x2_rne(v0, v1);
+            uint32_t pk = pack_bf16x2_rne(v0, v1);
+            asm volatile("st.global.cs.u32 [%0], %1;\n" :: "l"(d), "r"(pk) : "memory");
         } else {
             d[0] = f32_to_bf16_rne(v0);
             if (two) d[1] = f32_to_bf16_rne(v1);
@@ -825,7 +826,7 @@ __device__ __forceinline__ void gemm_fp8_store_pair(
     } else {
         float* d = reinterpret_cast<float*>(y_raw) + idx;
         if (two && pair_aligned) {
-            *reinterpret_cast<float2*>(d) = make_float2(v0, v1);
+            asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};\n" :: "l"(d), "f"(v0), "f"(v1) : "memory");
         } else {
             d[0] = v0;
             if (two) d[1] = v1;
@@ -2035,4 +2036,248 @@ extern "C" __global__ void smalltide_gemm_f32_tf32_smalln(
             if (two) d[1] = c3;
         }
     }
+}
+
+
+// ===========================================================================
+// Wave 4A.3: Virtual-concat up-to-4-segment 3-stage FP8 E4M3 GEMM (2 CTAs/SM).
+// Shares x8/x_scales across up to 4 projections with per-segment OUT_BF16/F32
+// and st.global.cs streaming stores.
+// Grid: (total_n_tiles, ceil(m_rows / 128), 1), Block: 256, Shared: 49,152 B.
+// ===========================================================================
+struct GemmFp8Multi4Desc {
+    uint64_t y_ptr[4];
+    uint64_t w_ptr[4];
+    uint64_t s_ptr[4];
+    uint32_t n_rows[4];
+    uint32_t tile_n_start[4];
+    uint32_t out_bf16[4];
+    uint32_t n_segs;
+    uint32_t total_n_tiles;
+};
+
+extern "C" __global__ __launch_bounds__(256, 2) void smalltide_gemm_fp8_e4m3_3s_multi4(
+    const uint8_t* __restrict__ x8,
+    const float* __restrict__ x_scales,
+    uint32_t m_rows,
+    uint32_t k_cols,
+    GemmFp8Multi4Desc desc
+) {
+#if __CUDA_ARCH__ >= 890
+    uint32_t gbx = blockIdx.x;
+    uint32_t seg = 0u;
+    if (desc.n_segs > 1u && gbx >= desc.tile_n_start[1]) seg = 1u;
+    if (desc.n_segs > 2u && gbx >= desc.tile_n_start[2]) seg = 2u;
+    if (desc.n_segs > 3u && gbx >= desc.tile_n_start[3]) seg = 3u;
+
+    void* y_raw = reinterpret_cast<void*>(desc.y_ptr[seg]);
+    const uint8_t* w = reinterpret_cast<const uint8_t*>(desc.w_ptr[seg]);
+    const float* row_scales = reinterpret_cast<const float*>(desc.s_ptr[seg]);
+    const uint32_t n_rows = desc.n_rows[seg];
+    const uint32_t seg_tiles = (n_rows + 127u) >> 7;
+    const bool out_bf16 = desc.out_bf16[seg] != 0u;
+
+    uint32_t bx = gbx - desc.tile_n_start[seg];
+    uint32_t by = blockIdx.y;
+    if (seg_tiles > 8u && gridDim.y > 1u) {
+        constexpr uint32_t GROUP_N = 8u;
+        const uint32_t lin = by * seg_tiles + bx;
+        const uint32_t group_tiles = GROUP_N * gridDim.y;
+        const uint32_t grp = lin / group_tiles;
+        const uint32_t rem = lin - grp * group_tiles;
+        const uint32_t n0_grp = grp * GROUP_N;
+        const uint32_t gn = min(GROUP_N, seg_tiles - n0_grp);
+        by = rem / gn;
+        bx = n0_grp + (rem - by * gn);
+    }
+
+    extern __shared__ __align__(16) uint8_t gsm[];
+    constexpr uint32_t TILE_M = 128u;
+    constexpr uint32_t TILE_N = 128u;
+    constexpr uint32_t K_SPS = 2u;
+    constexpr uint32_t GB = K_SPS * 32u;
+    constexpr uint32_t STAGE = (TILE_M + TILE_N) * GB;
+    constexpr uint32_t WN = 4u;
+    constexpr uint32_t TR = 4u;
+    constexpr uint32_t TN = 4u;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t t = lane & 3u;
+    const uint32_t wr = warp / WN;
+    const uint32_t wn = warp % WN;
+
+    const uint32_t m0 = by * TILE_M;
+    const uint32_t n0 = bx * TILE_N;
+    if (m0 >= m_rows || n0 >= n_rows) return;
+    const uint32_t rows_blk = min(TILE_M, m_rows - m0);
+    const uint32_t outs_blk = min(TILE_N, n_rows - n0);
+    const uint32_t stages = k_cols >> 6;
+    const uint8_t* xa = x8 + static_cast<size_t>(m0) * k_cols;
+    const uint8_t* wb = w + static_cast<size_t>(n0) * k_cols;
+    const size_t row_bytes = static_cast<size_t>(k_cols);
+
+    const uint32_t cp_part = tid & 3u;
+    const uint32_t cp_r0 = tid >> 2;
+    const uint32_t cp_r1 = cp_r0 + 64u;
+    const uint32_t cp_swz0 = (cp_part ^ ((cp_r0 >> 1) & 3u)) << 4;
+    const uint32_t cp_swz1 = (cp_part ^ ((cp_r1 >> 1) & 3u)) << 4;
+    const uint32_t cp_gcol = cp_part << 4;
+    const bool full_tile = (rows_blk == TILE_M) && (outs_blk == TILE_N);
+
+    const uint32_t a_lane_row = lane & 15u;
+    const uint32_t a_lane_c = lane >> 4;
+    const uint32_t b_lane_row = ((lane >> 4) * 8u) + (lane & 7u);
+    const uint32_t b_lane_c = (lane >> 3) & 1u;
+
+    uint32_t a_safe_row[TR];
+    uint32_t a_swz_mask[TR];
+    bool a_row_valid[TR];
+    #pragma unroll
+    for (uint32_t r = 0u; r < TR; ++r) {
+        uint32_t rb = wr * 64u + 16u * r;
+        a_row_valid[r] = (rb < rows_blk);
+        uint32_t ar = min(rb + a_lane_row, TILE_M - 1u);
+        a_safe_row[r] = ar * GB;
+        a_swz_mask[r] = (ar >> 1) & 3u;
+    }
+    uint32_t b_safe_row[TN / 2u];
+    uint32_t b_swz_mask[TN / 2u];
+    #pragma unroll
+    for (uint32_t jp = 0u; jp < TN / 2u; ++jp) {
+        uint32_t ob = wn * 32u + 16u * jp;
+        uint32_t br = min(ob + b_lane_row, TILE_N - 1u);
+        b_safe_row[jp] = br * GB;
+        b_swz_mask[jp] = (br >> 1) & 3u;
+    }
+
+    auto stage = [&](uint32_t q, uint32_t buf) {
+        uint8_t* sa = gsm + buf * STAGE;
+        uint8_t* sb = sa + TILE_M * GB;
+        const size_t q_off = static_cast<size_t>(q) * GB;
+        if (full_tile) {
+            st_cp_async16(sa + cp_r0 * GB + cp_swz0, xa + cp_r0 * row_bytes + q_off + cp_gcol);
+            st_cp_async16(sa + cp_r1 * GB + cp_swz1, xa + cp_r1 * row_bytes + q_off + cp_gcol);
+            st_cp_async16(sb + cp_r0 * GB + cp_swz0, wb + cp_r0 * row_bytes + q_off + cp_gcol);
+            st_cp_async16(sb + cp_r1 * GB + cp_swz1, wb + cp_r1 * row_bytes + q_off + cp_gcol);
+        } else {
+            if (cp_r0 < rows_blk) st_cp_async16(sa + cp_r0 * GB + cp_swz0, xa + cp_r0 * row_bytes + q_off + cp_gcol);
+            if (cp_r1 < rows_blk) st_cp_async16(sa + cp_r1 * GB + cp_swz1, xa + cp_r1 * row_bytes + q_off + cp_gcol);
+            if (cp_r0 < outs_blk) st_cp_async16(sb + cp_r0 * GB + cp_swz0, wb + cp_r0 * row_bytes + q_off + cp_gcol);
+            if (cp_r1 < outs_blk) st_cp_async16(sb + cp_r1 * GB + cp_swz1, wb + cp_r1 * row_bytes + q_off + cp_gcol);
+        }
+        st_cp_async_commit();
+    };
+
+    float c[TR][TN][4];
+    #pragma unroll
+    for (uint32_t r = 0u; r < TR; ++r)
+        #pragma unroll
+        for (uint32_t j = 0u; j < TN; ++j)
+            c[r][j][0] = c[r][j][1] = c[r][j][2] = c[r][j][3] = 0.0f;
+
+    const bool active = (wr * 64u < rows_blk) && (wn * 32u < outs_blk);
+    if (stages == 0u) return;
+    stage(0u, 0u);
+    if (1u < stages) stage(1u, 1u);
+
+    uint32_t buf = 0u;
+    for (uint32_t q = 0u; q < stages; ++q) {
+        if (q + 1u < stages) st_cp_async_wait(1u);
+        else st_cp_async_wait(0u);
+        __syncthreads();
+        if (q + 2u < stages) {
+            uint32_t pbuf = (buf == 0u) ? 2u : (buf - 1u);
+            stage(q + 2u, pbuf);
+        }
+        if (active) {
+            const uint8_t* sa = gsm + buf * STAGE;
+            const uint8_t* sb = sa + TILE_M * GB;
+            #pragma unroll
+            for (uint32_t ss = 0u; ss < K_SPS; ++ss) {
+                const uint32_t cb = ss * 2u;
+                uint32_t b0[TN], b1[TN];
+                #pragma unroll
+                for (uint32_t jp = 0u; jp < TN / 2u; ++jp) {
+                    uint32_t bc = (cb + b_lane_c) ^ b_swz_mask[jp];
+                    gs_ldmatrix_x4(b0[jp * 2u], b1[jp * 2u], b0[jp * 2u + 1u], b1[jp * 2u + 1u],
+                                   sb + b_safe_row[jp] + (bc << 4));
+                }
+                #pragma unroll
+                for (uint32_t r = 0u; r < TR; ++r) {
+                    if (a_row_valid[r]) {
+                        uint32_t ac = (cb + a_lane_c) ^ a_swz_mask[r];
+                        uint32_t a0, a1, a2, a3;
+                        gs_ldmatrix_x4(a0, a1, a2, a3, sa + a_safe_row[r] + (ac << 4));
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < TN; ++j) {
+                            asm volatile(
+                                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                                : "=f"(c[r][j][0]), "=f"(c[r][j][1]), "=f"(c[r][j][2]), "=f"(c[r][j][3])
+                                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0[j]), "r"(b1[j]),
+                                  "f"(c[r][j][0]), "f"(c[r][j][1]), "f"(c[r][j][2]), "f"(c[r][j][3])
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        buf = (buf == 2u) ? 0u : (buf + 1u);
+    }
+    if (!active) return;
+    if (out_bf16) {
+        const bool pair_aligned = ((n_rows & 1u) == 0u) && ((n0 & 1u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(y_raw) & 3u) == 0u);
+        #pragma unroll
+        for (uint32_t r = 0u; r < TR; ++r) {
+            const uint32_t row_lo = wr * 64u + 16u * r + g, row_hi = row_lo + 8u;
+            const float xs_lo = (row_lo < rows_blk) ? x_scales[m0 + row_lo] : 0.0f;
+            const float xs_hi = (row_hi < rows_blk) ? x_scales[m0 + row_hi] : 0.0f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < TN; ++j) {
+                const uint32_t out = wn * 32u + 8u * j + 2u * t;
+                if (out >= outs_blk) continue;
+                const bool two = out + 1u < outs_blk;
+                const float sc0 = row_scales[n0 + out];
+                const float sc1 = two ? row_scales[n0 + out + 1u] : 0.0f;
+                if (row_lo < rows_blk) {
+                    gemm_fp8_store_pair<true>(y_raw, static_cast<size_t>(m0 + row_lo) * n_rows + n0 + out, two, pair_aligned,
+                                              c[r][j][0] * (sc0 * xs_lo), two ? (c[r][j][1] * (sc1 * xs_lo)) : 0.0f);
+                }
+                if (row_hi < rows_blk) {
+                    gemm_fp8_store_pair<true>(y_raw, static_cast<size_t>(m0 + row_hi) * n_rows + n0 + out, two, pair_aligned,
+                                              c[r][j][2] * (sc0 * xs_hi), two ? (c[r][j][3] * (sc1 * xs_hi)) : 0.0f);
+                }
+            }
+        }
+    } else {
+        const bool pair_aligned = ((n_rows & 1u) == 0u) && ((n0 & 1u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(y_raw) & 7u) == 0u);
+        #pragma unroll
+        for (uint32_t r = 0u; r < TR; ++r) {
+            const uint32_t row_lo = wr * 64u + 16u * r + g, row_hi = row_lo + 8u;
+            const float xs_lo = (row_lo < rows_blk) ? x_scales[m0 + row_lo] : 0.0f;
+            const float xs_hi = (row_hi < rows_blk) ? x_scales[m0 + row_hi] : 0.0f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < TN; ++j) {
+                const uint32_t out = wn * 32u + 8u * j + 2u * t;
+                if (out >= outs_blk) continue;
+                const bool two = out + 1u < outs_blk;
+                const float sc0 = row_scales[n0 + out];
+                const float sc1 = two ? row_scales[n0 + out + 1u] : 0.0f;
+                if (row_lo < rows_blk) {
+                    gemm_fp8_store_pair<false>(y_raw, static_cast<size_t>(m0 + row_lo) * n_rows + n0 + out, two, pair_aligned,
+                                               c[r][j][0] * (sc0 * xs_lo), two ? (c[r][j][1] * (sc1 * xs_lo)) : 0.0f);
+                }
+                if (row_hi < rows_blk) {
+                    gemm_fp8_store_pair<false>(y_raw, static_cast<size_t>(m0 + row_hi) * n_rows + n0 + out, two, pair_aligned,
+                                               c[r][j][2] * (sc0 * xs_hi), two ? (c[r][j][3] * (sc1 * xs_hi)) : 0.0f);
+                }
+            }
+        }
+    }
+#endif
 }

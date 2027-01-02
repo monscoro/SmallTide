@@ -37,39 +37,60 @@ pub struct Qwen4QsaLayerState {
     pub ik_tail: DeviceBuf,
 }
 
-/// Shared DFlash2 verify/rollback buffers (allocated ONCE on `Qwen4Scratch`, shared across ALL lanes!).
-/// Saves `~78 MiB` per additional concurrent lane!
+/// Per-lane snapshot buffers for Wave 5B multi-lane batched verify (`B <= 8`).
+pub struct Qwen4VerifyLaneSnap {
+    pub gdn_ssm_snap: Vec<DeviceBuf>,
+    pub gdn_conv_hist: Vec<DeviceBuf>,
+    pub qsa_ik_tail_snap: Vec<DeviceBuf>,
+    pub ple_conv_hist: DeviceBuf,
+}
+
+/// Shared DFlash2 verify/rollback buffers (allocated ONCE on `Qwen4Scratch`).
+/// Lane 0 uses the top-level fields directly (0 overhead on 16 GB cards & B=1);
+/// Wave 5B multi-lane batched verify (`B = 2..8`) uses `extra_lanes[0..num_verify_lanes - 1]`
+/// and flat `gdn_verify_*` / `qsa_verify_idx_qk` sized for up to `32` verify rows!
 pub struct Qwen4VerifyScratch<B: ComputeBackend> {
     backend: Arc<B>,
-    /// Ping-pong GDN SSM output buffers (`30 x 2.0 MiB = 60 MiB`) for zero-copy verify!
+    /// Ping-pong GDN SSM output buffers (`30 x 2.0 MiB = 60 MiB`) for zero-copy verify (lane 0).
     pub gdn_ssm_snap: Vec<DeviceBuf>,
-    /// Pre-verify GDN conv history (`30 x [3+8, 8192] f32`).
+    /// Pre-verify GDN conv history (`30 x [3+8, 8192] f32`, lane 0).
     pub gdn_conv_hist: Vec<DeviceBuf>,
-    /// Saved verify inputs (`30 x [8, 8192]` qkv, `[8, 32]` beta, `[8, 32]` g) for 0.02 ms replay.
+    /// Saved verify inputs (`30 x [max_verify_rows, 8192]` qkv, `[max_verify_rows, 32]` beta/g).
     pub gdn_verify_qkv: Vec<DeviceBuf>,
     pub gdn_verify_beta: Vec<DeviceBuf>,
     pub gdn_verify_g: Vec<DeviceBuf>,
-    /// Saved QSA indexer tail & verify `index_qk` (`10 x [4, 128]` & `[8, 640]`).
+    /// Ping-pong alternate verify inputs (Wave 13A.1 lazy-commit GDN).
+    pub gdn_verify_qkv_prev: Vec<DeviceBuf>,
+    pub gdn_verify_beta_prev: Vec<DeviceBuf>,
+    pub gdn_verify_g_prev: Vec<DeviceBuf>,
+    /// Saved QSA indexer tail (lane 0) & verify `index_qk` (`10 x [max_verify_rows, 640]`).
     pub qsa_ik_tail_snap: Vec<DeviceBuf>,
     pub qsa_verify_idx_qk: Vec<DeviceBuf>,
-    /// Pre-verify PLE dilated conv history `[9 + 8, 8192] f32`.
+    /// Pre-verify PLE dilated conv history `[9 + 8, 8192] f32` (lane 0).
     pub ple_conv_hist: DeviceBuf,
+    /// Additional per-lane snapshot sets for `b = 1..num_verify_lanes` (Wave 5B).
+    pub extra_lanes: Vec<Qwen4VerifyLaneSnap>,
+    pub max_verify_lanes: usize,
+    pub max_verify_rows: usize,
     pub vram_bytes: usize,
 }
 
 impl<B: ComputeBackend> Qwen4VerifyScratch<B> {
-    pub fn allocate(backend: Arc<B>, cfg: &Qwen4Config) -> Result<Self> {
+    pub fn allocate(backend: Arc<B>, cfg: &Qwen4Config, num_verify_lanes: usize) -> Result<Self> {
+        let max_verify_lanes = num_verify_lanes.clamp(1, 8);
+        let max_verify_rows = if max_verify_lanes > 1 { 64usize } else { 32usize };
         let n_lin = cfg.num_linear_layers();
         let n_full = cfg.num_full_layers();
+        let ssm_elem_bytes = if backend.qwen4_gdn_ssm_fp16() { 2usize } else { 4usize };
         let ssm_bytes =
-            cfg.linear_num_value_heads * cfg.linear_value_head_dim * cfg.linear_key_head_dim * 4;
-        let ch_b = (cfg.linear_conv_kernel_dim - 1 + 8) * cfg.gdn_conv_dim() * 4;
-        let vq_b = 8 * cfg.gdn_conv_dim() * 4;
-        let vg_b = 8 * cfg.linear_num_value_heads * 4;
+            cfg.linear_num_value_heads * cfg.linear_value_head_dim * cfg.linear_key_head_dim * ssm_elem_bytes;
+        let ch_b = (cfg.linear_conv_kernel_dim - 1 + 32) * cfg.gdn_conv_dim() * 4;
+        let vq_b = max_verify_rows * cfg.gdn_conv_dim() * 4;
+        let vg_b = max_verify_rows * cfg.linear_num_value_heads * 4;
         let ik_tail_bytes = cfg.indexer_compress_ratio * cfg.indexer_head_dim * 4;
         let idx_qk_dim = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
         let ple_conv_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
-        let ple_hb = (ple_conv_len + 8) * cfg.hc_hidden_size() * 4;
+        let ple_hb = (ple_conv_len + 32) * cfg.hc_hidden_size() * 4;
 
         let mut vram_bytes = 0usize;
         let mut gdn_ssm_snap = Vec::with_capacity(n_lin);
@@ -77,6 +98,9 @@ impl<B: ComputeBackend> Qwen4VerifyScratch<B> {
         let mut gdn_verify_qkv = Vec::with_capacity(n_lin);
         let mut gdn_verify_beta = Vec::with_capacity(n_lin);
         let mut gdn_verify_g = Vec::with_capacity(n_lin);
+        let mut gdn_verify_qkv_prev = Vec::with_capacity(if max_verify_lanes > 1 { n_lin } else { 0 });
+        let mut gdn_verify_beta_prev = Vec::with_capacity(if max_verify_lanes > 1 { n_lin } else { 0 });
+        let mut gdn_verify_g_prev = Vec::with_capacity(if max_verify_lanes > 1 { n_lin } else { 0 });
         for _ in 0..n_lin {
             gdn_ssm_snap.push(backend.alloc_device(ssm_bytes)?);
             gdn_conv_hist.push(backend.alloc_device(ch_b)?);
@@ -84,16 +108,46 @@ impl<B: ComputeBackend> Qwen4VerifyScratch<B> {
             gdn_verify_beta.push(backend.alloc_device(vg_b)?);
             gdn_verify_g.push(backend.alloc_device(vg_b)?);
             vram_bytes += ssm_bytes + ch_b + vq_b + 2 * vg_b;
+            if max_verify_lanes > 1 {
+                gdn_verify_qkv_prev.push(backend.alloc_device(vq_b)?);
+                gdn_verify_beta_prev.push(backend.alloc_device(vg_b)?);
+                gdn_verify_g_prev.push(backend.alloc_device(vg_b)?);
+                vram_bytes += vq_b + 2 * vg_b;
+            }
         }
         let mut qsa_ik_tail_snap = Vec::with_capacity(n_full);
         let mut qsa_verify_idx_qk = Vec::with_capacity(n_full);
         for _ in 0..n_full {
             qsa_ik_tail_snap.push(backend.alloc_device(ik_tail_bytes)?);
-            qsa_verify_idx_qk.push(backend.alloc_device(8 * idx_qk_dim * 4)?);
-            vram_bytes += ik_tail_bytes + 8 * idx_qk_dim * 4;
+            qsa_verify_idx_qk.push(backend.alloc_device(max_verify_rows * idx_qk_dim * 4)?);
+            vram_bytes += ik_tail_bytes + max_verify_rows * idx_qk_dim * 4;
         }
         let ple_conv_hist = backend.alloc_device(ple_hb)?;
         vram_bytes += ple_hb;
+
+        let mut extra_lanes = Vec::with_capacity(max_verify_lanes.saturating_sub(1));
+        for _ in 1..max_verify_lanes {
+            // Wave 11B-2.1: extra_lanes gdn_ssm_snap is unused (verify_batch skips out_states write).
+            let ssm = Vec::new();
+            let mut ch = Vec::with_capacity(n_lin);
+            for _ in 0..n_lin {
+                ch.push(backend.alloc_device(ch_b)?);
+                vram_bytes += ch_b;
+            }
+            let mut ikt = Vec::with_capacity(n_full);
+            for _ in 0..n_full {
+                ikt.push(backend.alloc_device(ik_tail_bytes)?);
+                vram_bytes += ik_tail_bytes;
+            }
+            let ph = backend.alloc_device(ple_hb)?;
+            vram_bytes += ple_hb;
+            extra_lanes.push(Qwen4VerifyLaneSnap {
+                gdn_ssm_snap: ssm,
+                gdn_conv_hist: ch,
+                qsa_ik_tail_snap: ikt,
+                ple_conv_hist: ph,
+            });
+        }
 
         Ok(Self {
             backend,
@@ -102,11 +156,42 @@ impl<B: ComputeBackend> Qwen4VerifyScratch<B> {
             gdn_verify_qkv,
             gdn_verify_beta,
             gdn_verify_g,
+            gdn_verify_qkv_prev,
+            gdn_verify_beta_prev,
+            gdn_verify_g_prev,
             qsa_ik_tail_snap,
             qsa_verify_idx_qk,
             ple_conv_hist,
+            extra_lanes,
+            max_verify_lanes,
+            max_verify_rows,
             vram_bytes,
         })
+    }
+
+    #[inline]
+    pub fn ssm_snap(&self, _b: usize, gi: usize) -> DeviceBuf {
+        self.gdn_ssm_snap[gi]
+    }
+
+    #[inline]
+    pub fn ssm_snap_mut(&mut self, b: usize, gi: usize) -> &mut DeviceBuf {
+        if b == 0 { &mut self.gdn_ssm_snap[gi] } else { &mut self.extra_lanes[b - 1].gdn_ssm_snap[gi] }
+    }
+
+    #[inline]
+    pub fn conv_hist(&self, b: usize, gi: usize) -> DeviceBuf {
+        if b == 0 { self.gdn_conv_hist[gi] } else { self.extra_lanes[b - 1].gdn_conv_hist[gi] }
+    }
+
+    #[inline]
+    pub fn ik_tail_snap(&self, b: usize, qi: usize) -> DeviceBuf {
+        if b == 0 { self.qsa_ik_tail_snap[qi] } else { self.extra_lanes[b - 1].qsa_ik_tail_snap[qi] }
+    }
+
+    #[inline]
+    pub fn ple_hist(&self, b: usize) -> DeviceBuf {
+        if b == 0 { self.ple_conv_hist } else { self.extra_lanes[b - 1].ple_conv_hist }
     }
 }
 
@@ -119,12 +204,21 @@ impl<B: ComputeBackend> Drop for Qwen4VerifyScratch<B> {
             .chain(self.gdn_verify_qkv.iter())
             .chain(self.gdn_verify_beta.iter())
             .chain(self.gdn_verify_g.iter())
+            .chain(self.gdn_verify_qkv_prev.iter())
+            .chain(self.gdn_verify_beta_prev.iter())
+            .chain(self.gdn_verify_g_prev.iter())
             .chain(self.qsa_ik_tail_snap.iter())
             .chain(self.qsa_verify_idx_qk.iter())
         {
             let _ = self.backend.free_device(*b);
         }
         let _ = self.backend.free_device(self.ple_conv_hist);
+        for el in &self.extra_lanes {
+            for b in el.gdn_ssm_snap.iter().chain(el.gdn_conv_hist.iter()).chain(el.qsa_ik_tail_snap.iter()) {
+                let _ = self.backend.free_device(*b);
+            }
+            let _ = self.backend.free_device(el.ple_conv_hist);
+        }
     }
 }
 
@@ -187,6 +281,8 @@ pub struct Qwen4SeqState<B: ComputeBackend> {
     pub image_rows: Vec<(usize, Vec<f32>)>,
     /// Sorted image grid spans in the current prompt (for 3D interleaved M-RoPE).
     pub image_spans: Vec<Qwen4ImageSpan>,
+    /// Zero-VRAM CPU suffix n-gram & template drafter index for this lane.
+    pub suffix: crate::suffix_spec::LaneSuffixIndex,
     pub vram_bytes: usize,
 }
 
@@ -194,8 +290,9 @@ impl<B: ComputeBackend> Qwen4SeqState<B> {
     pub fn allocate(backend: Arc<B>, cfg: &Qwen4Config, max_seq: usize) -> Result<Self> {
         let n_lin = cfg.num_linear_layers();
         let n_full = cfg.num_full_layers();
+        let ssm_elem_bytes = if backend.qwen4_gdn_ssm_fp16() { 2usize } else { 4usize };
         let ssm_bytes =
-            cfg.linear_num_value_heads * cfg.linear_value_head_dim * cfg.linear_key_head_dim * 4;
+            cfg.linear_num_value_heads * cfg.linear_value_head_dim * cfg.linear_key_head_dim * ssm_elem_bytes;
         let gdn_conv_bytes = (cfg.linear_conv_kernel_dim - 1) * cfg.gdn_conv_dim() * 4;
         let ple_conv_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size; // 9
         let ple_conv_bytes = ple_conv_len * cfg.hc_hidden_size() * 4;
@@ -246,6 +343,7 @@ impl<B: ComputeBackend> Qwen4SeqState<B> {
             ple,
             image_rows: Vec::new(),
             image_spans: Vec::new(),
+            suffix: crate::suffix_spec::LaneSuffixIndex::new(),
             vram_bytes,
         })
     }
@@ -259,12 +357,12 @@ impl<B: ComputeBackend> Qwen4SeqState<B> {
         self.rope_delta = 0;
         self.image_rows.clear();
         self.image_spans.clear();
+        self.suffix.clear();
         self.ple.prev_tokens = [cfg.eos_token_id; 2];
         self.ple.prev_tokens_snap = [cfg.eos_token_id; 2];
-        let ssm_elems = cfg.linear_num_value_heads * cfg.linear_value_head_dim * cfg.linear_key_head_dim;
         let conv_elems = (cfg.linear_conv_kernel_dim - 1) * cfg.gdn_conv_dim();
         for g in &self.gdn {
-            self.backend.zero_f32(g.ssm, ssm_elems, stream)?;
+            self.backend.zero_f32(g.ssm, g.ssm.size_bytes / 4, stream)?;
             self.backend.zero_f32(g.conv, conv_elems, stream)?;
         }
         let tail_elems = cfg.indexer_compress_ratio * cfg.indexer_head_dim;
@@ -439,6 +537,14 @@ impl<B: ComputeBackend> Qwen4SeqState<B> {
         self.rope_delta = cp.rope_delta;
         self.image_rows.clear();
         self.image_spans.clear();
+        if cp.tokens.len() >= cp.pos
+            && (self.suffix.len() != cp.pos || self.suffix.as_slice() != &cp.tokens[..cp.pos])
+        {
+            self.suffix.clear();
+            self.suffix.extend(&cp.tokens[..cp.pos]);
+        } else {
+            self.suffix.truncate(cp.pos);
+        }
         self.truncate_pages_to(cp.pos, kv_pool, stream)?;
         Ok(())
     }
@@ -503,6 +609,7 @@ impl<B: ComputeBackend> Qwen4SeqState<B> {
             }
         }
         self.pos = snap.pos;
+        self.suffix.truncate(snap.pos);
         Ok(())
     }
 }
@@ -527,6 +634,7 @@ impl<B: ComputeBackend> Drop for Qwen4SeqState<B> {
 pub struct Qwen4Scratch<B: ComputeBackend> {
     backend: Arc<B>,
     pub max_rows: usize,
+    pub sub_rows: usize,
     pub max_groups: usize,
     pub max_splits: usize,
     // Main residual stream & hyper-connections
@@ -590,12 +698,18 @@ pub struct Qwen4Scratch<B: ComputeBackend> {
     pub verify: Option<Qwen4VerifyScratch<B>>,
     /// 3D M-RoPE `[max_rows, 3]` u32 positions (only uploaded for chunks overlapping an image).
     pub mrope_pos: DeviceBuf,
+    /// Per-lane positions `[8] u32` for batched decode CUDA Graphs.
+    pub d_batch_pos: DeviceBuf,
+    /// Wave 25E: Device buffer `[max_rows]` u32 tok_ids + `[max_rows * 64]` u32 PLE row_ids for GPU gather.
+    pub d_tok_ple_ids: DeviceBuf,
+    pub tok_ple_ring: std::sync::atomic::AtomicUsize,
     // Host pinned staging
     pub pinned_in: PinnedBuf,     // [max_rows * H * 4] bytes
     pub pinned_ple: PinnedBuf,    // [max_rows * ple_embed_dim * 4] bytes (separate from pinned_in -> 0 sync stalls!)
     pub pinned_route: PinnedBuf,  // [max_rows * 16 * 4] bytes
     pub pinned_desc: PinnedBuf,   // [4096 + max_rows * 8 * 4] bytes
     pub pinned_mrope: PinnedBuf,  // [max_rows * 3 * 4] bytes
+    pub pinned_batch_pos: PinnedBuf, // [8 * 4] bytes
     /// Event signaled once the previous step/chunk's async H2D reads from `pinned_in`,
     /// `pinned_ple`, and `pinned_mrope` have completed on the GPU. Without waiting on this event,
     /// consecutive non-final prefill chunks on 100%-resident GPUs overwrite `pinned_in` /
@@ -612,14 +726,16 @@ impl<B: ComputeBackend> Qwen4Scratch<B> {
         max_rows: usize,
         max_seq: usize,
         enable_verify: bool,
+        num_verify_lanes: usize,
+        can_subchunk: bool,
     ) -> Result<Self> {
         let h = cfg.hidden_size;
         let hc_h = cfg.hc_hidden_size();
         let max_groups = max_seq.div_ceil(cfg.indexer_compress_ratio).max(64);
-        let max_splits = 16usize;
-        let verify_rows = 8usize;
+        let max_splits = 24usize;
+        let verify_rows = if enable_verify && num_verify_lanes > 1 { 64usize } else { 32usize };
         const PREFILL_DESC_SLOTS: usize = 8;
-        let moe_desc_stride = (16384 + (max_rows * 8 * 4).max(4096)).next_multiple_of(256);
+        let moe_desc_stride = (65536 + (max_rows * 8 * 4).max(4096)).next_multiple_of(256);
         let desc_bytes = moe_desc_stride * PREFILL_DESC_SLOTS;
 
         let mut vram = 0usize;
@@ -629,42 +745,47 @@ impl<B: ComputeBackend> Qwen4Scratch<B> {
             Ok(b)
         };
 
+        let sub_rows = if !can_subchunk
+            || std::env::var("SMALLTIDE_HC_NO_BF16").is_ok()
+            || std::env::var("SMALLTIDE_MOE_NATIVE").map_or(false, |v| v.trim() == "0")
+        { max_rows } else { max_rows.min(4096) };
         let emb_in = alloc(max_rows * h * 4)?;
         let hyper = alloc(max_rows * hc_h * 4)?;
-        let h_norm = alloc(max_rows * hc_h * 4)?;
-        let hc_down = alloc(max_rows * cfg.hc_lowrank * 4)?;
-        let hc_up = alloc(max_rows * hc_h * 4)?;
+        let h_norm = alloc(sub_rows * hc_h * 4)?;
+        let hc_down = alloc(sub_rows * cfg.hc_lowrank * 4)?;
+        let hc_up = alloc(sub_rows * hc_h * 4)?;
         let hc_inj = alloc(max_rows * 16 * 4)?;
         let x_mixed = alloc(max_rows * h * 4)?;
         let block_out = alloc(max_rows * h * 4)?;
 
         let ple_emb = alloc(max_rows * cfg.ple_embed_dim * 4)?;
-        let ple_key = alloc(max_rows * hc_h * 4)?;
-        let ple_val = alloc(max_rows * h * 4)?;
-        let ple_gv = alloc(max_rows * hc_h * 4)?;
-        let ple_gv_norm = alloc(max_rows * hc_h * 4)?;
+        let ple_key = alloc(sub_rows * hc_h * 4)?;
+        let ple_val = alloc(sub_rows * h * 4)?;
+        let ple_gv = alloc(sub_rows * hc_h * 4)?;
+        let ple_gv_norm = alloc(sub_rows * hc_h * 4)?;
 
-        let gdn_qkv = alloc(max_rows * cfg.gdn_conv_dim() * 4)?;
-        let gdn_z = alloc(max_rows * cfg.gdn_val_dim() * 4)?;
-        let gdn_a = alloc(max_rows * cfg.linear_num_value_heads * 4)?;
-        let gdn_b = alloc(max_rows * cfg.linear_num_value_heads * 4)?;
-        let gdn_beta = alloc(max_rows * cfg.linear_num_value_heads * 4)?;
-        let gdn_g = alloc(max_rows * cfg.linear_num_value_heads * 4)?;
-        let gdn_out = alloc(max_rows * cfg.gdn_val_dim() * 4)?;
+        let gdn_qkv = alloc(sub_rows * cfg.gdn_conv_dim() * 4)?;
+        let gdn_z = alloc(sub_rows * cfg.gdn_val_dim() * 4)?;
+        let gdn_a = alloc(sub_rows * cfg.linear_num_value_heads * 2 * 4)?;
+        let gdn_b = alloc(sub_rows * cfg.linear_num_value_heads * 4)?;
+        let gdn_beta = alloc(sub_rows * cfg.linear_num_value_heads * 4)?;
+        let gdn_g = alloc(sub_rows * cfg.linear_num_value_heads * 4)?;
+        let gdn_out = alloc(sub_rows * cfg.gdn_val_dim() * 4)?;
 
-        let qsa_qg = alloc(max_rows * cfg.num_attention_heads * cfg.head_dim * 2 * 4)?;
-        let qsa_q = alloc(max_rows * cfg.num_attention_heads * cfg.head_dim * 4)?;
-        let qsa_gate = alloc(max_rows * cfg.num_attention_heads * cfg.head_dim * 4)?;
-        let qsa_k = alloc(max_rows * cfg.num_key_value_heads * cfg.head_dim * 4)?;
-        let qsa_v = alloc(max_rows * cfg.num_key_value_heads * cfg.head_dim * 4)?;
-        let qsa_idx_qk = alloc(max_rows * (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim * 4)?;
-        let qsa_iq = alloc(max_rows * cfg.indexer_n_heads * cfg.indexer_head_dim * 4)?;
-        let qsa_scores = alloc(max_rows * max_groups * 4)?;
-        let qsa_topk = alloc(max_rows * cfg.budget_groups() * 4)?;
-        let qsa_part_o = alloc(16 * cfg.num_attention_heads * max_splits * cfg.head_dim * 4)?;
-        let qsa_part_m = alloc(16 * cfg.num_attention_heads * max_splits * 4)?;
-        let qsa_part_l = alloc(16 * cfg.num_attention_heads * max_splits * 4)?;
-        let qsa_out = alloc(max_rows * cfg.num_attention_heads * cfg.head_dim * 4)?;
+        let qsa_qg = alloc(sub_rows * cfg.num_attention_heads * cfg.head_dim * 2 * 4)?;
+        let qsa_q = alloc(sub_rows * cfg.num_attention_heads * cfg.head_dim * 4)?;
+        let qsa_gate = alloc(sub_rows * cfg.num_attention_heads * cfg.head_dim * 4)?;
+        let qsa_k = alloc(sub_rows * cfg.num_key_value_heads * cfg.head_dim * 4)?;
+        let qsa_v = alloc(sub_rows * cfg.num_key_value_heads * cfg.head_dim * 4)?;
+        let qsa_idx_qk = alloc(sub_rows * (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim * 4)?;
+        let qsa_iq = alloc(sub_rows * cfg.indexer_n_heads * cfg.indexer_head_dim * 4)?;
+        let qsa_scores = alloc(sub_rows * max_groups * 4)?;
+        let qsa_topk = alloc(sub_rows * cfg.budget_groups() * 4)?;
+        let qsa_part_rows = if enable_verify && num_verify_lanes > 1 { 64usize } else { 16usize };
+        let qsa_part_o = alloc(qsa_part_rows * cfg.num_attention_heads * max_splits * cfg.head_dim * 4)?;
+        let qsa_part_m = alloc(qsa_part_rows * cfg.num_attention_heads * max_splits * 4)?;
+        let qsa_part_l = alloc(qsa_part_rows * cfg.num_attention_heads * max_splits * 4)?;
+        let qsa_out = alloc(sub_rows * cfg.num_attention_heads * cfg.head_dim * 4)?;
 
         let router_logits = alloc(max_rows * cfg.num_experts * 4)?;
         let route = alloc(max_rows * 16 * 4)?;
@@ -692,9 +813,10 @@ impl<B: ComputeBackend> Qwen4Scratch<B> {
         ];
 
         let mrope_pos = alloc(max_rows * 3 * 4)?;
+        let d_batch_pos = alloc(128)?;
 
         let verify = if enable_verify {
-            let v = Qwen4VerifyScratch::allocate(Arc::clone(&backend), cfg)?;
+            let v = Qwen4VerifyScratch::allocate(Arc::clone(&backend), cfg, num_verify_lanes)?;
             vram += v.vram_bytes;
             Some(v)
         } else {
@@ -706,11 +828,15 @@ impl<B: ComputeBackend> Qwen4Scratch<B> {
         let pinned_route = backend.alloc_pinned(max_rows * 16 * 4)?;
         let pinned_desc = backend.alloc_pinned(desc_bytes)?;
         let pinned_mrope = backend.alloc_pinned(max_rows * 3 * 4)?;
+        let tok_ple_slot_bytes = ((max_rows * 4).next_multiple_of(16) + max_rows * 64 * 4).next_multiple_of(256);
+        let d_tok_ple_ids = backend.alloc_device(tok_ple_slot_bytes.max(64))?; vram += tok_ple_slot_bytes.max(64);
+        let pinned_batch_pos = backend.alloc_pinned(128 * 8)?;
         let pinned_upload_done = backend.create_event()?;
 
         Ok(Self {
             backend,
             max_rows,
+            sub_rows,
             max_groups,
             max_splits,
             emb_in,
@@ -764,11 +890,15 @@ impl<B: ComputeBackend> Qwen4Scratch<B> {
             dflash_taps,
             verify,
             mrope_pos,
+            d_batch_pos,
+            d_tok_ple_ids,
+            tok_ple_ring: std::sync::atomic::AtomicUsize::new(0),
             pinned_in,
             pinned_ple,
             pinned_route,
             pinned_desc,
             pinned_mrope,
+            pinned_batch_pos,
             pinned_upload_done,
             pinned_upload_pending: AtomicBool::new(false),
             vram_bytes: vram,
@@ -807,7 +937,7 @@ impl<B: ComputeBackend> Drop for Qwen4Scratch<B> {
             self.route, self.moe_mid, self.moe_tmp, self.moe_x16, self.moe_desc, self.shared_g,
             self.shared_u, self.shared_out, self.shared_gate, self.logits, self.argmax_scratch,
             self.argmax_ids, self.logits_filter_buf, self.dflash_taps[0], self.dflash_taps[1], self.dflash_taps[2],
-            self.dflash_taps[3], self.dflash_taps[4], self.mrope_pos,
+            self.dflash_taps[3], self.dflash_taps[4], self.mrope_pos, self.d_batch_pos, self.d_tok_ple_ids,
         ];
         for b in bufs {
             let _ = self.backend.free_device(b);
@@ -817,5 +947,6 @@ impl<B: ComputeBackend> Drop for Qwen4Scratch<B> {
         let _ = self.backend.free_pinned(self.pinned_route);
         let _ = self.backend.free_pinned(self.pinned_desc);
         let _ = self.backend.free_pinned(self.pinned_mrope);
+        let _ = self.backend.free_pinned(self.pinned_batch_pos);
     }
 }

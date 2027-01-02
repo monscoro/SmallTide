@@ -20,6 +20,7 @@ pub mod packer;
 pub mod pager;
 pub mod ple;
 pub mod state;
+pub mod suffix_spec;
 pub mod vision;
 pub mod weights;
 
@@ -42,8 +43,9 @@ pub use state::{
     Qwen4GdnLayerState, Qwen4KvSnapshot, Qwen4PleState, Qwen4PrefixCheckpoint, Qwen4QsaLayerState,
     Qwen4Scratch, Qwen4SeqState, Qwen4VerifyScratch,
 };
+pub use suffix_spec::{LaneSuffixIndex, NumericTokenMap};
 pub use vision::{
     build_mrope_chunk, Qwen4ImageSpan, Qwen4VisionEncodeStats, Qwen4VisionTower, QWEN4_IMAGE_PAD,
-    QWEN4_VISION_END, QWEN4_VISION_START,
+    QWEN4_VIDEO_PAD, QWEN4_VISION_END, QWEN4_VISION_START,
 };
 pub use weights::{DensePrecision, Qwen4DenseWeights, Qwen4LayerWeights, Qwen4LinearWeight};

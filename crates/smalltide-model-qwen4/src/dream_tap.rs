@@ -725,6 +725,11 @@ fn pre_target_accumulate<B: ComputeBackend>(
                 }
             }
             if want_query {
+                if engine.kv_pool.bf16_mode {
+                    return Err(SmallTideError::Unsupported(
+                        "dream_tap qwen4_qsa_query_vjp is not yet supported with strict BF16 KV cache".into(),
+                    ));
+                }
                 let qi = cfg.layer_kinds[..l].iter().filter(|k| matches!(k, Qwen4LayerKind::FullAttention)).count();
                 let u: Vec<f32> = (0..nr * zf).map(|i| d_out[i] * sigmoid(st.gate[i])).collect();
                 upload_f32_pinned(b, ctx.pinned_stage, pre.d_dout, &u, stream)?;
@@ -1142,6 +1147,7 @@ fn ensure_linear_f32<B: ComputeBackend>(
             b.tsuki_fp8_to_f32(dst_f32, buf, scales, n_rows, k_cols, stream)?;
             Ok(dst_f32)
         }
+        Qwen4LinearWeight::Nvfp4 { .. } => Err(SmallTideError::InvalidModel("dream_tap does not support NVFP4 dense weights".into())),
     }
 }
 
@@ -1785,6 +1791,7 @@ impl<B: ComputeBackend> Qwen4Engine<B> {
                 crate::forward::DFlashTapMode::NextAttnMix,
                 false,
                 Some(&mut hooks),
+                false,
                 self.compute_stream,
             )?;
 

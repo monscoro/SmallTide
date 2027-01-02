@@ -315,6 +315,140 @@ extern "C" __global__ void smalltide_moe_w2_decode(
     if (lane == 0u) tmp[static_cast<size_t>(k) * hidden + h] = v;
 }
 
+// Wave 3.3: Blackwell 256-bit EFL2 NVFP4 MoE decode kernels (`st_ld_efl2_256` + `st_pdl_wait()` + SMEM x/mid).
+// `w13`: Grid (ceil(inter / 8), top_k, 1), Block 256 (8 warps = 8 inter rows).
+// For hidden=2048 NVFP4: wrow=1024B -> 32 lanes x 32B (1 instr/row!) + uint32_t scales (4 FP8 scales/lane).
+extern "C" __global__ __launch_bounds__(256, 2) void smalltide_moe_w13_nvfp4_decode_efl2(
+    float* __restrict__ mid, const float* __restrict__ x, const uint8_t* __restrict__ pool,
+    const uint32_t* __restrict__ slot_table, const uint32_t* __restrict__ topk_ids,
+    uint64_t slab_stride, uint32_t hidden, uint32_t inter, float gate_cap, float up_cap
+) {
+    __shared__ __align__(16) float4 s_x[512]; // 8 KiB, covers hidden <= 2048
+    st_pdl_wait();
+    uint32_t k = blockIdx.y;
+    uint32_t slot = slot_table[topk_ids[k]];
+    if (slot == 0xFFFFFFFFu) return;
+    const uint8_t* slab = pool + static_cast<size_t>(slot) * slab_stride;
+    const ExpertSlabHeaderGpu* hdr = reinterpret_cast<const ExpertSlabHeaderGpu*>(slab);
+    const uint8_t* w = slab + hdr->w13_weight_offset;
+    const uint8_t* sc = slab + hdr->w13_scale_offset;
+    uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    uint32_t r = blockIdx.x * 8u + warp;
+
+    if (hdr->dtype_tag == 0u && hidden == 2048u && ((reinterpret_cast<uintptr_t>(w) & 31u) == 0u)) {
+        // Pipeline gate+up weight EFL2 loads RIGHT ALONGSIDE cooperative s_x load before __syncthreads()!
+        const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 g_lo = zero4, g_hi = zero4, u_lo = zero4, u_hi = zero4;
+        uint32_t g_sc = 0u, u_sc = 0u;
+        if (r < inter) {
+            const uint8_t* gw = w + static_cast<size_t>(2u * r) * 1024u;
+            const uint8_t* uw = gw + 1024u;
+            st_ld_efl2_256(gw + (lane << 5), g_lo, g_hi);
+            st_ld_efl2_256(uw + (lane << 5), u_lo, u_hi);
+            g_sc = __ldg(reinterpret_cast<const uint32_t*>(sc + static_cast<size_t>(2u * r) * 128u) + lane);
+            u_sc = __ldg(reinterpret_cast<const uint32_t*>(sc + static_cast<size_t>(2u * r + 1u) * 128u) + lane);
+        }
+        const float4* xv = reinterpret_cast<const float4*>(x);
+        s_x[threadIdx.x] = __ldg(xv + threadIdx.x);
+        s_x[threadIdx.x + 256u] = __ldg(xv + threadIdx.x + 256u);
+        __syncthreads();
+        if (r >= inter) return;
+        const float4* xs = s_x + (lane << 4);
+        float g = 0.0f, u = 0.0f;
+        {
+            float2 gs0 = __half22float2(decode_fp8x2_half2(static_cast<uint16_t>(g_sc & 0xFFFFu)));
+            float2 us0 = __half22float2(decode_fp8x2_half2(static_cast<uint16_t>(u_sc & 0xFFFFu)));
+            g = nvfp4_chunk_dot(g_lo, gs0.x, gs0.y, xs);
+            u = nvfp4_chunk_dot(u_lo, us0.x, us0.y, xs);
+        }
+        {
+            float2 gs1 = __half22float2(decode_fp8x2_half2(static_cast<uint16_t>(g_sc >> 16)));
+            float2 us1 = __half22float2(decode_fp8x2_half2(static_cast<uint16_t>(u_sc >> 16)));
+            g += nvfp4_chunk_dot(g_hi, gs1.x, gs1.y, xs + 8u);
+            u += nvfp4_chunk_dot(u_hi, us1.x, us1.y, xs + 8u);
+        }
+        g = wave32_sum(g) * hdr->w13_outer_scale;
+        u = wave32_sum(u) * slab_w3_outer(hdr);
+        if (lane == 0u) {
+            float gc = slab_plain_swiglu(hdr) ? 0.0f : gate_cap;
+            float uc = slab_plain_swiglu(hdr) ? 0.0f : up_cap;
+            mid[static_cast<size_t>(k) * inter + r] = situ_f32(g, u, gc, uc);
+        }
+        return;
+    }
+    if (r >= inter) return;
+    size_t wrow = (hdr->dtype_tag == 0u) ? (hidden >> 1) : hidden;
+    size_t srow = (hdr->dtype_tag == 0u) ? (hidden >> 4) : (hidden >> 5);
+    float g = moe_row_dot(hdr->dtype_tag, w + (2u * r) * wrow, sc + (2u * r) * srow, x, hidden, lane);
+    float u = moe_row_dot(hdr->dtype_tag, w + (2u * r + 1u) * wrow, sc + (2u * r + 1u) * srow, x, hidden, lane);
+    if (hdr->dtype_tag == 0u) { g *= hdr->w13_outer_scale; u *= slab_w3_outer(hdr); }
+    if (lane == 0u) {
+        float gc = slab_plain_swiglu(hdr) ? 0.0f : gate_cap;
+        float uc = slab_plain_swiglu(hdr) ? 0.0f : up_cap;
+        mid[static_cast<size_t>(k) * inter + r] = situ_f32(g, u, gc, uc);
+    }
+}
+
+// `w2`: 8-lane sub-warps (4 rows/warp x 8 warps = 32 output rows/block)!
+// Grid: (ceil(hidden / 32), top_k, 1), Block: 256.
+// For inter=512 NVFP4: wrow=256B -> 8 lanes x 32B (1 instr/row, 100% lanes active, 3 shuffles!).
+extern "C" __global__ __launch_bounds__(256, 4) void smalltide_moe_w2_nvfp4_decode_efl2(
+    float* __restrict__ tmp, const float* __restrict__ mid, const uint8_t* __restrict__ pool,
+    const uint32_t* __restrict__ slot_table, const uint32_t* __restrict__ topk_ids,
+    uint64_t slab_stride, uint32_t hidden, uint32_t inter
+) {
+    __shared__ __align__(16) float4 s_mid[128]; // 2 KiB, covers inter <= 512
+    st_pdl_wait();
+    uint32_t k = blockIdx.y;
+    uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    uint32_t sub_r = lane >> 3;   // 0..3 -> 4 rows per warp
+    uint32_t sub_l = lane & 7u;   // 0..7 -> 8 lanes x 32B = 256B (complete inter=512 row!)
+    uint32_t h = (blockIdx.x * 8u + warp) * 4u + sub_r;
+    uint32_t slot = slot_table[topk_ids[k]];
+    if (slot == 0xFFFFFFFFu) {
+        if (sub_l == 0u && h < hidden) tmp[static_cast<size_t>(k) * hidden + h] = 0.0f;
+        return;
+    }
+    const uint8_t* slab = pool + static_cast<size_t>(slot) * slab_stride;
+    const ExpertSlabHeaderGpu* hdr = reinterpret_cast<const ExpertSlabHeaderGpu*>(slab);
+    const uint8_t* w = slab + hdr->w2_weight_offset;
+    const uint8_t* sc = slab + hdr->w2_scale_offset;
+
+    if (hdr->dtype_tag == 0u && inter == 512u && ((reinterpret_cast<uintptr_t>(w) & 31u) == 0u)) {
+        uint4 w_lo = make_uint4(0u, 0u, 0u, 0u), w_hi = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t w_sc = 0u;
+        if (h < hidden) {
+            st_ld_efl2_256(w + static_cast<size_t>(h) * 256u + (sub_l << 5), w_lo, w_hi);
+            w_sc = __ldg(reinterpret_cast<const uint32_t*>(sc + static_cast<size_t>(h) * 32u) + sub_l);
+        }
+        if (threadIdx.x < 128u) {
+            s_mid[threadIdx.x] = __ldg(reinterpret_cast<const float4*>(mid + static_cast<size_t>(k) * 512u) + threadIdx.x);
+        }
+        __syncthreads();
+        if (h >= hidden) return;
+        const float4* ms = s_mid + (sub_l << 4);
+        float2 s0 = __half22float2(decode_fp8x2_half2(static_cast<uint16_t>(w_sc & 0xFFFFu)));
+        float2 s1 = __half22float2(decode_fp8x2_half2(static_cast<uint16_t>(w_sc >> 16)));
+        float acc = nvfp4_chunk_dot(w_lo, s0.x, s0.y, ms) + nvfp4_chunk_dot(w_hi, s1.x, s1.y, ms + 8u);
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+        if (sub_l == 0u) tmp[static_cast<size_t>(k) * hidden + h] = acc * hdr->w2_outer_scale;
+        return;
+    }
+    // Generic fallback: run 4 rows sequentially per warp.
+    size_t wrow = (hdr->dtype_tag == 0u) ? (inter >> 1) : inter;
+    size_t srow = (hdr->dtype_tag == 0u) ? (inter >> 4) : (inter >> 5);
+    uint32_t h0 = (blockIdx.x * 8u + warp) * 4u;
+    for (uint32_t rr = 0u; rr < 4u; ++rr) {
+        uint32_t hr = h0 + rr;
+        if (hr >= hidden) break;
+        float v = moe_row_dot(hdr->dtype_tag, w + hr * wrow, sc + hr * srow, mid + static_cast<size_t>(k) * inter, inter, lane);
+        if (hdr->dtype_tag == 0u) v *= hdr->w2_outer_scale;
+        if (lane == 0u) tmp[static_cast<size_t>(k) * hidden + hr] = v;
+    }
+}
+
 extern "C" __global__ void smalltide_moe_post_decode(
     float* __restrict__ out, const float* __restrict__ tmp, const uint32_t* __restrict__ slot_table,
     const uint32_t* __restrict__ topk_ids, const float* __restrict__ topk_w, uint32_t top_k,

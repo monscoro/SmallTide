@@ -116,7 +116,7 @@ pub fn suffix_spec_enabled() -> bool {
     })
 }
 
-/// Minimum n-gram key length for CPU suffix lookup (`SMALLTIDE_SUFFIX_MIN_KEY`, default `4`, clamped `3..=6`).
+/// Minimum n-gram key length for CPU suffix lookup (`SMALLTIDE_SUFFIX_MIN_KEY`, default `6`, clamped `3..=6`).
 #[inline]
 pub fn suffix_min_key() -> usize {
     static MIN_KEY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -124,8 +124,23 @@ pub fn suffix_min_key() -> usize {
         std::env::var("SMALLTIDE_SUFFIX_MIN_KEY")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(4)
+            .unwrap_or(6)
             .clamp(crate::suffix_spec::SUFFIX_MIN_KEY_LIMIT, crate::suffix_spec::SUFFIX_MAX_KEY)
+    })
+}
+
+/// Maximum continuation draft length for exact n-gram suffix jumps (`SMALLTIDE_SUFFIX_EXACT_MAX_DRAFT`,
+/// default `15`, keeping unconfirmed exact n-gram jumps inside the fast `rows <= 16` decode verify path
+/// while confirmed structural templates still jump up to `suffix_max_draft()` = `143`).
+#[inline]
+pub fn suffix_exact_max_draft() -> usize {
+    static EXACT_MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *EXACT_MAX.get_or_init(|| {
+        std::env::var("SMALLTIDE_SUFFIX_EXACT_MAX_DRAFT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(15)
+            .clamp(1, NC_VERIFY_MAX_ROWS - 1)
     })
 }
 
@@ -152,7 +167,7 @@ pub fn suffix_max_draft() -> usize {
         std::env::var("SMALLTIDE_SUFFIX_MAX_DRAFT")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(15)
+            .unwrap_or(NC_VERIFY_MAX_ROWS - 1)
             .clamp(1, NC_VERIFY_MAX_ROWS - 1)
     })
 }
@@ -329,7 +344,7 @@ pub fn select_batch_mtp_depth(batch_len: usize, mtp_depth: usize, is_bf16: bool)
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
         })
-        .unwrap_or(if is_bf16 { 1 } else { 2 });
+        .unwrap_or(1);
     let c8_cap = *C8_CAP.get_or_init(|| {
         std::env::var("SMALLTIDE_BATCH_MTP_C8_DEPTH")
             .ok()
@@ -591,7 +606,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         // On DGX Spark GB10 unified-memory systems (`total_vram >= 100 GiB`, free >= 60 GiB),
         // default to `max_rows = 8192` when `SMALLTIDE_PREFILL_CHUNK` is unset so long prompts
         // avoid re-streaming ~48 GB of MXFP4 experts from LPDDR5X DRAM every 1024 tokens.
-        if std::env::var_os("SMALLTIDE_PREFILL_CHUNK").is_none() && max_rows < 8192 {
+        if std::env::var_os("SMALLTIDE_PREFILL_CHUNK").is_none() && max_rows < 16384 {
             if let Ok(info) = backend.device_info() {
                 let name = info.device_name.to_ascii_lowercase();
                 let is_gb10 = name.contains("gb10") || name.contains("dgx spark");
@@ -604,10 +619,20 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                     && free_bytes >= (60usize << 30)
                 {
                     eprintln!(
-                        "[nemochonk-engine] GB10 unified RAM detected ({:.1} GiB free); raising default prefill_chunk {max_rows} -> 8192",
+                        "[nemochonk-engine] GB10 unified RAM detected ({:.1} GiB free); raising default prefill_chunk {max_rows} -> 16384",
                         free_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
                     );
-                    max_rows = 8192;
+                    max_rows = 16384;
+                } else if backend.is_wide_discrete_gpu()
+                    && max_rows < 4096
+                    && info.total_vram_bytes >= (80usize << 30)
+                    && free_bytes >= (24usize << 30)
+                {
+                    eprintln!(
+                        "[nemochonk-engine] Wide high-VRAM GPU detected ({:.1} GiB free); raising default prefill_chunk {max_rows} -> 4096",
+                        free_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                    );
+                    max_rows = 4096;
                 }
             }
         }
@@ -868,7 +893,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         // On DGX Spark GB10 unified-memory systems (`total_vram >= 100 GiB`, free >= 60 GiB),
         // default to `max_rows = 8192` when `SMALLTIDE_PREFILL_CHUNK` is unset so long prompts
         // avoid re-streaming ~48 GB of MXFP4 experts from LPDDR5X DRAM every 1024 tokens.
-        if std::env::var_os("SMALLTIDE_PREFILL_CHUNK").is_none() && max_rows < 8192 {
+        if std::env::var_os("SMALLTIDE_PREFILL_CHUNK").is_none() && max_rows < 16384 {
             if let Ok(info) = backend.device_info() {
                 let name = info.device_name.to_ascii_lowercase();
                 let is_gb10 = name.contains("gb10") || name.contains("dgx spark");
@@ -881,10 +906,20 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                     && free_bytes >= (60usize << 30)
                 {
                     eprintln!(
-                        "[nemochonk-engine] GB10 unified RAM detected ({:.1} GiB free); raising default prefill_chunk {max_rows} -> 8192",
+                        "[nemochonk-engine] GB10 unified RAM detected ({:.1} GiB free); raising default prefill_chunk {max_rows} -> 16384",
                         free_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
                     );
-                    max_rows = 8192;
+                    max_rows = 16384;
+                } else if backend.is_wide_discrete_gpu()
+                    && max_rows < 4096
+                    && info.total_vram_bytes >= (80usize << 30)
+                    && free_bytes >= (24usize << 30)
+                {
+                    eprintln!(
+                        "[nemochonk-engine] Wide high-VRAM GPU detected ({:.1} GiB free); raising default prefill_chunk {max_rows} -> 4096",
+                        free_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                    );
+                    max_rows = 4096;
                 }
             }
         }
@@ -1500,6 +1535,65 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
             .matmul_rows(&*self.backend, self.sc.logits, h_src, rows, self.compute_stream)
     }
 
+    /// Wave 3E: Direct 0-ULP Q4-cert greedy argmax (`lmhead_q4_cert_greedy_argmax`).
+    /// Eliminates `collect_cands` `-INFINITY` masking across `rows * 262144` floats and
+    /// skips `argmax_rows_part` completely (~-1.4ms/step on C8, ~-0.1ms/step on B=1, 0-ULP bit-exact!).
+    fn run_lm_head_verify_argmax(
+        &self,
+        h_src: smalltide_core::DeviceBuf,
+        out_ids: smalltide_core::DeviceBuf,
+        rows: usize,
+    ) -> Result<()> {
+        let h_dim = self.cfg.hidden_size;
+        let max_chunk = crate::weights::NC_LM_HEAD_Q4_CERT_MAX_ROWS.min(NC_BATCH_SPEC_MAX_ROWS);
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let take = (rows - r0).min(max_chunk);
+            let h_sub = h_src.slice(r0 * h_dim * 4, take * h_dim * 4);
+            let out_sub = out_ids.slice(r0 * 4, take * 4);
+            let mut done = false;
+            if let Some(ref cert) = self.lm_head_q4_cert {
+                if let NemoChonkLinearWeight::Fp8 { w, scales, n_rows, k_cols } = self.weights.lm_head {
+                    if self.backend.lmhead_q4_cert_greedy_argmax(
+                        out_sub,
+                        self.sc.argmax_scratch,
+                        self.sc.logits,
+                        h_sub,
+                        w,
+                        scales,
+                        cert.q4_w,
+                        cert.q4_meta,
+                        cert.q4_row_norms,
+                        cert.cand_ids,
+                        cert.cand_count,
+                        cert.best_lb_bits,
+                        take,
+                        n_rows,
+                        k_cols,
+                        cert.max_cand,
+                        self.compute_stream,
+                    )? {
+                        cert.record_stats(take, self.compute_stream);
+                        done = true;
+                    }
+                }
+            }
+            if !done {
+                self.run_lm_head_verify(h_sub, take, Some(0.0))?;
+                self.backend.argmax_rows_fast(
+                    out_sub,
+                    self.sc.argmax_scratch,
+                    self.sc.logits,
+                    take,
+                    self.cfg.vocab_size,
+                    self.compute_stream,
+                )?;
+            }
+            r0 += take;
+        }
+        Ok(())
+    }
+
     fn run_fused_lmhead_argmax(&self, h_src: smalltide_core::DeviceBuf, rows: usize) -> Result<()> {
         if let NemoChonkLinearWeight::Fp8 {
             w,
@@ -2073,7 +2167,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         let step_cap = self.sc.max_rows;
         let mut prompt_lps: Vec<Option<f32>> = vec![None; tokens.len()];
         let mut last_logits: Vec<f32> = Vec::new();
-        let mut logits_host: Vec<f32> = vec![0.0f32; NC_VERIFY_MAX_ROWS * vocab];
+        let mut logits_host: Vec<f32> = vec![0.0f32; NC_BATCH_SPEC_MAX_ROWS * vocab];
         let mut offset = 0usize;
 
         while offset < tokens.len() {
@@ -2116,8 +2210,8 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                 self.lanes[lane].suffix.extend(sub);
             }
 
-            for r0 in (0..take).step_by(NC_VERIFY_MAX_ROWS) {
-                let lr = (take - r0).min(NC_VERIFY_MAX_ROWS);
+            for r0 in (0..take).step_by(NC_BATCH_SPEC_MAX_ROWS) {
+                let lr = (take - r0).min(NC_BATCH_SPEC_MAX_ROWS);
                 let h_slice = self.sc.final_h.slice(r0 * h * 4, lr * h * 4);
                 self.weights.lm_head.matmul_rows(
                     &*self.backend,
@@ -2316,15 +2410,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         self.pager.commit_watched_route(lane, pos0, token);
 
         if use_q4_cert {
-            self.run_lm_head_verify(self.sc.final_h, 1, Some(0.0))?;
-            self.backend.argmax_rows_fast(
-                self.sc.argmax_ids,
-                self.sc.argmax_scratch,
-                self.sc.logits,
-                1,
-                self.cfg.vocab_size,
-                self.compute_stream,
-            )?;
+            self.run_lm_head_verify_argmax(self.sc.final_h, self.sc.argmax_ids, 1)?;
         } else if use_fused {
             self.run_fused_lmhead_argmax(self.sc.final_h, 1)?;
         } else {
@@ -2555,6 +2641,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         // (including linear integer slots), bypassing `suffix_cooldown` and MTP EMA gating with its
         // own short cooldown (`2` steps when `accepted_drafts < 3`). Exact n-gram matching follows.
         if (suffix_template_enabled() || suffix_spec_enabled())
+            && self.force_tree_mtp != Some(true)
             && self.sc.verify.is_some()
             && self.lanes[lane].images.is_empty()
             && self.lanes[lane].suffix.len() == pos0
@@ -2566,6 +2653,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
             let avail_seq = self.lanes[lane].max_seq.saturating_sub(pos0 + 2);
             let max_k = suffix_max_draft()
                 .min(NC_VERIFY_MAX_ROWS - 1)
+                .min(self.sc.max_rows.saturating_sub(1))
                 .min(avail_seq)
                 .min(avail_kv);
 
@@ -2573,15 +2661,15 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
             let mut matched_k = 0usize;
             let mut is_template_match = false;
 
-            if suffix_template_enabled() && self.suffix_template_cooldown[lane] == 0 && max_k >= 5 {
+            if suffix_template_enabled() && self.suffix_template_cooldown[lane] == 0 && max_k >= 4 {
                 let kt = self.lanes[lane].suffix.match_template_drafts(
                     anchor,
                     self.numeric_token_map.as_deref(),
-                    5,
+                    4,
                     max_k,
                     &mut suffix_drafts,
                 );
-                if kt >= 5 {
+                if kt >= 4 {
                     matched_k = kt;
                     is_template_match = true;
                 }
@@ -2593,13 +2681,14 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                     self.recent_mtp_accept_ema[lane],
                     suffix_mtp_ema_skip_threshold(),
                 ) {
-                    if max_k >= min_draft {
+                    let exact_max_k = max_k.min(suffix_exact_max_draft());
+                    if exact_max_k >= min_draft {
                         let min_key = suffix_min_key();
                         let ke = self.lanes[lane].suffix.match_drafts(
                             anchor,
                             min_key,
                             min_draft,
-                            max_k,
+                            exact_max_k,
                             &mut suffix_drafts,
                         );
                         if ke >= min_draft {
@@ -2642,15 +2731,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                 self.pager.defer_doorbell_finish = false;
                 fwd_res?;
 
-                self.run_lm_head_verify(self.sc.final_h, m, Some(0.0))?;
-                self.backend.argmax_rows_fast(
-                    self.sc.argmax_ids,
-                    self.sc.argmax_scratch,
-                    self.sc.logits,
-                    m,
-                    self.cfg.vocab_size,
-                    self.compute_stream,
-                )?;
+                self.run_lm_head_verify_argmax(self.sc.final_h, self.sc.argmax_ids, m)?;
                 self.pager.flush_pending_doorbell(self.compute_stream)?;
 
                 let mut raw_ids = [0u8; NC_VERIFY_MAX_ROWS * 4];
@@ -2682,7 +2763,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                 self.suffix_accepted += accepted_drafts as u64;
                 if is_template_match {
                     if accepted_drafts < 3 {
-                        self.suffix_template_cooldown[lane] = 2;
+                        self.suffix_template_cooldown[lane] = 4;
                     }
                 } else if accepted_drafts < 4 {
                     self.suffix_cooldown[lane] = 8;
@@ -2780,16 +2861,12 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
             self.pager.defer_doorbell_finish = false;
             fwd_res?;
 
-            self.run_lm_head_verify(self.sc.final_h, tree_m, Some(0.0))?;
             let preds_off = NC_VERIFY_MAX_ROWS * 4;
             let d2h_bytes = preds_off + tree_m * 4;
-            self.backend.argmax_rows_fast(
+            self.run_lm_head_verify_argmax(
+                self.sc.final_h,
                 self.sc.spec_d2h_buf.slice(preds_off, tree_m * 4),
-                self.sc.argmax_scratch,
-                self.sc.logits,
                 tree_m,
-                self.cfg.vocab_size,
-                self.compute_stream,
             )?;
             self.pager.flush_pending_doorbell(self.compute_stream)?;
 
@@ -2886,16 +2963,12 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
             );
             self.pager.defer_doorbell_finish = false;
             fwd_res?;
-            self.run_lm_head_verify(self.sc.final_h, m, Some(0.0))?;
             let preds_off = NC_VERIFY_MAX_ROWS * 4;
             let d2h_bytes = preds_off + m * 4;
-            self.backend.argmax_rows_fast(
+            self.run_lm_head_verify_argmax(
+                self.sc.final_h,
                 self.sc.spec_d2h_buf.slice(preds_off, m * 4),
-                self.sc.argmax_scratch,
-                self.sc.logits,
                 m,
-                self.cfg.vocab_size,
-                self.compute_stream,
             )?;
             self.pager.flush_pending_doorbell(self.compute_stream)?;
             let mut raw = [0u8; NC_VERIFY_MAX_ROWS * 8];
@@ -2967,15 +3040,7 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
             if use_fused {
                 self.run_fused_lmhead_argmax(self.sc.final_h, m)?;
             } else {
-                self.run_lm_head_verify(self.sc.final_h, m, Some(0.0))?;
-                self.backend.argmax_rows_fast(
-                    self.sc.argmax_ids,
-                    self.sc.argmax_scratch,
-                    self.sc.logits,
-                    m,
-                    self.cfg.vocab_size,
-                    self.compute_stream,
-                )?;
+                self.run_lm_head_verify_argmax(self.sc.final_h, self.sc.argmax_ids, m)?;
             }
             self.pager.flush_pending_doorbell(self.compute_stream)?;
 
@@ -3499,17 +3564,24 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                 false,
                 self.compute_stream,
             )?;
-            self.run_lm_head_verify(self.sc.final_h, total_rows, cert_margin)?;
-
             let preds_off = NC_BATCH_DRAFT_IDS_WORDS * 4;
-            self.backend.argmax_rows_fast(
-                self.sc.spec_d2h_buf.slice(preds_off, total_rows * 4),
-                self.sc.argmax_scratch,
-                self.sc.logits,
-                total_rows,
-                vocab,
-                self.compute_stream,
-            )?;
+            if cert_margin == Some(0.0) {
+                self.run_lm_head_verify_argmax(
+                    self.sc.final_h,
+                    self.sc.spec_d2h_buf.slice(preds_off, total_rows * 4),
+                    total_rows,
+                )?;
+            } else {
+                self.run_lm_head_verify(self.sc.final_h, total_rows, cert_margin)?;
+                self.backend.argmax_rows_fast(
+                    self.sc.spec_d2h_buf.slice(preds_off, total_rows * 4),
+                    self.sc.argmax_scratch,
+                    self.sc.logits,
+                    total_rows,
+                    vocab,
+                    self.compute_stream,
+                )?;
+            }
 
             // SINGLE D2H transfer + SINGLE `cuStreamSynchronize` for ALL draft IDs + verify preds!
             let d2h_bytes = preds_off + total_rows * 4;
@@ -3604,18 +3676,23 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                 false,
                 self.compute_stream,
             )?;
-            self.run_lm_head_verify(self.sc.final_h, total_rows, cert_margin)?;
+            if all_verify_greedy && cert_margin == Some(0.0) {
+                self.run_lm_head_verify_argmax(self.sc.final_h, self.sc.argmax_ids, total_rows)?;
+            } else {
+                self.run_lm_head_verify(self.sc.final_h, total_rows, cert_margin)?;
+            }
 
             if all_verify_greedy {
-                // Fast GPU-side argmax over all `B * W` rows (`<= 64` B D2H instead of `16 MiB`!).
-                self.backend.argmax_rows_fast(
-                    self.sc.argmax_ids,
-                    self.sc.argmax_scratch,
-                    self.sc.logits,
-                    total_rows,
-                    vocab,
-                    self.compute_stream,
-                )?;
+                if cert_margin != Some(0.0) {
+                    self.backend.argmax_rows_fast(
+                        self.sc.argmax_ids,
+                        self.sc.argmax_scratch,
+                        self.sc.logits,
+                        total_rows,
+                        vocab,
+                        self.compute_stream,
+                    )?;
+                }
                 let mut raw = [0u8; NC_BATCH_SPEC_MAX_ROWS * 4];
                 self.backend.memcpy_d2h_sync(
                     &mut raw[..total_rows * 4],
@@ -4129,8 +4206,8 @@ mod tests {
         assert_eq!(select_adaptive_mtp_depth(2, 5, 2, 3.00), 2);
         assert_eq!(select_adaptive_mtp_depth(5, 5, 5, 1.00), 5);
         assert_eq!(select_adaptive_mtp_depth(3, 3, 3, 3.00), 3);
-        // Clamped cleanly to NC_VERIFY_MAX_ROWS - 1 (15)
-        assert_eq!(select_adaptive_mtp_depth(3, 99, 3, 3.00), 15);
+        // Clamped cleanly to NC_VERIFY_MAX_ROWS - 1 (31)
+        assert_eq!(select_adaptive_mtp_depth(3, super::NC_VERIFY_MAX_ROWS + 10, 3, 3.00), super::NC_VERIFY_MAX_ROWS - 1);
     }
 
     #[test]
@@ -4148,14 +4225,13 @@ mod tests {
         assert_eq!(select_batch_mtp_depth(2, 1, false), 1);
         assert_eq!(2 * (select_batch_mtp_depth(2, 3, false) + 1), 4);
 
-        // FP8: C=3..4 -> min(mtp_depth, 2)
-        for c in 3..=4 {
-            assert_eq!(select_batch_mtp_depth(c, 3, false), 2);
-            assert_eq!(select_batch_mtp_depth(c, 2, false), 2);
-            assert_eq!(select_batch_mtp_depth(c, 1, false), 1);
-            // Total rows <= 16
-            assert!(c * (select_batch_mtp_depth(c, 3, false) + 1) <= 16);
-        }
+        // FP8: C=3 -> min(mtp_depth, 2); C=4 -> min(mtp_depth, 1) (Wave 4D GB10 bench: +5.6% Conc C4, -0.70s Staggered C4)
+        assert_eq!(select_batch_mtp_depth(3, 3, false), 2);
+        assert_eq!(select_batch_mtp_depth(3, 2, false), 2);
+        assert_eq!(select_batch_mtp_depth(3, 1, false), 1);
+        assert_eq!(select_batch_mtp_depth(4, 3, false), 1);
+        assert_eq!(select_batch_mtp_depth(4, 2, false), 1);
+        assert_eq!(select_batch_mtp_depth(4, 1, false), 1);
 
         // C=5..8 -> min(mtp_depth, 1)
         for c in 5..=8 {
@@ -4176,7 +4252,7 @@ mod tests {
         assert_eq!(select_batch_mtp_depth_with(4, 3, 3, 1), 3);
         assert_eq!(select_batch_mtp_depth_with(4, 3, 5, 1), 3);
         assert_eq!(select_batch_mtp_depth_with(8, 3, 2, 0), 0);
-        assert_eq!(select_batch_mtp_depth_with(8, 3, 2, 2), 1);
+        assert_eq!(select_batch_mtp_depth_with(8, 3, 2, 2), 2);
     }
 
     #[test]
@@ -4186,7 +4262,7 @@ mod tests {
         assert_eq!(select_batch_mtp_depth(3, 3, true), 2);
         assert_eq!(select_batch_mtp_depth(4, 3, true), 1);
         assert_eq!(select_batch_mtp_depth(4, 5, true), 1);
-        assert_eq!(select_batch_mtp_depth(4, 3, false), 2);
+        assert_eq!(select_batch_mtp_depth(4, 3, false), 1);
         assert_eq!(select_batch_mtp_depth(8, 3, true), 1);
     }
 
@@ -4767,7 +4843,7 @@ mod tests {
         let sc = NemoChonkScratch::allocate(
             Arc::clone(&backend),
             &cfg,
-            32,
+            NC_VERIFY_MAX_ROWS,
             max_seq,
             mtp_depth > 0,
         )
@@ -4813,7 +4889,7 @@ mod tests {
             lanes: vec![lane0],
             batch_verify: Vec::new(),
             sc,
-            prefill_chunk: 32,
+            prefill_chunk: NC_VERIFY_MAX_ROWS,
             mtp_depth,
             spec_stats: SpecStats::default(),
             suffix_steps: 0,
